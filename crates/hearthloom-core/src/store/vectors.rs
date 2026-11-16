@@ -147,7 +147,7 @@ impl Store {
     /// scores on L2-normalized embeddings.
     fn vector_search_ann(&self, query: &[f32], limit: usize) -> Result<Vec<VectorHit>> {
         let k = (limit.max(1) * 8).min(1024);
-        let guard = self.scope_guard("e.scope");
+        let guard = self.episode_guard("e");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT c.episode_id, c.text, knn.distance
@@ -187,7 +187,7 @@ impl Store {
     /// Brute-force cosine over the BLOB column (the pre-v49 engine; kept
     /// as the fallback and for off-dimension vectors).
     fn vector_search_brute(&self, query: &[f32], limit: usize) -> Result<Vec<VectorHit>> {
-        let guard = self.scope_guard("e.scope");
+        let guard = self.episode_guard("e");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT c.episode_id, c.text, c.embedding FROM chunks c

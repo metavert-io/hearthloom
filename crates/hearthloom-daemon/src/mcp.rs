@@ -151,6 +151,24 @@ fn call_tool(
         "propose_memory" => tool_propose_memory(state, auth, &args),
         other => return Err(format!("unknown tool: {other}")),
     };
+    // THE FLOW CHECK on what an agent's key read (agents/clearance.rs): the
+    // key's SQL filter already narrowed the read to its clearance; this
+    // checks every memory it returned again, and returns nothing if one
+    // falls outside it (a read path missing its guard is logged there).
+    let outcome =
+        match (outcome, auth.0.as_ref(), name) {
+            (Ok(value), Some(claims), "search" | "traverse" | "recall")
+                if claims.grants.is_some() =>
+            {
+                match crate::agents::clearance::check_read(state, claims, &value) {
+                Ok(()) => Ok(value),
+                Err(why) => Err(anyhow::anyhow!(
+                    "this read reached memories outside this key's clearance, so nothing was returned ({why})"
+                )),
+            }
+            }
+            (outcome, _, _) => outcome,
+        };
     // An agent's key reading words the owner didn't write taints the
     // agent's running task, as reading them taints an ask (0.5.77).
     if let (Ok(value), Some(claims), "search" | "traverse" | "recall") =

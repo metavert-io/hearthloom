@@ -125,7 +125,7 @@ impl Store {
         if match_expr.is_empty() {
             return Ok(vec![]);
         }
-        let guard = self.scope_guard("e.scope");
+        let guard = self.episode_guard("e");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT f.episode_id, e.title, snippet(episode_fts, 1, '»', '«', '...', 32),

@@ -75,9 +75,23 @@ pub struct KeyGrants {
     #[serde(default)]
     pub asks_per_day: Option<u32>,
     /// Life areas this key's reads are limited to (a subset of
-    /// `LIFE_AREAS`). None = every area except private.
+    /// `LIFE_AREAS`). None = every area except private. The original
+    /// form of `compartments`, kept as it is: a key minted with it reads
+    /// exactly as before.
     #[serde(default)]
     pub areas: Option<Vec<String>>,
+    /// Compartments this key's reads are limited to (store
+    /// `compartments.rs`: `area:work`, `source:substack`, `project:<id>`;
+    /// a union). None = no limit beyond the vault. Not with `areas`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compartments: Option<Vec<String>>,
+    /// The agent this key belongs to (`agents.id`). Its reads are limited
+    /// by that agent's CURRENT clearance (store `clearance.rs`), looked
+    /// up on every request — so a change, made here or synced from
+    /// another node, takes effect at once — and a key whose agent is
+    /// cleared for no memory, or doesn't live on this node, reads nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// One of the owner's OWN devices (the phone's lock-screen capture, a
     /// Shortcut on their Watch): what it writes is recorded as the owner's
     /// own words, fully trusted, instead of `agent:key:<name>`. Only the
@@ -106,6 +120,21 @@ impl KeyGrants {
             && !self.capture
     }
 
+    /// Is this key's reach into the record narrowed by compartments (its
+    /// areas, its compartments, or the clearance of the agent it belongs
+    /// to)? Such a key never runs Ask: Ask's tools read through raw SQL
+    /// and a thread pool the filter doesn't cover.
+    pub fn limited(&self) -> bool {
+        self.areas.is_some() || self.compartments.is_some() || self.agent.is_some()
+    }
+
+    /// The compartment labels this key carries itself (not an agent's
+    /// clearance — the middleware looks that up): its areas, or its
+    /// compartments. None = no limit of its own.
+    pub fn compartment_labels(&self) -> Option<Vec<String>> {
+        self.compartments.clone().or_else(|| self.areas.clone())
+    }
+
     /// Refuse a grant set that can't be honoured: an unknown or empty
     /// area list, or an area limit combined with Ask (Ask's tools read
     /// through raw SQL and a thread pool the area filter doesn't cover).
@@ -114,6 +143,38 @@ impl KeyGrants {
             return Err(anyhow!(
                 "an own-device key needs something to write: capture, tasks or notes"
             ));
+        }
+        if let Some(agent) = &self.agent {
+            if !agent.starts_with("ag_")
+                || agent.len() > 80
+                || !agent
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                return Err(anyhow!("{agent:?} isn't an agent id"));
+            }
+        }
+        if self.ask && self.limited() {
+            return Err(anyhow!(
+                "an area-limited key can't use Ask — drop the area limit or the Ask grant"
+            ));
+        }
+        // one limit per key: an agent's key reads under the agent's
+        // clearance, which is where its compartments are set
+        if self.agent.is_some() && (self.areas.is_some() || self.compartments.is_some()) {
+            return Err(anyhow!(
+                "a key bound to an agent reads under that agent's clearance — set its \
+                 compartments there (☰ → Agents), not on the key"
+            ));
+        }
+        if let Some(compartments) = &self.compartments {
+            if self.areas.is_some() {
+                return Err(anyhow!(
+                    "give a key areas or compartments, not both (an area is a compartment: area:<name>)"
+                ));
+            }
+            super::compartments::check_compartments(compartments)?;
+            return Ok(());
         }
         let Some(areas) = &self.areas else {
             return Ok(());
@@ -128,11 +189,6 @@ impl KeyGrants {
                     LIFE_AREAS.join(", ")
                 ));
             }
-        }
-        if self.ask {
-            return Err(anyhow!(
-                "an area-limited key can't use Ask — drop the area limit or the Ask grant"
-            ));
         }
         Ok(())
     }
@@ -208,7 +264,7 @@ impl KeyGrants {
             return allow(any, false);
         }
         if path == "/v1/query" || path == "/v1/query/stream" {
-            return if self.ask && self.areas.is_none() {
+            return if self.ask && !self.limited() {
                 GrantVerdict::Allowed {
                     reads: true,
                     is_ask: true,
@@ -834,6 +890,31 @@ mod tests {
         };
         assert!(ask.validate().is_err());
         assert_eq!(ask.permits("POST", "/v1/query"), GrantVerdict::Denied);
+        // a key bound to an agent takes its limit from the agent's
+        // clearance, never a second one of its own
+        for limit in [
+            KeyGrants {
+                areas: areas(&["work"]),
+                ..Default::default()
+            },
+            KeyGrants {
+                compartments: areas(&["source:substack"]),
+                ..Default::default()
+            },
+        ] {
+            let bound = KeyGrants {
+                memory: Access::Read,
+                agent: Some("ag_hand".into()),
+                ..limit
+            };
+            assert!(bound.validate().is_err());
+        }
+        let bound = KeyGrants {
+            memory: Access::Read,
+            agent: Some("ag_hand".into()),
+            ..Default::default()
+        };
+        assert!(bound.validate().is_ok());
         let store = Store::open_in_memory().unwrap();
         let actor = Actor::new("human:test");
         assert!(store

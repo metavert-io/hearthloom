@@ -86,11 +86,18 @@ impl Store {
                      AND dst = ?3 AND t_expired IS NULL)",
             rusqlite::params![ids::edge_id(), project, child, now],
         )?;
+        // every attach is recorded with its writer (a key of its own, as a
+        // detach's): a Project compartment counts a repo only while the
+        // latest attach or detach of the pair is the owner's attach
+        // (compartments.rs `owner_attached`)
         record_mutation(
             &conn,
             actor,
             "project_attach",
-            &format!("project_attach:{project}:{child}"),
+            &format!(
+                "project_attach:{project}:{child}:{now}:{}",
+                uuid::Uuid::new_v4().simple()
+            ),
             &json!({"project": project, "child": child}),
         )?;
         Ok(())
@@ -117,7 +124,10 @@ impl Store {
             &conn,
             actor,
             "project_detach",
-            &format!("project_detach:{project}:{child}:{now}"),
+            &format!(
+                "project_detach:{project}:{child}:{now}:{}",
+                uuid::Uuid::new_v4().simple()
+            ),
             &json!({"project": project, "child": child}),
         )?;
         Ok(())

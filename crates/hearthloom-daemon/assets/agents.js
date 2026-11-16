@@ -25,6 +25,13 @@ export const CLASS_LABEL = {
   other: "Anything else",
 };
 const MODE_LABEL = { auto: "do it", ask: "ask me first", never: "never" };
+// What an agent may read of your record (its clearance — v74). Said
+// plainly: the vault never reaches any agent, whatever is chosen here.
+export const MEMORY_LEVEL = {
+  all: ["everything", "Your whole record — never what's in the vault. Its key reads it, and Ask may tell it what it found."],
+  compartments: ["only what I choose", "Only the life areas, sources and Projects (with the repos you put under them) ticked below — never the vault. A task Ask hands it carries only what those allow, checked again when the task starts; anything more is cut back to your own words."],
+  none: ["nothing", "None of your record: it gets no key, and a task Ask hands it carries only your own words. It still works under the rules below."],
+};
 export const DEPTH = {
   full: ["full control", "every action it wants to take comes back here for a decision"],
   partial: ["partial control", "Hearthloom decides whether a task is sent, and asks you about every command it flags as dangerous"],
@@ -61,6 +68,9 @@ function approvalBody(a) {
   }
   if (a.kind === "dispatch" && a.request) parts.push(shownBlock("the task", a.request));
   if (a.kind === "dispatch" && a.brief) parts.push(shownBlock("what the agent will be told", a.brief));
+  if (a.kind === "dispatch" && a.detail?.brief_limited) {
+    parts.push(`<p class="meta agent-limited">🔒 ${esc(a.detail.brief_limited)}</p>`);
+  }
   for (const f of a.input_shown || []) parts.push(shownBlock(f.field, f.text));
   if (a.input_clipped) {
     parts.push(`<p class="agent-hidden">This action's input is ${Number(a.input_clipped).toLocaleString()} characters —
@@ -132,6 +142,7 @@ function paint() {
       <b>${esc(e.name)}</b><span class="meta">${esc((d.catalog.find((c) => c.id === e.harness) || {}).label || e.harness)}
         on ${esc(e.node)}</span>${depthBadge(e.depth)}
       ${d.peer ? `<button class="btn btn-quiet agent-move-here">move it to this machine</button>` : ""}</div>
+      ${e.clearance ? `<p class="meta">It ${esc(e.clearance.says)}.</p>` : ""}
       <p class="meta agent-status" hidden></p></div>`).join("");
   body.innerHTML = `${waiting}
     <div class="section-title" style="margin-top:var(--s5)">your agents
@@ -238,7 +249,8 @@ function agentCard(entry) {
   <div class="card" data-agent="${esc(a.id)}">
     <div class="task-row" style="align-items:baseline; flex-wrap:wrap">
       <b>${esc(a.name)}</b><span class="meta">${esc(h.label)}</span>${depthBadge(entry.depth)}
-      <span class="meta">${a.enabled ? "on" : "off"} · ${entry.has_key ? "reads your record" : "no record access"}${
+      <span class="meta">${a.enabled ? "on" : "off"} · ${entry.clearance?.memory === "none" ? "reads none of your record"
+        : entry.has_key ? (entry.clearance?.memory === "compartments" ? "reads what you chose" : "reads your record") : "no record access yet"}${
         a.harness !== "claude_code" ? (entry.has_token ? " · token saved" : " · no token yet") : ""}</span>
       <button class="btn btn-quiet agent-open">${open ? "close" : "set up…"}</button>
     </div>
@@ -253,12 +265,7 @@ function agentCard(entry) {
       </div>
       <p class="meta agent-status" hidden></p>
       ${a.harness === "claude_code" ? poolSection() : ""}
-      <div class="meta" style="margin-top:var(--s3)"><b>What it can read of your record</b> — its own key: read-only, never
-        anything private, and only these areas:</div>
-      <div class="searchbar" style="flex-wrap:wrap">
-        ${(data.areas || []).map((x) => `<label class="meta"><input type="checkbox" class="agent-area" value="${esc(x)}" checked> ${esc(x)}</label>`).join("")}
-        <button class="btn btn-quiet agent-mint">${entry.has_key ? "replace its key" : "give it read access"}</button>
-      </div>
+      ${clearanceSection(entry)}
       ${a.harness !== "claude_code" ? `
       <div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s2)">
         <label class="meta agent-field">${a.harness === "hermes" ? "API key" : "webhook token"}
@@ -281,6 +288,42 @@ function agentCard(entry) {
       </div>
     </div>` : ""}
   </div>`;
+}
+
+/* ————— what an agent may read of your record (its clearance, v74) —————
+   Three levels, each said plainly; "only what I choose" opens the list of
+   life areas, sources and Projects. The vault never reaches an agent. */
+function clearanceSection(entry) {
+  const c = entry.clearance || { memory: "all", compartments: [] };
+  const chosen = new Set(c.compartments || []);
+  const ch = data.compartment_choices || {};
+  const box = (label, text) => `<label class="meta"><input type="checkbox" class="agent-comp" value="${esc(label)}"
+    ${chosen.has(label) ? "checked" : ""}> ${esc(text)}</label>`;
+  const group = (title, boxes) => boxes ? `<div class="searchbar agent-comp-group" style="flex-wrap:wrap; align-items:baseline">
+    <span class="meta"><b>${esc(title)}</b></span>${boxes}</div>` : "";
+  const areas = (ch.areas || []).map((x) => box(`area:${x}`, x)).join("");
+  const sources = (ch.sources || []).map((x) => box(`source:${x}`, x)).join("");
+  const projects = (ch.projects || []).map((p) => box(`project:${p.id}`, p.name)).join("");
+  const level = (key) => `<label class="meta agent-level" style="display:block; margin-top:var(--s1)">
+    <input type="radio" name="agent-memory-${esc(entry.agent.id)}" class="agent-memory" value="${key}" ${c.memory === key ? "checked" : ""}>
+    <b>${esc(MEMORY_LEVEL[key][0])}</b> — ${esc(MEMORY_LEVEL[key][1])}</label>`;
+  const unknown = [...chosen].filter((l) => !(l.startsWith("area:") && (ch.areas || []).includes(l.slice(5)))
+    && !(l.startsWith("source:") && (ch.sources || []).includes(l.slice(7)))
+    && !(l.startsWith("project:") && (ch.projects || []).some((p) => `project:${p.id}` === l)));
+  return `
+      <div class="meta" style="margin-top:var(--s3)"><b>What it can read of your record</b> — its clearance. It
+        follows the agent to any of your machines. Whatever you choose, nothing in the vault ever reaches it.</div>
+      ${level("all")}${level("compartments")}
+      <div class="agent-comps" ${c.memory === "compartments" ? "" : "hidden"}>
+        ${group("life areas", areas)}${group("sources", sources)}${group("projects", projects)}
+        ${unknown.length ? `<p class="meta">also kept: ${unknown.map(esc).join(", ")} (not on this machine's lists)</p>` : ""}
+      </div>
+      ${level("none")}
+      ${c.says ? `<p class="meta">Now it ${esc(c.says)}${c.set ? "." : " (the default — nothing chosen yet)."}</p>` : ""}
+      <div class="searchbar" style="flex-wrap:wrap">
+        <button class="btn btn-quiet agent-clearance-save">save what it can read</button>
+        <button class="btn btn-quiet agent-mint" ${c.memory === "none" ? "disabled" : ""}>${entry.has_key ? "replace its key" : "give it its key"}</button>
+      </div>`;
 }
 
 function wirePool(card, post, note) {
@@ -400,7 +443,8 @@ function activity() {
     const agent = (data.agents || []).find((e) => e.agent.id === t.agent_id)?.agent;
     const live = ["proposed", "queued", "running"].includes(t.status);
     return `<tr><td>${esc(t.created_at.slice(0, 16).replace("T", " "))}</td>
-      <td>${esc(t.request)}</td><td>${esc(agent?.name || "—")}</td>
+      <td>${esc(t.request)}${t.brief_limited
+        ? `<div class="meta agent-limited">🔒 ${esc(t.brief_limited)}</div>` : ""}</td><td>${esc(agent?.name || "—")}</td>
       <td><span class="agent-status-tag" data-status="${esc(t.status)}">${esc(t.status)}</span></td>
       <td class="meta">${esc((t.result || t.error || "").slice(0, 200))}</td>
       <td>${live ? `<button class="linkish agent-cancel" data-task="${esc(t.id)}">stop</button>` : ""}</td></tr>`;
@@ -474,10 +518,42 @@ function wire(body) {
         : `✗ not ready: ${res.test.error || (res.test.workdir_ok === false ? "the working folder doesn't exist" : `answered ${res.test.status ?? "nothing"}`)}`);
     };
     wirePool(card, post, note);
+    card.querySelectorAll(".agent-memory").forEach((radio) => {
+      radio.onchange = () => {
+        card.querySelector(".agent-comps").hidden = radio.value !== "compartments" || !radio.checked;
+      };
+    });
+    card.querySelector(".agent-clearance-save").onclick = async () => {
+      const memory = card.querySelector(".agent-memory:checked")?.value || "all";
+      const known = new Set([...card.querySelectorAll(".agent-comp")].map((b) => b.value));
+      const kept = (entry.clearance?.compartments || []).filter((l) => !known.has(l));
+      const compartments = memory === "compartments"
+        ? [...card.querySelectorAll(".agent-comp:checked")].map((b) => b.value).concat(kept) : [];
+      if (memory === "compartments" && !compartments.length) {
+        note(status, "tick at least one area, source or project — or choose \"nothing\"");
+        return;
+      }
+      if (memory === "none" && entry.has_key) {
+        const ok = await confirmDanger({
+          title: `Take ${entry.agent.name}'s key away?`,
+          body: "It will read none of your record: its key is revoked now, and tasks Ask hands it carry only " +
+            "your own words. You can give it a key again later.",
+          action: "take it away",
+        });
+        if (!ok) return;
+      }
+      const clearance = {
+        memory, compartments,
+        talk: entry.clearance?.talk || [], boards: entry.clearance?.boards || [],
+      };
+      const res = await post("/v1/agents/clearance", { id, clearance }, status);
+      if (res) {
+        await load();
+        note(document.querySelector(`[data-agent="${CSS.escape(id)}"] .agent-status`), `saved — it ${res.clearance.says}`);
+      }
+    };
     card.querySelector(".agent-mint").onclick = async () => {
-      const areas = [...card.querySelectorAll(".agent-area:checked")].map((b) => b.value);
-      if (!areas.length) { note(status, "choose at least one area, or leave it without record access"); return; }
-      const res = await post("/v1/agents", { action: "mint_key", id, areas }, status);
+      const res = await post("/v1/agents", { action: "mint_key", id }, status);
       if (res) load();
     };
     const tokenSave = card.querySelector(".agent-token-save");
@@ -594,7 +670,10 @@ export async function mount(target, helpers) {
     <span class="eyebrow">agents</span>
     <h1 class="pagehead">Agents</h1>
     <p class="subhead">Hearthloom remembers; agents act — under the rules you set here. Every agent starts on
-      "ask me first", and everything they do is recorded.</p>
+      "ask me first", and everything they do is recorded. Each agent also has a clearance — what it may read
+      of your record: everything, only the life areas, sources and Projects you choose, or nothing at all.
+      Nothing in the vault ever reaches an agent, and a task Ask hands one carries only what its clearance
+      allows (otherwise just your own words — the task card says when).</p>
     <div id="agents-body"><div class="loading"><span class="spinner"></span> …</div></div>`;
   await load();
 }

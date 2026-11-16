@@ -33,6 +33,9 @@ function describeGrants(g) {
   if (g.writes_per_hour) parts.push(`≤${g.writes_per_hour} writes/hour`);
   if (g.asks_per_day) parts.push(`≤${g.asks_per_day} questions/day`);
   if (g.areas) parts.push(`${g.areas.join(" + ")} only`);
+  if (g.compartments) parts.push(`${g.compartments.join(" + ")} only`);
+  // an agent's key reads under that agent's clearance (☰ → Agents)
+  if (g.agent) parts.push("an agent's key: reads only what its clearance allows");
   return parts.join(" · ") || "nothing";
 }
 

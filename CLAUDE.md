@@ -109,7 +109,19 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v73**: v73 data only — git and Substack rows an earlier
+  **currently v74**: v74 agent clearance and content labels
+  (`governance.clearance` — an agent's clearance beside its policy
+  override, synced on /v1/sync/agents and journaled with it, NULL = the
+  default; `agent_tasks.taint_labels` + `ask_log.taint_labels` — the
+  labels of the outside text that tainted it; `agent_tasks.brief_limited`
+  — why a brief was cut back to the owner's words; `agent_tasks.
+  brief_labels` — the labels of what the brief carries, checked again at
+  dispatch; `ask_log.asked_by` — who asked, as the server named it, NULL
+  for a turn recorded before; see AGENT CLEARANCE; each column is added
+  only when it's missing: a file reopened with its `user_version` put
+  back, as tests do, already has them, and so does one an earlier build
+  of these changes made, which numbered them v73 — so keep the check),
+  v73 data only — git and Substack rows an earlier
   build stored at trust `self` become `imported`, as v61 did for the
   sources it knew (`provenance::v73_relabel_sql`; no table changes, so an
   older build still opens the file), plus `idx_agent_tasks_finished` and
@@ -558,7 +570,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   nobody named; exit codes 0/3/4/5/1 and the `--json` `status` strings
   are a contract scripts (minidash) depend on: don't renumber them),
   `ember enable|disable|config`, `mine list|add|remove` ("this source is
-  mine", v68 — `add` needs the vault unlocked), `repair mail|calendar
+  mine", v68 — `add` needs the vault unlocked), `agents clearance
+  [<agent>] [--memory all|compartments|none] [--compartments …] [--talk
+  …] [--boards …]` (v74, cli clearance.rs — owner + vault open), `repair mail|calendar
   --file <ics>…|chatgpt --export <path>|health --export <path>|copies|
   photo-days|list|undo <run> --yes` (v69, cli repair.rs — owner + vault
   open; a dry run unless `--apply`, refused while a node of yours doesn't
@@ -1226,6 +1240,80 @@ the design log 2026-07-14.
   --strict-mcp-config --permission-prompt-tool …` so the owner's own
   Claude Code allow-rules can't skip governance. The Ask card arrives as
   a `task` SSE event BEFORE `answer` (the panel closes on `answer`).
+- **AGENT CLEARANCE: LABELS ON CONTENT, A CLEARANCE PER AGENT, ONE FLOW
+  CHECK (v74, core `store/clearance.rs` + `store/compartments.rs`, daemon
+  `agents/clearance.rs`).** Each agent's clearance sits beside its policy
+  override in `governance` (synced, journaled, LWW with it): `memory` =
+  `all` (no compartment limit — the default, today's reach) |
+  `compartments` (a list: `area:<life area>`, `source:<name>`,
+  `project:<entity id>`, admitted as a UNION) | `none` (no key at all;
+  still orchestrated, told only the owner's words); `talk` (agents it may
+  message) and `boards` (boards it may use), empty, for later phases.
+  THE VAULT NEVER REACHES AN AGENT, at any level. Only the owner with the
+  vault open changes a clearance (`/v1/agents/clearance`: `require_owner`
+  + `agents_vault_open`; never an agent's key, an ember, a friend or a
+  peer's request — the two system writers only narrow: an area limit set
+  before v74 (`adopt_legacy_areas`) and a moved agent's own clearance when
+  none is set where it lands). A CONTENT LABEL (`ContentLabel`) is
+  computed from the record when asked, never stored per row: compartments
+  (area, source, linked Projects), writer (`episode_origin`, a note's
+  writer) and whether outside text reached it (`not_owners_words_sql` +
+  `OwnedWords`, the taint checks' judgement). `flow_check(labels,
+  clearance, channel)` is THE ONE DECISION whether content may reach an
+  agent, and every path that hands an agent content calls it: (a) the
+  agent's KEY is bound to it (`grants.agent`) and `auth_middleware`
+  enters its CURRENT clearance as the request's compartment filter
+  (`agents::clearance::key_reads` — the set form; `none`, an agent not
+  living here, or an unreadable clearance refuse the key; a key that
+  carries areas/compartments of its own reads what BOTH admit,
+  `CompartmentFilter::and` — minting one with both is refused), and MCP
+  checks every memory AND entity a read returned again (`check_read`, a
+  backstop that returns nothing and logs a missing guard; graph reads
+  guard both ends of an edge, `recall_day` included); no key is minted
+  for a `none` agent and `enforce` revokes one it holds; (b) BRIEFS: Ask's
+  delegate (`propose_with`, from http `propose_from_ask` — only for an ask
+  the OWNER asked: an ask's asker is the one the server named
+  (`ask_log.asked_by` — `write_actor` on `POST /v1/query`, the owner on
+  the stream), and another key's question, now or in an earlier turn, is
+  outside text that taints, never the owner's words — so is an earlier
+  turn recorded before v74, whose stored `actor` the request chose (no
+  `asked_by`: `http.rs::not_the_owners_turn`); never read `actor` for
+  this) labels
+  everything the ask read — re-derived from its transcript and its earlier
+  turns' (`transcript_reads`) — plus Ask's own words (`ask_wrote`: area
+  unknown, so only an `all` agent of a vault-locked ask takes it), and a
+  brief the check refuses is cut back to the owner's words (plus, for an
+  agent with memory, references to the memories it may read, each
+  checked alone and fetched under the agent's own scope — its
+  compartments, the vault shut), with `brief_limited` on the task card;
+  the labels of what the brief carries are kept (`brief_labels`) and THE
+  RUNNER CHECKS THEM AGAIN, read fresh, against the agent's clearance as
+  it is right before every start (`brief_at_dispatch` in `run_one`) — a
+  clearance narrowed, or a memory moved into the vault, while the task
+  waited cuts the brief back then; never dispatch a brief another way.
+  So a brief never rests on what dispatch can't read again: every label
+  but the owner's words is kept (`brief_labels_kept` never drops one; an
+  ask that read more than `MAX_BRIEF_LABELS` is cut back at once), label
+  reads cover every id (`episode_labels`/`note_labels` read in chunks,
+  never the first N), and `flow_check` refuses record content with no id
+  (`unlabeled`: a raw query, graph names — a traverse, or a day's view
+  that shows entities or edges — a clipped result) on
+  `Channel::Brief` at any clearance.
+  A Project compartment widens to another Project only through the
+  owner's own attach (`compartments::owner_attached`: the latest attach
+  or detach of the pair in the mutations log is an attach by a `human:`
+  actor; the attach routes record other keys via `write_actor`) — a
+  `contains` edge an import asserts widens nothing, and nor does an
+  attach recorded before v74 (key without a stamp; the route then wrote
+  the request's actor) until the owner attaches again; (c) later phases
+  — messages (`Channel::Message`, the sender's `talk`) and board entries
+  (`Channel::Board`) — go through the same function (tests pin both). It
+  fails closed: a stored clearance that can't be read is `none`, an
+  unknown compartment is dropped, content whose area isn't known never
+  reaches a `compartments` agent nor, unless read with the vault locked,
+  an `all` one. A new path that hands an agent content calls `flow_check`;
+  never add a second rule beside it. The taint rule and `decide` are
+  unchanged; tasks and asks also record `taint_labels`.
 - **Ask's outbound guard (0.5.67, hardened 0.5.71):** taint is recorded
   per ask (`ask_log.tainted`) and inherited by later turns; a friend's
   answer taints the ask too (0.5.77, `Flow::friend_taint` — another person
@@ -1553,16 +1641,28 @@ the design log 2026-07-14.
   `grants` column that fails to parse reads as deny-all, never as an
   unscoped key. `key_requests` holds a minted secret for ONE collection
   and erases it.
-- **AREA-LIMITED KEYS (`grants.areas`).** The limit is part of the
-  per-THREAD read scope (`ReadScope` = vault viewer + areas) that
-  `Store::scope_guard` / `scope_hider` apply; `auth_middleware` enters it
-  around every poll of the request (`crate::scoped::Scoped`). Work a
-  request hands to another thread keeps it only through
+- **AREA-LIMITED KEYS (`grants.areas`), GENERALISED TO COMPARTMENTS
+  (v74, `store/compartments.rs`).** The limit is part of the per-THREAD
+  read scope (`ReadScope` = vault viewer + compartment filter) that
+  `Store::scope_guard` / `episode_guard` / `scope_hider` apply;
+  `auth_middleware` enters it around every poll of the request
+  (`crate::scoped::Scoped`). A filter names life areas, sources and
+  Projects (`grants.compartments`, or an agent's clearance via
+  `grants.agent`; `grants.areas` reads exactly as before — a bare area is
+  `area:<it>`). Episode reads use `episode_guard(alias)` (all three
+  kinds); rows that carry only a life area use `scope_guard` and are
+  admitted by the areas alone, so an unconverted episode read under a
+  source/Project filter shows less, never more. Unknown labels are
+  dropped (narrow). A later kind (a client) adds a `Compartment` variant
+  and its two predicates (`episode_sql`, `admits`, kept in step by a
+  test) — the enforcement points stay. Work a request hands to another
+  thread keeps the filter only through
   `crate::scoped::{spawn_blocking, spawn}`, and reads must go through
-  `scope_guard`, never a hand-written `!= 'private'`. That is why Ask is refused to these keys
-  (`KeyGrants::validate`) and `read_query` errors under a filter. Before
-  adding a GET to the scoped-key table, check both; see
-  `test_area_filter_limits_read_surfaces`.
+  the guards, never a hand-written `!= 'private'`. That is why Ask is
+  refused to these keys (`KeyGrants::validate`/`limited`) and `read_query`
+  errors under a filter. Before adding a GET to the scoped-key table,
+  check both; see `test_area_filter_limits_read_surfaces` and
+  `test_compartments_filter_by_area_source_and_project_across_threads`.
 - **`custom` endpoint + per-tier routes are NODE-LOCAL** (`llm.custom.
   base_url`, `llm.route.<tier>.{provider,model}`): they never join the
   LLM sync envelope, and `llm.model.<tier>` keeps meaning "the ACTIVE

@@ -1,0 +1,1997 @@
+//! Agent clearance in the daemon (v74; core `store/clearance.rs` holds the
+//! clearance, the content labels and THE FLOW CHECK). Here is every place
+//! content moves toward an agent, and each calls the one check:
+//!
+//! - the agent's KEY: the middleware enters the agent's clearance as the
+//!   request's compartment filter (`key_reads`) — `none` refuses the key
+//!   outright, and no key is minted for such an agent; MCP checks every
+//!   read result again (`check_read`), a backstop for a guard a read path
+//!   might lack;
+//! - BRIEFS: when Ask hands work to an agent, everything the ask read is
+//!   labelled and checked against that agent's clearance (`brief_for`);
+//!   a brief that drew on more than the agent may see is replaced by the
+//!   owner's own words (plus, for an agent with memory, references to the
+//!   memories it may read), and the task card says so;
+//! - later phases: messages between agents and board entries go through
+//!   the same `flow_check` (`Channel::Message`, `Channel::Board`).
+//!
+//! The vault never reaches an agent, at any level.
+
+use anyhow::Result;
+use hearthloom_core::store::{
+    flow_check, ApiKeyClaims, Channel, Clearance, CompartmentFilter, ContentLabel, MemoryLevel,
+    ReadAccess, ReadScope, ResolvedClearance, MAX_BRIEF_LABELS, OWNER_WORDS,
+};
+use serde_json::{json, Value};
+
+use crate::AppState;
+use hearthloom_core::store::{Actor, AgentRow, AgentTaskRow};
+
+/// What a scoped key reads under.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyReads {
+    /// No compartment limit (the vault still applies).
+    Unlimited,
+    /// What the filter admits.
+    Within(CompartmentFilter),
+    /// Nothing: the request is refused.
+    Refused(String),
+}
+
+/// The agent a key belongs to: its grants name it, or an agent configured
+/// here reads with it (a key minted before keys named their agent).
+pub fn agent_of_key(state: &AppState, claims: &ApiKeyClaims) -> Option<String> {
+    let grants = claims.grants.as_ref()?;
+    if let Some(agent) = &grants.agent {
+        return Some(agent.clone());
+    }
+    state
+        .store
+        .agents()
+        .ok()?
+        .into_iter()
+        .find(|a| a.key_id.as_deref() == Some(claims.id.as_str()))
+        .map(|a| a.id)
+}
+
+/// What a scoped key's requests read under. An agent's key reads under
+/// the agent's CURRENT clearance — set here or synced from another node —
+/// once one is set; until then, under the key's own areas or compartments,
+/// exactly as before clearances existed. A key that carries a limit of its
+/// own (minted before clearances, or before a key couldn't carry both)
+/// never reads past it: it reads what both admit. A key whose agent
+/// doesn't live here, or whose clearance can't be read, reads nothing
+/// (fail closed).
+pub fn key_reads(state: &AppState, claims: &ApiKeyClaims) -> KeyReads {
+    let Some(grants) = &claims.grants else {
+        return KeyReads::Unlimited;
+    };
+    // the key's own limit; one that can't be resolved admits nothing
+    let own_filter = grants
+        .compartment_labels()
+        .map(|labels| state.store.compartment_filter(&labels).unwrap_or_default());
+    let own = || match &own_filter {
+        None => KeyReads::Unlimited,
+        Some(filter) => KeyReads::Within(filter.clone()),
+    };
+    let Some(agent_id) = agent_of_key(state, claims) else {
+        return own();
+    };
+    if !matches!(state.store.agent(&agent_id), Ok(Some(_))) {
+        return KeyReads::Refused("this key's agent doesn't live on this node".into());
+    }
+    match state.store.agent_clearance_is_set(&agent_id) {
+        Ok(false) => return own(),
+        Ok(true) => {}
+        Err(_) => return KeyReads::Refused("this agent's clearance couldn't be read".into()),
+    }
+    match state.store.resolve_clearance(&agent_id) {
+        Ok(resolved) => match (resolved.read_access(), own_filter) {
+            (ReadAccess::Nothing, _) => {
+                KeyReads::Refused("this agent is cleared for none of your record".into())
+            }
+            (ReadAccess::Everything, None) => KeyReads::Unlimited,
+            (ReadAccess::Everything, Some(own)) => KeyReads::Within(own),
+            (ReadAccess::Within(filter), None) => KeyReads::Within(filter),
+            (ReadAccess::Within(filter), Some(own)) => KeyReads::Within(own.and(filter)),
+        },
+        Err(_) => KeyReads::Refused("this agent's clearance couldn't be read".into()),
+    }
+}
+
+/// May this agent read the record at all (is it cleared for more than
+/// none)? Fails closed.
+pub fn may_read_memory(state: &AppState, agent_id: &str) -> bool {
+    state
+        .store
+        .agent_clearance(agent_id)
+        .is_ok_and(|c| c.memory != MemoryLevel::None)
+}
+
+/// Save an agent's clearance (the caller has checked the owner and the
+/// vault). `none` takes its key away at once.
+pub fn set_clearance(
+    state: &AppState,
+    agent_id: &str,
+    clearance: &Clearance,
+    actor: &Actor,
+) -> Result<Clearance> {
+    let stored = state
+        .store
+        .agent_clearance_set(actor, agent_id, clearance)?;
+    enforce(state);
+    crate::bus::touch(state, "operational.changed");
+    Ok(stored)
+}
+
+/// Every agent configured here that is cleared for none of the record
+/// has no key: revoked, its secret blanked. Run after a clearance is set
+/// here, after one arrives by sync, and on the runner's tick — the key is
+/// refused in the meantime either way (`key_reads`).
+pub fn enforce(state: &AppState) {
+    let actor = Actor::new("system:clearance");
+    for agent in state.store.agents().unwrap_or_default() {
+        let holds_key = agent.key_id.is_some() || super::secret(&agent.id, "KEY").is_some();
+        if holds_key && !may_read_memory(state, &agent.id) {
+            drop_key(state, &agent, &actor);
+        }
+    }
+}
+
+fn drop_key(state: &AppState, agent: &AgentRow, actor: &Actor) {
+    if let Some(key) = &agent.key_id {
+        let _ = state.store.revoke_api_key(actor, key);
+    }
+    if super::secret(&agent.id, "KEY").is_some() {
+        let _ = hearthloom_core::secrets::set_env_vars(
+            state.home.root(),
+            &[(&super::secret_var(&agent.id, "KEY"), "")],
+        );
+    }
+    let _ = state.store.clear_agent_key(&agent.id);
+}
+
+/// An agent whose key was limited to life areas before clearances existed
+/// (`config.areas`, node-local) keeps exactly those areas: they become its
+/// clearance, once, so they sync and its next key carries them. Never
+/// widens; does nothing once a clearance is set.
+pub fn adopt_legacy_areas(state: &AppState, agent: &AgentRow) {
+    if state
+        .store
+        .agent_clearance_is_set(&agent.id)
+        .unwrap_or(true)
+    {
+        return;
+    }
+    let areas: Vec<String> = agent.config["areas"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(String::from))
+        .collect();
+    if areas.is_empty() {
+        return;
+    }
+    if let Ok(clearance) =
+        Clearance::check(&json!({"memory": "compartments", "compartments": areas}))
+    {
+        let _ =
+            state
+                .store
+                .agent_clearance_set(&Actor::new("system:clearance"), &agent.id, &clearance);
+    }
+}
+
+/// The clearance a key reads under, as the flow check takes it.
+fn resolved_for_key(agent_id: &str, reads: &KeyReads) -> ResolvedClearance {
+    let (memory, filter) = match reads {
+        KeyReads::Unlimited => (MemoryLevel::All, None),
+        KeyReads::Within(f) => (MemoryLevel::Compartments, Some(f.clone())),
+        KeyReads::Refused(_) => (MemoryLevel::None, None),
+    };
+    ResolvedClearance {
+        agent_id: agent_id.to_string(),
+        clearance: Clearance {
+            memory,
+            compartments: filter
+                .as_ref()
+                .map(|f| f.labels().to_vec())
+                .unwrap_or_default(),
+            ..Default::default()
+        },
+        filter,
+    }
+}
+
+/// What a read handed back: every `id` / `episode_id` / `entity_id` that
+/// names an episode (`ep_…`, into `episodes`) or an entity (`en_…`, into
+/// `entities` — a hop's far end, a day's edge ends), anywhere in the
+/// result (never ids quoted inside a body).
+fn returned_ids(value: &Value, episodes: &mut Vec<String>, entities: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, v) in map {
+                match (key.as_str(), v) {
+                    ("id" | "episode_id" | "entity_id", Value::String(id))
+                        if id.starts_with("ep_") =>
+                    {
+                        episodes.push(id.clone())
+                    }
+                    ("id" | "episode_id" | "entity_id", Value::String(id))
+                        if id.starts_with("en_") =>
+                    {
+                        entities.push(id.clone())
+                    }
+                    _ => returned_ids(v, episodes, entities),
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .for_each(|v| returned_ids(v, episodes, entities)),
+        _ => {}
+    }
+}
+
+/// THE MCP BACKSTOP: every read an agent's key makes through MCP is
+/// checked again, item by item, with the flow check — under the clearance
+/// the key read under: the memories it returned and the graph's entities
+/// beside them. The SQL filter should already have kept everything else
+/// out; a refusal here means a read path lacks its guard, so nothing is
+/// returned and the gap is logged. (Names a summary shows without their
+/// ids can't be checked here: those read paths guard them themselves.)
+pub fn check_read(
+    state: &AppState,
+    claims: &ApiKeyClaims,
+    result: &Value,
+) -> std::result::Result<(), String> {
+    let Some(agent_id) = agent_of_key(state, claims) else {
+        return Ok(());
+    };
+    let reads = key_reads(state, claims);
+    if let KeyReads::Refused(why) = &reads {
+        return Err(why.clone());
+    }
+    let (mut episodes, mut entities) = (Vec::new(), Vec::new());
+    returned_ids(result, &mut episodes, &mut entities);
+    if episodes.is_empty() && entities.is_empty() {
+        return Ok(());
+    }
+    let unchecked = |_| "what this read returned couldn't be checked".to_string();
+    let mut labels = state.store.episode_labels(&episodes).map_err(unchecked)?;
+    labels.extend(state.store.entity_labels(&entities).map_err(unchecked)?);
+    let resolved = resolved_for_key(&agent_id, &reads);
+    flow_check(&labels, &resolved, Channel::Read).inspect_err(|why| {
+        tracing::warn!("agent {agent_id}: a read returned what its clearance refuses ({why})");
+    })
+}
+
+/* ————— briefs ————— */
+
+/// What an ask read and said, for the brief check: the owner's own words
+/// in the conversation, the labels of everything it read, and the labels
+/// of the outside text that tainted it.
+#[derive(Debug, Clone, Default)]
+pub struct AskReads {
+    pub owner_words: Vec<String>,
+    pub evidence: Vec<ContentLabel>,
+    pub taint_labels: Vec<ContentLabel>,
+}
+
+/// How many memory references a cut-back brief carries.
+const BRIEF_REFERENCES: usize = 20;
+
+/// A brief as it goes to an agent: its text, why it was cut back (None =
+/// Ask's own, as written) and the labels of what it carries — kept on the
+/// task (`brief_labels`) so the runner checks them again at dispatch.
+#[derive(Debug, Clone)]
+pub struct Brief {
+    pub text: String,
+    pub limited: Option<String>,
+    pub labels: Vec<ContentLabel>,
+}
+
+/// An agent's clearance as this node knows it now; one that can't be
+/// read is none (fail closed).
+fn current_clearance(state: &AppState, agent_id: &str) -> ResolvedClearance {
+    state
+        .store
+        .resolve_clearance(agent_id)
+        .unwrap_or_else(|_| ResolvedClearance {
+            agent_id: agent_id.to_string(),
+            clearance: Clearance::nothing(),
+            filter: None,
+        })
+}
+
+/// The read scope of an agent's own reads, for lookups made on its
+/// behalf: its compartments (none for `all`) and a viewer that never
+/// holds an unlock, so the vault stays shut whoever asked.
+fn agent_read_scope(resolved: &ResolvedClearance) -> ReadScope {
+    let filter = match resolved.read_access() {
+        ReadAccess::Within(filter) => Some(filter),
+        ReadAccess::Everything => None,
+        // never used to read for an agent of none; admit nothing anyway
+        ReadAccess::Nothing => Some(CompartmentFilter::default()),
+    };
+    ReadScope::with_compartments(&format!("agent:{}", resolved.agent_id), filter)
+}
+
+/// The owner's words, once each, in order — the request last.
+fn owner_words_with(earlier: &[String], request: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for w in earlier.iter().map(String::as_str).chain([request]) {
+        let w = w.trim().to_string();
+        if !w.is_empty() && !words.contains(&w) {
+            words.push(w);
+        }
+    }
+    words
+}
+
+/// The memories a cut-back brief may name, each with its label: every one
+/// the ask read that passes the flow check alone AND that a read under the
+/// agent's own scope still finds when its title is fetched — so one moved
+/// into the vault, or out of the agent's compartments, after it was
+/// labelled is left out. None for an agent cleared for none.
+fn references(
+    state: &AppState,
+    resolved: &ResolvedClearance,
+    evidence: &[ContentLabel],
+) -> Vec<(String, ContentLabel)> {
+    let mut out = Vec::new();
+    if resolved.clearance.memory == MemoryLevel::None {
+        return out;
+    }
+    let scope = agent_read_scope(resolved);
+    let _as_the_agent = scope.enter();
+    for label in evidence.iter().filter(|l| l.kind == "episode") {
+        if out.len() >= BRIEF_REFERENCES {
+            break;
+        }
+        let Some(id) = &label.id else { continue };
+        if out
+            .iter()
+            .any(|(_, l): &(String, ContentLabel)| l.id == label.id)
+        {
+            continue;
+        }
+        if flow_check(std::slice::from_ref(label), resolved, Channel::Brief).is_err() {
+            continue;
+        }
+        if let Ok(Some(ep)) = state.store.episode(id) {
+            let day = ep.event_time.as_deref().map(|t| t.get(..10).unwrap_or(t));
+            out.push((
+                format!(
+                    "- {id} — {} ({}{})",
+                    hearthloom_core::one_line(&ep.title)
+                        .chars()
+                        .take(120)
+                        .collect::<String>(),
+                    ep.source,
+                    day.map(|d| format!(", {d}")).unwrap_or_default()
+                ),
+                label.clone(),
+            ));
+        }
+    }
+    out
+}
+
+/// A brief of the owner's own words — and, for an agent with memory, the
+/// memories it may read — with the card's note saying why.
+fn cut_back(
+    state: &AppState,
+    agent: &AgentRow,
+    resolved: &ResolvedClearance,
+    words: &[String],
+    evidence: &[ContentLabel],
+    why: &str,
+    at_dispatch: bool,
+) -> Brief {
+    let (latest, earlier) = words
+        .split_last()
+        .map_or(("", &[][..]), |(l, e)| (l.as_str(), e));
+    let mut text = format!("The owner asked:\n{latest}\n");
+    if !earlier.is_empty() {
+        text.push_str("\nEarlier in the same conversation the owner said:\n");
+        for w in earlier {
+            text.push_str(&format!("- {}\n", hearthloom_core::one_line(w)));
+        }
+    }
+    let mut labels: Vec<ContentLabel> =
+        words.iter().map(|w| ContentLabel::owner_words(w)).collect();
+    let refs = references(state, resolved, evidence);
+    if !refs.is_empty() {
+        text.push_str("\nMemories you may read for this (open them with your Hearthloom tools):\n");
+        for (line, label) in &refs {
+            text.push_str(line);
+            text.push('\n');
+            labels.push(label.clone());
+        }
+    }
+    let limited = match resolved.clearance.memory {
+        MemoryLevel::None => format!(
+            "{} is cleared for none of your record, so it was told only your own words.",
+            agent.name
+        ),
+        _ => format!(
+            "{} more than {} may see{} ({why}), so it was told your own words{}.",
+            if at_dispatch {
+                "Its brief drew on"
+            } else {
+                "Ask's brief drew on"
+            },
+            agent.name,
+            if at_dispatch { " now" } else { "" },
+            match refs.len() {
+                0 => String::new(),
+                1 => " and the one memory it may read".to_string(),
+                n => format!(" and the {n} memories it may read"),
+            }
+        ),
+    };
+    Brief {
+        text,
+        limited: Some(limited),
+        labels,
+    }
+}
+
+/// The brief an agent may be told. Ask's own brief stands only when the
+/// flow check passes for everything behind it: the words Ask wrote (they
+/// can draw on anything in its prompt) and every label of what the ask
+/// read — and when those labels are few enough to keep on the task
+/// (`MAX_BRIEF_LABELS`), since dispatch checks the brief again from them.
+/// Otherwise the agent is told the owner's own words — and, for an agent
+/// with memory, which of the memories the ask read it may look at itself,
+/// each checked alone and fetched under its own scope.
+pub fn brief_for(
+    state: &AppState,
+    agent: &AgentRow,
+    request: &str,
+    ask_brief: &str,
+    reads: &AskReads,
+    sensitive: bool,
+) -> Brief {
+    let resolved = current_clearance(state, &agent.id);
+    let words = owner_words_with(&reads.owner_words, request);
+    let mut labels: Vec<ContentLabel> =
+        words.iter().map(|w| ContentLabel::owner_words(w)).collect();
+    labels.push(ContentLabel::ask_wrote(!sensitive));
+    for label in &reads.evidence {
+        if labels.len() > MAX_BRIEF_LABELS {
+            break;
+        }
+        if !labels.contains(label) {
+            labels.push(label.clone());
+        }
+    }
+    let checked = if labels.len() > MAX_BRIEF_LABELS {
+        Err(format!(
+            "over {MAX_BRIEF_LABELS} things it read — more than a task can check again before it runs"
+        ))
+    } else {
+        flow_check(&labels, &resolved, Channel::Brief)
+    };
+    match checked {
+        Ok(()) => Brief {
+            text: ask_brief.to_string(),
+            limited: None,
+            labels,
+        },
+        Err(why) => cut_back(
+            state,
+            agent,
+            &resolved,
+            &words,
+            &reads.evidence,
+            &why,
+            false,
+        ),
+    }
+}
+
+/// THE FLOW CHECK AT DISPATCH. A brief was checked for its agent's
+/// clearance when it was written; it runs later — after an approval, a
+/// wait for a Claude account, a restart, or on another node that a newer
+/// clearance reached first. Right before the brief is handed over, the
+/// labels of what it carries are read again from the record and checked
+/// against the agent's CURRENT clearance. One that no longer passes is
+/// cut back to the owner's words (and the memories the agent may read
+/// now), saved on the task with the reason, and that is what goes. A task
+/// whose labels weren't recorded (an older node made it) counts as Ask's
+/// own text; labels that can't be read again let nothing but the owner's
+/// words through.
+pub fn brief_at_dispatch(state: &AppState, agent: &AgentRow, task: &AgentTaskRow) -> AgentTaskRow {
+    let resolved = current_clearance(state, &agent.id);
+    let recorded = if task.brief_labels.is_empty() {
+        vec![ContentLabel::ask_wrote(!task.sensitive)]
+    } else {
+        task.brief_labels.clone()
+    };
+    let now = state
+        .store
+        .labels_read_again(&recorded)
+        .unwrap_or_else(|_| {
+            vec![ContentLabel::unlabeled(
+                "what the brief drew on, which couldn't be read again",
+                false,
+            )]
+        });
+    let why = match flow_check(&now, &resolved, Channel::Brief) {
+        Ok(()) => return task.clone(),
+        Err(why) => why,
+    };
+    // the owner's words as recorded with the brief (earlier turns clipped
+    // to their label), the request itself whole and last
+    let mut earlier: Vec<String> = recorded
+        .iter()
+        .filter(|l| l.kind == OWNER_WORDS)
+        .filter_map(|l| l.what.clone())
+        .collect();
+    earlier.pop();
+    let words = owner_words_with(&earlier, &task.request);
+    let brief = cut_back(state, agent, &resolved, &words, &now, &why, true);
+    tracing::info!(
+        "agent {}: task {}'s brief no longer passes its clearance, cut back before dispatch",
+        agent.id,
+        task.id
+    );
+    match state.store.set_agent_task_brief(
+        &Actor::new("system:clearance"),
+        &task.id,
+        &brief.text,
+        brief.limited.as_deref(),
+        &brief.labels,
+    ) {
+        Ok(saved) => {
+            crate::bus::touch(state, "operational.changed");
+            saved
+        }
+        // not saved: what goes is still the cut-back brief
+        Err(_) => AgentTaskRow {
+            brief: brief.text,
+            brief_limited: brief.limited,
+            brief_labels: brief.labels,
+            ..task.clone()
+        },
+    }
+}
+
+/// Labels of everything a transcript shows an ask read (its seed search
+/// and every tool step), computed from what the record holds. Fails
+/// closed: what has no id to label — raw queries, mounted sources, friends'
+/// answers, graph names, a result cut short in the trace — is labelled as
+/// such, area unknown. `locked`: the ask ran with the vault locked.
+pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> Vec<ContentLabel> {
+    let mut episodes: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut other: Vec<ContentLabel> = Vec::new();
+    for step in transcript.as_array().into_iter().flatten() {
+        if !matches!(step["kind"].as_str(), Some("tool" | "seed")) {
+            continue;
+        }
+        let Some(tool) = step["tool"].as_str() else {
+            continue;
+        };
+        let result = step["result_full"]
+            .as_str()
+            .or_else(|| step["result_preview"].as_str())
+            .unwrap_or("");
+        if result.starts_with("TOOL ERROR") {
+            continue;
+        }
+        if result.contains("[result clipped at 24KB") || step["result_full"].is_null() {
+            other.push(ContentLabel::unlabeled(
+                "a long result, cut short in the trace",
+                locked,
+            ));
+        }
+        match tool {
+            t if crate::rlm::is_friend_tool(t) => {
+                let friend = step["args"]["friend"].as_str().unwrap_or("a friend");
+                other.push(ContentLabel::outside(
+                    &format!("{friend}'s Hearthloom (another person wrote it)"),
+                    locked,
+                ));
+            }
+            "vsearch" | "vfetch" | "vquery" => other.push(ContentLabel::outside(
+                &format!(
+                    "a mounted source ({})",
+                    step["args"]["source"].as_str().unwrap_or("?")
+                ),
+                locked,
+            )),
+            "sql" | "map" => {
+                other.push(ContentLabel::unlabeled("a raw query of the record", locked))
+            }
+            "traverse" => {
+                let own = crate::rlm::traverse_names_are_own(result);
+                let mut label = ContentLabel::unlabeled("names in the knowledge graph", locked);
+                label.outside = !own;
+                other.push(label);
+            }
+            // a day's view names each memory's people, places and things
+            // and the relations among them: graph names, as for traverse
+            "recall" if day_shows_names(&step["args"], result) => other.push(
+                ContentLabel::unlabeled("names in the knowledge graph (a day's view)", locked),
+            ),
+            "llm_usage" | "sharing" => other.push(ContentLabel::unlabeled(
+                "Hearthloom's own records (usage, sharing)",
+                locked,
+            )),
+            _ => {}
+        }
+        episodes.extend(crate::rlm::episode_ids_in(result));
+        notes.extend(crate::rlm::note_ids(result));
+    }
+    let mut labels = match state.store.episode_labels(&episodes) {
+        Ok(labels) => labels,
+        Err(_) if episodes.is_empty() => Vec::new(),
+        Err(_) => vec![ContentLabel::unlabeled(
+            "memories whose labels couldn't be read",
+            locked,
+        )],
+    };
+    match state.store.note_labels(&notes) {
+        Ok(found) => labels.extend(found),
+        Err(_) if notes.is_empty() => {}
+        Err(_) => labels.push(ContentLabel::unlabeled(
+            "notes whose labels couldn't be read",
+            locked,
+        )),
+    }
+    for label in other {
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    labels
+}
+
+/// Whether a `recall` step was a day's view (`date`, as `rlm::run_tool`
+/// reads it) that shows graph names: entities beside its memories, or the
+/// relations valid that day. One that can't be read back (cut short)
+/// counts as showing them.
+fn day_shows_names(args: &Value, result: &str) -> bool {
+    if args["date"].as_str().is_none() {
+        return false;
+    }
+    let Ok(day) = serde_json::from_str::<Value>(result) else {
+        return true;
+    };
+    let listed = |v: &Value| v.as_array().is_some_and(|a| !a.is_empty());
+    listed(&day["valid_edges"])
+        || day["episodes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|e| listed(&e["entities"]))
+}
+
+/// The labels among these that are outside text — what taints.
+pub fn outside_labels(labels: &[ContentLabel]) -> Vec<ContentLabel> {
+    let mut out: Vec<ContentLabel> = Vec::new();
+    for label in labels.iter().filter(|l| l.outside) {
+        if !out.contains(label) {
+            out.push(label.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use hearthloom_core::store::{Access, AgentIn, KeyGrants};
+    use tower::ServiceExt;
+
+    fn state() -> (AppState, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = hearthloom_core::paths::Home::at(tmp.path());
+        home.init().unwrap();
+        let state = AppState {
+            store: std::sync::Arc::new(
+                hearthloom_core::store::Store::open(&home.db_path()).unwrap(),
+            ),
+            home,
+            embedder: None,
+            llm: None,
+            auth_locked: Default::default(),
+            bus: Default::default(),
+            killswitch: Default::default(),
+            running: Default::default(),
+        };
+        (state, tmp)
+    }
+
+    fn owner() -> Actor {
+        Actor::new("human:dashboard")
+    }
+
+    fn agent(state: &AppState, name: &str) -> AgentRow {
+        state
+            .store
+            .save_agent(
+                &owner(),
+                None,
+                &AgentIn {
+                    name: name.into(),
+                    harness: "claude_code".into(),
+                    config: json!({}),
+                    enabled: Some(true),
+                },
+            )
+            .unwrap()
+    }
+
+    fn clear(state: &AppState, agent: &AgentRow, raw: Value) {
+        let c = Clearance::check(&raw).unwrap();
+        set_clearance(state, &agent.id, &c, &owner()).unwrap();
+    }
+
+    /// The key `mint_agent_key` makes (its secret kept here, not sealed:
+    /// tests never touch the keychain), recorded on the agent.
+    fn agent_key(state: &AppState, agent: &AgentRow) -> (String, String) {
+        let grants = KeyGrants {
+            memory: Access::Read,
+            tasks: Access::Read,
+            notes: Access::Read,
+            agent: Some(agent.id.clone()),
+            ..Default::default()
+        };
+        let (row, secret) = state
+            .store
+            .create_api_key_scoped(
+                &owner(),
+                &format!("agent:{}", agent.name),
+                &[],
+                None,
+                Some(&grants),
+            )
+            .unwrap();
+        state
+            .store
+            .set_agent_credentials(&agent.id, Some(&row.id), None)
+            .unwrap();
+        (row.id, secret)
+    }
+
+    /// Store memories: (source, ref, area, title words).
+    fn remember(state: &AppState, items: &[(&str, &str, &str, &str)]) -> Vec<String> {
+        let drafts = items
+            .iter()
+            .map(|(source, r, area, title)| hearthloom_core::EpisodeDraft {
+                source: source.to_string(),
+                source_ref: r.to_string(),
+                kind: "note".into(),
+                title: title.to_string(),
+                body: format!("{title} — written down"),
+                event_time: hearthloom_core::EventTime::parse_rfc3339(
+                    "2026-05-01T09:00:00Z",
+                    hearthloom_core::TimeUncertainty::Exact,
+                )
+                .unwrap(),
+                trust: "self".into(),
+                scope: Some(area.to_string()),
+                entities: vec![],
+                edges: vec![],
+            })
+            .collect();
+        state
+            .store
+            .apply_batch(
+                &state.home,
+                &hearthloom_core::IngestBatch {
+                    actor: "human:dashboard".into(),
+                    session_id: None,
+                    episodes: drafts,
+                },
+            )
+            .unwrap();
+        items
+            .iter()
+            .map(|(source, r, _, _)| hearthloom_core::ids::episode_id(source, r))
+            .collect()
+    }
+
+    /// An MCP tool call through the whole router with a bearer key: the
+    /// tool's result text, or the error text.
+    async fn mcp_call(
+        state: &AppState,
+        secret: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<String, String> {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("authorization", format!("Bearer {secret}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": tool, "arguments": arguments}})
+                .to_string(),
+            ))
+            .unwrap();
+        let res = crate::http::router(state.clone())
+            .oneshot(request)
+            .await
+            .unwrap();
+        if res.status() != StatusCode::OK {
+            return Err(format!("status {}", res.status()));
+        }
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let result = &body["result"];
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        if result["isError"] == json!(true) {
+            return Err(text.to_string());
+        }
+        Ok(text.to_string())
+    }
+
+    /// An MCP search through the whole router with a bearer key: the ids
+    /// it returned, or the error text.
+    async fn mcp_search(
+        state: &AppState,
+        secret: &str,
+        query: &str,
+    ) -> Result<Vec<String>, String> {
+        let text = mcp_call(state, secret, "search", json!({"query": query})).await?;
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        let mut ids: Vec<String> = parsed["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["id"].as_str().map(String::from))
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    fn reads(state: &AppState, ids: &[String], words: &[&str], locked: bool) -> AskReads {
+        let mut evidence = state.store.episode_labels(ids).unwrap();
+        for label in &mut evidence {
+            label.locked = locked;
+        }
+        AskReads {
+            owner_words: words.iter().map(|w| w.to_string()).collect(),
+            evidence,
+            taint_labels: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_none_gives_no_key_and_a_brief_of_the_owners_words_only() {
+        let (state, _tmp) = state();
+        let ids = remember(&state, &[("memory", "plan", "work", "harbor plan")]);
+        let hand = agent(&state, "Hand");
+        // a key it held before is taken away, and refused even before that
+        let (key_id, secret) = agent_key(&state, &hand);
+        assert_eq!(mcp_search(&state, &secret, "harbor").await.unwrap(), ids);
+        clear(&state, &hand, json!({"memory": "none"}));
+        assert!(
+            state.store.verify_api_key(&secret).unwrap().is_none(),
+            "revoked"
+        );
+        assert!(state
+            .store
+            .agent(&hand.id)
+            .unwrap()
+            .unwrap()
+            .key_id
+            .is_none());
+        let _ = key_id;
+        assert!(!may_read_memory(&state, &hand.id));
+        let refused = crate::agents::mint_agent_key(
+            &state,
+            &state.store.agent(&hand.id).unwrap().unwrap(),
+            &owner(),
+        )
+        .unwrap_err();
+        assert!(format!("{refused:#}").contains("none of your record"));
+        // a key that slipped through (say, minted on another node before
+        // the clearance arrived) is refused by the middleware
+        let (_, stray) = agent_key(&state, &hand);
+        let claims = state.store.verify_api_key(&stray).unwrap().unwrap();
+        assert!(matches!(key_reads(&state, &claims), KeyReads::Refused(_)));
+        assert!(mcp_search(&state, &stray, "harbor").await.is_err());
+
+        // the brief: only the owner's words, whatever Ask wrote
+        let card = crate::agents::propose_with(
+            &state,
+            None,
+            false,
+            "email the harbor office about the plan",
+            "Write to the harbor office. Their plan (ep_…) says the berth moves in May.",
+            &["communicate".into()],
+            Some("Hand"),
+            None,
+            &reads(&state, &ids, &["what's the harbor plan?"], true),
+        )
+        .unwrap();
+        let task = &card["task"];
+        let brief = task["brief"].as_str().unwrap();
+        assert!(
+            brief.contains("email the harbor office about the plan"),
+            "{brief}"
+        );
+        assert!(brief.contains("what's the harbor plan?"), "{brief}");
+        assert!(
+            !brief.contains("berth"),
+            "Ask's words never reach it: {brief}"
+        );
+        assert!(!brief.contains(&ids[0]), "no memory either: {brief}");
+        assert!(task["brief_limited"]
+            .as_str()
+            .unwrap()
+            .contains("cleared for none"));
+    }
+
+    #[tokio::test]
+    async fn test_compartments_limit_mcp_reads_and_briefs() {
+        let (state, _tmp) = state();
+        let ids = remember(
+            &state,
+            &[
+                ("memory", "w1", "work", "lantern review"),
+                ("substack", "s1", "personal", "lantern essay"),
+                ("memory", "h1", "health", "lantern clinic"),
+            ],
+        );
+        let (work, post, health) = (&ids[0], &ids[1], &ids[2]);
+        let writer = agent(&state, "Writer");
+        clear(
+            &state,
+            &writer,
+            json!({"memory": "compartments", "compartments": ["source:substack"]}),
+        );
+        let (_, secret) = agent_key(&state, &writer);
+        assert_eq!(
+            mcp_search(&state, &secret, "lantern").await.unwrap(),
+            vec![post.clone()]
+        );
+        // a clearance change takes effect at once, with the same key
+        clear(
+            &state,
+            &writer,
+            json!({"memory": "compartments", "compartments": ["source:substack", "area:work"]}),
+        );
+        let mut both = vec![work.clone(), post.clone()];
+        both.sort();
+        assert_eq!(mcp_search(&state, &secret, "lantern").await.unwrap(), both);
+
+        // an area-limited key minted the old way reads as it always did
+        let grants = KeyGrants {
+            memory: Access::Read,
+            areas: Some(vec!["health".into()]),
+            ..Default::default()
+        };
+        let (_, old) = state
+            .store
+            .create_api_key_scoped(&owner(), "old-reader", &[], None, Some(&grants))
+            .unwrap();
+        assert_eq!(
+            mcp_search(&state, &old, "lantern").await.unwrap(),
+            vec![health.clone()]
+        );
+
+        // the brief: Ask's prose never goes as written; the agent gets the
+        // owner's words and the memories it may read, each checked alone
+        let card = crate::agents::propose_with(
+            &state,
+            None,
+            false,
+            "turn the lantern essay into a talk",
+            "Use the essay and the clinic notes (health) to write a talk.",
+            &["files".into()],
+            Some("Writer"),
+            None,
+            &reads(&state, &ids, &[], true),
+        )
+        .unwrap();
+        let brief = card["task"]["brief"].as_str().unwrap();
+        assert!(brief.contains("turn the lantern essay into a talk"));
+        assert!(
+            brief.contains(post.as_str()) && brief.contains(work.as_str()),
+            "{brief}"
+        );
+        assert!(
+            !brief.contains(health.as_str()),
+            "outside its compartments: {brief}"
+        );
+        assert!(!brief.contains("clinic"), "{brief}");
+        let note = card["task"]["brief_limited"].as_str().unwrap();
+        assert!(note.contains("2 memories it may read"), "{note}");
+    }
+
+    #[tokio::test]
+    async fn test_all_never_reaches_the_vault() {
+        let (state, _tmp) = state();
+        let ids = remember(
+            &state,
+            &[
+                ("memory", "p1", "work", "beacon roadmap"),
+                ("memory", "v1", "private", "beacon secret"),
+            ],
+        );
+        let open = agent(&state, "Open");
+        clear(&state, &open, json!({"memory": "all"}));
+        let (_, secret) = agent_key(&state, &open);
+        // the owner's vault is open — for the owner's viewer only
+        {
+            let _owner = hearthloom_core::store::enter_viewer("session:owner");
+            state.store.vault_unlock(10);
+        }
+        assert_eq!(
+            mcp_search(&state, &secret, "beacon").await.unwrap(),
+            vec![ids[0].clone()]
+        );
+        // a brief that read a private memory is cut back, the private one
+        // never named; a vault-open ask's prose never goes as written
+        let card = crate::agents::propose_with(
+            &state,
+            None,
+            true,
+            "summarise the beacon work",
+            "The secret says the beacon ships early.",
+            &["read".into()],
+            Some("Open"),
+            None,
+            &reads(&state, &ids, &[], false),
+        )
+        .unwrap();
+        let brief = card["task"]["brief"].as_str().unwrap();
+        assert!(
+            !brief.contains("secret") && !brief.contains(&ids[1]),
+            "{brief}"
+        );
+        assert!(brief.contains(&ids[0]), "{brief}");
+        assert!(card["task"]["brief_limited"]
+            .as_str()
+            .unwrap()
+            .contains("vault"));
+        // a clean, vault-locked ask's brief goes to an `all` agent as written
+        let card = crate::agents::propose_with(
+            &state,
+            None,
+            false,
+            "summarise the beacon roadmap",
+            "Summarise the beacon roadmap memory.",
+            &["read".into()],
+            Some("Open"),
+            None,
+            &reads(&state, &ids[..1], &[], true),
+        )
+        .unwrap();
+        assert_eq!(
+            card["task"]["brief"],
+            "Summarise the beacon roadmap memory."
+        );
+        assert!(card["task"]["brief_limited"].is_null());
+    }
+
+    /// A memory relabelled after the ask labelled it — into the vault, or
+    /// out of the agent's compartments — isn't named in a cut-back brief,
+    /// even when the ask itself ran with the vault open: the references
+    /// are fetched as the agent would read them.
+    #[tokio::test]
+    async fn test_brief_references_are_fetched_as_the_agent_reads() {
+        let (state, _tmp) = state();
+        let ids = remember(
+            &state,
+            &[
+                ("memory", "q1", "work", "quay ledger"),
+                ("memory", "q2", "work", "quay schedule"),
+                ("memory", "q3", "work", "quay roster"),
+            ],
+        );
+        let open = agent(&state, "Open");
+        clear(&state, &open, json!({"memory": "all"}));
+        let narrow = agent(&state, "Narrow");
+        clear(
+            &state,
+            &narrow,
+            json!({"memory": "compartments", "compartments": ["area:work"]}),
+        );
+        // labelled while all three were work…
+        let labelled = reads(&state, &ids, &[], false);
+        // …then one moves into the vault and one to health
+        let owner = owner();
+        state
+            .store
+            .set_episode_scopes(&owner, &ids[..1], "private")
+            .unwrap();
+        state
+            .store
+            .set_episode_scopes(&owner, &ids[1..2], "health")
+            .unwrap();
+        // the ask's viewer has its vault open
+        let _me = hearthloom_core::store::enter_viewer("session:owner");
+        state.store.vault_unlock(5);
+        let brief = |to: &str| {
+            crate::agents::propose_with(
+                &state,
+                None,
+                true,
+                "tidy the quay notes",
+                "Ask's own prose about the quay.",
+                &["read".into()],
+                Some(to),
+                None,
+                &labelled,
+            )
+            .unwrap()["task"]["brief"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let to_open = brief("Open");
+        assert!(
+            !to_open.contains("quay ledger") && !to_open.contains(&ids[0]),
+            "moved into the vault: {to_open}"
+        );
+        assert!(
+            to_open.contains(&ids[1]) && to_open.contains(&ids[2]),
+            "{to_open}"
+        );
+        let to_narrow = brief("Narrow");
+        assert!(
+            !to_narrow.contains(&ids[0]) && !to_narrow.contains(&ids[1]),
+            "outside its compartments now: {to_narrow}"
+        );
+        assert!(to_narrow.contains(&ids[2]), "{to_narrow}");
+    }
+
+    /// A brief written for one clearance and dispatched under another:
+    /// queued while the agent could read everything, the clearance is
+    /// narrowed before it runs — the runner hands over only what passes
+    /// now, and the card says so. A restart checks again.
+    #[tokio::test]
+    async fn test_a_clearance_change_while_a_task_waits_reaches_its_brief() {
+        let (state, tmp) = state();
+        let ids = remember(
+            &state,
+            &[
+                ("memory", "b1", "work", "berth plan"),
+                ("memory", "b2", "health", "berth checkup"),
+            ],
+        );
+        // a stand-in Claude Code that writes down the prompt it was given
+        let seen = tmp.path().join("prompt.txt");
+        let script = tmp.path().join("claude.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\ncat <<'EOF'\n{}\nEOF\n",
+                seen.display(),
+                r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let workdir = tmp.path().join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let hand = state
+            .store
+            .save_agent(
+                &owner(),
+                None,
+                &AgentIn {
+                    name: "Hand".into(),
+                    harness: "claude_code".into(),
+                    config: json!({"workdir": workdir, "claude_path": script}),
+                    enabled: Some(true),
+                },
+            )
+            .unwrap();
+        clear(&state, &hand, json!({"memory": "all"}));
+        // a clean, vault-locked ask: Ask's brief goes as written
+        let card = crate::agents::propose_with(
+            &state,
+            None,
+            false,
+            "draft the berth notes",
+            "Use the berth plan and the berth checkup memories.",
+            &["read".into()],
+            Some("Hand"),
+            None,
+            &reads(&state, &ids, &["what's on the berth?"], true),
+        )
+        .unwrap();
+        let id = card["task"]["id"].as_str().unwrap().to_string();
+        assert!(card["task"]["brief_limited"].is_null());
+        let queued = state
+            .store
+            .set_agent_task_status(&owner(), &id, "queued", None, None, None)
+            .unwrap();
+        // before it runs, the owner narrows the agent to work
+        clear(
+            &state,
+            &hand,
+            json!({"memory": "compartments", "compartments": ["area:work"]}),
+        );
+        crate::agents::run_one_for_test(state.clone(), hand.clone(), queued).await;
+        let prompt = std::fs::read_to_string(&seen).unwrap();
+        assert!(
+            !prompt.contains("berth checkup memories"),
+            "Ask's brief never goes as written now: {prompt}"
+        );
+        assert!(prompt.contains("draft the berth notes"), "{prompt}");
+        assert!(prompt.contains("what's on the berth?"), "{prompt}");
+        assert!(
+            prompt.contains(&ids[0]),
+            "work, which it may read: {prompt}"
+        );
+        assert!(!prompt.contains(&ids[1]), "health is outside: {prompt}");
+        let task = state.store.agent_task(&id).unwrap().unwrap();
+        assert_eq!(task.status, "done", "{:?}", task.error);
+        assert!(
+            task.brief_limited
+                .as_deref()
+                .unwrap()
+                .contains("may see now"),
+            "{:?}",
+            task.brief_limited
+        );
+
+        // queued again under `all`, then cleared for none before a restart:
+        // the restart hands over the owner's words only
+        clear(&state, &hand, json!({"memory": "all"}));
+        let card = crate::agents::propose_with(
+            &state,
+            None,
+            false,
+            "file the berth plan",
+            "File the berth plan memory.",
+            &["read".into()],
+            Some("Hand"),
+            None,
+            &reads(&state, &ids[..1], &[], true),
+        )
+        .unwrap();
+        let id = card["task"]["id"].as_str().unwrap().to_string();
+        let queued = state
+            .store
+            .set_agent_task_status(&owner(), &id, "queued", None, None, None)
+            .unwrap();
+        clear(&state, &hand, json!({"memory": "none"}));
+        crate::agents::run_one_for_test(state.clone(), hand.clone(), queued).await;
+        let prompt = std::fs::read_to_string(&seen).unwrap();
+        assert!(prompt.contains("file the berth plan"), "{prompt}");
+        assert!(
+            !prompt.contains("File the berth plan memory") && !prompt.contains(&ids[0]),
+            "{prompt}"
+        );
+        let task = state.store.agent_task(&id).unwrap().unwrap();
+        assert!(task
+            .brief_limited
+            .as_deref()
+            .unwrap()
+            .contains("cleared for none"));
+        assert!(task
+            .brief_labels
+            .iter()
+            .all(|l| l.kind == hearthloom_core::store::OWNER_WORDS));
+    }
+
+    /// An ask that read more than a task keeps labels for: every memory
+    /// behind the brief is still checked at dispatch, so one moved into the
+    /// vault while the task waited — any one of them — never goes out in
+    /// Ask's words.
+    #[tokio::test]
+    async fn test_a_brief_on_many_memories_is_checked_whole_at_dispatch() {
+        let (state, _tmp) = state();
+        let owned: Vec<(String, String)> = (0..MAX_BRIEF_LABELS + 50)
+            .map(|i| (format!("t{i:04}"), format!("tide log {i:04}")))
+            .collect();
+        let items: Vec<(&str, &str, &str, &str)> = owned
+            .iter()
+            .map(|(r, title)| ("memory", r.as_str(), "work", title.as_str()))
+            .collect();
+        let ids = remember(&state, &items);
+        let open = agent(&state, "Open");
+        clear(&state, &open, json!({"memory": "all"}));
+        let card = crate::agents::propose_with(
+            &state,
+            None,
+            false,
+            "sum up the tide logs",
+            "ASK-PROSE: every tide log, quoted.",
+            &["read".into()],
+            Some("Open"),
+            None,
+            &reads(&state, &ids, &[], true),
+        )
+        .unwrap();
+        let id = card["task"]["id"].as_str().unwrap().to_string();
+        let task = state.store.agent_task(&id).unwrap().unwrap();
+        // a memory the ask read moves into the vault — one the task's
+        // labels don't name, if there is one
+        let left_out = ids
+            .iter()
+            .find(|e| !task.brief_labels.iter().any(|l| l.id.as_ref() == Some(*e)))
+            .unwrap_or(&ids[ids.len() - 1])
+            .clone();
+        state
+            .store
+            .set_episode_scopes(&owner(), std::slice::from_ref(&left_out), "private")
+            .unwrap();
+        let sent = brief_at_dispatch(&state, &open, &task);
+        assert!(!sent.brief.contains("ASK-PROSE"), "{}", sent.brief);
+        assert!(!sent.brief.contains(&left_out), "{}", sent.brief);
+        assert!(
+            sent.brief.contains("sum up the tide logs"),
+            "{}",
+            sent.brief
+        );
+        assert!(sent.brief_limited.is_some());
+    }
+
+    /// Graph names have no memory behind them to read again: a brief that
+    /// drew on them goes as the owner's words, so an entity the owner
+    /// moves into the vault while the task waits never reaches the agent
+    /// in Ask's words.
+    #[tokio::test]
+    async fn test_a_graph_derived_brief_never_outlives_the_vault() {
+        let (state, _tmp) = state();
+        let person = |name: &str| hearthloom_core::EntityRef {
+            entity_type: "Person".into(),
+            name: name.into(),
+            role: "mentioned".into(),
+            attributes: vec![],
+        };
+        state
+            .store
+            .apply_batch(
+                &state.home,
+                &hearthloom_core::IngestBatch {
+                    actor: "human:dashboard".into(),
+                    session_id: None,
+                    episodes: vec![hearthloom_core::EpisodeDraft {
+                        source: "memory".into(),
+                        source_ref: "walk".into(),
+                        kind: "note".into(),
+                        title: "walk".into(),
+                        body: "a walk".into(),
+                        event_time: hearthloom_core::EventTime::parse_rfc3339(
+                            "2026-04-03T12:00:00Z",
+                            hearthloom_core::TimeUncertainty::Exact,
+                        )
+                        .unwrap(),
+                        trust: "self".into(),
+                        scope: Some("work".into()),
+                        entities: vec![person("Alder Colleague"), person("Rowan Quill")],
+                        edges: vec![hearthloom_core::EdgeAssertion {
+                            src: 0,
+                            relation: "knows".into(),
+                            dst: 1,
+                        }],
+                    }],
+                },
+            )
+            .unwrap();
+        let open = agent(&state, "Open");
+        clear(&state, &open, json!({"memory": "all"}));
+        // a vault-locked ask that walked the graph
+        let transcript = json!([
+            {"kind": "tool", "tool": "traverse", "args": {"start": "Alder Colleague"},
+             "result_full": "1 hops (names all from the user's own records)\n\
+                             Alder Colleague —knows→ Rowan Quill [Person]"},
+        ]);
+        let reads = AskReads {
+            owner_words: vec!["who does Alder know?".into()],
+            evidence: transcript_reads(&state, &transcript, true),
+            taint_labels: vec![],
+        };
+        let card = crate::agents::propose_with(
+            &state,
+            None,
+            false,
+            "write to the people Alder knows",
+            "Write to Rowan Quill, whom Alder knows.",
+            &["communicate".into()],
+            Some("Open"),
+            None,
+            &reads,
+        )
+        .unwrap();
+        let id = card["task"]["id"].as_str().unwrap().to_string();
+        assert!(
+            !card["task"]["brief"]
+                .as_str()
+                .unwrap()
+                .contains("Rowan Quill"),
+            "{}",
+            card["task"]["brief"]
+        );
+        // queued; the owner moves Rowan into the vault before it runs
+        let task = state.store.agent_task(&id).unwrap().unwrap();
+        state
+            .store
+            .set_entity_scope(&owner(), "Rowan Quill", "private", false)
+            .unwrap();
+        let sent = brief_at_dispatch(&state, &open, &task);
+        assert!(!sent.brief.contains("Rowan Quill"), "{}", sent.brief);
+        assert!(
+            sent.brief.contains("write to the people Alder knows"),
+            "{}",
+            sent.brief
+        );
+        assert!(sent
+            .brief_limited
+            .as_deref()
+            .unwrap_or("")
+            .contains("checked again"));
+    }
+
+    /// A day's view names people through the relations valid that day, not
+    /// only through its memories: a brief that drew on one goes as the
+    /// owner's words, so a person moved into the vault while the task waits
+    /// — the day's memories unchanged — never reaches the agent.
+    #[tokio::test]
+    async fn test_a_day_recall_brief_never_outlives_the_vault() {
+        let (state, _tmp) = state();
+        let person = |name: &str| hearthloom_core::EntityRef {
+            entity_type: "Person".into(),
+            name: name.into(),
+            role: "mentioned".into(),
+            attributes: vec![],
+        };
+        let draft =
+            |r: &str, at: &str, names: &[&str], knows: bool| hearthloom_core::EpisodeDraft {
+                source: "memory".into(),
+                source_ref: r.into(),
+                kind: "note".into(),
+                title: r.into(),
+                body: r.into(),
+                event_time: hearthloom_core::EventTime::parse_rfc3339(
+                    at,
+                    hearthloom_core::TimeUncertainty::Exact,
+                )
+                .unwrap(),
+                trust: "self".into(),
+                scope: Some("work".into()),
+                entities: names.iter().map(|n| person(n)).collect(),
+                edges: if knows {
+                    vec![hearthloom_core::EdgeAssertion {
+                        src: 0,
+                        relation: "knows".into(),
+                        dst: 1,
+                    }]
+                } else {
+                    vec![]
+                },
+            };
+        state
+            .store
+            .apply_batch(
+                &state.home,
+                &hearthloom_core::IngestBatch {
+                    actor: "human:dashboard".into(),
+                    session_id: None,
+                    episodes: vec![
+                        // Rowan comes in on an earlier day…
+                        draft(
+                            "introduction",
+                            "2026-03-01T12:00:00Z",
+                            &["Alder Colleague", "Rowan Quill"],
+                            true,
+                        ),
+                        // …and the day recalled names only Alder
+                        draft("walk", "2026-04-03T12:00:00Z", &["Alder Colleague"], false),
+                    ],
+                },
+            )
+            .unwrap();
+        let args = json!({"date": "2026-04-03"});
+        let result = crate::rlm::run_tool_for_test(&state, "recall", &args).unwrap();
+        assert!(
+            result.contains("Rowan Quill"),
+            "the day's relations: {result}"
+        );
+        let open = agent(&state, "Open");
+        clear(&state, &open, json!({"memory": "all"}));
+        // a vault-locked ask that recalled the day
+        let transcript = json!([
+            {"kind": "tool", "tool": "recall", "args": args, "result_full": result},
+        ]);
+        let reads = AskReads {
+            owner_words: vec!["who did I see on the walk?".into()],
+            evidence: transcript_reads(&state, &transcript, true),
+            taint_labels: vec![],
+        };
+        let card = crate::agents::propose_with(
+            &state,
+            None,
+            false,
+            "write to the people Alder knows",
+            "Write to Rowan Quill, whom Alder knows.",
+            &["communicate".into()],
+            Some("Open"),
+            None,
+            &reads,
+        )
+        .unwrap();
+        let id = card["task"]["id"].as_str().unwrap().to_string();
+        // queued; the owner moves Rowan into the vault before it runs
+        let task = state.store.agent_task(&id).unwrap().unwrap();
+        state
+            .store
+            .set_entity_scope(&owner(), "Rowan Quill", "private", false)
+            .unwrap();
+        let sent = brief_at_dispatch(&state, &open, &task);
+        assert!(!sent.brief.contains("Rowan Quill"), "{}", sent.brief);
+        assert!(
+            sent.brief.contains("write to the people Alder knows"),
+            "{}",
+            sent.brief
+        );
+        assert!(sent
+            .brief_limited
+            .as_deref()
+            .unwrap_or("")
+            .contains("checked again"));
+        // a span of days lists memories only: no graph names, no label
+        let span = json!({"from": "2026-04-01", "to": "2026-04-05"});
+        let listed = crate::rlm::run_tool_for_test(&state, "recall", &span).unwrap();
+        let transcript = json!([
+            {"kind": "tool", "tool": "recall", "args": span, "result_full": listed},
+        ]);
+        assert!(transcript_reads(&state, &transcript, true)
+            .iter()
+            .all(|l| l.kind != "unlabeled"));
+    }
+
+    #[tokio::test]
+    async fn test_only_the_owner_with_the_vault_open_changes_a_clearance() {
+        let (state, _tmp) = state();
+        let hand = agent(&state, "Hand");
+        let (_, agent_secret) = agent_key(&state, &hand);
+        let mint = |name: &str, scopes: &[&str], grants: Option<KeyGrants>| {
+            let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+            state
+                .store
+                .create_api_key_scoped(&owner(), name, &scopes, None, grants.as_ref())
+                .unwrap()
+        };
+        let scoped = KeyGrants {
+            memory: Access::Write,
+            tasks: Access::Write,
+            notes: Access::Write,
+            ..Default::default()
+        };
+        let refused = vec![
+            ("the agent's own key", agent_secret),
+            ("a scoped key", mint("helper", &[], Some(scoped)).1),
+            (
+                "an ordinary key",
+                mint("tool", &["read", "write", "mcp", "ingest"], None).1,
+            ),
+            ("a peer's key", mint("peer:laptop", &["peer"], None).1),
+            ("a friend's key", mint("friend:ann", &["friend"], None).1),
+        ];
+        let (admin_row, admin) = mint("cli", &["admin"], None);
+        let app = crate::http::router(state.clone());
+        let call = |method: &str, secret: &str| {
+            let request = axum::http::Request::builder()
+                .method(method)
+                .uri("/v1/agents/clearance")
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"id": hand.id, "clearance": {"memory": "all"}}).to_string(),
+                ))
+                .unwrap();
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        for (who, secret) in &refused {
+            for method in ["GET", "POST"] {
+                assert_eq!(
+                    call(method, secret).await,
+                    StatusCode::FORBIDDEN,
+                    "{who}: {method}"
+                );
+            }
+        }
+        assert!(!state.store.agent_clearance_is_set(&hand.id).unwrap());
+        // the owner's own key, vault locked
+        assert_eq!(call("POST", &admin).await, StatusCode::FORBIDDEN);
+        assert!(!state.store.agent_clearance_is_set(&hand.id).unwrap());
+        // …and with its vault open
+        {
+            let _me = hearthloom_core::store::enter_viewer(&format!("key:{}", admin_row.id));
+            state.store.vault_unlock(5);
+        }
+        assert_eq!(call("POST", &admin).await, StatusCode::OK);
+        assert!(state.store.agent_clearance_is_set(&hand.id).unwrap());
+        assert_eq!(call("GET", &admin).await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_taint_labels_are_recorded_on_a_running_task() {
+        let (state, _tmp) = state();
+        let hand = agent(&state, "Hand");
+        state
+            .store
+            .set_policy(&owner(), "global", &json!({"modes": {"web": "auto"}}))
+            .unwrap();
+        let task = state
+            .store
+            .create_agent_task(&owner(), None, Some(&hand.id), "r", "b", &[], None, false)
+            .unwrap();
+        state
+            .store
+            .set_agent_task_status(&owner(), &task.id, "running", None, None, None)
+            .unwrap();
+        let (allowed, _) = crate::agents::tool_permission(
+            &state,
+            &task.id,
+            "WebFetch",
+            &json!({"url": "https://example.com/page"}),
+        )
+        .await;
+        assert!(allowed);
+        let task = state.store.agent_task(&task.id).unwrap().unwrap();
+        assert!(task.tainted.is_some());
+        assert_eq!(task.taint_labels.len(), 1);
+        let label = &task.taint_labels[0];
+        assert!(label.outside && label.kind == "outside");
+        assert_eq!(label.source.as_deref(), Some("WebFetch"));
+        assert!(label.what.as_deref().unwrap().contains("example.com/page"));
+    }
+
+    /// The MCP backstop: a read result naming a memory outside the key's
+    /// clearance (a read path that lacked its guard) is refused whole —
+    /// ids quoted inside a body don't count as returned.
+    #[tokio::test]
+    async fn test_the_mcp_backstop_refuses_what_a_guard_let_through() {
+        let (state, _tmp) = state();
+        let ids = remember(
+            &state,
+            &[
+                ("substack", "s1", "personal", "an essay"),
+                ("memory", "h1", "health", "a clinic visit"),
+            ],
+        );
+        let writer = agent(&state, "Writer");
+        clear(
+            &state,
+            &writer,
+            json!({"memory": "compartments", "compartments": ["source:substack"]}),
+        );
+        let (_, secret) = agent_key(&state, &writer);
+        let claims = state.store.verify_api_key(&secret).unwrap().unwrap();
+        let inside = json!({"results": [{"id": ids[0], "snippet": format!("cites {}", ids[1])}]});
+        assert!(check_read(&state, &claims, &inside).is_ok());
+        let leaked = json!({"results": [{"id": ids[0]}, {"id": ids[1]}]});
+        let why = check_read(&state, &claims, &leaked).unwrap_err();
+        assert!(why.contains("outside its compartments"), "{why}");
+        // a key that isn't an agent's is left to its own filter
+        let (_, plain) = state
+            .store
+            .create_api_key_scoped(
+                &owner(),
+                "plain",
+                &[],
+                None,
+                Some(&KeyGrants {
+                    memory: Access::Read,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let claims = state.store.verify_api_key(&plain).unwrap().unwrap();
+        assert!(check_read(&state, &claims, &leaked).is_ok());
+    }
+
+    /// Graph content beside the memories: a day's edge to a person later
+    /// moved into the vault (or outside the agent's compartments) never
+    /// reaches the agent — not by name in a summary, not as a record in
+    /// full — and the backstop refuses an entity the clearance refuses.
+    #[tokio::test]
+    async fn test_graph_content_beside_memories_is_checked_too() {
+        let (state, _tmp) = state();
+        let person = |name: &str| hearthloom_core::EntityRef {
+            entity_type: "Person".into(),
+            name: name.into(),
+            role: "mentioned".into(),
+            attributes: vec![],
+        };
+        state
+            .store
+            .apply_batch(
+                &state.home,
+                &hearthloom_core::IngestBatch {
+                    actor: "human:dashboard".into(),
+                    session_id: None,
+                    episodes: vec![hearthloom_core::EpisodeDraft {
+                        source: "memory".into(),
+                        source_ref: "lunch".into(),
+                        kind: "note".into(),
+                        title: "lunch".into(),
+                        body: "lunch with a colleague".into(),
+                        event_time: hearthloom_core::EventTime::parse_rfc3339(
+                            "2026-04-02T12:00:00Z",
+                            hearthloom_core::TimeUncertainty::Exact,
+                        )
+                        .unwrap(),
+                        trust: "self".into(),
+                        scope: Some("work".into()),
+                        entities: vec![person("Alder Colleague"), person("Birch Contact")],
+                        edges: vec![hearthloom_core::EdgeAssertion {
+                            src: 0,
+                            relation: "knows".into(),
+                            dst: 1,
+                        }],
+                    }],
+                },
+            )
+            .unwrap();
+        let birch = state
+            .store
+            .entity_by_name("Birch Contact")
+            .unwrap()
+            .unwrap()
+            .id;
+        let open = agent(&state, "Open");
+        clear(&state, &open, json!({"memory": "all"}));
+        let (_, secret) = agent_key(&state, &open);
+        let recall = |detail: &'static str| {
+            let (state, secret) = (state.clone(), secret.clone());
+            async move {
+                mcp_call(
+                    &state,
+                    &secret,
+                    "recall",
+                    json!({"date": "2026-04-02", "detail": detail}),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        assert!(recall("summary").await.contains("Birch Contact"));
+        state
+            .store
+            .set_entity_scope(&owner(), "Birch Contact", "private", false)
+            .unwrap();
+        for detail in ["summary", "full"] {
+            let text = recall(detail).await;
+            assert!(text.contains("lunch"), "{text}");
+            assert!(
+                !text.contains("Birch Contact") && !text.contains(&birch),
+                "{detail}: {text}"
+            );
+        }
+        // the backstop: an entity the clearance refuses, returned by a
+        // read path that lacked its guard
+        let claims = state.store.verify_api_key(&secret).unwrap().unwrap();
+        let leaked = json!({"hops": [{"to": {"id": birch, "name": "x"}}]});
+        let why = check_read(&state, &claims, &leaked).unwrap_err();
+        assert!(why.contains("vault"), "{why}");
+        // …and one outside a compartment-limited agent's areas
+        {
+            // only an open vault takes a label out of it
+            let _me = hearthloom_core::store::enter_viewer("session:owner");
+            state.store.vault_unlock(5);
+            state
+                .store
+                .set_entity_scope(&owner(), "Birch Contact", "health", false)
+                .unwrap();
+        }
+        clear(
+            &state,
+            &open,
+            json!({"memory": "compartments", "compartments": ["area:work"]}),
+        );
+        assert!(check_read(&state, &claims, &leaked).is_err());
+        let text = recall("full").await;
+        assert!(!text.contains("Birch Contact"), "{text}");
+    }
+
+    /// Putting one Project under another widens an agent cleared for the
+    /// first only when the owner did it: a key that isn't the owner's is
+    /// recorded under its own name, whatever actor its request claims.
+    #[tokio::test]
+    async fn test_a_keys_project_attach_widens_no_clearance() {
+        let (state, _tmp) = state();
+        let project = |name: &str| hearthloom_core::EntityRef {
+            entity_type: "Project".into(),
+            name: name.into(),
+            role: "about".into(),
+            attributes: vec![],
+        };
+        for (r, area, name) in [("l1", "work", "Launch"), ("h1", "health", "Harbor")] {
+            let mut draft = hearthloom_core::EpisodeDraft {
+                source: "memory".into(),
+                source_ref: r.into(),
+                kind: "note".into(),
+                title: format!("{name} notes"),
+                body: "notes".into(),
+                event_time: hearthloom_core::EventTime::parse_rfc3339(
+                    "2026-05-01T09:00:00Z",
+                    hearthloom_core::TimeUncertainty::Exact,
+                )
+                .unwrap(),
+                trust: "self".into(),
+                scope: Some(area.into()),
+                entities: vec![],
+                edges: vec![],
+            };
+            draft.entities.push(project(name));
+            state
+                .store
+                .apply_batch(
+                    &state.home,
+                    &hearthloom_core::IngestBatch {
+                        actor: "human:dashboard".into(),
+                        session_id: None,
+                        episodes: vec![draft],
+                    },
+                )
+                .unwrap();
+        }
+        let launch = state.store.entity_by_name("Launch").unwrap().unwrap().id;
+        let harbor_memory = hearthloom_core::ids::episode_id("memory", "h1");
+        let writer = agent(&state, "Writer");
+        clear(
+            &state,
+            &writer,
+            json!({"memory": "compartments", "compartments": [format!("project:{launch}")]}),
+        );
+        let sees_harbor = || {
+            let resolved = state.store.resolve_clearance(&writer.id).unwrap();
+            let labels = state
+                .store
+                .episode_labels(std::slice::from_ref(&harbor_memory))
+                .unwrap();
+            flow_check(&labels, &resolved, Channel::Read).is_ok()
+        };
+        let attach = |secret: String| {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri(format!("/v1/projects/{launch}/attach"))
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"actor": "human:dashboard", "child": "Harbor"}).to_string(),
+                ))
+                .unwrap();
+            let app = crate::http::router(state.clone());
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        let (_, tool) = state
+            .store
+            .create_api_key(&owner(), "tool", &["write".into()], None)
+            .unwrap();
+        assert_eq!(attach(tool).await, StatusCode::OK);
+        assert_eq!(state.store.project_detail(&launch).unwrap().len(), 1);
+        assert!(!sees_harbor(), "a key's attach, whatever it claims");
+        let (_, admin) = state
+            .store
+            .create_api_key(&owner(), "cli", &["admin".into()], None)
+            .unwrap();
+        assert_eq!(attach(admin).await, StatusCode::OK);
+        assert!(sees_harbor(), "the owner's");
+    }
+
+    /// A key bound to an agent AND carrying a limit of its own: minting
+    /// one is refused; one stored anyway (before the refusal) reads only
+    /// what both its own limit and its agent's clearance admit — never
+    /// past its own areas, whatever the clearance says.
+    #[tokio::test]
+    async fn test_a_bound_keys_own_limit_holds_under_its_agents_clearance() {
+        let (state, _tmp) = state();
+        let ids = remember(
+            &state,
+            &[
+                ("memory", "w", "work", "kelp review"),
+                ("memory", "h", "health", "kelp clinic"),
+                ("substack", "s", "work", "kelp essay"),
+                ("substack", "p", "personal", "kelp diary"),
+            ],
+        );
+        let (work, health, essay) = (&ids[0], &ids[1], &ids[2]);
+        let hand = agent(&state, "Hand");
+        let both = KeyGrants {
+            memory: Access::Read,
+            areas: Some(vec!["work".into()]),
+            agent: Some(hand.id.clone()),
+            ..Default::default()
+        };
+        let refused = state
+            .store
+            .create_api_key_scoped(&owner(), "both", &[], None, Some(&both))
+            .unwrap_err();
+        assert!(format!("{refused:#}").contains("clearance"), "{refused:#}");
+        let claims = ApiKeyClaims {
+            id: "key_from_before".into(),
+            name: "from-before".into(),
+            scopes: vec![],
+            grants: Some(both),
+        };
+        let sees = || -> Vec<String> {
+            let hits = |s: &hearthloom_core::store::Store| -> Vec<String> {
+                let mut found: Vec<String> = s
+                    .search("kelp", 20)
+                    .unwrap()
+                    .into_iter()
+                    .map(|h| h.episode_id)
+                    .collect();
+                found.sort();
+                found
+            };
+            match key_reads(&state, &claims) {
+                KeyReads::Unlimited => hits(&state.store),
+                KeyReads::Within(filter) => {
+                    let _g = hearthloom_core::store::enter_compartments(filter);
+                    hits(&state.store)
+                }
+                KeyReads::Refused(_) => vec![],
+            }
+        };
+        let sorted = |mut v: Vec<String>| {
+            v.sort();
+            v
+        };
+        // no clearance set: the key's own areas, as before clearances
+        assert_eq!(sees(), sorted(vec![work.clone(), essay.clone()]));
+        // `all` doesn't lift the key's own limit
+        clear(&state, &hand, json!({"memory": "all"}));
+        assert_eq!(sees(), sorted(vec![work.clone(), essay.clone()]));
+        // compartments: what both admit
+        clear(
+            &state,
+            &hand,
+            json!({"memory": "compartments", "compartments": ["source:substack"]}),
+        );
+        assert_eq!(sees(), vec![essay.clone()]);
+        clear(
+            &state,
+            &hand,
+            json!({"memory": "compartments", "compartments": ["area:health"]}),
+        );
+        assert!(sees().is_empty(), "health is outside the key's own areas");
+        let _ = health;
+        // the backstop applies the same intersection
+        let labels = state
+            .store
+            .episode_labels(std::slice::from_ref(health))
+            .unwrap();
+        let reads = key_reads(&state, &claims);
+        assert!(flow_check(&labels, &resolved_for_key(&hand.id, &reads), Channel::Read).is_err());
+    }
+
+    #[test]
+    fn test_transcripts_are_labelled_from_the_record() {
+        let (state, _tmp) = state();
+        let ids = remember(&state, &[("imessage", "c1", "family", "dinner plans")]);
+        let transcript = json!([
+            {"kind": "setup"},
+            {"kind": "seed", "tool": "search", "result_full": format!("{} dinner plans", ids[0])},
+            {"kind": "tool", "tool": "sql", "result_full": "(3 rows)"},
+            {"kind": "tool", "tool": "vsearch", "args": {"source": "gmail"}, "result_full": "TOOL ERROR: x"},
+        ]);
+        let labels = transcript_reads(&state, &transcript, true);
+        let memory = labels.iter().find(|l| l.kind == "episode").unwrap();
+        assert_eq!(memory.area.as_deref(), Some("family"));
+        assert!(memory.outside, "other people's words");
+        assert!(labels.iter().any(|l| l.kind == "unlabeled" && l.locked));
+        assert!(
+            !labels
+                .iter()
+                .any(|l| l.what.as_deref().unwrap_or("").contains("gmail")),
+            "a failed lookup read nothing"
+        );
+        assert_eq!(outside_labels(&labels).len(), 2);
+    }
+}

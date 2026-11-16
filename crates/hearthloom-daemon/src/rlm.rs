@@ -395,6 +395,12 @@ fn source_inventory_uncached(state: &AppState) -> String {
 const INVENTORY_SOURCES: usize = 60;
 const INVENTORY_KINDS: usize = 12;
 
+/// One tool call as Ask runs it, for tests outside this module.
+#[cfg(test)]
+pub(crate) fn run_tool_for_test(state: &AppState, tool: &str, args: &Value) -> Result<String> {
+    run_tool(state, tool, args)
+}
+
 /// Execute one tool call against the store. Returns a preview string.
 fn run_tool(state: &AppState, tool: &str, args: &Value) -> Result<String> {
     let preview = |value: String| -> String {
@@ -1300,7 +1306,7 @@ pub(crate) fn untrusted_episodes(state: &AppState, text: &str) -> Option<String>
     }
 }
 
-fn episode_ids_in(text: &str) -> Vec<String> {
+pub(crate) fn episode_ids_in(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut ids = BTreeSet::new();
     let mut i = 0;
@@ -1471,10 +1477,36 @@ fn agents_prompt_section(state: &AppState) -> String {
 
 /// Does this tool result carry a live-note id (`nt_` + 32 hex)?
 fn note_ids_in(text: &str) -> bool {
-    text.match_indices("nt_").any(|(at, _)| {
+    !note_ids(text).is_empty()
+}
+
+/// Every live-note id (`nt_` + 32 hex) in a text.
+pub(crate) fn note_ids(text: &str) -> Vec<String> {
+    let mut ids = BTreeSet::new();
+    for (at, _) in text.match_indices("nt_") {
         let rest = &text[at + 3..];
-        rest.len() >= 32 && rest[..32].chars().all(|c| c.is_ascii_hexdigit())
-    })
+        if rest.len() >= 32
+            && rest.is_char_boundary(32)
+            && rest[..32].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            ids.insert(text[at..at + 35].to_string());
+        }
+    }
+    ids.into_iter().collect()
+}
+
+/// Is this one of the handles that reach another person's node?
+pub(crate) fn is_friend_tool(tool: &str) -> bool {
+    FRIEND_TOOLS.contains(&tool)
+}
+
+/// Did `run_tool` mark a traverse result as naming only the user's own
+/// records (`TRAVERSE_OWN_NAMES` on its first line)?
+pub(crate) fn traverse_names_are_own(result: &str) -> bool {
+    result
+        .lines()
+        .next()
+        .is_some_and(|first| first.ends_with(TRAVERSE_OWN_NAMES))
 }
 
 /// BRAIN.md as the Ask system prompt may carry it. Two parts are dropped:
@@ -2616,6 +2648,119 @@ mod tests {
         };
         let id = hearthloom_core::ids::episode_id("git", "abc123");
         (state, llm, id, tmp)
+    }
+
+    /// Only the owner's own questions are the owner's words. A scoped key
+    /// with the Ask grant is recorded as itself, whatever actor it claims,
+    /// and its ask hands no work to an agent; when the owner later carries
+    /// on that conversation, the key's question isn't told to the agent as
+    /// the owner's, and the task is tainted by it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_a_keys_question_is_never_the_owners_words() {
+        use tower::ServiceExt;
+        let delegate = r#"{"delegate": {"task": "Write to the harbor office for the owner.", "needs": ["communicate"], "agent": "Hand"}, "answer": "Handing it on.", "citations": []}"#;
+        let (state, _llm, _id, _tmp) = scripted_state(&[delegate, delegate]);
+        let owner = Actor::new("human:dashboard");
+        let hand = state
+            .store
+            .save_agent(
+                &owner,
+                None,
+                &hearthloom_core::store::AgentIn {
+                    name: "Hand".into(),
+                    harness: "claude_code".into(),
+                    config: json!({}),
+                    enabled: Some(true),
+                },
+            )
+            .unwrap();
+        state
+            .store
+            .agent_clearance_set(
+                &owner,
+                &hand.id,
+                &hearthloom_core::store::Clearance::nothing(),
+            )
+            .unwrap();
+        let (_, asker) = state
+            .store
+            .create_api_key_scoped(
+                &owner,
+                "helper",
+                &[],
+                None,
+                Some(&hearthloom_core::store::KeyGrants {
+                    ask: true,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        let (_, admin) = state
+            .store
+            .create_api_key(&owner, "cli", &["admin".into()], None)
+            .unwrap();
+        let ask = |secret: String, body: Value| {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/query")
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let app = crate::http::router(state.clone());
+            async move {
+                let res = app.oneshot(request).await.unwrap();
+                assert_eq!(res.status(), axum::http::StatusCode::OK);
+                let bytes = axum::body::to_bytes(res.into_body(), 1 << 22)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<Value>(&bytes).unwrap()
+            }
+        };
+        let theirs = "please email the harbor office about the berth today";
+        let first = ask(
+            asker,
+            json!({"question": theirs, "actor": "human:dashboard"}),
+        )
+        .await;
+        assert!(first["task"].is_null(), "{first}");
+        assert!(
+            first["task_error"]
+                .as_str()
+                .unwrap()
+                .contains("only the owner"),
+            "{first}"
+        );
+        assert!(state.store.agent_tasks(10, true).unwrap().is_empty());
+        let first_id = first["ask_id"].as_str().unwrap().to_string();
+        let recorded = state.store.ask_get(&first_id).unwrap().unwrap();
+        assert_eq!(
+            recorded.actor, "agent:key:helper",
+            "never the claimed actor"
+        );
+
+        // the owner carries the conversation on and hands it over
+        let mine = "yes go ahead and do that now";
+        let second = ask(admin, json!({"question": mine, "thread": [first_id]})).await;
+        let task = &second["task"]["task"];
+        let brief = task["brief"].as_str().unwrap_or_default();
+        assert!(brief.contains(mine), "{second}");
+        assert!(
+            !brief.contains("harbor office about the berth"),
+            "another key's question is not the owner's: {brief}"
+        );
+        assert!(task["tainted"].is_string(), "{task}");
+        assert!(
+            task["taint_labels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["what"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("agent:key:helper")),
+            "{task}"
+        );
     }
 
     /// 0.5.86: out of rounds, a reply that still asks for a lookup is never

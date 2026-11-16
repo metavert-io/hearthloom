@@ -647,7 +647,7 @@ impl Store {
             )
             .optional()?
             .flatten();
-        let guard = self.scope_guard("ep.scope");
+        let guard = self.episode_guard("ep");
         let episodes: i64 = conn.query_row(
             &format!(
                 "SELECT COUNT(*) FROM episode_entities ee
@@ -1950,7 +1950,7 @@ impl Store {
         let hide_private = !self.private_visible();
         let area_limited = self.area_limited();
         let edge_guard = self.scope_guard("scope");
-        let episode_guard = self.scope_guard("ep.scope");
+        let episode_guard = self.episode_guard("ep");
         let conn = self.lock();
         // Everything merged into this entity (transitively) reads as it.
         let group = merge_group(&conn, &entity.id)?;

@@ -204,6 +204,25 @@ points short of a cap below 100%, because a run spends while it runs.
 Everything takes `--json` (the same object the Agents page reads), and
 needs the vault open, like the rest of the agents' setup.
 
+### `agents clearance` — what each agent may read of your record
+
+```
+hearthloom agents clearance                          # every agent's clearance
+hearthloom agents clearance Researcher               # one agent's (id or name)
+hearthloom agents clearance Researcher --memory none # no key; tasks carry only your words
+hearthloom agents clearance Writer --compartments area:work,source:substack
+hearthloom agents clearance Writer --memory all      # everything but the vault
+hearthloom agents clearance Writer --talk ag_… --boards launch
+```
+
+`--memory` is `all`, `compartments` or `none`; naming `--compartments`
+(`area:<work|personal|family|health>`, `source:<name>`,
+`project:<entity id>`) implies `compartments`. Flags you leave out keep
+their current value; `""` empties a list. Nothing in the vault ever
+reaches an agent. A change applies to tasks already waiting too: each
+task's brief is checked again against the clearance right before it
+starts. Takes `--json`, needs the owner and the vault open.
+
 ### `ember` — install, manage, develop
 
 ```

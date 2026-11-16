@@ -13,6 +13,8 @@ mod auth;
 mod brain_fs;
 mod browse;
 mod cascades;
+mod clearance;
+mod compartments;
 mod connections;
 mod contacts;
 mod device_state;
@@ -64,7 +66,7 @@ mod verdicts;
 
 pub use agents::{
     decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, Policy, ACTION_CLASSES,
-    HARNESSES, PRESETS,
+    HARNESSES, MAX_BRIEF_LABELS, PRESETS,
 };
 pub use api_keys::{
     Access, ApiKeyClaims, ApiKeyRow, GrantVerdict, KeyGrants, API_KEY_SCOPES, REQUEST_WINDOW_SECS,
@@ -78,6 +80,14 @@ pub use browse::{
     SourceRow, VirtualSourceDef,
 };
 pub use cascades::{CascadeContext, CascadeSeed};
+pub use clearance::{
+    flow_check, Channel, Clearance, ContentLabel, MemoryLevel, ReadAccess, ResolvedClearance,
+    OWNER_WORDS,
+};
+pub use compartments::{
+    check_compartments, enter_area_filter, enter_compartments, Compartment, CompartmentFilter,
+    CompartmentGuard, COMPARTMENT_KINDS,
+};
 pub use connections::ConnectionUpsert;
 pub use contacts::{ContactCardIn, PendingContact};
 pub use device_state::DeviceStateIn;
@@ -211,44 +221,6 @@ pub struct Store {
 pub const LIFE_AREAS: &[&str] = &["work", "personal", "family", "health"];
 
 thread_local! {
-    /// The life areas the read running on THIS thread may see (None = no
-    /// limit). Set only through `enter_area_filter`.
-    static AREA_FILTER: std::cell::RefCell<Option<Vec<&'static str>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-/// Restores the previous area filter when dropped.
-pub struct AreaFilterGuard {
-    previous: Option<Vec<&'static str>>,
-}
-
-impl Drop for AreaFilterGuard {
-    fn drop(&mut self) {
-        let previous = self.previous.take();
-        AREA_FILTER.with(|f| *f.borrow_mut() = previous);
-    }
-}
-
-/// Limit every guarded read on this thread to `areas` until the guard
-/// drops. An unknown label is dropped, never passed through — so a
-/// malformed list narrows (to nothing, at worst) and no caller string
-/// ever reaches SQL. The filter is per-THREAD: work handed to another
-/// thread (spawn_blocking) must enter it again there.
-pub fn enter_area_filter(areas: &[String]) -> AreaFilterGuard {
-    let allowed: Vec<&'static str> = LIFE_AREAS
-        .iter()
-        .copied()
-        .filter(|a| areas.iter().any(|x| x == a))
-        .collect();
-    let previous = AREA_FILTER.with(|f| f.borrow_mut().replace(allowed));
-    AreaFilterGuard { previous }
-}
-
-fn area_filter() -> Option<Vec<&'static str>> {
-    AREA_FILTER.with(|f| f.borrow().clone())
-}
-
-thread_local! {
     /// Whose vault view the read running on THIS thread gets. None = no
     /// viewer (background work), which reads LOCKED. Set only through
     /// `enter_viewer` / `ReadScope::enter`.
@@ -281,22 +253,23 @@ fn current_viewer() -> String {
 }
 
 /// Everything that narrows reads on a thread — the vault viewer and the
-/// area filter — so work moved to another thread or task reads exactly
-/// as the request that started it (daemon `scoped.rs`). Work that loses
-/// its scope reads with no viewer, i.e. LOCKED; it also loses any area
-/// filter, which is why area-limited keys reach only handlers that read
-/// inline or through the scoped helpers.
+/// compartment filter (`compartments.rs`; an area-limited key's areas, an
+/// agent's clearance) — so work moved to another thread or task reads
+/// exactly as the request that started it (daemon `scoped.rs`). Work that
+/// loses its scope reads with no viewer, i.e. LOCKED; it also loses any
+/// compartment filter, which is why compartment-limited keys reach only
+/// handlers that read inline or through the scoped helpers.
 #[derive(Clone, Default)]
 pub struct ReadScope {
     viewer: Option<String>,
-    areas: Option<Vec<&'static str>>,
+    compartments: Option<std::sync::Arc<CompartmentFilter>>,
 }
 
 /// The read scope in force on this thread.
 pub fn capture_read_scope() -> ReadScope {
     ReadScope {
         viewer: VIEWER.with(|v| v.borrow().clone()),
-        areas: area_filter(),
+        compartments: compartments::current_compartments(),
     }
 }
 
@@ -304,27 +277,25 @@ impl ReadScope {
     /// A request's scope: its viewer, plus the life areas an area-limited
     /// key may see (unknown labels dropped, as in `enter_area_filter`).
     pub fn new(viewer: &str, areas: Option<&[String]>) -> Self {
-        let areas = areas.map(|areas| {
-            LIFE_AREAS
-                .iter()
-                .copied()
-                .filter(|a| areas.iter().any(|x| x == a))
-                .collect()
-        });
+        Self::with_compartments(viewer, areas.map(CompartmentFilter::areas_only))
+    }
+
+    /// A request's scope with a resolved compartment filter (None = no
+    /// limit beyond the vault).
+    pub fn with_compartments(viewer: &str, filter: Option<CompartmentFilter>) -> Self {
         ReadScope {
             viewer: Some(viewer.to_string()),
-            areas,
+            compartments: filter.map(std::sync::Arc::new),
         }
     }
 
     /// Make this the read scope of the current thread until the guard drops.
     pub fn enter(&self) -> ReadScopeGuard {
         let viewer = VIEWER.with(|v| std::mem::replace(&mut *v.borrow_mut(), self.viewer.clone()));
-        let areas =
-            AREA_FILTER.with(|f| std::mem::replace(&mut *f.borrow_mut(), self.areas.clone()));
+        let compartments = compartments::swap_compartments(self.compartments.clone());
         ReadScopeGuard {
             viewer: Some(viewer),
-            areas: Some(areas),
+            compartments: Some(compartments),
         }
     }
 }
@@ -332,7 +303,7 @@ impl ReadScope {
 /// Restores the previous read scope when dropped.
 pub struct ReadScopeGuard {
     viewer: Option<Option<String>>,
-    areas: Option<Option<Vec<&'static str>>>,
+    compartments: Option<Option<std::sync::Arc<CompartmentFilter>>>,
 }
 
 impl Drop for ReadScopeGuard {
@@ -340,13 +311,13 @@ impl Drop for ReadScopeGuard {
         if let Some(viewer) = self.viewer.take() {
             VIEWER.with(|v| *v.borrow_mut() = viewer);
         }
-        if let Some(areas) = self.areas.take() {
-            AREA_FILTER.with(|f| *f.borrow_mut() = areas);
+        if let Some(compartments) = self.compartments.take() {
+            compartments::swap_compartments(compartments);
         }
     }
 }
 
-const SCHEMA_VERSION: i64 = 73;
+const SCHEMA_VERSION: i64 = 74;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -2536,6 +2507,50 @@ impl Store {
                      ON repair_copies(recorded_at, run);",
             )?;
         }
+        if version < 74 {
+            // v74: agent CLEARANCE and content LABELS (store/clearance.rs).
+            // `governance.clearance` — an agent's clearance (memory all |
+            // compartments | none, the agents it may message, the boards it
+            // may use), JSON beside its policy override; NULL = the default.
+            // Synced and journaled with the policy row. `taint_labels` on
+            // agent_tasks and ask_log — the labels of the outside text that
+            // tainted it (JSON array), beside the reason string;
+            // `agent_tasks.brief_limited` — why the brief Ask wrote was cut
+            // back to the owner's own words (NULL = sent as written); and
+            // `agent_tasks.brief_labels` — the labels of what the brief
+            // carries, checked again against the agent's clearance right
+            // before it is handed over ('[]' = not recorded: Ask's text).
+            // `ask_log.asked_by` — who asked, as the server named it (a
+            // person's `human:…`, or another key's `agent:key:…`); NULL =
+            // recorded before, when `actor` was whatever the request said,
+            // so that turn's question is never taken as the owner's words.
+            // Each column is added only when it's missing: a file an earlier
+            // build of this change made (it numbered it v73) already has
+            // them, as does one rewound to an earlier version and opened
+            // again.
+            const V74_COLUMNS: &[(&str, &str, &str)] = &[
+                ("governance", "clearance", "TEXT"),
+                ("agent_tasks", "taint_labels", "TEXT NOT NULL DEFAULT '[]'"),
+                ("agent_tasks", "brief_limited", "TEXT"),
+                ("agent_tasks", "brief_labels", "TEXT NOT NULL DEFAULT '[]'"),
+                ("ask_log", "taint_labels", "TEXT"),
+                ("ask_log", "asked_by", "TEXT"),
+            ];
+            for (table, column, decl) in V74_COLUMNS {
+                let has: bool = conn.query_row(
+                    &format!(
+                        "SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"
+                    ),
+                    [column],
+                    |r| r.get(0),
+                )?;
+                if !has {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE {table} ADD COLUMN {column} {decl};"
+                    ))?;
+                }
+            }
+        }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -2632,26 +2647,20 @@ impl Store {
 
     /// SQL fragment excluding private rows while locked. `column` is the
     /// fully qualified scope column (e.g. "e.scope"); composes after an
-    /// existing WHERE as an AND-clause. Under an area filter (an
-    /// area-limited scoped key's request — `enter_area_filter`) it also
-    /// narrows to the allowed life areas.
+    /// existing WHERE as an AND-clause. Under a compartment filter (an
+    /// area-limited key, an agent's clearance — `compartments.rs`) it also
+    /// narrows to the filter's life areas: a row that carries only an area
+    /// is admitted by areas alone (so a source- or Project-only filter
+    /// admits none — fail closed). Episode reads use `episode_guard`,
+    /// which also knows sources and Projects.
     pub(crate) fn scope_guard(&self, column: &str) -> String {
         let mut clause = if self.private_visible() {
             String::new()
         } else {
             format!(" AND {column} != 'private'")
         };
-        if let Some(areas) = area_filter() {
-            if areas.is_empty() {
-                clause.push_str(" AND 0");
-            } else {
-                let list = areas
-                    .iter()
-                    .map(|a| format!("'{a}'"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                clause.push_str(&format!(" AND {column} IN ({list})"));
-            }
+        if let Some(filter) = compartments::current_compartments() {
+            clause.push_str(&filter.scope_sql(column));
         }
         clause
     }
@@ -2665,18 +2674,16 @@ impl Store {
     /// `scope_hidden` resolved once, for loops over many rows.
     pub(crate) fn scope_hider(&self) -> impl Fn(&str) -> bool {
         let hide_private = !self.private_visible();
-        let areas = area_filter();
+        let filter = compartments::current_compartments();
         move |scope: &str| {
             (hide_private && scope == "private")
-                || areas
-                    .as_ref()
-                    .is_some_and(|allowed| !allowed.contains(&scope))
+                || filter.as_ref().is_some_and(|f| !f.admits_area(scope))
         }
     }
 
-    /// Is an area filter narrowing reads on this thread?
+    /// Is a compartment filter narrowing reads on this thread?
     pub(crate) fn area_limited(&self) -> bool {
-        area_filter().is_some()
+        compartments::current_compartments().is_some()
     }
 
     /// In-memory store for tests.
@@ -2755,9 +2762,9 @@ impl Store {
                 "schema-qualified table names and ATTACH are not allowed"
             ));
         }
-        // The shadow views know the vault, not life areas — raw SQL is
-        // never served under an area filter.
-        if area_filter().is_some() {
+        // The shadow views know the vault, not compartments — raw SQL is
+        // never served under a compartment filter.
+        if self.area_limited() {
             return Err(anyhow::anyhow!(
                 "raw SQL is not available to an area-limited key"
             ));
@@ -3552,24 +3559,31 @@ mod tests {
     /// A v73 database an earlier build of v73 made, without
     /// `agent_tasks.harness` or the agent-run indexes, or with the long-run
     /// index on when runs finished alone, gets them when it is opened: a
-    /// task's run then starts and ends there.
+    /// task's run then starts and ends there. (It has none of v74's
+    /// columns either, which the same open adds.)
     #[test]
     fn test_an_earlier_v73_database_gets_the_agent_task_additions() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("test.db");
         {
             let store = Store::open(&path).unwrap();
-            store
-                .lock()
-                .execute_batch(
-                    "DROP INDEX idx_agent_tasks_finished;
-                     DROP INDEX idx_agent_tasks_span;
-                     CREATE INDEX idx_agent_tasks_long ON agent_tasks(finished_at)
-                         WHERE started_at IS NOT NULL
-                           AND IFNULL(julianday(finished_at) - julianday(started_at), 2) > 1;
-                     ALTER TABLE agent_tasks DROP COLUMN harness;",
-                )
-                .unwrap();
+            let conn = store.lock();
+            conn.execute_batch(
+                "DROP INDEX idx_agent_tasks_finished;
+                 DROP INDEX idx_agent_tasks_span;
+                 CREATE INDEX idx_agent_tasks_long ON agent_tasks(finished_at)
+                     WHERE started_at IS NOT NULL
+                       AND IFNULL(julianday(finished_at) - julianday(started_at), 2) > 1;
+                 ALTER TABLE agent_tasks DROP COLUMN harness;
+                 ALTER TABLE governance DROP COLUMN clearance;
+                 ALTER TABLE agent_tasks DROP COLUMN taint_labels;
+                 ALTER TABLE agent_tasks DROP COLUMN brief_limited;
+                 ALTER TABLE agent_tasks DROP COLUMN brief_labels;
+                 ALTER TABLE ask_log DROP COLUMN taint_labels;
+                 ALTER TABLE ask_log DROP COLUMN asked_by;",
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 73).unwrap();
         }
         let store = Store::open(&path).unwrap();
         let owner = Actor::new("human:owner");
@@ -3613,6 +3627,25 @@ mod tests {
             indexes,
             ["idx_agent_tasks_finished", "idx_agent_tasks_span"]
         );
+        let v74_columns: i64 = store
+            .lock()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM pragma_table_info('governance')
+                             WHERE name = 'clearance')
+                      + (SELECT COUNT(*) FROM pragma_table_info('agent_tasks')
+                             WHERE name IN ('taint_labels', 'brief_limited', 'brief_labels'))
+                      + (SELECT COUNT(*) FROM pragma_table_info('ask_log')
+                             WHERE name IN ('taint_labels', 'asked_by'))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v74_columns, 6, "v74's columns are added to a v73 file");
+        let version: i64 = store
+            .lock()
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
     }
 
     #[test]

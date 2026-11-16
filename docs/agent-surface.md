@@ -59,6 +59,56 @@ Every write that does land (from any actor) carries identity —
 `human:… | agent:… | adapter:…` plus session id — into the append-only
 `mutations` log with an idempotency key. Provenance is not optional.
 
+## Compartments and agent clearance
+
+A scoped key's reads can be limited to **compartments**: life areas
+(`area:work` — a bare `work` is the same, the older `grants.areas` form),
+sources (`source:substack`) and Projects (`project:<entity id>`: the
+project and the repos the owner put under it — a "contains" link an
+import asserts widens nothing, and a repo attached before agent
+clearances (schema v74) counts only once the owner attaches it again:
+until then any key with `write` could have attached it in the owner's
+name). A filter admits what falls in ANY of its compartments and never
+the vault. Episodes are filtered by all three;
+entities, notes, tasks and the graph carry only a life area, so they are
+admitted by the areas alone (a source-only key sees none of them). Unknown
+or malformed labels are dropped — a filter narrows, never widens. Raw SQL
+and Ask are refused to a limited key.
+
+Each configured agent has a **clearance** (☰ → Agents, or `hearthloom
+agents clearance`), stored beside its policy and synced to the owner's
+other nodes:
+
+| memory | its key reads | a task Ask hands it carries |
+|---|---|---|
+| `all` (default) | the whole record but the vault | Ask's brief, when nothing behind it was in the vault and all of it can be checked again before the task runs (else as below) |
+| `compartments` | what its compartments admit | the owner's words, plus references to the memories it may read |
+| `none` | nothing — it gets no key | the owner's words only |
+
+The agent's key is bound to the agent, so a change applies to its next
+request — no new key needed (a key can't carry areas of its own beside
+its agent; one made before that reads only what both allow). Every
+memory and entity an agent's MCP read returns is checked again against
+its clearance; a result that reaches past it returns nothing. When a
+brief is cut back, the task card says why — and a task's brief is checked
+again right before it starts, so narrowing an agent's clearance while a
+task waits (for approval, or for a Claude account) still applies to it.
+Ask's own brief therefore only goes when everything behind it can be read
+again then: an ask that used a raw query, walked the graph's names, or
+recalled a day whose view named people, places or relations (no memory
+behind those names to check), or read more than a task keeps track
+of, hands on the owner's words and memory references instead.
+Only a question the owner asked hands work to an agent: an ask made with
+another key (a scoped key with the Ask grant) makes no task, and its
+question is never passed on as the owner's words. Neither is a question
+from an earlier turn recorded before agent clearances (schema v74), when
+the request said who asked: continuing such a conversation counts it as
+someone else's words.
+`talk` (the agents it may message) and `boards` (the boards it may use)
+are part of the clearance and empty by default; a later version uses
+them. Only the owner, with the vault unlocked, changes a clearance — never
+an agent's key, an ember, a friend or another node's request.
+
 ## What's watchable today
 
 The Integrations page's **agent access** card aggregates the existing
