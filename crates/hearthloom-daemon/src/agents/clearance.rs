@@ -3,10 +3,10 @@
 //! content moves toward an agent, and each calls the one check:
 //!
 //! - the agent's KEY: the middleware enters the agent's clearance as the
-//!   request's compartment filter (`key_reads`) — `none` refuses the key
-//!   outright, and no key is minted for such an agent; MCP checks every
-//!   read result again (`check_read`), a backstop for a guard a read path
-//!   might lack;
+//!   request's compartment filter (`key_access`, resolved once per
+//!   request) — `none` refuses the key outright, and no key is minted for
+//!   such an agent; MCP checks every read result again under the same
+//!   access (`check_read`), a backstop for a guard a read path might lack;
 //! - BRIEFS: when Ask hands work to an agent, everything the ask read is
 //!   labelled and checked against that agent's clearance (`brief_for`);
 //!   a brief that drew on more than the agent may see is replaced by the
@@ -38,54 +38,75 @@ pub enum KeyReads {
     Refused(String),
 }
 
-/// The agent a key belongs to: its grants name it, or an agent configured
-/// here reads with it (a key minted before keys named their agent).
-pub fn agent_of_key(state: &AppState, claims: &ApiKeyClaims) -> Option<String> {
-    let grants = claims.grants.as_ref()?;
-    if let Some(agent) = &grants.agent {
-        return Some(agent.clone());
-    }
-    state
-        .store
-        .agents()
-        .ok()?
-        .into_iter()
-        .find(|a| a.key_id.as_deref() == Some(claims.id.as_str()))
-        .map(|a| a.id)
+/// What one request by a scoped key reads under: the agent the key belongs
+/// to (None = no agent's) and the access resolved for it. The middleware
+/// resolves it ONCE per request (`key_access`) and keeps it in the
+/// request's extensions, so the MCP backstop checks a read against the
+/// same access its SQL filter used, without resolving it again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyAccess {
+    pub agent: Option<String>,
+    pub reads: KeyReads,
 }
 
-/// What a scoped key's requests read under. An agent's key reads under
+/// The agent a key belongs to: its grants name it, or an agent configured
+/// here reads with it (a key minted before keys named their agent — one
+/// indexed lookup, never a load of every agent).
+fn agent_of_key(state: &AppState, claims: &ApiKeyClaims) -> Result<Option<String>> {
+    let Some(grants) = &claims.grants else {
+        return Ok(None);
+    };
+    if let Some(agent) = &grants.agent {
+        return Ok(Some(agent.clone()));
+    }
+    state.store.agent_holding_key(&claims.id)
+}
+
+/// What a scoped key's request reads under. An agent's key reads under
 /// the agent's CURRENT clearance — set here or synced from another node —
 /// once one is set; until then, under the key's own areas or compartments,
 /// exactly as before clearances existed. A key that carries a limit of its
 /// own (minted before clearances, or before a key couldn't carry both)
 /// never reads past it: it reads what both admit. A key whose agent
-/// doesn't live here, or whose clearance can't be read, reads nothing
-/// (fail closed).
-pub fn key_reads(state: &AppState, claims: &ApiKeyClaims) -> KeyReads {
+/// doesn't live here, or whose agent or clearance can't be read, reads
+/// nothing (fail closed).
+pub fn key_access(state: &AppState, claims: &ApiKeyClaims) -> KeyAccess {
+    let refused = |agent: Option<String>, why: &str| KeyAccess {
+        agent,
+        reads: KeyReads::Refused(why.into()),
+    };
     let Some(grants) = &claims.grants else {
-        return KeyReads::Unlimited;
+        return KeyAccess {
+            agent: None,
+            reads: KeyReads::Unlimited,
+        };
     };
     // the key's own limit; one that can't be resolved admits nothing
     let own_filter = grants
         .compartment_labels()
         .map(|labels| state.store.compartment_filter(&labels).unwrap_or_default());
-    let own = || match &own_filter {
-        None => KeyReads::Unlimited,
-        Some(filter) => KeyReads::Within(filter.clone()),
+    let own = |agent: Option<String>| KeyAccess {
+        agent,
+        reads: match &own_filter {
+            None => KeyReads::Unlimited,
+            Some(filter) => KeyReads::Within(filter.clone()),
+        },
     };
-    let Some(agent_id) = agent_of_key(state, claims) else {
-        return own();
+    let agent_id = match agent_of_key(state, claims) {
+        Ok(Some(agent_id)) => agent_id,
+        Ok(None) => return own(None),
+        Err(_) => return refused(None, "this key's agent couldn't be looked up"),
     };
+    let agent = Some(agent_id.clone());
     if !matches!(state.store.agent(&agent_id), Ok(Some(_))) {
-        return KeyReads::Refused("this key's agent doesn't live on this node".into());
+        return refused(agent, "this key's agent doesn't live on this node");
     }
     match state.store.agent_clearance_is_set(&agent_id) {
-        Ok(false) => return own(),
+        Ok(false) => return own(agent),
         Ok(true) => {}
-        Err(_) => return KeyReads::Refused("this agent's clearance couldn't be read".into()),
+        Err(_) => return refused(agent, "this agent's clearance couldn't be read"),
     }
-    match state.store.resolve_clearance(&agent_id) {
+    let reads = match state.store.resolve_clearance(&agent_id) {
         Ok(resolved) => match (resolved.read_access(), own_filter) {
             (ReadAccess::Nothing, _) => {
                 KeyReads::Refused("this agent is cleared for none of your record".into())
@@ -96,7 +117,8 @@ pub fn key_reads(state: &AppState, claims: &ApiKeyClaims) -> KeyReads {
             (ReadAccess::Within(filter), Some(own)) => KeyReads::Within(own.and(filter)),
         },
         Err(_) => KeyReads::Refused("this agent's clearance couldn't be read".into()),
-    }
+    };
+    KeyAccess { agent, reads }
 }
 
 /// May this agent read the record at all (is it cleared for more than
@@ -127,12 +149,21 @@ pub fn set_clearance(
 /// Every agent configured here that is cleared for none of the record
 /// has no key: revoked, its secret blanked. Run after a clearance is set
 /// here, after one arrives by sync, and on the runner's tick — the key is
-/// refused in the meantime either way (`key_reads`).
+/// refused in the meantime either way (`key_reads`). Only a clearance that
+/// READS as none takes the key away: one this build can't read (a newer
+/// node's form) or a failed read only refuses the key's requests, which
+/// ends by itself when it can be read again — a revoked key doesn't come
+/// back.
 pub fn enforce(state: &AppState) {
     let actor = Actor::new("system:clearance");
     for agent in state.store.agents().unwrap_or_default() {
         let holds_key = agent.key_id.is_some() || super::secret(&agent.id, "KEY").is_some();
-        if holds_key && !may_read_memory(state, &agent.id) {
+        if holds_key
+            && state
+                .store
+                .agent_cleared_for_none(&agent.id)
+                .unwrap_or(false)
+        {
             drop_key(state, &agent, &actor);
         }
     }
@@ -240,16 +271,18 @@ fn returned_ids(value: &Value, episodes: &mut Vec<String>, entities: &mut Vec<St
 /// out; a refusal here means a read path lacks its guard, so nothing is
 /// returned and the gap is logged. (Names a summary shows without their
 /// ids can't be checked here: those read paths guard them themselves.)
+/// `access` is what the middleware resolved for this request
+/// (`key_access`), never resolved again here.
 pub fn check_read(
     state: &AppState,
-    claims: &ApiKeyClaims,
+    access: &KeyAccess,
     result: &Value,
 ) -> std::result::Result<(), String> {
-    let Some(agent_id) = agent_of_key(state, claims) else {
+    let Some(agent_id) = &access.agent else {
         return Ok(());
     };
-    let reads = key_reads(state, claims);
-    if let KeyReads::Refused(why) = &reads {
+    let reads = &access.reads;
+    if let KeyReads::Refused(why) = reads {
         return Err(why.clone());
     }
     let (mut episodes, mut entities) = (Vec::new(), Vec::new());
@@ -260,7 +293,7 @@ pub fn check_read(
     let unchecked = |_| "what this read returned couldn't be checked".to_string();
     let mut labels = state.store.episode_labels(&episodes).map_err(unchecked)?;
     labels.extend(state.store.entity_labels(&entities).map_err(unchecked)?);
-    let resolved = resolved_for_key(&agent_id, &reads);
+    let resolved = resolved_for_key(agent_id, reads);
     flow_check(&labels, &resolved, Channel::Read).inspect_err(|why| {
         tracing::warn!("agent {agent_id}: a read returned what its clearance refuses ({why})");
     })
@@ -317,15 +350,19 @@ fn agent_read_scope(resolved: &ResolvedClearance) -> ReadScope {
     ReadScope::with_compartments(&format!("agent:{}", resolved.agent_id), filter)
 }
 
-/// The owner's words, once each, in order — the request last.
+/// The owner's words, once each, in order — the request ALWAYS last, so a
+/// brief built from them (and one rebuilt at dispatch from their labels)
+/// names the request as what the owner asked: an earlier turn the request
+/// repeats is left out, never kept in the request's place.
 fn owner_words_with(earlier: &[String], request: &str) -> Vec<String> {
+    let request = request.trim();
     let mut words: Vec<String> = Vec::new();
-    for w in earlier.iter().map(String::as_str).chain([request]) {
-        let w = w.trim().to_string();
-        if !w.is_empty() && !words.contains(&w) {
-            words.push(w);
+    for w in earlier.iter().map(|w| w.trim()) {
+        if !w.is_empty() && w != request && !words.iter().any(|x| x == w) {
+            words.push(w.to_string());
         }
     }
+    words.push(request.to_string());
     words
 }
 
@@ -523,14 +560,13 @@ pub fn brief_at_dispatch(state: &AppState, agent: &AgentRow, task: &AgentTaskRow
         Ok(()) => return task.clone(),
         Err(why) => why,
     };
-    // the owner's words as recorded with the brief (earlier turns clipped
-    // to their label), the request itself whole and last
-    let mut earlier: Vec<String> = recorded
+    // the owner's words as recorded with the brief (each whole in its
+    // label), the request itself last — wherever its label sits
+    let earlier: Vec<String> = recorded
         .iter()
         .filter(|l| l.kind == OWNER_WORDS)
         .filter_map(|l| l.what.clone())
         .collect();
-    earlier.pop();
     let words = owner_words_with(&earlier, &task.request);
     let brief = cut_back(state, agent, &resolved, &words, &now, &why, true);
     tracing::info!(
@@ -705,6 +741,11 @@ mod tests {
             running: Default::default(),
         };
         (state, tmp)
+    }
+
+    /// What a scoped key's requests read under (`key_access`'s reads).
+    fn key_reads(state: &AppState, claims: &ApiKeyClaims) -> KeyReads {
+        key_access(state, claims).reads
     }
 
     fn owner() -> Actor {
@@ -1671,10 +1712,11 @@ mod tests {
         );
         let (_, secret) = agent_key(&state, &writer);
         let claims = state.store.verify_api_key(&secret).unwrap().unwrap();
+        let access = key_access(&state, &claims);
         let inside = json!({"results": [{"id": ids[0], "snippet": format!("cites {}", ids[1])}]});
-        assert!(check_read(&state, &claims, &inside).is_ok());
+        assert!(check_read(&state, &access, &inside).is_ok());
         let leaked = json!({"results": [{"id": ids[0]}, {"id": ids[1]}]});
-        let why = check_read(&state, &claims, &leaked).unwrap_err();
+        let why = check_read(&state, &access, &leaked).unwrap_err();
         assert!(why.contains("outside its compartments"), "{why}");
         // a key that isn't an agent's is left to its own filter
         let (_, plain) = state
@@ -1691,7 +1733,69 @@ mod tests {
             )
             .unwrap();
         let claims = state.store.verify_api_key(&plain).unwrap().unwrap();
-        assert!(check_read(&state, &claims, &leaked).is_ok());
+        assert!(check_read(&state, &key_access(&state, &claims), &leaked).is_ok());
+    }
+
+    /// The backstop checks a read against the access its own request was
+    /// resolved under (once, by the middleware) — never a second reading
+    /// of the clearance that may differ from the filter the read ran with.
+    /// A key minted before keys named their agent is found by one lookup.
+    #[tokio::test]
+    async fn test_the_backstop_checks_against_the_requests_own_access() {
+        let (state, _tmp) = state();
+        let ids = remember(
+            &state,
+            &[
+                ("substack", "s1", "personal", "an essay"),
+                ("memory", "h1", "health", "a clinic visit"),
+            ],
+        );
+        let writer = agent(&state, "Writer");
+        clear(
+            &state,
+            &writer,
+            json!({"memory": "compartments", "compartments": ["source:substack"]}),
+        );
+        // a key minted before keys named their agent: the agent holds it
+        let (row, secret) = state
+            .store
+            .create_api_key_scoped(
+                &owner(),
+                "agent:Writer",
+                &[],
+                None,
+                Some(&KeyGrants {
+                    memory: Access::Read,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        state
+            .store
+            .set_agent_credentials(&writer.id, Some(&row.id), None)
+            .unwrap();
+        let claims = state.store.verify_api_key(&secret).unwrap().unwrap();
+        let access = key_access(&state, &claims);
+        assert_eq!(access.agent.as_deref(), Some(writer.id.as_str()));
+        assert!(matches!(access.reads, KeyReads::Within(_)));
+        // the read ran under that access and returned the essay; the
+        // clearance changes before the backstop looks
+        let essay = json!({"results": [{"id": ids[0]}]});
+        clear(
+            &state,
+            &writer,
+            json!({"memory": "compartments", "compartments": ["area:health"]}),
+        );
+        assert!(
+            check_read(&state, &access, &essay).is_ok(),
+            "checked as the request's filter read it"
+        );
+        let clinic = json!({"results": [{"id": ids[1]}]});
+        assert!(check_read(&state, &access, &clinic).is_err());
+        // the next request resolves the new clearance
+        let next = key_access(&state, &claims);
+        assert!(check_read(&state, &next, &essay).is_err());
+        assert!(check_read(&state, &next, &clinic).is_ok());
     }
 
     /// Graph content beside the memories: a day's edge to a person later
@@ -1776,7 +1880,7 @@ mod tests {
         // read path that lacked its guard
         let claims = state.store.verify_api_key(&secret).unwrap().unwrap();
         let leaked = json!({"hops": [{"to": {"id": birch, "name": "x"}}]});
-        let why = check_read(&state, &claims, &leaked).unwrap_err();
+        let why = check_read(&state, &key_access(&state, &claims), &leaked).unwrap_err();
         assert!(why.contains("vault"), "{why}");
         // …and one outside a compartment-limited agent's areas
         {
@@ -1793,7 +1897,7 @@ mod tests {
             &open,
             json!({"memory": "compartments", "compartments": ["area:work"]}),
         );
-        assert!(check_read(&state, &claims, &leaked).is_err());
+        assert!(check_read(&state, &key_access(&state, &claims), &leaked).is_err());
         let text = recall("full").await;
         assert!(!text.contains("Birch Contact"), "{text}");
     }
@@ -1846,7 +1950,7 @@ mod tests {
         clear(
             &state,
             &writer,
-            json!({"memory": "compartments", "compartments": [format!("project:{launch}")]}),
+            json!({"memory": "compartments", "compartments": ["project:Launch"]}),
         );
         let sees_harbor = || {
             let resolved = state.store.resolve_clearance(&writer.id).unwrap();
@@ -1882,6 +1986,101 @@ mod tests {
             .unwrap();
         assert_eq!(attach(admin).await, StatusCode::OK);
         assert!(sees_harbor(), "the owner's");
+    }
+
+    /// A clearance names a Project by its name, so only the owner renames
+    /// a Project: a key that isn't the owner's can't free a cleared
+    /// Project's name and give it to another one. Other entities it may
+    /// still rename.
+    #[tokio::test]
+    async fn test_a_keys_project_rename_moves_no_clearance() {
+        let (state, _tmp) = state();
+        let entity = |kind: &str, name: &str| hearthloom_core::EntityRef {
+            entity_type: kind.into(),
+            name: name.into(),
+            role: "about".into(),
+            attributes: vec![],
+        };
+        for (r, area, name) in [("l1", "work", "Launch"), ("c1", "health", "Clinic")] {
+            let draft = hearthloom_core::EpisodeDraft {
+                source: "memory".into(),
+                source_ref: r.into(),
+                kind: "note".into(),
+                title: format!("{name} notes"),
+                body: "notes".into(),
+                event_time: hearthloom_core::EventTime::parse_rfc3339(
+                    "2026-05-01T09:00:00Z",
+                    hearthloom_core::TimeUncertainty::Exact,
+                )
+                .unwrap(),
+                trust: "self".into(),
+                scope: Some(area.into()),
+                entities: vec![entity("Project", name), entity("Person", "Dana Reyes")],
+                edges: vec![],
+            };
+            state
+                .store
+                .apply_batch(
+                    &state.home,
+                    &hearthloom_core::IngestBatch {
+                        actor: "human:dashboard".into(),
+                        session_id: None,
+                        episodes: vec![draft],
+                    },
+                )
+                .unwrap();
+        }
+        let id_of = |name: &str| state.store.entity_by_name(name).unwrap().unwrap().id;
+        let (launch, clinic, dana) = (id_of("Launch"), id_of("Clinic"), id_of("Dana Reyes"));
+        let clinic_memory = hearthloom_core::ids::episode_id("memory", "c1");
+        let launch_memory = hearthloom_core::ids::episode_id("memory", "l1");
+        let writer = agent(&state, "Writer");
+        clear(
+            &state,
+            &writer,
+            json!({"memory": "compartments", "compartments": ["project:Launch"]}),
+        );
+        let sees = |memory: &String| {
+            let resolved = state.store.resolve_clearance(&writer.id).unwrap();
+            let labels = state
+                .store
+                .episode_labels(std::slice::from_ref(memory))
+                .unwrap();
+            flow_check(&labels, &resolved, Channel::Read).is_ok()
+        };
+        let rename = |secret: &str, id: &str, name: &str| {
+            let request = axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/entities/rename")
+                .header("authorization", format!("Bearer {secret}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    json!({"actor": "human:dashboard", "id": id, "name": name}).to_string(),
+                ))
+                .unwrap();
+            let app = crate::http::router(state.clone());
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        let (_, tool) = state
+            .store
+            .create_api_key(&owner(), "tool", &["write".into()], None)
+            .unwrap();
+        assert_eq!(
+            rename(&tool, &launch, "Archived").await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            rename(&tool, &clinic, "Launch").await,
+            StatusCode::FORBIDDEN
+        );
+        assert!(sees(&launch_memory) && !sees(&clinic_memory));
+        assert_eq!(rename(&tool, &dana, "Dana R.").await, StatusCode::OK);
+        let (_, admin) = state
+            .store
+            .create_api_key(&owner(), "cli", &["admin".into()], None)
+            .unwrap();
+        assert_eq!(rename(&admin, &clinic, "Clinic 2026").await, StatusCode::OK);
+        assert!(sees(&launch_memory) && !sees(&clinic_memory));
     }
 
     /// A key bound to an agent AND carrying a limit of its own: minting
@@ -1969,6 +2168,202 @@ mod tests {
             .unwrap();
         let reads = key_reads(&state, &claims);
         assert!(flow_check(&labels, &resolved_for_key(&hand.id, &reads), Channel::Read).is_err());
+    }
+
+    /// A clearance this build can't read (a newer node's form) refuses the
+    /// agent's key while it lasts, but never takes the key away — that
+    /// can't be undone; one that reads as none does.
+    #[tokio::test]
+    async fn test_an_unreadable_clearance_refuses_the_key_but_keeps_it() {
+        let (state, _tmp) = state();
+        let ids = remember(&state, &[("memory", "k1", "work", "keel survey")]);
+        let hand = agent(&state, "Hand");
+        let (_, secret) = agent_key(&state, &hand);
+        let synced = |raw: &str, at: &str| {
+            json!({"governance": [{"id": hand.id, "policy": "{}",
+                "updated_at": "1970-01-01T00:00:00Z", "clearance": raw, "clearance_at": at}]})
+        };
+        state
+            .store
+            .agents_sync_apply(&synced(
+                r#"{"memory": "a-level-from-a-newer-node"}"#,
+                "2026-01-01T00:00:00Z",
+            ))
+            .unwrap();
+        enforce(&state);
+        let claims = state.store.verify_api_key(&secret).unwrap();
+        assert!(claims.is_some(), "the key is kept");
+        assert!(matches!(
+            key_reads(&state, &claims.unwrap()),
+            KeyReads::Refused(_)
+        ));
+        assert!(mcp_search(&state, &secret, "keel").await.is_err());
+        // readable again (here, `all`): the same key reads again
+        state
+            .store
+            .agents_sync_apply(&synced(r#"{"memory": "all"}"#, "2026-02-01T00:00:00Z"))
+            .unwrap();
+        enforce(&state);
+        assert_eq!(mcp_search(&state, &secret, "keel").await.unwrap(), ids);
+        // a clearance of none takes it away
+        state
+            .store
+            .agents_sync_apply(&synced(r#"{"memory": "none"}"#, "2026-03-01T00:00:00Z"))
+            .unwrap();
+        enforce(&state);
+        assert!(state.store.verify_api_key(&secret).unwrap().is_none());
+    }
+
+    /// A request that repeats an earlier turn of the conversation: the
+    /// cut-back brief names the request as what the owner asked and keeps
+    /// every other turn, whole — when Ask's brief is cut back, and when a
+    /// brief is cut back at dispatch from the labels kept with it.
+    #[tokio::test]
+    async fn test_a_cut_back_brief_names_the_request_and_keeps_every_turn() {
+        let (state, _tmp) = state();
+        let long_turn = format!("send it {}", "and mind the tide tables ".repeat(12));
+        let earlier = vec!["do not send it".to_string(), long_turn.clone()];
+        let reads = AskReads {
+            owner_words: earlier.clone(),
+            evidence: vec![],
+            taint_labels: vec![],
+        };
+        let says = |brief: &str| {
+            assert!(
+                brief.starts_with("The owner asked:\ndo not send it\n"),
+                "{brief}"
+            );
+            assert!(
+                brief.contains(&format!("- {}", long_turn.trim())),
+                "{brief}"
+            );
+        };
+        // cut back when Ask hands the work on
+        let hand = agent(&state, "Hand");
+        clear(&state, &hand, json!({"memory": "none"}));
+        let card = crate::agents::propose_with(
+            &state,
+            None,
+            false,
+            "do not send it",
+            "Ask's own prose.",
+            &["communicate".into()],
+            Some("Hand"),
+            None,
+            &reads,
+        )
+        .unwrap();
+        says(card["task"]["brief"].as_str().unwrap());
+        // cut back at dispatch, from the labels kept with Ask's brief
+        let open = agent(&state, "Open");
+        clear(&state, &open, json!({"memory": "all"}));
+        let card = crate::agents::propose_with(
+            &state,
+            None,
+            false,
+            "do not send it",
+            "Ask's own prose.",
+            &["communicate".into()],
+            Some("Open"),
+            None,
+            &reads,
+        )
+        .unwrap();
+        assert_eq!(card["task"]["brief"], "Ask's own prose.");
+        let id = card["task"]["id"].as_str().unwrap().to_string();
+        let task = state.store.agent_task(&id).unwrap().unwrap();
+        clear(&state, &open, json!({"memory": "none"}));
+        let sent = brief_at_dispatch(&state, &open, &task);
+        says(&sent.brief);
+    }
+
+    /// Moving an agent: the clearance its bundle carries is settled with
+    /// the one held where it lands by their own stamps, as the agents leg
+    /// settles them — a narrowing the owner made after the bundle was
+    /// packed still wins everywhere, and a newer clearance in the bundle
+    /// wins over an older one already held there.
+    #[tokio::test]
+    async fn test_a_moved_agents_clearance_settles_by_its_own_stamp() {
+        let (src, _a) = state();
+        let (dst, _b) = state();
+        let row = |id: &str, clearance: &Clearance, at: &str| {
+            json!({"governance": [{"id": id, "policy": "{}",
+                "updated_at": "1970-01-01T00:00:00Z",
+                "clearance": serde_json::to_string(clearance).unwrap(),
+                "clearance_at": at}]})
+        };
+        let (jan, june) = ("2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z");
+        let all = Clearance::default();
+        let none = Clearance::nothing();
+
+        // packed while it read everything; narrowed on the source after
+        let hand = agent(&src, "Hand");
+        src.store
+            .agents_sync_apply(&row(&hand.id, &all, jan))
+            .unwrap();
+        let mut bundle = crate::agents::carried_clearance(&src, &hand.id);
+        bundle["agent"] = json!(hand);
+        src.store
+            .agents_sync_apply(&row(&hand.id, &none, june))
+            .unwrap();
+        crate::agents::unpack(&dst, &bundle).unwrap();
+        // the agents leg catches up, both ways
+        dst.store
+            .agents_sync_apply(&src.store.agents_sync_export("").unwrap())
+            .unwrap();
+        src.store
+            .agents_sync_apply(&dst.store.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(dst.store.agent_clearance(&hand.id).unwrap(), none);
+        assert_eq!(src.store.agent_clearance(&hand.id).unwrap(), none);
+
+        // the destination still holds an older `all`; the bundle carries
+        // the narrowing made since
+        let scout = agent(&src, "Scout");
+        dst.store
+            .agents_sync_apply(&row(&scout.id, &all, jan))
+            .unwrap();
+        src.store
+            .agents_sync_apply(&row(&scout.id, &none, june))
+            .unwrap();
+        let mut bundle = crate::agents::carried_clearance(&src, &scout.id);
+        bundle["agent"] = json!(scout);
+        let installed = crate::agents::unpack(&dst, &bundle).unwrap();
+        assert_eq!(dst.store.agent_clearance(&scout.id).unwrap(), none);
+        assert!(installed.key_id.is_none(), "no key for an agent of none");
+    }
+
+    /// The whole move: packed while it read everything, narrowed on the
+    /// node it leaves before any sync, installed where it lands, forgotten
+    /// where it left. The forget keeps the narrowing, and the agents leg
+    /// takes it to the new host.
+    #[tokio::test]
+    async fn test_a_narrowing_made_during_a_move_survives_the_forget() {
+        let (src, _a) = state();
+        let (dst, _b) = state();
+        let hand = agent(&src, "Hand");
+        clear(&src, &hand, json!({"memory": "all"}));
+        let mut bundle = crate::agents::carried_clearance(&src, &hand.id);
+        bundle["agent"] = json!(hand);
+        let narrowed = json!({"memory": "compartments", "compartments": ["area:work"]});
+        clear(&src, &hand, narrowed.clone());
+        crate::agents::unpack(&dst, &bundle).unwrap();
+        assert_eq!(
+            dst.store.agent_clearance(&hand.id).unwrap().memory,
+            MemoryLevel::All,
+            "the bundle's, until the leg catches up"
+        );
+        crate::agents::forget(&src, &hand).unwrap();
+        assert!(src.store.agent(&hand.id).unwrap().is_none());
+        dst.store
+            .agents_sync_apply(&src.store.agents_sync_export("").unwrap())
+            .unwrap();
+        src.store
+            .agents_sync_apply(&dst.store.agents_sync_export("").unwrap())
+            .unwrap();
+        let expected = Clearance::check(&narrowed).unwrap();
+        assert_eq!(dst.store.agent_clearance(&hand.id).unwrap(), expected);
+        assert_eq!(src.store.agent_clearance(&hand.id).unwrap(), expected);
     }
 
     #[test]

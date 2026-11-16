@@ -217,7 +217,7 @@ hearthloom agents clearance Writer --talk ag_… --boards launch
 
 `--memory` is `all`, `compartments` or `none`; naming `--compartments`
 (`area:<work|personal|family|health>`, `source:<name>`,
-`project:<entity id>`) implies `compartments`. Flags you leave out keep
+`project:<Project name>`, matched exactly) implies `compartments`. Flags you leave out keep
 their current value; `""` empties a list. Nothing in the vault ever
 reaches an agent. A change applies to tasks already waiting too: each
 task's brief is checked again against the clearance right before it

@@ -346,6 +346,10 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
 }
 
+/// The agent that reads with a key — run for every request by a scoped
+/// key that names no agent, so it searches `idx_agents_key_id` (v74).
+const AGENT_HOLDING_KEY_SQL: &str = "SELECT id FROM agents WHERE key_id = ?1 LIMIT 1";
+
 /// Config keys an agent may carry (non-secret). Anything else is dropped.
 const CONFIG_KEYS: &[&str] = &[
     "url",
@@ -382,6 +386,16 @@ impl Store {
         ))?;
         let rows = stmt.query_map([], row_to_agent)?;
         rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// The agent configured here that reads with this key (its `key_id`),
+    /// if any — one lookup on `idx_agents_key_id`, for the request path
+    /// (a key minted before keys named their agent).
+    pub fn agent_holding_key(&self, key_id: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        conn.query_row(AGENT_HOLDING_KEY_SQL, [key_id], |r| r.get(0))
+            .optional()
             .map_err(Into::into)
     }
 
@@ -481,13 +495,33 @@ impl Store {
     }
 
     pub fn delete_agent(&self, actor: &Actor, id: &str) -> Result<Option<AgentRow>> {
+        self.remove_agent(actor, id, true)
+    }
+
+    /// Forget an agent that moved to another node: its configuration goes,
+    /// its governance row stays. The policy and clearance there belong to
+    /// an agent that still exists, and a change the owner made here after
+    /// the move was packed reaches the new host only on that row (the
+    /// agents leg, by the clearance's own stamp).
+    pub fn release_agent(&self, actor: &Actor, id: &str) -> Result<Option<AgentRow>> {
+        self.remove_agent(actor, id, false)
+    }
+
+    fn remove_agent(
+        &self,
+        actor: &Actor,
+        id: &str,
+        with_governance: bool,
+    ) -> Result<Option<AgentRow>> {
         let Some(agent) = self.agent(id)? else {
             return Ok(None);
         };
         let conn = self.lock();
         super::journal_row(&conn, actor, "agent", "agents", id, "delete")?;
         conn.execute("DELETE FROM agents WHERE id = ?1", [id])?;
-        conn.execute("DELETE FROM governance WHERE id = ?1", [id])?;
+        if with_governance {
+            conn.execute("DELETE FROM governance WHERE id = ?1", [id])?;
+        }
         record_mutation(
             &conn,
             actor,
@@ -1286,11 +1320,9 @@ impl Store {
     /// never reopened by a stale pending copy (its stamp is newer).
     pub fn agents_sync_apply(&self, batch: &Value) -> Result<usize> {
         const TABLES: &[(&str, &str, &[&str])] = &[
-            (
-                "governance",
-                "governance",
-                &["id", "policy", "updated_at", "clearance"],
-            ),
+            // the clearance beside the policy has its own stamp and is
+            // applied apart, below (`clearance_lww`)
+            ("governance", "governance", &["id", "policy", "updated_at"]),
             (
                 "nodes",
                 "nodes",
@@ -1428,6 +1460,21 @@ impl Store {
                     ),
                     rusqlite::params_from_iter(values.iter()),
                 )?;
+                // an agent's clearance: last-writer-wins by ITS stamp, so a
+                // policy edit made elsewhere (a newer `updated_at` over a
+                // row that never held the clearance) can't wipe it, and a
+                // clearance change can't undo a newer policy. A sender
+                // that sends no stamp (a node from before clearances)
+                // leaves it as it is.
+                if *table == "governance" {
+                    if let (Some(id), Some(raw), Some(at)) = (
+                        row.get("id").and_then(|v| v.as_str()),
+                        row.get("clearance").and_then(|v| v.as_str()),
+                        row.get("clearance_at").and_then(|v| v.as_str()),
+                    ) {
+                        applied += super::clearance::clearance_lww(&tx, id, raw, at)?;
+                    }
+                }
             }
         }
         tx.commit()?;
@@ -1594,6 +1641,30 @@ mod tests {
     }
     fn actor() -> Actor {
         Actor::new("human:test")
+    }
+
+    /// The request path's key lookup searches an index, never the table.
+    #[test]
+    fn test_the_key_lookup_searches_an_index() {
+        let s = store();
+        let conn = s.lock();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {AGENT_HOLDING_KEY_SQL}"))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(["key"], |r| r.get(3))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING INDEX idx_agents_key_id")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN")),
+            "{plan:?}"
+        );
     }
 
     #[test]

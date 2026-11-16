@@ -1601,13 +1601,21 @@ are node-local — so the receiver mints its own with the same areas. */
 pub fn pack(state: &AppState, agent: &AgentRow, recipient_public_b64: &str) -> Result<Value> {
     let secrets = json!({"TOKEN": secret(&agent.id, "TOKEN"), "HOOK": secret(&agent.id, "HOOK")});
     let sealed = crate::peerkey::seal_to(recipient_public_b64, secrets.to_string().as_bytes())?;
-    let clearance = state
-        .store
-        .agent_clearance_is_set(&agent.id)
-        .ok()
-        .filter(|set| *set)
-        .and_then(|_| state.store.agent_clearance(&agent.id).ok());
-    Ok(json!({"agent": agent, "sealed_secrets": sealed, "clearance": clearance}))
+    let mut bundle = carried_clearance(state, &agent.id);
+    bundle["agent"] = json!(agent);
+    bundle["sealed_secrets"] = json!(sealed);
+    Ok(bundle)
+}
+
+/// The clearance a move carries: as stored here, with its own stamp
+/// (`clearance_at`), so the receiver settles it by the same last-writer-
+/// wins as the agents leg — a change the owner makes after the move, on
+/// either node, still wins everywhere.
+fn carried_clearance(state: &AppState, agent_id: &str) -> Value {
+    match state.store.agent_clearance_stored(agent_id) {
+        Ok(Some((raw, at))) => json!({"clearance": raw, "clearance_at": at}),
+        _ => json!({"clearance": null, "clearance_at": null}),
+    }
 }
 
 /// Install a packed agent here: config, secrets, a fresh key, directory.
@@ -1628,21 +1636,21 @@ pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
         }
     }
     // its clearance travels on the agents leg too, which may lag this
-    // bundle: one the bundle carries is taken when none is set here yet —
-    // never wider than the default it stands in for, and one that can't be
-    // read is none (fail closed); an agent that had a key gets one here,
-    // under that clearance, unless it is cleared for none of the record
-    if let Some(raw) = bundle.get("clearance").filter(|c| !c.is_null()) {
-        if !state
+    // bundle: the one the bundle carries is settled with the one held here
+    // by their own stamps, as the leg would (the newer wins; one carried
+    // without a stamp only stands in for none) — never stamped now, which
+    // would let it outrank a change the owner made after the move began.
+    // One that can't be read is none (fail closed); an agent that had a
+    // key gets one here, under the clearance that won, unless that is none
+    if let Some(carried) = bundle.get("clearance").filter(|c| !c.is_null()) {
+        let raw = match carried {
+            Value::String(raw) => raw.clone(),
+            other => other.to_string(),
+        };
+        let at = bundle["clearance_at"].as_str().unwrap_or("");
+        state
             .store
-            .agent_clearance_is_set(&installed.id)
-            .unwrap_or(true)
-        {
-            let carried = hearthloom_core::store::Clearance::from_stored(&raw.to_string());
-            state
-                .store
-                .agent_clearance_set(&actor, &installed.id, &carried)?;
-        }
+            .agent_clearance_adopt(&actor, &installed.id, &raw, at)?;
     }
     clearance::adopt_legacy_areas(state, &installed);
     if (agent.key_id.is_some() || installed.config.get("areas").is_some())
@@ -1659,7 +1667,9 @@ pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
 }
 
 /// Forget an agent that now lives elsewhere: its key, its secrets, its
-/// configuration. The directory row is left for the new host to update.
+/// configuration. The directory row is left for the new host to update,
+/// and its governance row stays (`release_agent`): a clearance narrowed
+/// here after the move was packed still reaches the new host by sync.
 pub fn forget(state: &AppState, agent: &AgentRow) -> Result<()> {
     let actor = Actor::new("system:agents-move");
     if let Some(key) = &agent.key_id {
@@ -1667,11 +1677,14 @@ pub fn forget(state: &AppState, agent: &AgentRow) -> Result<()> {
     }
     let vars: Vec<String> = ["KEY", "TOKEN", "HOOK"]
         .iter()
+        .filter(|w| secret(&agent.id, w).is_some())
         .map(|w| secret_var(&agent.id, w))
         .collect();
-    let blank: Vec<(&str, &str)> = vars.iter().map(|v| (v.as_str(), "")).collect();
-    let _ = hearthloom_core::secrets::set_env_vars(state.home.root(), &blank);
-    state.store.delete_agent(&actor, &agent.id)?;
+    if !vars.is_empty() {
+        let blank: Vec<(&str, &str)> = vars.iter().map(|v| (v.as_str(), "")).collect();
+        let _ = hearthloom_core::secrets::set_env_vars(state.home.root(), &blank);
+    }
+    state.store.release_agent(&actor, &agent.id)?;
     Ok(())
 }
 

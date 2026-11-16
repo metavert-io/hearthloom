@@ -34,7 +34,6 @@ use serde_json::{json, Value};
 
 use super::compartments::{check_compartments, Compartment, CompartmentFilter};
 use super::{record_mutation, Actor, Store};
-use crate::time::now_utc;
 
 /// The kind of label the owner's own words carry (their question, earlier
 /// questions of the same conversation). The one kind every clearance,
@@ -76,7 +75,10 @@ pub struct Clearance {
 
 const MAX_LIST: usize = 64;
 
-fn agent_id_shaped(id: &str) -> bool {
+/// THE agent-id shape: `ag_` and at least one more character, at most 80,
+/// letters, digits and `_` only. Every check of an agent id uses it (a
+/// clearance, its `talk` list, a key's `grants.agent`).
+pub(crate) fn agent_id_shaped(id: &str) -> bool {
     id.starts_with("ag_")
         && (4..=80).contains(&id.len())
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -104,8 +106,16 @@ impl Clearance {
     /// `nothing()`; entries this build can't read are dropped (a list of
     /// compartments that keeps none admits nothing).
     pub fn from_stored(raw: &str) -> Self {
+        Self::read_stored(raw).unwrap_or_else(Clearance::nothing)
+    }
+
+    /// A stored clearance this build can read (entries it can't read
+    /// dropped, as `from_stored`), or None when it doesn't parse at all —
+    /// a newer node's form, say. Reads use `from_stored` (none, failing
+    /// closed); only what can't be undone (taking a key away) asks this.
+    pub fn read_stored(raw: &str) -> Option<Self> {
         let Ok(mut c) = serde_json::from_str::<Clearance>(raw) else {
-            return Clearance::nothing();
+            return None;
         };
         c.compartments = c
             .compartments
@@ -117,7 +127,7 @@ impl Clearance {
         }
         c.talk.retain(|a| agent_id_shaped(a));
         c.boards.retain(|b| board_shaped(b));
-        c
+        Some(c)
     }
 
     /// The owner's input, checked strictly: an unknown level, compartment,
@@ -296,12 +306,14 @@ pub struct ContentLabel {
 }
 
 impl ContentLabel {
-    /// The owner's own words (a question they asked).
+    /// The owner's own words (a question they asked), kept WHOLE: a brief
+    /// cut back at dispatch is rebuilt from these labels, and must carry
+    /// each of the owner's turns as the brief written at the ask did.
     pub fn owner_words(what: &str) -> Self {
         ContentLabel {
             kind: OWNER_WORDS.into(),
             writer: Some("owner".into()),
-            what: Some(clip(what)),
+            what: Some(what.trim().to_string()),
             ..Default::default()
         }
     }
@@ -374,6 +386,42 @@ impl ContentLabel {
 fn clip(s: &str) -> String {
     let one_line = crate::one_line(s);
     one_line.chars().take(160).collect()
+}
+
+/// The `updated_at` of a governance row made only to hold a clearance:
+/// earlier than any real policy change, so the empty policy it carries
+/// never replaces a peer's override on the agents leg.
+const NO_POLICY_STAMP: &str = "1970-01-01T00:00:00Z";
+
+/// Make sure the agent has a governance row to hold a clearance (an empty
+/// override, stamped `NO_POLICY_STAMP`), leaving an existing one as it is.
+fn governance_row_for_clearance(conn: &rusqlite::Connection, agent_id: &str) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO governance (id, policy, updated_at) VALUES (?1, '{}', ?2)",
+        rusqlite::params![agent_id, NO_POLICY_STAMP],
+    )?;
+    Ok(())
+}
+
+/// THE CLEARANCE'S OWN LAST-WRITER-WINS: store `raw`, stamped `at`, when
+/// it is newer than the clearance held (none held, a later stamp, or —
+/// on an equal stamp — the greater stored form, so two nodes that changed
+/// it in the same second keep the same one). The policy beside it and its
+/// `updated_at` are never read or touched. The row must exist. The number
+/// of rows changed.
+pub(crate) fn clearance_lww(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    raw: &str,
+    at: &str,
+) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE governance SET clearance = ?2, clearance_at = ?3
+         WHERE id = ?1 AND (
+             clearance IS NULL OR clearance_at IS NULL OR ?3 > clearance_at
+             OR (?3 = clearance_at AND ?2 > clearance))",
+        rusqlite::params![agent_id, raw, at],
+    )?)
 }
 
 /// THE FLOW CHECK. May content with these labels reach this agent by this
@@ -481,6 +529,26 @@ impl Store {
         })
     }
 
+    /// Is this agent's stored clearance one that this build can read and
+    /// that clears it for none of the record? False for no clearance (the
+    /// default, `all`) and for one that can't be read — reads refuse that
+    /// one anyway (`agent_clearance` fails closed), but nothing that can't
+    /// be undone, like taking its key away, rests on it.
+    pub fn agent_cleared_for_none(&self, agent_id: &str) -> Result<bool> {
+        let conn = self.lock();
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT clearance FROM governance WHERE id = ?1",
+                [agent_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        Ok(raw
+            .and_then(|raw| Clearance::read_stored(&raw))
+            .is_some_and(|c| c.memory == MemoryLevel::None))
+    }
+
     /// Whether a clearance was ever stored for this agent (false = it
     /// reads as the default).
     pub fn agent_clearance_is_set(&self, agent_id: &str) -> Result<bool> {
@@ -495,11 +563,32 @@ impl Store {
             .unwrap_or(false))
     }
 
+    /// An agent's clearance exactly as stored, with its own stamp
+    /// (`clearance_at`) — what a move carries, so the receiver keeps the
+    /// same row the agents leg would bring; None when none is set.
+    pub fn agent_clearance_stored(&self, agent_id: &str) -> Result<Option<(String, String)>> {
+        let conn = self.lock();
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT clearance, clearance_at FROM governance WHERE id = ?1",
+                [agent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(raw), at)) => Some((raw, at.unwrap_or_default())),
+            _ => None,
+        })
+    }
+
     /// Save an agent's clearance beside its policy override: the same
-    /// row, the same journal and the same sync leg as the policy. The
-    /// agent must be known here (configured on this node, or listed in the
-    /// synced directory). Only the owner with the vault open may call this
-    /// — the HTTP layer checks; the store records who.
+    /// row, the same journal and the same sync leg as the policy, under a
+    /// stamp of its own (`clearance_at`, later than the one it replaces) —
+    /// the policy's `updated_at` is left as it is, so neither change can
+    /// undo the other on a peer. The agent must be known here (configured
+    /// on this node, or listed in the synced directory). Only the owner
+    /// with the vault open may call this — the HTTP layer checks; the store
+    /// records who.
     pub fn agent_clearance_set(
         &self,
         actor: &Actor,
@@ -519,23 +608,62 @@ impl Store {
         }
         let mut stored = clearance.clone();
         stored.talk.retain(|a| a != agent_id);
-        let now = now_utc();
         let conn = self.lock();
+        let previous: Option<String> = conn
+            .query_row(
+                "SELECT clearance_at FROM governance WHERE id = ?1",
+                [agent_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let at = super::repair::stamp_after(previous.as_deref().unwrap_or(""));
+        governance_row_for_clearance(&conn, agent_id)?;
         conn.execute(
-            "INSERT INTO governance (id, policy, clearance, updated_at) VALUES (?1, '{}', ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET clearance = excluded.clearance,
-                 updated_at = excluded.updated_at",
-            rusqlite::params![agent_id, serde_json::to_string(&stored)?, now],
+            "UPDATE governance SET clearance = ?2, clearance_at = ?3 WHERE id = ?1",
+            rusqlite::params![agent_id, serde_json::to_string(&stored)?, at],
         )?;
         super::journal_row(&conn, actor, "governance", "governance", agent_id, "update")?;
         record_mutation(
             &conn,
             actor,
             "clearance_set",
-            &format!("clearance_set:{agent_id}:{now}"),
+            &format!("clearance_set:{agent_id}:{at}"),
             &json!({"id": agent_id, "clearance": stored}),
         )?;
         Ok(stored)
+    }
+
+    /// Take a clearance as stored on another node (`raw`, stamped `at` — a
+    /// moved agent's bundle) by the same rule as the agents leg: only when
+    /// it is newer than the one held here (`clearance_lww`). The stamp is
+    /// kept as it came, so a change made after it, anywhere, still wins;
+    /// the text is read as any stored clearance is (`from_stored`, failing
+    /// closed). Whether it was taken.
+    pub fn agent_clearance_adopt(
+        &self,
+        actor: &Actor,
+        agent_id: &str,
+        raw: &str,
+        at: &str,
+    ) -> Result<bool> {
+        if agent_id == "global" || !agent_id_shaped(agent_id) {
+            return Err(anyhow!("a clearance belongs to one agent"));
+        }
+        let conn = self.lock();
+        governance_row_for_clearance(&conn, agent_id)?;
+        if clearance_lww(&conn, agent_id, raw, at)? == 0 {
+            return Ok(false);
+        }
+        super::journal_row(&conn, actor, "governance", "governance", agent_id, "update")?;
+        record_mutation(
+            &conn,
+            actor,
+            "clearance_adopted",
+            &format!("clearance_adopted:{agent_id}:{at}"),
+            &json!({"id": agent_id, "clearance": Clearance::from_stored(raw)}),
+        )?;
+        Ok(true)
     }
 
     /// An agent's clearance with its compartments resolved here.
@@ -669,32 +797,34 @@ impl Store {
     /// entity's own life area, nothing else, so a compartment filter admits
     /// one by its areas alone, as `scope_guard` does. Like `episode_labels`,
     /// a provenance read that ignores the filters; an unknown id labels
-    /// nothing.
+    /// nothing, and every other one is labelled, however many (read in
+    /// chunks of 500 — never the first N).
     pub fn entity_labels(&self, ids: &[String]) -> Result<Vec<ContentLabel>> {
         let ids: Vec<&String> = ids
             .iter()
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
-            .take(500)
             .collect();
-        if ids.is_empty() {
-            return Ok(Vec::new());
+        let mut out = Vec::new();
+        for chunk in ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(",");
+            let conn = self.lock();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT id, scope FROM entities WHERE id IN ({marks})"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+                Ok(ContentLabel {
+                    kind: "entity".into(),
+                    id: Some(r.get(0)?),
+                    area: Some(r.get(1)?),
+                    ..Default::default()
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
         }
-        let marks = vec!["?"; ids.len()].join(",");
-        let conn = self.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT id, scope FROM entities WHERE id IN ({marks})"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
-            Ok(ContentLabel {
-                kind: "entity".into(),
-                id: Some(r.get(0)?),
-                area: Some(r.get(1)?),
-                ..Default::default()
-            })
-        })?;
-        rows.collect::<std::result::Result<_, _>>()
-            .map_err(Into::into)
+        Ok(out)
     }
 
     /// Labels of these live notes: area, writer (owner / agent /
@@ -786,7 +916,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::ingest::{EntityRef, EpisodeDraft, IngestBatch};
-    use crate::time::{EventTime, TimeUncertainty};
+    use crate::time::{now_utc, EventTime, TimeUncertainty};
 
     fn resolved(clearance: Clearance, filter: Option<CompartmentFilter>) -> ResolvedClearance {
         ResolvedClearance {
@@ -1016,6 +1146,13 @@ mod tests {
         let mut crowded: Vec<String> = (0..600).map(|i| format!("ep_{i:016x}")).collect();
         crowded.extend([own.clone(), chat.clone()]);
         assert_eq!(store.episode_labels(&crowded).unwrap().len(), 2);
+        // entities too: 600 unknown ids that sort before the real one
+        let launch = store.entity_by_name("Launch").unwrap().unwrap().id;
+        let mut crowded: Vec<String> = (0..600).map(|i| format!("en_-{i:04}")).collect();
+        crowded.push(launch.clone());
+        let entities = store.entity_labels(&crowded).unwrap();
+        assert_eq!(entities.len(), 1, "the real one, past the first 500");
+        assert_eq!(entities[0].id.as_deref(), Some(launch.as_str()));
         let of = |id: &str| labels.iter().find(|l| l.id.as_deref() == Some(id)).unwrap();
         assert_eq!(of(&own).area.as_deref(), Some("work"));
         assert_eq!(of(&own).writer.as_deref(), Some("human:dashboard"));
@@ -1024,10 +1161,10 @@ mod tests {
         assert_eq!(of(&chat).source.as_deref(), Some("imessage"));
         assert_eq!(of(&chat).writer.as_deref(), Some("adapter:imessage"));
         assert!(of(&chat).outside, "others' words");
-        // the Project compartment admits the linked memory, in Rust and SQL
-        let project_id = of(&own).projects[0].clone();
+        // the Project compartment (by the Project's name) admits the
+        // linked memory, in Rust and SQL
         let filter = store
-            .compartment_filter(&[format!("project:{project_id}")])
+            .compartment_filter(&["project:Launch".to_string()])
             .unwrap();
         assert!(filter.admits(of(&own)) && !filter.admits(of(&chat)));
         let _in = crate::store::enter_compartments(filter);
@@ -1100,13 +1237,11 @@ mod tests {
         // no filter, vault locked: everything but the vault
         assert_eq!(hits(&store), sorted(all_ids[..4].to_vec()));
 
-        let project_id =
-            store.episode_labels(&[all_ids[1].clone()]).unwrap()[0].projects[0].clone();
         let filter = store
             .compartment_filter(&[
                 "area:work".into(),
                 "source:substack".into(),
-                format!("project:{project_id}"),
+                "project:Launch".into(),
             ])
             .unwrap();
         let expected = sorted(all_ids[..3].to_vec());
@@ -1156,9 +1291,11 @@ mod tests {
         // one compartment at a time
         for (label, want) in [
             ("source:substack".to_string(), vec![all_ids[0].clone()]),
-            (format!("project:{project_id}"), vec![all_ids[1].clone()]),
+            ("project:Launch".to_string(), vec![all_ids[1].clone()]),
             ("health".to_string(), vec![all_ids[3].clone()]),
-            ("project:en_unknown".to_string(), vec![]),
+            ("project:No Such Project".to_string(), vec![]),
+            // a Project's name is matched exactly, as entity names are
+            ("project:launch".to_string(), vec![]),
         ] {
             let f = store
                 .compartment_filter(std::slice::from_ref(&label))
@@ -1230,7 +1367,7 @@ mod tests {
         let harbor_memory = crate::ids::episode_id("memory", "harbor-1");
         let sees_harbor = || {
             let filter = store
-                .compartment_filter(&[format!("project:{launch}")])
+                .compartment_filter(&["project:Launch".to_string()])
                 .unwrap();
             let label = store
                 .episode_labels(std::slice::from_ref(&harbor_memory))
@@ -1321,6 +1458,148 @@ mod tests {
         assert!(!sees_harbor());
     }
 
+    /// A Project compartment means the same Project on every node: the
+    /// clearance names it by its name, and each node finds its own entity
+    /// for that name (the ids differ per node). A name a node doesn't hold
+    /// admits nothing there.
+    #[test]
+    fn test_a_project_compartment_means_the_same_project_on_every_node() {
+        let project = EntityRef {
+            entity_type: "Project".into(),
+            name: "Harbor Launch".into(),
+            role: "about".into(),
+            attributes: vec![],
+        };
+        let node = || {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = crate::paths::Home::at(tmp.path());
+            home.init().unwrap();
+            let store = Store::open_in_memory().unwrap();
+            store
+                .apply_batch(
+                    &home,
+                    &IngestBatch {
+                        actor: "human:dashboard".into(),
+                        session_id: None,
+                        episodes: vec![draft("plan-1", "memory", "family", vec![project.clone()])],
+                    },
+                )
+                .unwrap();
+            (store, tmp)
+        };
+        let (a, _ta) = node();
+        let (b, _tb) = node();
+        let plan = crate::ids::episode_id("memory", "plan-1");
+        let id_on = |s: &Store| s.entity_by_name("Harbor Launch").unwrap().unwrap().id;
+        assert_ne!(id_on(&a), id_on(&b), "each node minted its own id");
+        let owner = Actor::new("human:dashboard");
+        let agent = a
+            .save_agent(
+                &owner,
+                None,
+                &super::super::agents::AgentIn {
+                    name: "Planner".into(),
+                    harness: "claude_code".into(),
+                    config: json!({}),
+                    enabled: None,
+                },
+            )
+            .unwrap();
+        let chosen = Clearance::check(&json!({
+            "memory": "compartments", "compartments": ["project:Harbor Launch"]
+        }))
+        .unwrap();
+        a.agent_clearance_set(&owner, &agent.id, &chosen).unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        for store in [&a, &b] {
+            let resolved = store.resolve_clearance(&agent.id).unwrap();
+            let labels = store.episode_labels(std::slice::from_ref(&plan)).unwrap();
+            assert!(flow_check(&labels, &resolved, Channel::Read).is_ok());
+            let ReadAccess::Within(filter) = resolved.read_access() else {
+                panic!("a compartment-limited agent");
+            };
+            let _in = crate::store::enter_compartments(filter);
+            assert!(store.episode(&plan).unwrap().is_some());
+        }
+        // a node that holds no Project of that name: nothing through it
+        let c = Store::open_in_memory().unwrap();
+        c.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        let resolved = c.resolve_clearance(&agent.id).unwrap();
+        assert!(matches!(resolved.read_access(), ReadAccess::Within(f) if f.admits_nothing()));
+    }
+
+    /// The owner's attach is found after either Project is merged: it was
+    /// recorded under the ids of its day, and the `contains` edge still
+    /// starts at the Project merged away — a merge since neither drops the
+    /// repo from the compartment nor revives one the owner took out.
+    #[test]
+    fn test_an_owners_attach_holds_across_a_merge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = crate::paths::Home::at(tmp.path());
+        home.init().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let project = |name: &str| EntityRef {
+            entity_type: "Project".into(),
+            name: name.into(),
+            role: "about".into(),
+            attributes: vec![],
+        };
+        let owner = Actor::new("human:dashboard");
+        for (r, area, name) in [
+            ("launch-1", "work", "Launch"),
+            ("harbor-1", "health", "Harbor"),
+            ("next-1", "work", "Launch Next"),
+            ("dock-1", "family", "Dock"),
+        ] {
+            store
+                .apply_batch(
+                    &home,
+                    &IngestBatch {
+                        actor: "human:dashboard".into(),
+                        session_id: None,
+                        episodes: vec![draft(r, "memory", area, vec![project(name)])],
+                    },
+                )
+                .unwrap();
+        }
+        let id = |name: &str| store.entity_by_name(name).unwrap().unwrap().id;
+        let (launch, harbor, next, dock) =
+            (id("Launch"), id("Harbor"), id("Launch Next"), id("Dock"));
+        let harbor_memory = crate::ids::episode_id("memory", "harbor-1");
+        let sees_harbor = |name: &str| {
+            let filter = store
+                .compartment_filter(&[format!("project:{name}")])
+                .unwrap();
+            let label = store
+                .episode_labels(std::slice::from_ref(&harbor_memory))
+                .unwrap();
+            let in_rust = filter.admits(&label[0]);
+            let _in = crate::store::enter_compartments(filter);
+            let in_sql = store.episode(&harbor_memory).unwrap().is_some();
+            assert_eq!(in_rust, in_sql, "the two twins agree");
+            in_sql
+        };
+        store.attach_to_project(&owner, &launch, &harbor).unwrap();
+        assert!(sees_harbor("Launch"));
+        // the owner merges Launch into Launch Next: Harbor stays under it,
+        // by either name
+        store
+            .merge_entities(&owner, &next, &launch, 1.0, "the same project")
+            .unwrap();
+        assert!(sees_harbor("Launch Next"));
+        assert!(sees_harbor("Launch"));
+        // the repo merged into another entity: still the owner's attach
+        store
+            .merge_entities(&owner, &dock, &harbor, 1.0, "the same repo")
+            .unwrap();
+        assert!(sees_harbor("Launch Next"));
+        // the owner takes it out after the merges: out
+        store.detach_from_project(&owner, &next, &dock).unwrap();
+        assert!(!sees_harbor("Launch Next"));
+    }
+
     #[test]
     fn test_clearance_is_journaled_and_syncs_to_a_peer() {
         let a = Store::open_in_memory().unwrap();
@@ -1396,6 +1675,72 @@ mod tests {
             )
             .unwrap();
         assert_eq!(b.agent_clearance(&agent.id).unwrap(), Clearance::nothing());
+    }
+
+    /// A clearance and the policy beside it each win or lose by their own
+    /// stamp: a policy edit made on another node, later, over a row that
+    /// never held the clearance, leaves the clearance as it is — and a
+    /// clearance change never takes a newer policy back.
+    #[test]
+    fn test_a_policy_edit_elsewhere_never_undoes_a_clearance() {
+        let a = Store::open_in_memory().unwrap();
+        let b = Store::open_in_memory().unwrap();
+        let owner = Actor::new("human:dashboard");
+        let agent = a
+            .save_agent(
+                &owner,
+                None,
+                &super::super::agents::AgentIn {
+                    name: "Researcher".into(),
+                    harness: "claude_code".into(),
+                    config: json!({}),
+                    enabled: None,
+                },
+            )
+            .unwrap();
+        b.adopt_agent(&owner, &agent).unwrap();
+        // node A narrows the agent
+        let narrow = Clearance::check(&json!({
+            "memory": "compartments", "compartments": ["area:work"]
+        }))
+        .unwrap();
+        let narrow = a.agent_clearance_set(&owner, &agent.id, &narrow).unwrap();
+        // before that reaches B, the owner changes its policy there, later
+        b.set_policy(&owner, &agent.id, &json!({"modes": {"read": "auto"}}))
+            .unwrap();
+        b.lock()
+            .execute(
+                "UPDATE governance SET updated_at = '2099-01-01T00:00:00Z' WHERE id = ?1",
+                [&agent.id],
+            )
+            .unwrap();
+        // B's row reaches A: its policy, not its missing clearance
+        a.agents_sync_apply(&b.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(a.agent_clearance(&agent.id).unwrap(), narrow);
+        assert_eq!(
+            a.effective_policy(Some(&agent.id)).unwrap().mode("read"),
+            "auto"
+        );
+        // A's row reaches B: its clearance, and B keeps its newer policy
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(b.agent_clearance(&agent.id).unwrap(), narrow);
+        assert_eq!(
+            b.effective_policy(Some(&agent.id)).unwrap().mode("read"),
+            "auto"
+        );
+        // a later clearance change on B wins on A, inside the same second too
+        let none = b
+            .agent_clearance_set(&owner, &agent.id, &Clearance::nothing())
+            .unwrap();
+        a.agents_sync_apply(&b.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(a.agent_clearance(&agent.id).unwrap(), none);
+        // and an older copy of the clearance never comes back
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(b.agent_clearance(&agent.id).unwrap(), none);
     }
 
     #[test]

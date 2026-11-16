@@ -768,6 +768,7 @@ const KEY_ROUTES: &[(&str, &str, &[&str])] = &[
     ("POST", "/v1/projects/{id}/attach", &["write"]),
     ("POST", "/v1/projects/{id}/detach", &["write"]),
     ("POST", "/v1/goals/project", &["write"]),
+    // a Project's rename needs the owner (the handler checks)
     ("POST", "/v1/entities/rename", &["write"]),
     ("POST", "/v1/connections/materialize", &["write"]),
     // ingest — device feeds and proposals (quarantined for a human).
@@ -3031,6 +3032,51 @@ mod ingest_origin_tests {
         }
     }
 
+    /// What an ask read is labelled only when something uses it: a turn
+    /// that neither read outside text nor hands work on is never labelled
+    /// (its earlier turns' transcripts are never read again); a tainted or
+    /// delegating one is, with what each needs.
+    #[tokio::test]
+    async fn test_an_ask_is_labelled_only_when_something_uses_it() {
+        let (state, _tmp) = state();
+        let ask = state
+            .store
+            .ask_start(&Actor::new("human:dashboard"), "what's on the quay?", None)
+            .unwrap();
+        let thread = thread_context(&state, &[]);
+        let transcript = json!([
+            {"kind": "tool", "tool": "sql", "result_full": "(2 rows)"},
+        ]);
+        let labelled = |tainted: Option<&'static str>, delegates: bool| {
+            let (state, ask, thread, transcript) = (
+                state.clone(),
+                ask.clone(),
+                thread.clone(),
+                transcript.clone(),
+            );
+            async move {
+                ask_reads_when_needed(
+                    &state,
+                    &ask,
+                    "what's on the quay?",
+                    "human:dashboard",
+                    &thread,
+                    &transcript,
+                    tainted,
+                    delegates,
+                )
+                .await
+            }
+        };
+        assert!(labelled(None, false).await.is_none(), "nothing uses it");
+        let handing_on = labelled(None, true).await.unwrap();
+        assert!(handing_on.evidence.iter().any(|l| l.kind == "unlabeled"));
+        assert_eq!(handing_on.owner_words, vec!["what's on the quay?"]);
+        assert!(handing_on.taint_labels.is_empty());
+        let tainted = labelled(Some("a raw query"), false).await.unwrap();
+        assert!(!tainted.taint_labels.is_empty());
+    }
+
     /// A turn recorded before the server named who asked kept whatever
     /// actor its request said (`human:cli` was the default), so another
     /// key could have asked it. Resumed and handed to an agent cleared for
@@ -4571,17 +4617,26 @@ async fn auth_middleware(
     // the CURRENT clearance of the agent a key belongs to (agents/
     // clearance.rs; an agent cleared for none of the record is refused
     // here) — entered around every poll (crate::scoped). Work it hands to
-    // another thread must use the scoped spawns, or it reads locked.
+    // another thread must use the scoped spawns, or it reads locked. The
+    // access is resolved ONCE here and kept on the request, where the MCP
+    // backstop (agents/clearance.rs `check_read`) takes it.
     use crate::agents::clearance::KeyReads;
     use hearthloom_core::store::ReadScope;
     let scope = match claims.as_ref().filter(|c| c.grants.is_some()) {
-        Some(c) => match crate::agents::clearance::key_reads(&state, c) {
-            KeyReads::Unlimited => ReadScope::with_compartments(&viewer, None),
-            KeyReads::Within(filter) => ReadScope::with_compartments(&viewer, Some(filter)),
-            KeyReads::Refused(why) => {
-                return ApiError(StatusCode::FORBIDDEN, why).into_response();
-            }
-        },
+        Some(c) => {
+            let access = crate::agents::clearance::key_access(&state, c);
+            let scope = match &access.reads {
+                KeyReads::Unlimited => ReadScope::with_compartments(&viewer, None),
+                KeyReads::Within(filter) => {
+                    ReadScope::with_compartments(&viewer, Some(filter.clone()))
+                }
+                KeyReads::Refused(why) => {
+                    return ApiError(StatusCode::FORBIDDEN, why.clone()).into_response();
+                }
+            };
+            req.extensions_mut().insert(access);
+            scope
+        }
         None => ReadScope::new(&viewer, None),
     };
     req.extensions_mut().insert(AuthInfo(claims));
@@ -13932,6 +13987,7 @@ fn default_query_actor() -> String {
 /// The turns of a conversation an ask continues: what the model is shown
 /// of them, the thread root to record on the new ask, and (for the brief
 /// check and the taint record) each turn's id and trace.
+#[derive(Clone)]
 struct ThreadContext {
     turns: Vec<crate::rlm::ThreadTurn>,
     root: Option<String>,
@@ -14075,6 +14131,59 @@ fn ask_reads(
     }
 }
 
+/// `ask_reads`, only when something uses it — the ask was tainted (its
+/// taint labels are recorded) or it hands work to an agent (the brief
+/// check) — and on the blocking pool, in the request's read scope: it
+/// labels every memory and note this turn and every earlier turn read,
+/// which holds the store lock in turns and must not sit on a runtime
+/// worker. If the labelling itself fails, what the ask read counts as
+/// unknown (fail closed: a brief is cut back to the owner's words).
+#[allow(clippy::too_many_arguments)]
+async fn ask_reads_when_needed(
+    state: &AppState,
+    ask_id: &str,
+    question: &str,
+    asker: &str,
+    thread: &ThreadContext,
+    transcript: &Value,
+    tainted: Option<&str>,
+    delegates: bool,
+) -> Option<crate::agents::AskReads> {
+    if tainted.is_none() && !delegates {
+        return None;
+    }
+    let tainted = tainted.map(String::from);
+    let fallback_taint = tainted.clone();
+    let (state, ask_id, question, asker, thread, transcript) = (
+        state.clone(),
+        ask_id.to_string(),
+        question.to_string(),
+        asker.to_string(),
+        thread.clone(),
+        transcript.clone(),
+    );
+    let labelled = crate::scoped::spawn_blocking(move || {
+        ask_reads(
+            &state,
+            &ask_id,
+            &question,
+            &asker,
+            &thread,
+            &transcript,
+            tainted.as_deref(),
+        )
+    })
+    .await;
+    Some(labelled.unwrap_or_else(|_| {
+        let unknown = |what: &str| hearthloom_core::store::ContentLabel::unlabeled(what, false);
+        crate::agents::AskReads {
+            owner_words: Vec::new(),
+            evidence: vec![unknown("what the ask read, which couldn't be labelled")],
+            taint_labels: fallback_taint.iter().map(|why| unknown(why)).collect(),
+        }
+    }))
+}
+
 async fn deep_query(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
@@ -14102,7 +14211,7 @@ async fn deep_query(
     match outcome {
         Ok(outcome) => {
             crate::rlm::record_query(&state, &actor, &body.question, outcome.rounds);
-            let reads = ask_reads(
+            let reads = ask_reads_when_needed(
                 &state,
                 &ask_id,
                 &body.question,
@@ -14110,12 +14219,16 @@ async fn deep_query(
                 &thread,
                 &json!(outcome.transcript),
                 outcome.tainted.as_deref(),
-            );
+                outcome.delegate.is_some(),
+            )
+            .await;
             if let Some(reason) = &outcome.tainted {
                 let _ = state.store.ask_set_tainted(&ask_id, reason);
-                let _ = state
-                    .store
-                    .ask_set_taint_labels(&ask_id, &reads.taint_labels);
+                if let Some(reads) = &reads {
+                    let _ = state
+                        .store
+                        .ask_set_taint_labels(&ask_id, &reads.taint_labels);
+                }
             }
             let _ = state.store.ask_finish(
                 &ask_id,
@@ -14126,17 +14239,18 @@ async fn deep_query(
                 outcome.rounds,
                 elapsed,
             );
-            let task = outcome.delegate.as_ref().map(|d| {
-                propose_from_ask(
+            let task = match (outcome.delegate.as_ref(), reads.as_ref()) {
+                (Some(d), Some(reads)) => Some(propose_from_ask(
                     &state,
                     &ask_id,
                     &body.question,
                     &actor.actor,
                     d,
                     outcome.tainted.as_deref(),
-                    &reads,
-                )
-            });
+                    reads,
+                )),
+                _ => None,
+            };
             let (task, task_error) = match task {
                 Some(Ok(card)) => (Some(card), None),
                 Some(Err(err)) => (None, Some(format!("{err:#}"))),
@@ -15613,7 +15727,7 @@ async fn deep_query_stream(
         {
             Ok(outcome) => {
                 crate::rlm::record_query(&state_clone, &actor, &question, outcome.rounds);
-                let reads = ask_reads(
+                let reads = ask_reads_when_needed(
                     &state_clone,
                     &ask_id,
                     &question,
@@ -15621,12 +15735,16 @@ async fn deep_query_stream(
                     &thread,
                     &json!(outcome.transcript),
                     outcome.tainted.as_deref(),
-                );
+                    outcome.delegate.is_some(),
+                )
+                .await;
                 if let Some(reason) = &outcome.tainted {
                     let _ = state_clone.store.ask_set_tainted(&ask_id, reason);
-                    let _ = state_clone
-                        .store
-                        .ask_set_taint_labels(&ask_id, &reads.taint_labels);
+                    if let Some(reads) = &reads {
+                        let _ = state_clone
+                            .store
+                            .ask_set_taint_labels(&ask_id, &reads.taint_labels);
+                    }
                 }
                 let _ = state_clone.store.ask_finish(
                     &ask_id,
@@ -15640,7 +15758,7 @@ async fn deep_query_stream(
                 // "Do it": hand the task to governance; its card goes out
                 // BEFORE the answer — the panel closes the stream on
                 // `answer`, and shows the card right under it.
-                if let Some(delegate) = &outcome.delegate {
+                if let (Some(delegate), Some(reads)) = (&outcome.delegate, &reads) {
                     match propose_from_ask(
                         &state_clone,
                         &ask_id,
@@ -15648,7 +15766,7 @@ async fn deep_query_stream(
                         &actor.actor,
                         delegate,
                         outcome.tainted.as_deref(),
-                        &reads,
+                        reads,
                     ) {
                         Ok(card) => {
                             let _ = sender_final
@@ -17161,13 +17279,21 @@ struct EntityRenameBody {
     name: String,
 }
 /// Rename an entity by ID (item 12) — dependencies follow the id, the
-/// v37 audit trail carries the rename to the peer (item 14).
+/// v37 audit trail carries the rename to the peer (item 14). Only the
+/// owner renames a Project: an agent's clearance names a Project by its
+/// name (store compartments.rs), so renaming one changes what the
+/// clearance admits. Fails closed: an entity whose type can't be read
+/// counts as a Project.
 async fn entity_rename(
     State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
     Json(body): Json<EntityRenameBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
         return Err(bad_request("actor is required on every write"));
+    }
+    if !matches!(state.store.rename_target_type(&body.id), Ok(Some(t)) if t != "Project") {
+        require_owner(&auth, "rename a Project")?;
     }
     let (id, from, to) = state
         .store

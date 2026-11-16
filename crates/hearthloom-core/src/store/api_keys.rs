@@ -81,7 +81,7 @@ pub struct KeyGrants {
     #[serde(default)]
     pub areas: Option<Vec<String>>,
     /// Compartments this key's reads are limited to (store
-    /// `compartments.rs`: `area:work`, `source:substack`, `project:<id>`;
+    /// `compartments.rs`: `area:work`, `source:substack`, `project:<name>`;
     /// a union). None = no limit beyond the vault. Not with `areas`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compartments: Option<Vec<String>>,
@@ -145,12 +145,8 @@ impl KeyGrants {
             ));
         }
         if let Some(agent) = &self.agent {
-            if !agent.starts_with("ag_")
-                || agent.len() > 80
-                || !agent
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
+            // the one rule for an agent id (a clearance's `talk` uses it too)
+            if !super::clearance::agent_id_shaped(agent) {
                 return Err(anyhow!("{agent:?} isn't an agent id"));
             }
         }
@@ -706,6 +702,31 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let store = Store::open(&tmp.path().join("t.db")).unwrap();
         (store, tmp)
+    }
+
+    /// A key binds to an agent only by an id a clearance would accept:
+    /// the two checks are one rule.
+    #[test]
+    fn test_a_key_binds_only_to_an_agent_id_a_clearance_accepts() {
+        let long = format!("ag_{}", "x".repeat(78));
+        for id in ["ag_", "ag", "ag_1-2", "ag_ok", "ag_a1B2", long.as_str()] {
+            let grants = KeyGrants {
+                memory: Access::Read,
+                agent: Some(id.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                grants.validate().is_ok(),
+                super::super::clearance::agent_id_shaped(id),
+                "{id}"
+            );
+        }
+        let bare = KeyGrants {
+            memory: Access::Read,
+            agent: Some("ag_".into()),
+            ..Default::default()
+        };
+        assert!(bare.validate().is_err(), "no agent is called just ag_");
     }
 
     #[test]

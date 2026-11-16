@@ -1,6 +1,10 @@
 //! Compartments: what one read may see beyond the vault. A compartment
 //! names a part of the record — a life area (`area:work`), a source
-//! (`source:substack`), or a Project (`project:<entity id>`) — and a
+//! (`source:substack`), or a Project by its NAME (`project:Launch`: entity
+//! ids are minted per node, while a Project's name is what every node
+//! knows it by — episodes and renames travel by name — so a clearance that
+//! syncs or moves with its agent means the same Project everywhere; each
+//! node resolves the name to its own ids when the filter is built) — and a
 //! filter made of several admits what falls in ANY of them (a union):
 //! an agent cleared for `area:work` and `source:substack` sees its work
 //! memories and every Substack post, nothing else. Private is never in
@@ -44,9 +48,14 @@ pub enum Compartment {
     Area(&'static str),
     /// Every episode of one source (`printable_name`, so it can sit in SQL).
     Source(String),
-    /// Episodes linked to a Project entity or a repo it contains, by id.
+    /// Episodes linked to a Project entity or a repo the owner put under
+    /// it, by the Project's NAME (never in SQL text: resolved to this
+    /// node's entity ids, as parameters, by `Store::compartment_filter`).
     Project(String),
 }
+
+/// The longest Project name a compartment holds, in characters.
+const MAX_PROJECT_NAME: usize = 200;
 
 impl Compartment {
     /// Parse one label. A bare life area is an area (the `grants.areas`
@@ -62,12 +71,14 @@ impl Compartment {
                 .find(|a| *a == value)
                 .map(Compartment::Area),
             "source" if printable_name(value) => Some(Compartment::Source(value.to_string())),
-            "project" if entity_id_shaped(value) => Some(Compartment::Project(value.to_string())),
+            "project" if project_name_shaped(value.trim()) => {
+                Some(Compartment::Project(value.trim().to_string()))
+            }
             _ => None,
         }
     }
 
-    /// The canonical label (`area:work`, `source:substack`, `project:en_…`).
+    /// The canonical label (`area:work`, `source:substack`, `project:Launch`).
     pub fn label(&self) -> String {
         match self {
             Compartment::Area(a) => format!("area:{a}"),
@@ -75,6 +86,13 @@ impl Compartment {
             Compartment::Project(p) => format!("project:{p}"),
         }
     }
+}
+
+/// A Project name a label can hold: one line, not empty, not too long.
+fn project_name_shaped(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= MAX_PROJECT_NAME
+        && !name.chars().any(char::is_control)
 }
 
 /// An id that can sit quoted in SQL: letters, digits, `_` and `-` only.
@@ -93,7 +111,7 @@ pub fn check_compartments(labels: &[String]) -> Result<Vec<String>> {
     for label in labels {
         let Some(c) = Compartment::parse(label) else {
             return Err(anyhow!(
-                "unknown compartment {label:?} — use area:<{}>, source:<name> or project:<id>",
+                "unknown compartment {label:?} — use area:<{}>, source:<name> or project:<Project name>",
                 LIFE_AREAS.join("|")
             ));
         };
@@ -279,10 +297,14 @@ fn quoted<S: AsRef<str>>(items: &[S]) -> String {
         .join(",")
 }
 
-/// Did the owner put `child` under `project`? True when the latest attach
-/// or detach recorded for the pair (`projects.rs`, in the mutations log)
-/// is an attach by a person (`human:` — the HTTP route records any other
-/// key under its own actor, `write_actor`). A `contains` edge an import
+/// Did the owner put `child` under `project`? Each is given as its whole
+/// merge group (`merge_group` of its winner): an attach or detach is
+/// recorded under the ids it resolved to WHEN it was made, and a merge
+/// since doesn't rewrite it, so the owner's word about the pair may sit
+/// under any member of either group. True when the latest attach or detach
+/// recorded for any such pair (`projects.rs`, in the mutations log) is an
+/// attach by a person (`human:` — the HTTP route records any other key
+/// under its own actor, `write_actor`). A `contains` edge an import
 /// asserted — any writer with ingest can — has no such record and widens
 /// no Project compartment; nor does one asserted again after the owner
 /// detached it. An attach recorded before v74 (key `project_attach:
@@ -291,35 +313,46 @@ fn quoted<S: AsRef<str>>(items: &[S]) -> String {
 /// recorded it as `human:…`. The owner attaches again to count it.
 pub(crate) fn owner_attached(
     conn: &rusqlite::Connection,
-    project: &str,
-    child: &str,
+    project_group: &[String],
+    child_group: &[String],
 ) -> Result<bool> {
     use rusqlite::OptionalExtension;
-    let attach = format!("project_attach:{project}:{child}");
-    let detach = format!("project_detach:{project}:{child}");
-    // the keys are `<kind>:<project>:<child>:<stamp>:<nonce>` (a detach
-    // recorded before v74: `<kind>:<project>:<child>:<stamp>`) — ranges on
-    // the unique index; the latest by sequence wins. The range starts past
-    // the bare `<attach>` key, so an attach from before v74 is never read.
-    let latest: Option<(String, String)> = conn
-        .query_row(
-            "SELECT kind, actor FROM (
-                 SELECT seq, kind, actor FROM mutations
-                     WHERE idempotency_key >= ?1 AND idempotency_key < ?2
-                 UNION ALL
-                 SELECT seq, kind, actor FROM mutations
-                     WHERE idempotency_key >= ?3 AND idempotency_key < ?4
-             ) ORDER BY seq DESC LIMIT 1",
-            rusqlite::params![
-                format!("{attach}:"),
-                format!("{attach};"),
-                format!("{detach}:"),
-                format!("{detach};"),
-            ],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    Ok(matches!(latest, Some((kind, actor))
+    let mut latest: Option<(i64, String, String)> = None;
+    for project in project_group {
+        for child in child_group {
+            let attach = format!("project_attach:{project}:{child}");
+            let detach = format!("project_detach:{project}:{child}");
+            // the keys are `<kind>:<project>:<child>:<stamp>:<nonce>` (a
+            // detach recorded before v74: `<kind>:<project>:<child>:<stamp>`)
+            // — ranges on the unique index; the latest by sequence wins. The
+            // range starts past the bare `<attach>` key, so an attach from
+            // before v74 is never read.
+            let word: Option<(i64, String, String)> = conn
+                .query_row(
+                    "SELECT seq, kind, actor FROM (
+                         SELECT seq, kind, actor FROM mutations
+                             WHERE idempotency_key >= ?1 AND idempotency_key < ?2
+                         UNION ALL
+                         SELECT seq, kind, actor FROM mutations
+                             WHERE idempotency_key >= ?3 AND idempotency_key < ?4
+                     ) ORDER BY seq DESC LIMIT 1",
+                    rusqlite::params![
+                        format!("{attach}:"),
+                        format!("{attach};"),
+                        format!("{detach}:"),
+                        format!("{detach};"),
+                    ],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            if let Some(word) = word {
+                if latest.as_ref().is_none_or(|l| word.0 > l.0) {
+                    latest = Some(word);
+                }
+            }
+        }
+    }
+    Ok(matches!(latest, Some((_, kind, actor))
         if kind == "project_attach" && actor.starts_with("human:")))
 }
 
@@ -373,9 +406,16 @@ pub(crate) fn swap_compartments(
 
 impl Store {
     /// Resolve compartment labels into a filter. Unknown labels are
-    /// dropped (narrowing); a Project id this node doesn't hold admits
-    /// nothing through it. Read with no filter in force: resolving which
-    /// entities make up a Project is not itself a read of the record.
+    /// dropped (narrowing). A Project is found by its name — every Project
+    /// entity here of exactly that name, merged since or not, stands for
+    /// its merge group's winner — and one this node holds under no such
+    /// name admits nothing through it (fail closed). Only the owner renames
+    /// a Project (the rename route), so no other writer can move a name to
+    /// another Project. A repo the owner put under it counts on the node
+    /// where it was put: the attach and its `contains` edge don't sync
+    /// (store/sync.rs), so elsewhere the owner names the repo as well. Read
+    /// with no filter in force: resolving which entities make up a Project
+    /// is not itself a read of the record.
     pub fn compartment_filter(&self, labels: &[String]) -> Result<CompartmentFilter> {
         let parsed: Vec<Compartment> = labels
             .iter()
@@ -385,44 +425,57 @@ impl Store {
         let projects: Vec<&String> = parsed
             .iter()
             .filter_map(|c| match c {
-                Compartment::Project(id) => Some(id),
+                Compartment::Project(name) => Some(name),
                 _ => None,
             })
             .collect();
         if !projects.is_empty() {
             let conn = self.lock();
-            for id in projects {
-                let exists: bool = conn.query_row(
-                    "SELECT COUNT(*) FROM entities WHERE id = ?1 AND type = 'Project'",
-                    [id],
-                    |r| r.get::<_, i64>(0).map(|n| n > 0),
-                )?;
-                if !exists {
-                    continue;
+            let mut winners = std::collections::BTreeSet::new();
+            for name in projects {
+                let named: Vec<String> = {
+                    let mut stmt = conn
+                        .prepare("SELECT id FROM entities WHERE type = 'Project' AND name = ?1")?;
+                    let rows = stmt.query_map([name], |r| r.get::<_, String>(0))?;
+                    rows.collect::<std::result::Result<_, _>>()?
+                };
+                for id in named {
+                    winners.insert(resolve_merged(&conn, &id)?);
                 }
-                let winner = resolve_merged(&conn, id)?;
+            }
+            for winner in winners {
+                // the Project as one identity: every entity merged into it,
+                // whose edges and recorded attaches still name the member
+                let group = merge_group(&conn, &winner)?;
                 let contained: Vec<String> = {
-                    let mut stmt = conn.prepare(
-                        "SELECT en.id FROM edges ed
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT DISTINCT en.id FROM edges ed
                          JOIN entities en ON en.id = ed.dst
-                         WHERE ed.src = ?1 AND ed.relation = 'contains' AND ed.t_expired IS NULL
-                           AND en.type = 'Project'",
-                    )?;
-                    let rows = stmt.query_map([&winner], |r| r.get::<_, String>(0))?;
+                         WHERE ed.src IN ({}) AND ed.relation = 'contains'
+                           AND ed.t_expired IS NULL AND en.type = 'Project'",
+                        vec!["?"; group.len()].join(",")
+                    ))?;
+                    let rows = stmt.query_map(rusqlite::params_from_iter(group.iter()), |r| {
+                        r.get::<_, String>(0)
+                    })?;
                     rows.collect::<std::result::Result<_, _>>()?
                 };
                 // only what the OWNER put under the Project widens it: any
                 // writer's import can assert a `contains` edge
-                let mut repos = Vec::new();
+                let mut children = std::collections::BTreeSet::new();
                 for child in contained {
-                    if owner_attached(&conn, &winner, &child)? {
-                        repos.push(child);
+                    children.insert(resolve_merged(&conn, &child)?);
+                }
+                for child in children {
+                    if child == winner {
+                        continue;
+                    }
+                    let child_group = merge_group(&conn, &child)?;
+                    if owner_attached(&conn, &group, &child_group)? {
+                        entities.extend(child_group);
                     }
                 }
-                repos.push(winner);
-                for member in repos {
-                    entities.extend(merge_group(&conn, &member)?);
-                }
+                entities.extend(group);
             }
         }
         Ok(CompartmentFilter::from_parsed(&parsed, entities))
@@ -465,16 +518,22 @@ mod tests {
             Compartment::parse("source:substack"),
             Some(Compartment::Source("substack".into()))
         );
+        // a Project by its name, which never reaches SQL text
         assert_eq!(
-            Compartment::parse("project:en_abc123"),
-            Some(Compartment::Project("en_abc123".into()))
+            Compartment::parse("project: Launch Plan "),
+            Some(Compartment::Project("Launch Plan".into()))
+        );
+        assert_eq!(
+            Compartment::parse("project:the 'big' -- plan").map(|c| c.label()),
+            Some("project:the 'big' -- plan".into())
         );
         for bad in [
             "private",
             "area:private",
             "source:x' OR 1=1 --",
             "source:Upper",
-            "project:en_1'); DROP",
+            "project:",
+            "project:two\nlines",
             "client:client-a",
             "",
             "area:",

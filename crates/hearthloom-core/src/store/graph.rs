@@ -555,6 +555,20 @@ impl Store {
         entity_row(&conn, id)
     }
 
+    /// The type of the entity `rename_entity` renames for this id: its
+    /// merge group's winner. An id the record doesn't hold is an error.
+    pub fn rename_target_type(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let id = resolve_merged(&conn, id)?;
+        conn.query_row(
+            "SELECT type FROM entities WHERE id = ?1 AND merged_into IS NULL",
+            [&id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
     /// Rename an entity BY ID (item 12) — dependencies stay pointed at
     /// the id, so nothing is re-mapped by name and a same-named
     /// Person/Org is never collapsed in. Appends to the v37 rename

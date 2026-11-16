@@ -2512,7 +2512,10 @@ impl Store {
             // `governance.clearance` — an agent's clearance (memory all |
             // compartments | none, the agents it may message, the boards it
             // may use), JSON beside its policy override; NULL = the default.
-            // Synced and journaled with the policy row. `taint_labels` on
+            // Synced and journaled with the policy row, but with a stamp of
+            // its own, `governance.clearance_at`: a clearance change wins or
+            // loses against another clearance change by its own time, never
+            // by a policy edit's `updated_at`. `taint_labels` on
             // agent_tasks and ask_log — the labels of the outside text that
             // tainted it (JSON array), beside the reason string;
             // `agent_tasks.brief_limited` — why the brief Ask wrote was cut
@@ -2524,12 +2527,16 @@ impl Store {
             // person's `human:…`, or another key's `agent:key:…`); NULL =
             // recorded before, when `actor` was whatever the request said,
             // so that turn's question is never taken as the owner's words.
-            // Each column is added only when it's missing: a file an earlier
-            // build of this change made (it numbered it v73) already has
-            // them, as does one rewound to an earlier version and opened
-            // again.
+            // `idx_agents_key_id` — every request by a scoped key that
+            // names no agent looks up whether an agent here reads with it
+            // (`agent_holding_key`). Each column (and the index) is added
+            // only when it's missing: a file an earlier build of this change
+            // made (it numbered it v73) already has them, as does one
+            // rewound to an earlier version and opened again.
+            conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_agents_key_id ON agents(key_id);")?;
             const V74_COLUMNS: &[(&str, &str, &str)] = &[
                 ("governance", "clearance", "TEXT"),
+                ("governance", "clearance_at", "TEXT"),
                 ("agent_tasks", "taint_labels", "TEXT NOT NULL DEFAULT '[]'"),
                 ("agent_tasks", "brief_limited", "TEXT"),
                 ("agent_tasks", "brief_labels", "TEXT NOT NULL DEFAULT '[]'"),
@@ -3575,7 +3582,9 @@ mod tests {
                      WHERE started_at IS NOT NULL
                        AND IFNULL(julianday(finished_at) - julianday(started_at), 2) > 1;
                  ALTER TABLE agent_tasks DROP COLUMN harness;
+                 DROP INDEX idx_agents_key_id;
                  ALTER TABLE governance DROP COLUMN clearance;
+                 ALTER TABLE governance DROP COLUMN clearance_at;
                  ALTER TABLE agent_tasks DROP COLUMN taint_labels;
                  ALTER TABLE agent_tasks DROP COLUMN brief_limited;
                  ALTER TABLE agent_tasks DROP COLUMN brief_labels;
@@ -3631,7 +3640,7 @@ mod tests {
             .lock()
             .query_row(
                 "SELECT (SELECT COUNT(*) FROM pragma_table_info('governance')
-                             WHERE name = 'clearance')
+                             WHERE name IN ('clearance', 'clearance_at'))
                       + (SELECT COUNT(*) FROM pragma_table_info('agent_tasks')
                              WHERE name IN ('taint_labels', 'brief_limited', 'brief_labels'))
                       + (SELECT COUNT(*) FROM pragma_table_info('ask_log')
@@ -3640,7 +3649,17 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(v74_columns, 6, "v74's columns are added to a v73 file");
+        assert_eq!(v74_columns, 7, "v74's columns are added to a v73 file");
+        let key_index: bool = store
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_agents_key_id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(key_index, "v74's index is made on a v73 file");
         let version: i64 = store
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))

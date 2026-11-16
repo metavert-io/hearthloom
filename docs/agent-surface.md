@@ -63,12 +63,20 @@ Every write that does land (from any actor) carries identity —
 
 A scoped key's reads can be limited to **compartments**: life areas
 (`area:work` — a bare `work` is the same, the older `grants.areas` form),
-sources (`source:substack`) and Projects (`project:<entity id>`: the
+sources (`source:substack`) and Projects (`project:<Project name>`, by
+the name every node knows the Project by, so a clearance means the same
+Project on each of the owner's nodes; a node that holds no Project of
+that name admits nothing through it; renaming the Project drops it from
+the clearance until it is chosen again, so only the owner may rename a
+Project — a key with `write` still renames other entities: the
 project and the repos the owner put under it — a "contains" link an
 import asserts widens nothing, and a repo attached before agent
 clearances (schema v74) counts only once the owner attaches it again:
 until then any key with `write` could have attached it in the owner's
-name). A filter admits what falls in ANY of its compartments and never
+name. Putting a repo under a Project counts on the node where you did
+it — it doesn't sync, like the rest of the graph's links — so to clear
+a repo on every node, name it too: `project:<repo name>`). A filter
+admits what falls in ANY of its compartments and never
 the vault. Episodes are filtered by all three;
 entities, notes, tasks and the graph carry only a life area, so they are
 admitted by the areas alone (a source-only key sees none of them). Unknown
@@ -77,7 +85,9 @@ and Ask are refused to a limited key.
 
 Each configured agent has a **clearance** (☰ → Agents, or `hearthloom
 agents clearance`), stored beside its policy and synced to the owner's
-other nodes:
+other nodes — the latest change wins everywhere, judged by when the
+clearance itself was changed (a policy edit elsewhere never undoes it,
+and moving the agent to another node keeps whichever is newer):
 
 | memory | its key reads | a task Ask hands it carries |
 |---|---|---|

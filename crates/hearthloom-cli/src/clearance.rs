@@ -1,7 +1,7 @@
 //! `hearthloom agents clearance`: what each agent may read of your record
 //! (v74, core store/clearance.rs). `memory` is `all` (everything but the
 //! vault), `compartments` (only the life areas, sources and Projects
-//! named: `area:work`, `source:substack`, `project:<id>`) or `none` (no
+//! named: `area:work`, `source:substack`, `project:<Project name>`) or `none` (no
 //! key; tasks carry only your own words). `talk` and `boards` name the
 //! agents it may message and the boards it may use (empty by default; a
 //! later version uses them). Reading and changing it needs the owner and
@@ -117,7 +117,7 @@ pub async fn run(
         }
         println!(
             "\nnothing in the vault ever reaches an agent. Compartments: area:<{}>, \
-             source:<name>, project:<id>",
+             source:<name>, project:<Project name>",
             view["choices"]["areas"]
                 .as_array()
                 .map(|a| a

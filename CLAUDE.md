@@ -112,13 +112,15 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   **currently v74**: v74 agent clearance and content labels
   (`governance.clearance` — an agent's clearance beside its policy
   override, synced on /v1/sync/agents and journaled with it, NULL = the
-  default; `agent_tasks.taint_labels` + `ask_log.taint_labels` — the
+  default; `governance.clearance_at` — its own LWW stamp; `agent_tasks.taint_labels` + `ask_log.taint_labels` — the
   labels of the outside text that tainted it; `agent_tasks.brief_limited`
   — why a brief was cut back to the owner's words; `agent_tasks.
   brief_labels` — the labels of what the brief carries, checked again at
   dispatch; `ask_log.asked_by` — who asked, as the server named it, NULL
-  for a turn recorded before; see AGENT CLEARANCE; each column is added
-  only when it's missing: a file reopened with its `user_version` put
+  for a turn recorded before; `idx_agents_key_id` — the agent that reads
+  with a key, looked up on every request by a scoped key that names no
+  agent (`agent_holding_key`); see AGENT CLEARANCE; each column (and the
+  index) is added only when it's missing: a file reopened with its `user_version` put
   back, as tests do, already has them, and so does one an earlier build
   of these changes made, which numbered them v73 — so keep the check),
   v73 data only — git and Substack rows an earlier
@@ -1243,18 +1245,35 @@ the design log 2026-07-14.
 - **AGENT CLEARANCE: LABELS ON CONTENT, A CLEARANCE PER AGENT, ONE FLOW
   CHECK (v74, core `store/clearance.rs` + `store/compartments.rs`, daemon
   `agents/clearance.rs`).** Each agent's clearance sits beside its policy
-  override in `governance` (synced, journaled, LWW with it): `memory` =
+  override in `governance` (synced and journaled with it, but LWW by ITS
+  OWN stamp, `governance.clearance_at` — `clearance::clearance_lww` on the
+  agents leg; a policy edit's `updated_at` never moves a clearance, and a
+  clearance change never touches `updated_at`, so neither can undo the
+  other on a peer): `memory` =
   `all` (no compartment limit — the default, today's reach) |
   `compartments` (a list: `area:<life area>`, `source:<name>`,
-  `project:<entity id>`, admitted as a UNION) | `none` (no key at all;
+  `project:<Project NAME>` — names, because entity ids are minted per
+  node and a clearance syncs and moves; each node resolves the name to its
+  own entities, every Project of exactly that name and its merge group,
+  and a name it doesn't hold admits nothing — admitted as a UNION; so
+  only the owner renames a Project (`entity_rename` → `require_owner`
+  for one, failing closed): a key that freed a cleared name and gave it
+  to another Project would move the clearance) |
+  `none` (no key at all;
   still orchestrated, told only the owner's words); `talk` (agents it may
   message) and `boards` (boards it may use), empty, for later phases.
   THE VAULT NEVER REACHES AN AGENT, at any level. Only the owner with the
   vault open changes a clearance (`/v1/agents/clearance`: `require_owner`
   + `agents_vault_open`; never an agent's key, an ember, a friend or a
   peer's request — the two system writers only narrow: an area limit set
-  before v74 (`adopt_legacy_areas`) and a moved agent's own clearance when
-  none is set where it lands). A CONTENT LABEL (`ContentLabel`) is
+  before v74 (`adopt_legacy_areas`) and a moved agent's own clearance,
+  which the bundle carries with its stamp and `unpack` settles with the
+  one held there by the same LWW as the leg (`agent_clearance_adopt` —
+  never stamped now, or it would outrank a narrowing the owner made after
+  the move began; and the node it left keeps the agent's governance row
+  when it forgets it — `release_agent`, never `delete_agent` — since a
+  narrowing made there after the bundle was packed reaches the new host
+  only on that row)). A CONTENT LABEL (`ContentLabel`) is
   computed from the record when asked, never stored per row: compartments
   (area, source, linked Projects), writer (`episode_origin`, a note's
   writer) and whether outside text reached it (`not_owners_words_sql` +
@@ -1263,14 +1282,20 @@ the design log 2026-07-14.
   agent, and every path that hands an agent content calls it: (a) the
   agent's KEY is bound to it (`grants.agent`) and `auth_middleware`
   enters its CURRENT clearance as the request's compartment filter
-  (`agents::clearance::key_reads` — the set form; `none`, an agent not
-  living here, or an unreadable clearance refuse the key; a key that
+  (`agents::clearance::key_access`, resolved ONCE per request and kept in
+  its extensions — the set form; `none`, an agent not living here, or an
+  unreadable clearance refuse the key; a key that
   carries areas/compartments of its own reads what BOTH admit,
   `CompartmentFilter::and` — minting one with both is refused), and MCP
-  checks every memory AND entity a read returned again (`check_read`, a
+  checks every memory AND entity a read returned again under that same
+  access (`check_read`, a
   backstop that returns nothing and logs a missing guard; graph reads
-  guard both ends of an edge, `recall_day` included); no key is minted
-  for a `none` agent and `enforce` revokes one it holds; (b) BRIEFS: Ask's
+  guard both ends of an edge, `recall_day` included; `entity_labels`, like
+  the other label reads, covers every id); no key is minted
+  for a `none` agent and `enforce` revokes one it holds — only when the
+  stored clearance READS as none (`agent_cleared_for_none`): one this
+  build can't parse, or a failed read, refuses the key's requests but
+  never revokes it (a revoked key doesn't come back); (b) BRIEFS: Ask's
   delegate (`propose_with`, from http `propose_from_ask` — only for an ask
   the OWNER asked: an ask's asker is the one the server named
   (`ask_log.asked_by` — `write_actor` on `POST /v1/query`, the owner on
@@ -1280,9 +1305,14 @@ the design log 2026-07-14.
   `asked_by`: `http.rs::not_the_owners_turn`); never read `actor` for
   this) labels
   everything the ask read — re-derived from its transcript and its earlier
-  turns' (`transcript_reads`) — plus Ask's own words (`ask_wrote`: area
+  turns' (`transcript_reads`; only for an ask that hands work on or was
+  tainted, on the blocking pool — `http.rs::ask_reads_when_needed`) —
+  plus Ask's own words (`ask_wrote`: area
   unknown, so only an `all` agent of a vault-locked ask takes it), and a
-  brief the check refuses is cut back to the owner's words (plus, for an
+  brief the check refuses is cut back to the owner's words (the request
+  always last, an earlier turn it repeats left out — `owner_words_with`;
+  each turn kept whole in its label, so dispatch rebuilds the same words;
+  plus, for an
   agent with memory, references to the memories it may read, each
   checked alone and fetched under the agent's own scope — its
   compartments, the vault shut), with `brief_limited` on the task card;
@@ -1301,11 +1331,18 @@ the design log 2026-07-14.
   `Channel::Brief` at any clearance.
   A Project compartment widens to another Project only through the
   owner's own attach (`compartments::owner_attached`: the latest attach
-  or detach of the pair in the mutations log is an attach by a `human:`
+  or detach of the pair in the mutations log — under any member of either
+  one's merge group, since a record keeps the ids of its day and a merge
+  rewrites neither it nor the edge — is an attach by a `human:`
   actor; the attach routes record other keys via `write_actor`) — a
   `contains` edge an import asserts widens nothing, and nor does an
   attach recorded before v74 (key without a stamp; the route then wrote
-  the request's actor) until the owner attaches again; (c) later phases
+  the request's actor) until the owner attaches again. The attach is
+  node-local, like the `contains` edge it makes (edges don't sync —
+  store/sync.rs): on another node the Project has no repos and its
+  compartment admits its own links only; the owner names the repo too
+  (`project:<repo>` — repo Projects are minted by name from synced
+  episodes) to clear it everywhere; (c) later phases
   — messages (`Channel::Message`, the sender's `talk`) and board entries
   (`Channel::Board`) — go through the same function (tests pin both). It
   fails closed: a stored clearance that can't be read is `none`, an

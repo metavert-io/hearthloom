@@ -744,8 +744,14 @@ Three rules sit above the lock state:
   can request a scoped key and the owner approves it. A scoped key's
   reads can be limited to **compartments** (`store/compartments.rs`): life
   areas (`area:work`, the older `grants.areas` form), sources
-  (`source:substack`) and Projects (`project:<id>`, the project and the
-  repos it contains), admitted as a union and never the vault. The
+  (`source:substack`) and Projects (`project:<name>`, the project and the
+  repos the owner put under it — named by the Project's name, which every
+  node knows it by, and resolved to each node's own entities, merges
+  included; a name a node doesn't hold admits nothing there, and only the
+  owner renames a Project. Putting a repo under a Project is node-local,
+  like the graph's edges, so elsewhere the compartment admits the
+  Project's own links only — naming the repo as well clears it on every
+  node), admitted as a union and never the vault. The
   filter rides in the same thread-local read scope as the viewer;
   episode reads apply all three kinds (`Store::episode_guard`), rows that
   carry only a life area (entities, notes, tasks, edges) apply the areas
@@ -754,7 +760,11 @@ Three rules sit above the lock state:
 ### Agents: clearance, labels and the flow check
 
 Every agent has a **clearance** (v74, `store/clearance.rs`), stored beside
-its policy override in `governance`, synced and journaled with it, and
+its policy override in `governance`, synced and journaled with it under a
+stamp of its own (`clearance_at`: a clearance change and a policy edit
+each win or lose by their own time, and a moved agent's clearance is
+settled by the stamp it travelled with; the node it left keeps the
+agent's governance row, so a change made there mid-move still syncs), and
 changed only by the owner with the vault open: `memory` is `all`
 (everything but the vault — the default, what agents could read before),
 `compartments` (a list, as above) or `none` (no key at all; still
@@ -773,8 +783,10 @@ the agent:
 - the agent's own reads — its key is bound to it (`grants.agent`), and the
   middleware enters its current clearance as the request's compartment
   filter, the set form of the same rule (`none` refuses the key; a key
-  with a limit of its own reads only what both admit); MCP checks every
-  returned memory and entity again as a backstop;
+  with a limit of its own reads only what both admit), resolved once per
+  request; MCP checks every returned memory and entity again, under that
+  same access, as a backstop. A key is taken away only for a clearance
+  that reads as `none` — one this build can't read only refuses it;
 - briefs — when Ask hands work on (only for a question the owner asked:
   another key's question is outside text, never the owner's words, and so
   is an earlier turn recorded before the server noted who asked —
@@ -795,9 +807,12 @@ the agent:
   and board entries (`Channel::Board`).
 
 A Project compartment admits the Project's memories and those of the
-Projects the owner put under it; a `contains` edge an import asserts
+Projects the owner put under it (the owner's latest word on the pair
+counts across merges of either); a `contains` edge an import asserts
 widens nothing, and neither does an attach recorded before v74 (whose
-writer the request named) until the owner attaches it again.
+writer the request named) until the owner attaches it again. An attach
+is recorded on the node where it was made, so another node counts it
+only once the owner attaches there too.
 
 The taint rule is unchanged; a task (and an ask) now also records the
 labels of the outside text that tainted it (`taint_labels`), so a later

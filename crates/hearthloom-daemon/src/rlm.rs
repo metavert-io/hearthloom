@@ -1244,6 +1244,7 @@ async fn ask_round(
 /// One earlier turn of a multi-turn conversation, as context for the
 /// next question. Failed turns matter: "try again" is only
 /// interpretable if the model can see what failed.
+#[derive(Clone)]
 pub struct ThreadTurn {
     pub question: String,
     pub answer: Option<String>,

@@ -303,13 +303,14 @@ function clearanceSection(entry) {
     <span class="meta"><b>${esc(title)}</b></span>${boxes}</div>` : "";
   const areas = (ch.areas || []).map((x) => box(`area:${x}`, x)).join("");
   const sources = (ch.sources || []).map((x) => box(`source:${x}`, x)).join("");
-  const projects = (ch.projects || []).map((p) => box(`project:${p.id}`, p.name)).join("");
+  // a Project is named by its name: the identity every node agrees on
+  const projects = (ch.projects || []).map((p) => box(`project:${p.name}`, p.name)).join("");
   const level = (key) => `<label class="meta agent-level" style="display:block; margin-top:var(--s1)">
     <input type="radio" name="agent-memory-${esc(entry.agent.id)}" class="agent-memory" value="${key}" ${c.memory === key ? "checked" : ""}>
     <b>${esc(MEMORY_LEVEL[key][0])}</b> — ${esc(MEMORY_LEVEL[key][1])}</label>`;
   const unknown = [...chosen].filter((l) => !(l.startsWith("area:") && (ch.areas || []).includes(l.slice(5)))
     && !(l.startsWith("source:") && (ch.sources || []).includes(l.slice(7)))
-    && !(l.startsWith("project:") && (ch.projects || []).some((p) => `project:${p.id}` === l)));
+    && !(l.startsWith("project:") && (ch.projects || []).some((p) => `project:${p.name}` === l)));
   return `
       <div class="meta" style="margin-top:var(--s3)"><b>What it can read of your record</b> — its clearance. It
         follows the agent to any of your machines. Whatever you choose, nothing in the vault ever reaches it.</div>

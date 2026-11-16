@@ -619,8 +619,8 @@ enum AgentsCmd {
         /// all | compartments | none
         #[arg(long)]
         memory: Option<String>,
-        /// Comma-separated: area:work, source:substack, project:<id>
-        /// (implies --memory compartments).
+        /// Comma-separated: area:work, source:substack, project:<Project
+        /// name> (implies --memory compartments).
         #[arg(long)]
         compartments: Option<String>,
         /// Comma-separated agent ids it may message ("" = none).

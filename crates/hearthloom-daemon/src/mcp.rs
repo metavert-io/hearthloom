@@ -42,6 +42,7 @@ const LIST_TTL_MS: u64 = 3_600_000;
 pub async fn handle(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<crate::http::AuthInfo>,
+    access: Option<axum::Extension<crate::agents::clearance::KeyAccess>>,
     Json(request): Json<Value>,
 ) -> Response {
     let id = request.get("id").cloned();
@@ -68,7 +69,12 @@ pub async fn handle(
         })),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({"tools": tool_definitions(), "ttlMs": LIST_TTL_MS})),
-        "tools/call" => call_tool(&state, &auth, request.get("params").unwrap_or(&Value::Null)),
+        "tools/call" => call_tool(
+            &state,
+            &auth,
+            access.as_ref().map(|a| &a.0),
+            request.get("params").unwrap_or(&Value::Null),
+        ),
         other => Err(format!("method not found: {other}")),
     };
 
@@ -88,9 +94,12 @@ fn for_model_text(value: &mut Value) -> String {
     value.to_string()
 }
 
+/// `access`: what the middleware resolved for this request's scoped key
+/// (None for any other caller).
 fn call_tool(
     state: &AppState,
     auth: &crate::http::AuthInfo,
+    access: Option<&crate::agents::clearance::KeyAccess>,
     params: &Value,
 ) -> Result<Value, String> {
     let name = params
@@ -153,22 +162,30 @@ fn call_tool(
     };
     // THE FLOW CHECK on what an agent's key read (agents/clearance.rs): the
     // key's SQL filter already narrowed the read to its clearance; this
-    // checks every memory it returned again, and returns nothing if one
+    // checks every memory it returned again, under the access the
+    // middleware resolved for this request, and returns nothing if one
     // falls outside it (a read path missing its guard is logged there).
-    let outcome =
-        match (outcome, auth.0.as_ref(), name) {
-            (Ok(value), Some(claims), "search" | "traverse" | "recall")
-                if claims.grants.is_some() =>
-            {
-                match crate::agents::clearance::check_read(state, claims, &value) {
+    let outcome = match (outcome, auth.0.as_ref(), name) {
+        (Ok(value), Some(claims), "search" | "traverse" | "recall") if claims.grants.is_some() => {
+            // the middleware always sets it for a scoped key; resolved
+            // here only if a caller got past it without one
+            let resolved;
+            let access = match access {
+                Some(access) => access,
+                None => {
+                    resolved = crate::agents::clearance::key_access(state, claims);
+                    &resolved
+                }
+            };
+            match crate::agents::clearance::check_read(state, access, &value) {
                 Ok(()) => Ok(value),
                 Err(why) => Err(anyhow::anyhow!(
                     "this read reached memories outside this key's clearance, so nothing was returned ({why})"
                 )),
             }
-            }
-            (outcome, _, _) => outcome,
-        };
+        }
+        (outcome, _, _) => outcome,
+    };
     // An agent's key reading words the owner didn't write taints the
     // agent's running task, as reading them taints an ask (0.5.77).
     if let (Ok(value), Some(claims), "search" | "traverse" | "recall") =
@@ -543,13 +560,13 @@ mod tests {
         let commit = json!({"name": "propose_memory", "arguments": {
             "kind": "task", "mode": "commit", "actor": "human:owner",
             "entries": [{"description": "pay the invoice"}]}});
-        assert!(call_tool(&state, &key(&["read"]), &search).is_ok());
-        assert!(call_tool(&state, &key(&["read"]), &propose).is_err());
-        assert!(call_tool(&state, &key(&["read"]), &commit).is_err());
-        assert!(call_tool(&state, &key(&["ingest"]), &search).is_err());
-        assert!(call_tool(&state, &key(&["mcp"]), &commit).is_err());
-        call_tool(&state, &key(&["mcp"]), &propose).unwrap();
-        call_tool(&state, &key(&["write"]), &commit).unwrap();
+        assert!(call_tool(&state, &key(&["read"]), None, &search).is_ok());
+        assert!(call_tool(&state, &key(&["read"]), None, &propose).is_err());
+        assert!(call_tool(&state, &key(&["read"]), None, &commit).is_err());
+        assert!(call_tool(&state, &key(&["ingest"]), None, &search).is_err());
+        assert!(call_tool(&state, &key(&["mcp"]), None, &commit).is_err());
+        call_tool(&state, &key(&["mcp"]), None, &propose).unwrap();
+        call_tool(&state, &key(&["write"]), None, &commit).unwrap();
         // both land under the key's name, never the claimed owner
         let q = state.store.quarantine_pending(10).unwrap();
         assert_eq!(q.len(), 1);
@@ -564,7 +581,7 @@ mod tests {
         assert!(actors.iter().any(|a| a == "agent:key:tool"));
         assert!(!actors.iter().any(|a| a == "human:owner"), "{actors:?}");
         // the owner (no key) may commit, under the name it gives
-        call_tool(&state, &crate::http::AuthInfo(None), &commit).unwrap();
+        call_tool(&state, &crate::http::AuthInfo(None), None, &commit).unwrap();
         assert!(state
             .store
             .mutations_since(0, 100)
