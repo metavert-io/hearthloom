@@ -1260,6 +1260,54 @@ async function paintMail(host) {
   });
 }
 
+/* ————— standing orders (v78): the ones that need you — a run failed or ran
+   out of time, waits for your OK, was missed while its machine was off,
+   or its procedure's approved commit can't be run — as cards, then
+   each order's state, last run and next run. ————— */
+async function paintOrders(host) {
+  if (!host) return;
+  let data;
+  try { data = await api("/v1/orders"); } catch { host.hidden = true; return; }
+  const orders = data.orders || [];
+  if (!orders.length) { host.hidden = true; host.innerHTML = ""; return; }
+  host.hidden = false;
+  const when = (t) => (t || "").replace("T", " ").slice(0, 16);
+  const needs = orders.filter((o) => o.state === "failing" || o.state === "waiting");
+  host.innerHTML = `
+    <div class="section-title">Standing orders <span class="meta">· ${orders.length}${needs.length
+      ? ` · ${needs.length} need${needs.length === 1 ? "s" : ""} you` : ""}</span>
+      <a class="meta desk-panel-link" href="#/agents">on the Agents page →</a></div>
+    ${needs.map((o) => `
+      <div class="order-attention" data-order="${esc(o.order.id)}">
+        <div class="task-row" style="flex-wrap:wrap; align-items:baseline">
+          <b>${esc(o.order.name)}</b>
+          <span class="agent-status-tag" data-status="${esc(o.state)}">${esc(o.state)}</span>
+          <span class="meta">${esc(o.agent?.name || "its agent is gone")}</span>
+        </div>
+        ${o.why ? `<div class="meta">${esc(o.why)}</div>` : ""}
+        <div class="tend-actions">
+          <a class="btn btn-quiet" href="#/agents">open it</a>
+          ${o.state === "failing" ? `<button class="btn btn-quiet desk-order-run">run it again</button>` : ""}
+        </div>
+      </div>`).join("")}
+    ${orders.map((o) => `
+      <div class="meta" style="padding:2px 0">
+        <b>${esc(o.order.name)}</b> <span class="agent-status-tag" data-status="${esc(o.state)}">${esc(o.state)}</span>
+        · ${o.last_run ? `last ${esc(when(o.last_run.at))} (${esc(o.last_run.status)})` : "not run yet"}
+        ${o.next_run ? ` · next ${esc(when(o.next_run))} UTC` : o.trigger_text ? ` · ${esc(o.trigger_text)}` : ""}
+      </div>`).join("")}`;
+  host.querySelectorAll(".desk-order-run").forEach((b) => {
+    b.onclick = async () => {
+      const id = b.closest("[data-order]").dataset.order;
+      b.disabled = true;
+      try {
+        await apiPost(`/v1/orders/${encodeURIComponent(id)}/run`, {});
+        paintOrders(host);
+      } catch (e) { b.disabled = false; toast(e.message); }
+    };
+  });
+}
+
 async function paintPluginWidgets(host) {
   if (!host) return;
   const widgets = window.__pluginUi?.desk || [];
@@ -1359,6 +1407,7 @@ export async function mount(container, helpers) {
     <div class="desk-grid">
       <div class="desk-main">
         <div class="desk-panel" id="desk-mail" hidden style="margin-bottom:var(--s4)"></div>
+        <div class="desk-panel" id="desk-orders" hidden style="margin-bottom:var(--s4)"></div>
         <div class="section-title">To-do list
           <span class="meta" style="font-weight:300; font-size:0.8em; opacity:0.85">— <b>#tags</b> (#urgent · #daily · #today · #template-name) and <b>@mentions</b> both work here <i>and</i> in notes</span></div>
         <div class="searchbar" style="flex-wrap:wrap">
@@ -1399,6 +1448,7 @@ export async function mount(container, helpers) {
     </div>`;
   paintPluginWidgets(container.querySelector("#desk-plugins"));
   paintMail(container.querySelector("#desk-mail"));
+  paintOrders(container.querySelector("#desk-orders"));
   paintSharedRail(container.querySelector("#desk-shared"));
 
   const [templatesData, goals, exercisesData] = await Promise.all([

@@ -223,6 +223,133 @@ memory that went into the vault since keeps it out), and, having read
 someone else's words, it asks before it
 runs and before each action.
 
+## Standing orders and procedures (schema v78)
+
+A **standing order** (☰ → Agents, the Desk, or `hearthloom orders`) is
+work an agent does without being asked each time: an agent, your
+objective in your own words, what to report, a schedule (every day at a
+time in a named time zone, weekly on a day, every N hours) and/or a
+trigger, and an on/off switch. Orders are synced to every node and
+journaled like tasks and notes; only the owner with the vault unlocked
+makes, changes or deletes one — never an agent's key, an ember, a friend
+or a peer's request.
+
+- **Every run is a governed task**, decided exactly as Ask's hand-off is:
+  your agent rules (ask first by default), its clearance, its charter
+  (a budget that pauses it holds its orders too) and its envelope. Only
+  "Ask may use this agent" doesn't apply — you made the order. Its brief
+  is your objective and what to report, and nothing else unless the flow
+  check lets it through.
+- **One machine runs an order**: the one it was last switched on (made,
+  resumed) on, which must be where its agent lives — the machine the agent
+  directory names as its host. If that machine is off, the order waits and
+  says so (and you're told it missed a run); no other machine runs it. A
+  slot that passed while it was off runs once when it's back — never once
+  per slot missed — and an order never queues a second run behind one that
+  hasn't finished.
+- **Triggers** (new memories of a source, a notification from a named
+  origin whose key starts with a prefix, or an event this node publishes
+  on its bus) fire at most once in their interval and hand the run only
+  ids — memories it then opens with its own key, under its clearance;
+  memories it may not read never start it. What each run was started with
+  is kept for the order (a memory for good, a notification 90 days — none
+  older is looked at — and carried when its agent moves), so something it
+  already handed on never starts it again, however many runs or months ago
+  (a notification raised again by its origin does, reading one doesn't); and it watches from when the order was switched on, so what
+  arrives before the first look still counts.
+- **Pausing or deleting ends what hasn't started**: a run still waiting
+  (for its budget, an account, or your OK) is cancelled when its order is
+  paused or deleted. A resume starts fresh: no slot from before it runs,
+  and no run made before it — or on another machine — starts, whatever
+  the machines' clocks say.
+- **Moving the agent pauses its orders**: the move switches every order of
+  the agent off (recorded like any change) and cancels their runs that
+  haven't started, on the machine it leaves before anything leaves it, and
+  again on the machine it lands on. A run already under way finishes where
+  it started (a move waits for it). The orders run again only once you
+  resume them on the machine the agent landed on. A move that gets no
+  answer, two moves at once or a refused one can't leave an order running
+  on two machines: each order runs only on the one machine it was resumed
+  on, and only while its agent lives there. A refused move keeps the agent
+  where it was only when no other move of it is still on its way; if one
+  may be (a pull whose answer was lost), the agent stays "leaving" until a
+  move of it completes. While a move of it is on its way, a machine hands
+  it out to that same machine only: a move to a third machine is refused
+  ("still under way") until the agent is back or has landed — move it on
+  from there. Of the moves a machine hands out while the agent is there,
+  the other machine takes it from one only: a late one — say, after the
+  agent came back — is refused there ("out of date"), so move it again
+  from where it is now. A machine that stopped part-way through taking it
+  took nothing; moving it again works.
+- **Reports are the agent's memories**: an `agent_task` memory written by
+  the agent (trust `agent`, never your words), its origin naming the run,
+  filed in the agent's compartment (the first life area its clearance
+  names, linked to the Projects it names). Every compartment clearance
+  holds the agent's own reports, so an agent limited to sources alone
+  (`source:git`) reads its reports back too — never another agent's. Only
+  reports of runs started under its clearance as it is now count this
+  way (each run records the clearance it started under — when it was set
+  and what it allowed): narrow it, and what it wrote under the wider one
+  stays out — also a run its machine started before your change reached
+  it, or under another change made in the same second on another machine.
+  `source:agent` is the compartment that admits every agent's reports.
+- **When it needs you** — a run failed or ran out of time, waits for your
+  OK for two hours, was missed because its machine is off, or its
+  procedure's approved commit can't be run — the Desk shows a card and you
+  get one notification
+  per order, kind and day (`order:<id>:<kind>:<day>`), even when two
+  machines notice.
+
+An order can be kept as a **procedure**: an executable script of the git
+repository in a Claude Code agent's working folder (its top), run by
+Hearthloom on schedule with **no model call**. What runs is always **the
+commit you approved, read from git** — never the files in the folder.
+Each run fetches that one commit from the folder's repository into a
+fresh object store of its own (git hashes every object it receives, so an
+object rewritten in the folder under the approved id can't arrive), with
+replacement objects and grafts off (`git replace` can't make the approved
+commit stand for another), writes its files out raw — no filter, hook or
+program the folder's git settings name is ever run, and no link that
+leads out of the commit, followed link by link — nor a commit whose names
+a disk that ignores case reads as one (`D/UP` for `d/up`) — into a folder
+of the run's own, and runs the script from there. Those files and their
+folders are **read-only** while it runs, to the script too: it writes in
+its temp folder and the working folder. While it runs, that folder is its
+own: another agent's write into it is refused whatever its rules say —
+and should one get there anyway, through a link changed after you allowed
+it, the system refuses it — and the sandboxes keep other runs out of it (a process you let run with
+no sandbox at all can write anything your account can — by default
+Hearthloom asks you first before it runs). A machine that runs Hearthloom
+as **root** runs no procedure: root writes past read-only files, so the
+run is refused and you get a card saying why — run Hearthloom as an
+ordinary user there to use procedures. An edit in the working folder, by an agent or anyone,
+changes nothing that runs; a new commit runs only
+once you approve it: `hearthloom orders approve-procedure` (or "review its
+procedure" on the Agents page) shows what it changes — files and line
+counts, never content — first. If the approved commit can't be read (gone
+from the folder's history, or more than 20,000 files or 256 MB), nothing
+runs and the order waits for you. The script starts from an empty
+environment plus the run secrets its agent's envelope names, in its run's
+read-only copy of the commit (`HEARTHLOOM_WORKDIR` names the agent's
+working folder, where it may write), with a temp folder of its own
+(`TMPDIR`), under a time limit that covers its
+output too (what it leaves running is stopped when it exits); its
+writes and network are held by the platform sandbox the bridge uses
+(`sandbox-exec` on macOS, bubblewrap on Linux) when the envelope's sandbox
+is on and its network is `none` or `open`. Where that can't hold (the
+sandbox off or unavailable, or an allowlist of hosts — only Claude Code's
+own proxy enforces one), the run is **unenforced**: it says so on the
+order and the run's card, and it is decided as "anything else", which
+asks first. Its stdout is the report (JSON kept as JSON), with the values
+of its secrets taken out; what it prints counts as outside text unless
+its network is `none` and the sandbox held it (a `none` nothing enforced
+could have fetched anything). When it fails (a non-zero exit, a timeout, output
+that began as JSON and isn't), the agent is woken: an agent run of the
+order is proposed whose brief carries the exit code and the last lines of
+its error output, fenced as outside text (and only if the flow check lets
+that failure reach the agent), asking for a fix on a branch — which comes
+back to you as a new commit to approve.
+
 ## What's watchable today
 
 The Integrations page's **agent access** card aggregates the existing

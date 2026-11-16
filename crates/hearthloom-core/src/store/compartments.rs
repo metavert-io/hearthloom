@@ -136,6 +136,25 @@ pub struct CompartmentFilter {
     project_entities: Vec<String>,
     /// The compartments it was made from, canonical.
     labels: Vec<String>,
+    /// AN AGENT'S OWN REPORTS (the agent's id): every compartment an
+    /// agent is cleared for holds the reports it wrote — source `agent`,
+    /// their recorded origin naming one of its tasks (only the daemon
+    /// records one) — never private. A report's source is always `agent`,
+    /// so without this an agent cleared for sources alone (`source:git`)
+    /// could never read its own reports back, nor be told what its failing
+    /// procedure printed. Never a nameable compartment: set only for the
+    /// agent the clearance is (`Store::resolve_clearance`). Only reports of
+    /// runs STARTED UNDER the clearance as it is now (the agent's id, then
+    /// that clearance's identity — its stamp and a hash of its value,
+    /// `clearance::clearance_identity` — which each run records when it
+    /// starts, `agent_tasks.clearance_at`; a run under a later stamp counts
+    /// too): a report holds what its run could read then, so one written
+    /// under a wider clearance stays out once the owner narrows it — also
+    /// one a node that hadn't heard of the narrowing started after it, and
+    /// one written under another clearance of the same stamp (two nodes
+    /// that changed it in the same second) — and is admitted only as any
+    /// other memory is (its area, its Projects).
+    own_reports: Option<(String, String)>,
     /// A second filter content must ALSO pass (`and`): the intersection
     /// of two limits — a key's own and its agent's clearance.
     also: Option<Box<CompartmentFilter>>,
@@ -186,6 +205,22 @@ impl CompartmentFilter {
         &self.labels
     }
 
+    /// The same filter, also admitting this agent's own reports of runs
+    /// started under the clearance `since` names (`clearance_identity`) or
+    /// under one stamped later. An id or an identity of another shape — an
+    /// empty one too — admits none: both sit quoted in SQL.
+    pub fn with_own_reports(mut self, agent_id: &str, since: &str) -> Self {
+        let stamp_shaped = !since.is_empty()
+            && since.len() <= 64
+            && since.chars().all(|c| {
+                c.is_ascii_digit()
+                    || matches!(c, '-' | ':' | 'T' | 'Z' | '.' | '+' | '#' | 'a'..='f')
+            });
+        self.own_reports = (super::clearance::agent_id_shaped(agent_id) && stamp_shaped)
+            .then(|| (agent_id.to_string(), since.to_string()));
+        self
+    }
+
     /// What both filters admit (their intersection) — each twin applies
     /// both, so the SQL and `admits` stay in step.
     pub fn and(mut self, other: CompartmentFilter) -> CompartmentFilter {
@@ -196,10 +231,14 @@ impl CompartmentFilter {
         self
     }
 
-    /// Does it admit nothing at all?
+    /// Does it admit nothing at all? (An agent's own reports don't count:
+    /// a clearance whose compartments hold nothing here admits nothing.)
     pub fn admits_nothing(&self) -> bool {
-        (self.areas.is_empty() && self.sources.is_empty() && self.project_entities.is_empty())
-            || self.also.as_ref().is_some_and(|f| f.admits_nothing())
+        self.admits_nothing_here() || self.also.as_ref().is_some_and(|f| f.admits_nothing())
+    }
+
+    fn admits_nothing_here(&self) -> bool {
+        self.areas.is_empty() && self.sources.is_empty() && self.project_entities.is_empty()
     }
 
     /// SQL tail for a row that carries only a life area (an entity, a note,
@@ -244,6 +283,20 @@ impl CompartmentFilter {
                 quoted(&self.project_entities)
             ));
         }
+        if let Some((agent, since)) = &self.own_reports {
+            // only with a compartment of its own: a filter that admits
+            // nothing else admits nothing (`admits_nothing`); and only runs
+            // started under the clearance as it is now
+            if !branches.is_empty() {
+                let later = stamped_later(since);
+                branches.push(format!(
+                    "({p}source = 'agent' AND {p}scope != 'private' AND {p}id IN (\
+                     SELECT o.episode_id FROM episode_origin o JOIN agent_tasks t ON t.id = o.task \
+                     WHERE t.agent_id = '{agent}' \
+                     AND (t.clearance_at = '{since}' OR t.clearance_at > '{later}')))"
+                ));
+            }
+        }
         let mut sql = match branches.len() {
             0 => " AND 0".into(),
             // an area-only filter reads exactly as the area limit always did
@@ -276,6 +329,17 @@ impl CompartmentFilter {
         if area == "private" {
             return false;
         }
+        let own_report = || {
+            !self.admits_nothing_here()
+                && label.kind == "episode"
+                && label.source.as_deref() == Some("agent")
+                && self.own_reports.as_ref().is_some_and(|(agent, since)| {
+                    label.report_of.as_deref() == Some(agent.as_str())
+                        && label.report_clearance_at.as_deref().is_some_and(|under| {
+                            under == since.as_str() || under > stamped_later(since).as_str()
+                        })
+                })
+        };
         let here = self.areas.contains(&area)
             || label
                 .source
@@ -284,9 +348,17 @@ impl CompartmentFilter {
             || label
                 .projects
                 .iter()
-                .any(|p| self.project_entities.contains(p));
+                .any(|p| self.project_entities.contains(p))
+            || own_report();
         here && self.also.as_ref().is_none_or(|f| f.admits(label))
     }
+}
+
+/// What a run's clearance identity is greater than exactly when its stamp
+/// is later than the one `since` names: that stamp, then `#~` (above every
+/// digest, which is hex).
+fn stamped_later(since: &str) -> String {
+    format!("{}#~", since.split('#').next().unwrap_or(""))
 }
 
 fn quoted<S: AsRef<str>>(items: &[S]) -> String {
@@ -592,5 +664,315 @@ mod tests {
         let source_only =
             CompartmentFilter::from_parsed(&[Compartment::Source("x".into())], vec![]);
         assert_eq!(source_only.scope_sql("scope"), " AND 0");
+    }
+
+    /// AN AGENT'S OWN REPORTS ARE IN ITS COMPARTMENT, the two twins alike:
+    /// an agent cleared for a source alone reads the reports its own tasks
+    /// wrote (source `agent`) — not another agent's, nor an `agent` memory
+    /// no task of it recorded, nor one in the vault — and a clearance that
+    /// holds nothing here still admits nothing.
+    #[test]
+    fn test_an_agents_own_reports_are_in_its_compartment() {
+        use crate::ingest::{EpisodeDraft, IngestBatch};
+        use crate::time::{EventTime, TimeUncertainty};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = crate::paths::Home::at(tmp.path());
+        home.init().unwrap();
+        let store = Store::open(&home.db_path()).unwrap();
+        let actor = super::super::Actor::new("human:test");
+        const BEFORE: &str = "2026-01-01T00:00:00Z";
+        const GIT: &str = r#"{"memory":"compartments","compartments":["source:git"]}"#;
+        let since = super::super::clearance::clearance_identity(GIT, BEFORE);
+        let task_of = |agent: &str| {
+            store
+                .agent_clearance_adopt(&actor, agent, GIT, BEFORE)
+                .unwrap();
+            let id = store
+                .create_agent_task(&actor, None, Some(agent), "r", "b", &[], None, false)
+                .unwrap()
+                .id;
+            // a run that started (under the clearance stamped BEFORE, which
+            // it records)
+            store
+                .set_agent_task_status(&actor, &id, "running", None, None, None)
+                .unwrap();
+            id
+        };
+        let (mine, theirs) = (task_of("ag_mine"), task_of("ag_theirs"));
+        let land = |source: &str, source_ref: &str, scope: &str, task: Option<&str>| {
+            store
+                .apply_batch(
+                    &home,
+                    &IngestBatch {
+                        actor: "agent:Writer".into(),
+                        session_id: None,
+                        episodes: vec![EpisodeDraft {
+                            source: source.into(),
+                            source_ref: source_ref.into(),
+                            kind: "agent_task".into(),
+                            title: source_ref.into(),
+                            body: "words".into(),
+                            event_time: EventTime::parse_rfc3339(
+                                "2026-11-15T07:30:00Z",
+                                TimeUncertainty::Exact,
+                            )
+                            .unwrap(),
+                            trust: "agent".into(),
+                            scope: Some(scope.into()),
+                            entities: vec![],
+                            edges: vec![],
+                        }],
+                    },
+                )
+                .unwrap();
+            let id = crate::ids::episode_id(source, source_ref);
+            if let Some(task) = task {
+                store.set_origin_task(&id, task).unwrap();
+            }
+            id
+        };
+        let own = land("agent", &format!("task:{mine}"), "personal", Some(&mine));
+        let other = land(
+            "agent",
+            &format!("task:{theirs}"),
+            "personal",
+            Some(&theirs),
+        );
+        let untasked = land("agent", "task:none", "personal", None);
+        let vaulted = land("agent", "task:vault", "private", Some(&mine));
+        let git = land("git", "commit:1", "work", None);
+        let filter = store
+            .compartment_filter(&["source:git".into()])
+            .unwrap()
+            .with_own_reports("ag_mine", &since);
+        let ids = [&own, &other, &untasked, &vaulted, &git];
+        let by_sql: Vec<String> = {
+            let conn = store.lock();
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT id FROM episodes WHERE superseded_by IS NULL{} ORDER BY id",
+                    filter.episode_sql("")
+                ))
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        let labels = store
+            .episode_labels(&ids.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            .unwrap();
+        let mut by_label: Vec<String> = labels
+            .iter()
+            .filter(|l| filter.admits(l))
+            .filter_map(|l| l.id.clone())
+            .collect();
+        by_label.sort();
+        let mut expected = vec![own.clone(), git.clone()];
+        expected.sort();
+        assert_eq!(by_label, expected, "admits");
+        assert_eq!(by_sql, expected, "the SQL twin");
+        // without its own reports (another agent's filter), only git
+        let theirs_filter = store
+            .compartment_filter(&["source:git".into()])
+            .unwrap()
+            .with_own_reports("ag_theirs", &since);
+        assert!(!theirs_filter.admits(labels.iter().find(|l| l.id.as_ref() == Some(&own)).unwrap()));
+        // a clearance that holds nothing here admits nothing, its reports
+        // included
+        let empty = store
+            .compartment_filter(&["project:Nowhere".into()])
+            .unwrap()
+            .with_own_reports("ag_mine", &since);
+        assert!(empty.admits_nothing());
+        assert_eq!(empty.episode_sql(""), " AND 0");
+        assert!(!empty.admits(labels.iter().find(|l| l.id.as_ref() == Some(&own)).unwrap()));
+    }
+
+    /// A NARROWED CLEARANCE DOESN'T KEEP ITS OLD REPORTS: an agent cleared
+    /// for health files its report there; once the owner narrows it to work,
+    /// the report is no longer its compartment's — neither twin admits it —
+    /// while a report of a run started under the clearance as it is now
+    /// still is. A run counts by the clearance it started under, never by
+    /// when it started: a narrowing stamped before the run, which reached
+    /// this node only after it, keeps its report out too.
+    #[test]
+    fn test_own_reports_from_before_a_narrowing_stay_out() {
+        use crate::ingest::{EpisodeDraft, IngestBatch};
+        use crate::time::{EventTime, TimeUncertainty};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = crate::paths::Home::at(tmp.path());
+        home.init().unwrap();
+        let store = Store::open(&home.db_path()).unwrap();
+        let actor = super::super::Actor::new("human:test");
+        const WIDE: &str = "2026-01-01T00:00:00Z";
+        // narrowed elsewhere at a time before the run below starts, but
+        // heard of here only after it
+        const NARROWED: &str = "2026-06-01T00:00:00Z";
+        const HEALTH: &str = r#"{"memory":"compartments","compartments":["area:health"]}"#;
+        const WORK: &str = r#"{"memory":"compartments","compartments":["area:work"]}"#;
+        use super::super::clearance::clearance_identity as identity;
+        store
+            .agent_clearance_adopt(&actor, "ag_mine", HEALTH, WIDE)
+            .unwrap();
+        let report_of = |agent: &str, n: &str, scope: &str| {
+            let task = store
+                .create_agent_task(&actor, None, Some(agent), "r", "b", &[], None, false)
+                .unwrap()
+                .id;
+            store
+                .set_agent_task_status(&actor, &task, "running", None, None, None)
+                .unwrap();
+            store
+                .apply_batch(
+                    &home,
+                    &IngestBatch {
+                        actor: "agent:Writer".into(),
+                        session_id: None,
+                        episodes: vec![EpisodeDraft {
+                            source: "agent".into(),
+                            source_ref: format!("task:{n}"),
+                            kind: "agent_task".into(),
+                            title: n.into(),
+                            body: "what the run read".into(),
+                            event_time: EventTime::parse_rfc3339(
+                                "2026-11-15T07:30:00Z",
+                                TimeUncertainty::Exact,
+                            )
+                            .unwrap(),
+                            trust: "agent".into(),
+                            scope: Some(scope.into()),
+                            entities: vec![],
+                            edges: vec![],
+                        }],
+                    },
+                )
+                .unwrap();
+            let id = crate::ids::episode_id("agent", &format!("task:{n}"));
+            store.set_origin_task(&id, &task).unwrap();
+            id
+        };
+        let report = |n: &str, scope: &str| report_of("ag_mine", n, scope);
+        let health = report("health-run", "health");
+        let label = |id: &str| store.episode_labels(&[id.to_string()]).unwrap().remove(0);
+        let sql_admits = |filter: &CompartmentFilter, id: &str| {
+            let conn = store.lock();
+            conn.query_row(
+                &format!(
+                    "SELECT COUNT(*) FROM episodes WHERE id = ?1 AND superseded_by IS NULL{}",
+                    filter.episode_sql("")
+                ),
+                [id],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+                == 1
+        };
+        assert_eq!(
+            label(&health).report_clearance_at,
+            Some(identity(HEALTH, WIDE))
+        );
+        // under the clearance it started under, it is its compartment's,
+        // whatever that clearance names
+        let standing = store
+            .compartment_filter(&["area:work".into()])
+            .unwrap()
+            .with_own_reports("ag_mine", &identity(HEALTH, WIDE));
+        assert!(standing.admits(&label(&health)));
+        assert!(sql_admits(&standing, &health));
+        // the narrowing arrives — stamped before the run started
+        assert!(store
+            .agent_clearance_adopt(&actor, "ag_mine", WORK, NARROWED)
+            .unwrap());
+        let narrowed = store.resolve_clearance("ag_mine").unwrap().filter.unwrap();
+        assert!(!narrowed.admits(&label(&health)), "admits");
+        assert!(!sql_admits(&narrowed, &health), "the SQL twin");
+        // a run started under the narrowed clearance: its report is
+        let work = report("work-run", "work");
+        assert_eq!(
+            label(&work).report_clearance_at,
+            Some(identity(WORK, NARROWED))
+        );
+        let outside_work = store
+            .compartment_filter(&["source:git".into()])
+            .unwrap()
+            .with_own_reports("ag_mine", &identity(WORK, NARROWED));
+        assert!(outside_work.admits(&label(&work)));
+        assert!(sql_admits(&outside_work, &work));
+        // …and so is one of a run under a clearance stamped later, which
+        // hasn't reached this node yet
+        let earlier = store
+            .compartment_filter(&["source:git".into()])
+            .unwrap()
+            .with_own_reports("ag_mine", &identity(HEALTH, WIDE));
+        assert!(earlier.admits(&label(&work)));
+        assert!(sql_admits(&earlier, &work));
+        // a clearance with no stamp holds none of its reports
+        let unstamped = store
+            .compartment_filter(&["area:work".into()])
+            .unwrap()
+            .with_own_reports("ag_mine", "");
+        assert!(!unstamped.admits(&label(&health)));
+        assert!(!sql_admits(&unstamped, &health));
+
+        // ANOTHER CLEARANCE OF THE SAME STAMP: two nodes changed it in the
+        // same second; this one held health and ran under it, then took the
+        // other node's work clearance (the greater text wins the tie), its
+        // stamp unchanged. The health report is no longer its compartment's.
+        const TIED: &str = "2026-08-01T00:00:00Z";
+        assert!(WORK > HEALTH, "the tie goes to work");
+        store
+            .agent_clearance_adopt(&actor, "ag_tied", HEALTH, TIED)
+            .unwrap();
+        let tied_health = report_of("ag_tied", "tied-health-run", "health");
+        assert!(store
+            .agent_clearance_adopt(&actor, "ag_tied", WORK, TIED)
+            .unwrap());
+        assert_eq!(
+            store
+                .agent_clearance_stored("ag_tied")
+                .unwrap()
+                .map(|(_, at)| at)
+                .as_deref(),
+            Some(TIED),
+            "the stamp didn't move"
+        );
+        let now_work = store.resolve_clearance("ag_tied").unwrap().filter.unwrap();
+        assert!(!now_work.admits(&label(&tied_health)), "admits");
+        assert!(!sql_admits(&now_work, &tied_health), "the SQL twin");
+        // a run under the work clearance of that stamp: its report is
+        let tied_work = report_of("ag_tied", "tied-work-run", "work");
+        assert!(now_work.admits(&label(&tied_work)));
+        assert!(sql_admits(&now_work, &tied_work));
+
+        // THE SAME CLEARANCE WRITTEN ANOTHER WAY under that stamp is the
+        // same clearance: the identity is its value's, not its text's. A
+        // node that held one text ran under it, then took the other (the
+        // greater text wins the tie): its report is still its compartment's.
+        const WORK_AGAIN: &str = r#"{"compartments":["area:work"],"memory":"compartments"}"#;
+        assert!(WORK > WORK_AGAIN, "the tie goes to the other text");
+        assert_eq!(identity(WORK, TIED), identity(WORK_AGAIN, TIED));
+        assert_ne!(identity(HEALTH, TIED), identity(WORK, TIED));
+        store
+            .agent_clearance_adopt(&actor, "ag_same", WORK_AGAIN, TIED)
+            .unwrap();
+        let same_work = report_of("ag_same", "same-work-run", "work");
+        assert!(store
+            .agent_clearance_adopt(&actor, "ag_same", WORK, TIED)
+            .unwrap());
+        let same = store.resolve_clearance("ag_same").unwrap().filter.unwrap();
+        let elsewhere = store
+            .compartment_filter(&["source:git".into()])
+            .unwrap()
+            .with_own_reports(
+                "ag_same",
+                &identity(
+                    &store.agent_clearance_stored("ag_same").unwrap().unwrap().0,
+                    TIED,
+                ),
+            );
+        assert!(same.admits(&label(&same_work)));
+        assert!(sql_admits(&same, &same_work));
+        assert!(elsewhere.admits(&label(&same_work)), "by its value");
+        // a text that isn't a clearance names none: no report of it counts
+        assert_eq!(identity("not a clearance", TIED), "");
     }
 }

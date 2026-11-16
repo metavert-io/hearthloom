@@ -11,7 +11,7 @@
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-let api, apiPost, confirmDanger;
+let api, apiPost, apiDelete, confirmDanger;
 
 export const CLASS_LABEL = {
   read: "Look things up",
@@ -51,7 +51,7 @@ const GOALS = [
 
 let data = null;
 let view = null;
-const ui = { adding: null, openAgent: null, goal: [], poolAdding: false };
+const ui = { adding: null, openAgent: null, goal: [], poolAdding: false, addingOrder: null };
 
 const depthBadge = (depth) => depth && DEPTH[depth]
   ? `<span class="agent-depth" data-depth="${esc(depth)}" title="${esc(DEPTH[depth][1])}">${esc(DEPTH[depth][0])}</span>` : "";
@@ -124,6 +124,12 @@ export function wireApprovals(host, apiPostFn, after) {
 async function load() {
   try {
     data = await api("/v1/agents");
+    // standing orders (v78): owner-only to read; shown once the vault is open
+    if (!data.locked) {
+      const listed = await api("/v1/orders").catch(() => ({ orders: [] }));
+      data.orders = listed.orders || [];
+      data.order_topics = listed.topics;
+    }
   } catch (err) {
     view.querySelector("#agents-body").innerHTML = `<div class="card"><p class="meta">${esc(err.message)}</p></div>`;
     return;
@@ -151,6 +157,7 @@ function paint() {
       ${d.peer ? `<button class="btn btn-quiet agent-move-here">move it to this machine</button>` : ""}</div>
       ${e.clearance ? `<p class="meta">It ${esc(e.clearance.says)}.</p>` : ""}
       ${charterSection(e.id, e.charter, e.harness)}
+      ${ordersSection(e)}
       <p class="meta agent-status" hidden></p></div>`).join("");
   body.innerHTML = `${waiting}
     <div class="section-title" style="margin-top:var(--s5)">your agents
@@ -321,6 +328,109 @@ function chainCard() {
   </div>`;
 }
 
+/* ————— standing orders (v78) —————
+   Work an agent does on a schedule or a trigger without being asked each
+   time. Each run is decided like any task (its rules, clearance, charter
+   and envelope). An order kept as a procedure runs a script with no model —
+   the commit you approved, read from git, never the folder's files; a new
+   commit waits for your approval, and a failing one wakes the agent to fix
+   it. Moving an agent pauses its orders until you resume them where it
+   lands. */
+const shortTime = (t) => (t || "").replace("T", " ").slice(0, 16);
+
+function orderRow(o) {
+  const ord = o.order;
+  const when = [o.schedule_text, o.trigger_text].filter(Boolean).join("; ") || "never";
+  const p = o.procedure;
+  const last = o.last_run;
+  return `
+    <div class="order-row" data-order="${esc(ord.id)}">
+      <div class="task-row" style="flex-wrap:wrap; align-items:baseline">
+        <b>${esc(ord.name)}</b>
+        <span class="agent-status-tag" data-status="${esc(o.state)}">${esc(o.state)}</span>
+        <span class="meta">${esc(when)}</span>
+      </div>
+      <div class="meta">${esc(ord.objective)}</div>
+      ${o.why ? `<div class="meta">${esc(o.why)}</div>` : ""}
+      <div class="meta">${last ? `last run: ${esc(last.kind)} ${esc(shortTime(last.at))} UTC — ${esc(last.status)}${
+        last.unenforced ? " (unenforced: it asked first)" : ""}` : "no runs yet"}${
+        o.next_run ? ` · next: ${esc(shortTime(o.next_run))} UTC` : ""}</div>
+      ${p ? `<div class="meta">procedure <code>${esc(p.path)}</code> ${p.commit
+        ? `at <code>${esc(p.commit.slice(0, 12))}</code>` : "— no commit approved yet"}</div>` : ""}
+      <div class="tend-actions">
+        <button class="btn btn-quiet order-run">run now</button>
+        <button class="btn btn-quiet order-toggle">${ord.enabled ? "pause" : "resume"}</button>
+        ${p ? `<button class="btn btn-quiet order-review">review its procedure…</button>
+          <button class="btn btn-quiet order-inputs">its inputs changed</button>` : ""}
+        <button class="btn btn-quiet order-delete">delete…</button>
+      </div>
+      <div class="order-review-box" hidden></div>
+      <p class="meta order-note" hidden></p>
+    </div>`;
+}
+
+function ordersSection(agent) {
+  const list = (data.orders || []).filter((o) => o.order.agent_id === agent.id);
+  const adding = ui.addingOrder === agent.id;
+  const claude = agent.harness === "claude_code";
+  const needs = (data.classes || []).filter((c) => c !== "other").map((c) => `
+    <label class="meta"><input type="checkbox" class="order-need" value="${esc(c)}" ${c === "read" ? "checked" : ""}>
+      ${esc(CLASS_LABEL[c] || c)}</label>`).join("");
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  return `
+    <div class="agent-orders" data-orders-for="${esc(agent.id)}">
+      <div class="meta" style="margin-top:var(--s3)"><b>Standing orders</b> — work it does on a schedule or a
+        trigger without being asked each time. Each run is decided like any task it gets: by its rules, its
+        clearance, its charter and its envelope. Its reports are its own memories, never your words.</div>
+      ${list.map(orderRow).join("") || `<p class="meta">none yet</p>`}
+      ${adding ? `
+      <div class="order-form" style="margin-top:var(--s2)">
+        <div class="searchbar" style="flex-wrap:wrap; align-items:end">
+          <label class="meta agent-field">name <input class="order-name" maxlength="60" placeholder="daily-digest"></label>
+          <label class="meta agent-field" style="flex:1">what it's for, in your words
+            <textarea class="order-objective" rows="2" placeholder="Summarise what changed in the project folder."></textarea></label>
+          <label class="meta agent-field" style="flex:1">what to report
+            <textarea class="order-report" rows="2" placeholder="Three lines, newest first."></textarea></label>
+        </div>
+        <div class="searchbar" style="flex-wrap:wrap; align-items:end">
+          <label class="meta agent-field">when
+            <select class="order-when">
+              <option value="daily">every day at…</option>
+              <option value="weekly">every week on…</option>
+              <option value="hours">every N hours</option>
+              <option value="episode">when new memories of a source arrive</option>
+              <option value="notification">on a notification from…</option>
+              <option value="topic">on an event this machine publishes</option>
+            </select></label>
+          <label class="meta agent-field order-w order-w-daily order-w-weekly">time <input class="order-at" value="07:30" style="width:5em"></label>
+          <label class="meta agent-field order-w order-w-weekly" hidden>day
+            <select class="order-day">${["mon", "tue", "wed", "thu", "fri", "sat", "sun"].map((d) => `<option>${d}</option>`).join("")}</select></label>
+          <label class="meta agent-field order-w order-w-daily order-w-weekly">time zone <input class="order-tz" value="${esc(tz)}" style="width:12em"></label>
+          <label class="meta agent-field order-w order-w-hours" hidden>every <input class="order-every" type="number" min="1" max="168" value="6" style="width:4em"> hours</label>
+          <label class="meta agent-field order-w order-w-episode" hidden>source <input class="order-source" placeholder="git"></label>
+          <label class="meta agent-field order-w order-w-notification" hidden>origin <input class="order-origin" placeholder="plugin:scanner"></label>
+          <label class="meta agent-field order-w order-w-notification" hidden>key starts with <input class="order-prefix" placeholder="act-now:"></label>
+          <label class="meta agent-field order-w order-w-topic" hidden>event
+            <select class="order-topic">${(data.order_topics || ["operational.changed", "notification.created", "mail.matched"])
+              .map((t) => `<option>${esc(t)}</option>`).join("")}</select></label>
+          <label class="meta agent-field order-w order-w-episode order-w-notification order-w-topic" hidden>at most every
+            <input class="order-gap" type="number" min="5" value="60" style="width:5em"> minutes</label>
+        </div>
+        ${claude ? `<label class="meta agent-field" style="display:block">keep it as a procedure — a script in its
+          working folder, run with no model (optional)
+          <input class="order-procedure" placeholder="scripts/digest.sh"></label>
+          <p class="meta">A procedure runs only at a commit you approve: until then, and whenever the folder moves
+            on, it waits. When it fails, the agent is asked to fix it on a branch, for your approval.</p>` : ""}
+        <div class="searchbar" style="flex-wrap:wrap"><span class="meta"><b>what a run needs</b></span>${needs}</div>
+        <div class="searchbar" style="flex-wrap:wrap">
+          <button class="btn order-create">make the order</button>
+          <button class="btn btn-quiet order-cancel">cancel</button>
+        </div>
+        <p class="meta order-form-note" hidden></p>
+      </div>` : `<button class="btn btn-quiet order-add">+ standing order</button>`}
+    </div>`;
+}
+
 /* ————— the Claude account(s) Claude Code agents run on (0.5.85) —————
    Most people have one subscription: one row, its usage, how much of it
    agents may use, and a quiet way to add another. Moving on to the next
@@ -418,6 +528,10 @@ function agentCard(entry) {
       <button class="btn btn-quiet agent-open">${open ? "close" : "set up…"}</button>
     </div>
     ${entry.charter?.role ? `<p class="meta">${esc(entry.charter.role)}</p>` : ""}
+    ${entry.moving ? `<p class="meta">A move of it to another machine began here, so it does nothing here — no task
+      starts, no order fires — and its standing orders are paused. Move it again to finish; once it has landed,
+      resume its orders on that machine.</p>` : ""}
+    ${ordersSection(a)}
     ${open ? `
     <div class="agent-panel">
       <div class="searchbar" style="flex-wrap:wrap; align-items:end">
@@ -613,7 +727,8 @@ function activity() {
     const live = ["proposed", "queued", "running"].includes(t.status);
     return `<tr><td>${esc(t.created_at.slice(0, 16).replace("T", " "))}</td>
       <td>${t.preset === "fetch" ? `<span class="task-tag plain-tag" title="no secrets, no key to your record, writes only in a scratch folder">fetch</span> ` : ""}${
-        t.chain_from ? `<span class="task-tag plain-tag" title="told what a fetch task brought back, as quoted data">then</span> ` : ""}${esc(t.request)}${t.brief_limited
+        t.chain_from ? `<span class="task-tag plain-tag" title="told what a fetch task brought back, as quoted data">then</span> ` : ""}${
+        t.order_id ? `<span class="task-tag plain-tag" title="a run of a standing order">${t.preset === "procedure" ? "procedure" : "order"}</span> ` : ""}${esc(t.request)}${t.brief_limited
         ? `<div class="meta agent-limited">🔒 ${esc(t.brief_limited)}</div>` : ""}</td><td>${esc(agent?.name || "—")}</td>
       <td><span class="agent-status-tag" data-status="${esc(t.status)}">${esc(t.status)}</span></td>
       <td class="meta">${esc((t.result || t.error || "").slice(0, 200))}</td>
@@ -825,8 +940,12 @@ function wire(body) {
     if (!btn) return;
     btn.onclick = async () => {
       btn.disabled = true;
-      const res = await post("/v1/agents", { action: "move_from_peer", id: card.dataset.elsewhere }, card.querySelector(".agent-status"));
-      if (res) load(); else btn.disabled = false;
+      const status = card.querySelector(".agent-status");
+      const res = await post("/v1/agents", { action: "move_from_peer", id: card.dataset.elsewhere }, status);
+      // here, but the other machine wasn't told: it says so, and moving it
+      // here again settles it
+      if (res?.note) { note(status, res.note); btn.disabled = false; }
+      else if (res) load(); else btn.disabled = false;
     };
   });
   body.querySelectorAll(".agent-cancel").forEach((b) => {
@@ -936,10 +1055,132 @@ function wire(body) {
     }, chainNote);
     if (res) { await load(); note(body.isConnected ? chainNote : document.querySelector("#chain-note"), "handed on — see below"); }
   };
+
+  wireOrders(body, post, note);
+}
+
+/* standing orders: make one, and act on each */
+function wireOrders(body, post, note) {
+  body.querySelectorAll(".agent-orders").forEach((box) => {
+    const agentId = box.dataset.ordersFor;
+    const add = box.querySelector(".order-add");
+    if (add) add.onclick = () => { ui.addingOrder = agentId; paint(); };
+    const cancel = box.querySelector(".order-cancel");
+    if (cancel) cancel.onclick = () => { ui.addingOrder = null; paint(); };
+    const whenSel = box.querySelector(".order-when");
+    const showWhen = () => box.querySelectorAll(".order-w").forEach((el) => {
+      el.hidden = !el.classList.contains(`order-w-${whenSel.value}`);
+    });
+    if (whenSel) { whenSel.onchange = showWhen; showWhen(); }
+    const create = box.querySelector(".order-create");
+    if (create) create.onclick = async () => {
+      const formNote = box.querySelector(".order-form-note");
+      const v = (cls) => box.querySelector(cls)?.value.trim() || "";
+      const order = {
+        agent: agentId, name: v(".order-name"), objective: v(".order-objective"), report: v(".order-report"),
+        needs: [...box.querySelectorAll(".order-need:checked")].map((b) => b.value),
+      };
+      const gap = Number(v(".order-gap")) || 60;
+      const when = whenSel.value;
+      if (when === "daily") order.schedule = { kind: "daily", at: v(".order-at"), tz: v(".order-tz") };
+      else if (when === "weekly") order.schedule = { kind: "weekly", day: v(".order-day"), at: v(".order-at"), tz: v(".order-tz") };
+      else if (when === "hours") order.schedule = { kind: "hours", every: Number(v(".order-every")) || 1 };
+      else if (when === "episode") order.trigger = { kind: "episode", source: v(".order-source"), every_minutes: gap };
+      else if (when === "notification") {
+        order.trigger = { kind: "notification", origin: v(".order-origin"), key_prefix: v(".order-prefix"), every_minutes: gap };
+      } else order.trigger = { kind: "topic", topic: v(".order-topic"), every_minutes: gap };
+      const path = v(".order-procedure");
+      if (path) order.procedure = { path };
+      if (!order.name || !order.objective) { note(formNote, "give it a name and say what it's for"); return; }
+      if (await post("/v1/orders", order, formNote)) { ui.addingOrder = null; await load(); }
+    };
+  });
+
+  body.querySelectorAll("[data-order]").forEach((row) => {
+    const id = row.dataset.order;
+    const order = (data.orders || []).find((o) => o.order.id === id);
+    if (!order) return;
+    const rowNote = row.querySelector(".order-note");
+    const at = (rest = "") => `/v1/orders/${encodeURIComponent(id)}${rest}`;
+    const after = async (text) => {
+      await load();
+      note(document.querySelector(`[data-order="${CSS.escape(id)}"] .order-note`), text);
+    };
+    row.querySelector(".order-run").onclick = async () => {
+      const card = await post(at("/run"), {}, rowNote);
+      if (card) after(card.task?.status === "proposed" ? "a run was made — it waits for your OK above"
+        : card.task?.status === "refused" ? `refused: ${card.task.error || "your rules don't allow it"}` : "a run was made");
+    };
+    row.querySelector(".order-toggle").onclick = async () => {
+      if (await post(at(order.order.enabled ? "/pause" : "/resume"), {}, rowNote)) {
+        after(order.order.enabled ? "paused" : "resumed — its latest slot runs once");
+      }
+    };
+    const inputs = row.querySelector(".order-inputs");
+    if (inputs) inputs.onclick = async () => {
+      const ok = await confirmDanger({
+        title: "Ask the agent to check its procedure?",
+        body: "Tell it what the procedure works on has changed: an agent run is made (decided by its rules) to " +
+          "check the script and, if needed, fix it on a branch. A fix waits for your approval before it runs.",
+        action: "ask it",
+      });
+      if (ok && await post(at("/inputs-changed"), {}, rowNote)) after("asked — the run is in the activity below");
+    };
+    const review = row.querySelector(".order-review");
+    if (review) review.onclick = () => reviewProcedure(row, at, post, note, after);
+    row.querySelector(".order-delete").onclick = async () => {
+      const ok = await confirmDanger({
+        title: `Delete the order "${order.order.name}"?`,
+        body: "It stops on every one of your machines. Its past runs and reports stay.",
+        action: "delete",
+      });
+      if (!ok) return;
+      try { await apiDelete(at()); await load(); } catch (err) { note(rowNote, `✗ ${err.message}`); }
+    };
+  });
+}
+
+/* THE REVIEW GATE: what the folder's new commit changes — files and line
+   counts, never content — and approving it. */
+async function reviewProcedure(row, at, post, note, after) {
+  const boxEl = row.querySelector(".order-review-box");
+  const rowNote = row.querySelector(".order-note");
+  let d;
+  try { d = await api(at()); } catch (err) { note(rowNote, `✗ ${err.message}`); return; }
+  const s = d.procedure_status || {};
+  boxEl.hidden = false;
+  if (!s.here) {
+    boxEl.innerHTML = `<p class="meta">Its agent lives on another machine: review and approve its procedure there,
+      where its folder is.</p>`;
+    return;
+  }
+  const pending = s.pending && s.pending.files ? s.pending : null;
+  const files = pending ? pending.files.map((f) => `<div>+${esc(f.added)} −${esc(f.removed)}  ${esc(f.path)}</div>`).join("") : "";
+  boxEl.innerHTML = `
+    ${s.enforced ? `<p class="meta">Its envelope holds here: the sandbox keeps the script's writes and network
+      inside it.</p>` : (s.notes || []).map((n) => `<p class="agent-hidden">⚠ ${esc(n)}</p>`).join("")}
+    <p class="meta">approved: ${s.commit ? `<code>${esc(s.commit.slice(0, 12))}</code>` : "nothing yet"} · the folder is at
+      ${s.head ? `<code>${esc(s.head.slice(0, 12))}</code>` : "no commit"}${s.ready ? " — the approved commit, ready to run" : ""}</p>
+    ${pending ? `<p class="meta">What it changes (${esc(pending.file_count)} file${pending.file_count === 1 ? "" : "s"},
+      +${esc(pending.added)} −${esc(pending.removed)} lines) — read the change itself in the folder before you approve:</p>
+      <div class="order-diff">${files}${pending.file_count > pending.shown ? "<div>…</div>" : ""}</div>
+      <button class="btn order-approve">approve ${esc(s.head.slice(0, 12))}…</button>`
+      : s.pending?.error ? `<p class="meta">✗ ${esc(s.pending.error)}</p>` : ""}`;
+  const approve = boxEl.querySelector(".order-approve");
+  if (approve) approve.onclick = async () => {
+    const ok = await confirmDanger({
+      title: `Approve commit ${s.head.slice(0, 12)}?`,
+      body: `From now on this exact commit runs on the order's schedule with no model: ${pending.file_count} ` +
+        `file(s) changed, +${pending.added} −${pending.removed} lines. It runs inside the agent's envelope` +
+        `${s.enforced ? "" : " — which can't be held here, so each run asks you first"}.`,
+      action: "approve",
+    });
+    if (ok && await post(at("/procedure"), { commit: s.head }, rowNote)) after("approved — it runs from its next slot");
+  };
 }
 
 export async function mount(target, helpers) {
-  ({ api, apiPost, confirmDanger } = helpers);
+  ({ api, apiPost, apiDelete, confirmDanger } = helpers);
   view = target;
   view.innerHTML = `
     <span class="eyebrow">agents</span>
@@ -956,6 +1197,14 @@ export async function mount(target, helpers) {
       agents start without). A Claude Code agent also has an envelope on its machine: the hosts it may reach, the
       folders it may write, the secrets its runs get, and Claude Code's sandbox. Approvals cover what crosses the
       envelope — and where this machine can't hold part of it, the page says so and it's treated as open.</p>
+    <p class="subhead">Standing orders keep work moving without you asking each time: daily at a time, weekly, every
+      few hours, or when something arrives. Only the machine that hosts the agent runs them; a slot missed while it
+      was off runs once when it's back, and pausing an order holds a run already waiting too. Every run is decided by
+      the same rules, and its report is the agent's own
+      memory, in what it may read. An order can be kept as a procedure — a script in the agent's folder that runs
+      with no model, only at the commit you approved; where its envelope can't be held, each run asks first, and on
+      a machine that runs Hearthloom as root it doesn't run at all. If it fails, the agent is asked to fix it, and
+      the fix waits for your approval.</p>
     <div id="agents-body"><div class="loading"><span class="spinner"></span> …</div></div>`;
   await load();
 }

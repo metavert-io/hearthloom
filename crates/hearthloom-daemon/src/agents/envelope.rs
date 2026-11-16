@@ -240,16 +240,18 @@ fn check_host(raw: &str) -> Result<String> {
 }
 
 /// Does `path` — as written, or where it lands on disk, links resolved
-/// (`resolved`) — hold the Hearthloom data folder or lie inside it? One
-/// whose landing can't be told (a link to nowhere, a part that can't be
-/// read) counts as holding it (fail closed).
+/// (`root_at`, walked in a child process: a writable path can be on a
+/// mount that stopped answering) — hold the Hearthloom data folder or lie
+/// inside it? One whose landing can't be told (a link to nowhere, a part
+/// that can't be read, a walk that doesn't finish) counts as holding it
+/// (fail closed).
 fn touches_data_home(path: &Path, data_home: &Path) -> bool {
     let homes = [
         Some(data_home.to_path_buf()),
         data_home.canonicalize().ok(),
-        resolved(data_home),
+        root_at(data_home),
     ];
-    let Some(real) = resolved(path) else {
+    let Some(real) = root_at(path) else {
         return true;
     };
     [path.to_path_buf(), real].iter().any(|p| {
@@ -503,10 +505,13 @@ pub fn sandbox_support() -> Support {
 /// the sandbox or skips Hearthloom, if anything. List settings combine
 /// across sources, so the run's own settings can't take these back.
 pub fn folder_widens(cwd: &Path) -> Option<String> {
-    let path = cwd.join(".claude").join("settings.json");
-    let text = std::fs::read_to_string(&path).ok()?;
+    let unreadable = || Some("its .claude/settings.json, which Hearthloom can't read".into());
+    let text = match folder_settings(cwd) {
+        Ok(text) => text?,
+        Err(()) => return unreadable(),
+    };
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
-        return Some("its .claude/settings.json, which Hearthloom can't read".into());
+        return unreadable();
     };
     let listed = |p: &str| {
         v.pointer(p)
@@ -527,6 +532,119 @@ pub fn folder_widens(cwd: &Path) -> Option<String> {
         found.push("actions allowed without asking (those never reach Hearthloom)");
     }
     (!found.is_empty()).then(|| format!("its .claude/settings.json adds {}", found.join(", ")))
+}
+
+/// The most of a folder's settings file read (`folder_settings`).
+const SETTINGS_BYTES: u64 = 1 << 20;
+
+/// How long reading a folder's settings may take (`folder_settings`).
+const SETTINGS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The read `folder_settings` runs in its own process (`$1` the working
+/// folder, `$2` the most bytes to print): `.claude` a real folder and its
+/// settings a plain file, neither a link. Exit 4: there is none; any other
+/// failure: it can't be read.
+const READ_SETTINGS: &str = r#"[ -e "$1" ] || exit 4
+cd -P -- "$1" 2>/dev/null || exit 3
+[ -L .claude ] && exit 3
+[ -e .claude ] || exit 4
+[ -d .claude ] || exit 3
+[ -L .claude/settings.json ] && exit 3
+[ -e .claude/settings.json ] || exit 4
+[ -f .claude/settings.json ] || exit 3
+exec head -c "$2" .claude/settings.json"#;
+
+#[cfg(test)]
+thread_local! {
+    static SETTINGS_READ_FOR_TEST: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Tests: run this script for the read instead (None: the real one). Per
+/// thread.
+#[cfg(test)]
+pub(crate) fn settings_read_for_test(script: Option<&'static str>) {
+    SETTINGS_READ_FOR_TEST.with(|s| s.set(script));
+}
+
+fn settings_read() -> &'static str {
+    #[cfg(test)]
+    if let Some(script) = SETTINGS_READ_FOR_TEST.with(|s| s.get()) {
+        return script;
+    }
+    READ_SETTINGS
+}
+
+/// A working folder's `.claude/settings.json`, read without waiting on
+/// anything its writers control: IN A CHILD PROCESS, given `SETTINGS_WAIT`.
+/// `.claude` can be a mount of its own (a stalled NFS export, a dead FUSE
+/// daemon) while the working folder answers, and opening it or reading the
+/// file then never returns — a thread of the daemon stuck so can't even
+/// exit; a stuck child is left behind. `.claude` a real folder and the
+/// settings a plain file, neither a link, at most `SETTINGS_BYTES`. A link,
+/// a pipe (a read of it never ends), anything else, more than that, or a
+/// read that doesn't finish in time is one Hearthloom can't read: Err.
+/// Ok(None): there is none.
+fn folder_settings(cwd: &Path) -> std::result::Result<Option<String>, ()> {
+    // a folder whose read didn't finish is remembered for 30 seconds, so
+    // repeated asks don't each leave another stuck child (`mount_alive`)
+    static STALLED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    let stalled = STALLED.get_or_init(Default::default);
+    if stalled
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(cwd)
+        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
+    {
+        return Err(());
+    }
+    let read = read_folder_settings(cwd);
+    if read == Err(Stalled::Yes) {
+        stalled
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(cwd.to_path_buf(), std::time::Instant::now());
+    }
+    read.map_err(|_| ())
+}
+
+/// Why a folder's settings couldn't be read: the read didn't finish in
+/// time (`Yes`), or anything else (`No`).
+#[derive(Debug, PartialEq)]
+enum Stalled {
+    Yes,
+    No,
+}
+
+/// `folder_settings`' read, in its child process (`child_env::run_within`,
+/// given `SETTINGS_WAIT`; the script prints at most `SETTINGS_BYTES` + 1).
+fn read_folder_settings(cwd: &Path) -> std::result::Result<Option<String>, Stalled> {
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(settings_read())
+        .arg("sh")
+        .arg(cwd)
+        .arg((SETTINGS_BYTES + 1).to_string())
+        .env_clear()
+        .envs(crate::child_env::inherited());
+    let out = match crate::child_env::run_within(command, None, SETTINGS_WAIT) {
+        Ok(out) => out,
+        Err(crate::child_env::Unfinished::Stalled) => return Err(Stalled::Yes),
+        Err(_) => return Err(Stalled::No),
+    };
+    if out.stdout.len() as u64 > SETTINGS_BYTES {
+        return Err(Stalled::No);
+    }
+    match out.status.code() {
+        Some(0) => String::from_utf8(out.stdout)
+            .map(Some)
+            .map_err(|_| Stalled::No),
+        Some(4) => Ok(None),
+        _ => Err(Stalled::No),
+    }
 }
 
 /// What of an envelope actually holds on this machine, for this run.
@@ -704,15 +822,18 @@ pub fn for_run(
     }
 }
 
-/// A task's scratch folder (fetch tasks): under the data home's `agents/`
-/// folder, which is written fresh for every run and never exported.
+/// A task's scratch folder (a fetch's, or a procedure run's — its approved
+/// commit's files): under the data home's `agents/` folder, which is
+/// written fresh for every run and never exported.
 pub fn scratch_dir(state: &AppState, task_id: &str) -> PathBuf {
-    state
-        .home
-        .root()
-        .join("agents")
-        .join("scratch")
-        .join(task_id)
+    run_folders(state).join(task_id)
+}
+
+/// Where every task's scratch folder is (`scratch_dir`). Each is its own
+/// run's alone: no other run writes in one (`judge`, `run_settings`, a
+/// procedure's sandbox).
+pub fn run_folders(state: &AppState) -> PathBuf {
+    state.home.root().join("agents").join("scratch")
 }
 
 /// The folder a task runs in: its scratch folder for a fetch task, else
@@ -783,6 +904,18 @@ pub fn run_settings(env: &Envelope, cwd: &Path, enf: &Enforcement) -> Value {
     })
 }
 
+/// No other run's own folder (`run_folders`) is a run's to write: its
+/// sandbox denies them as well, should its working folder hold the data
+/// home (a fetch, whose folder is one of them, writes only in its own).
+pub fn deny_run_folders(settings: &mut Value, runs: &Path) {
+    if let Some(deny) = settings
+        .pointer_mut("/sandbox/filesystem/denyWrite")
+        .and_then(|d| d.as_array_mut())
+    {
+        deny.push(Value::from(runs.display().to_string()));
+    }
+}
+
 /// A FETCH'S TEMP FOLDER IS ITS SCRATCH FOLDER. Beside the working folder,
 /// Claude Code's sandbox leaves its per-user temp folder writable
 /// (`<CLAUDE_CODE_TMPDIR>/claude-<uid>/`; by default under `/tmp` on macOS
@@ -845,12 +978,12 @@ pub fn fetch_temp(settings: &mut Value, scratch: &Path) -> Vec<(String, String)>
 /// reach its commands (`run_plan`). Its sandbox also denies sandboxed
 /// commands the data home wherever it lies (`denyRead`) save the scratch
 /// folder itself (`allowRead`). Each path is given as written and resolved
-/// (the sandbox matches real paths). `judge` holds the same line for every
-/// call that names a path.
+/// (the sandbox matches real paths; `root_at`, walked in a child process).
+/// `judge` holds the same line for every call that names a path.
 pub fn fetch_reads(settings: &mut Value, data_home: &Path, scratch: &Path) {
     let forms = |p: &Path| -> Vec<Value> {
         let mut out: Vec<String> = vec![p.display().to_string()];
-        if let Some(real) = resolved(p) {
+        if let Some(real) = root_at(p) {
             let real = real.display().to_string();
             if !out.contains(&real) {
                 out.push(real);
@@ -1008,61 +1141,198 @@ pub fn judge_bash(
 /// path through a link that leads out is not. A path — or a root — whose
 /// folders don't exist yet (a write tool makes them) is judged by its
 /// nearest folder that does, resolved, plus the names still to be made.
+/// Both walked in a child process (`written_at`, `root_at`); never a path
+/// with a `.` or `..` part, nor one whose landing can't be told.
 fn inside(path: &str, cwd: &Path, root: &Path) -> bool {
-    let p = Path::new(path);
-    let p = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        cwd.join(p)
-    };
-    match (resolved(&p), resolved(root)) {
-        (Some(real), Some(root)) => real.starts_with(&root),
-        _ => false,
-    }
+    lands_inside(
+        written_at(path, Some(cwd)).as_deref(),
+        path,
+        root_at(root).as_deref(),
+    )
 }
 
 /// Does a run's folder have a glob character (`*`, `?`, `[`) in its path —
 /// as written, or where it lands on disk, links resolved, folders still to
-/// be made laid on the nearest that exists (`resolved`)? The process runs
-/// in the folder it lands in. One whose landing can't be told counts as
-/// having one (fail closed).
+/// be made laid on the nearest that exists (`root_at`, walked in a child
+/// process)? The process runs in the folder it lands in. One whose landing
+/// can't be told counts as having one (fail closed).
 pub fn glob_in_path(cwd: &Path) -> bool {
     let glob = |p: &Path| p.to_string_lossy().contains(['*', '?', '[']);
-    glob(cwd) || resolved(cwd).is_none_or(|real| glob(&real))
+    glob(cwd) || root_at(cwd).is_none_or(|real| glob(&real))
 }
 
-/// Where a path lands on disk: links resolved up to the nearest part that
-/// exists, the names still to be made laid on it. None when that can't be
-/// told — a `.` or `..` part, a link to nowhere (a write through it lands
-/// wherever it points), a part that can't be read.
-fn resolved(p: &Path) -> Option<PathBuf> {
-    if p.components().any(|c| {
+/// Does a path have a `.` or `..` part?
+fn dotted(p: &Path) -> bool {
+    p.components().any(|c| {
         matches!(
             c,
             std::path::Component::ParentDir | std::path::Component::CurDir
         )
-    }) {
+    })
+}
+
+/// Is a write a tool names `path`, landing at `real` (`written_at`), inside
+/// the root landing at `root` (`root_at`)? Never for a path with a `.` or
+/// `..` part, nor where either landing can't be told.
+fn lands_inside(real: Option<&Path>, path: &str, root: Option<&Path>) -> bool {
+    match (real, root) {
+        (Some(real), Some(root)) if !dotted(Path::new(path)) => real.starts_with(root),
+        _ => false,
+    }
+}
+
+/// Does a write landing at `real` (`written_at`) land clear of every run
+/// folder under the one landing at `runs` (`root_at(run_folders)`) but the
+/// one landing at `own`? False when a landing can't be told (None).
+fn clear_of_other_runs(real: Option<&Path>, runs: Option<&Path>, own: Option<&Path>) -> bool {
+    let (Some(real), Some(runs)) = (real, runs) else {
+        return false;
+    };
+    !real.starts_with(runs) || own.is_some_and(|own| real.starts_with(own))
+}
+
+/// How long the walk of a write tool's path may take (`written_at`).
+const WALK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The walk `written_at` runs in its own process (`$1` an absolute path),
+/// part by part as the system walks it: a part that exists is resolved
+/// (links followed), `..` goes to the parent of where the walk is, a part
+/// that doesn't exist yet is a name to be made. Prints where it lands;
+/// exits 3 when that can't be told — a link to nowhere, a folder it can't
+/// pass, a name under something that isn't a folder. A folder that exists
+/// is named as the disk names it (`realpath`): on a disk that ignores case
+/// `agents/SCRATCH` IS `agents/scratch`, and the walk must say so, as it
+/// says it for the roots compared with (`root_at`) — `cd -P` and `pwd -P`
+/// keep the spelling they were given. No `realpath` to run: can't be told.
+const WALK_PATH: &str = r#"unset CDPATH
+set -f
+real() { r=$(realpath -- "$1" 2>/dev/null && echo x) || exit 3; r=${r%??}; }
+at=/
+IFS=/
+for part in $1; do
+  case $part in
+    ''|.) ;;
+    ..) at=${at%/*}; [ -n "$at" ] || at=/ ;;
+    *)
+      if [ -e "$at" ] && { [ ! -d "$at" ] || [ ! -x "$at" ]; }; then exit 3; fi
+      if [ "$at" = / ]; then next=/$part; else next=$at/$part; fi
+      if [ -d "$next" ]; then
+        real "$next"; at=$r
+      elif [ -e "$next" ]; then
+        hops=0
+        while [ -L "$next" ]; do
+          hops=$((hops + 1)); [ "$hops" -le 40 ] || exit 3
+          t=$(readlink -- "$next" && echo x) || exit 3; t=${t%??}
+          case $t in /*) next=$t ;; *) next=${next%/*}/$t ;; esac
+        done
+        dir=${next%/*}; [ -n "$dir" ] || dir=/
+        real "$dir"
+        if [ "$r" = / ]; then at=/${next##*/}; else at=$r/${next##*/}; fi
+      elif [ -L "$next" ]; then
+        exit 3
+      else
+        at=$next
+      fi ;;
+  esac
+done
+printf '%s' "$at""#;
+
+#[cfg(test)]
+thread_local! {
+    static WALK_FOR_TEST: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Tests: run this script for the walk instead (None: the real one). Per
+/// thread.
+#[cfg(test)]
+pub(crate) fn walk_for_test(script: Option<&'static str>) {
+    WALK_FOR_TEST.with(|s| s.set(script));
+}
+
+fn walk_script() -> &'static str {
+    #[cfg(test)]
+    if let Some(script) = WALK_FOR_TEST.with(|s| s.get()) {
+        return script;
+    }
+    WALK_PATH
+}
+
+/// WHERE A WRITE TOOL'S PATH LANDS (`path` as it names it, relative to
+/// `cwd`), walked IN A CHILD PROCESS given `WALK_WAIT` (`WALK_PATH`): the
+/// path is the tool's choice and may pass through a mount that stopped
+/// answering (`dead/../x` goes through `dead` first), where a thread of
+/// the daemon would never return — nor could the daemon exit. None when
+/// that can't be told: a relative path with no folder, a link to nowhere,
+/// a part that can't be read, a walk that doesn't finish in time (that
+/// path then remembered for 30 seconds, so asking again leaves no more
+/// stuck children).
+fn written_at(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let p = Path::new(path);
+    let full = match (p.is_absolute(), cwd) {
+        (true, _) => p.to_path_buf(),
+        (false, Some(cwd)) => cwd.join(p),
+        (false, None) => return None,
+    };
+    walk(full)
+}
+
+/// WHERE A ROOT LANDS — the working folder, a write path the envelope
+/// allows, the run folders — walked as a write's path is (`walk`), never on
+/// a thread of the daemon: a working folder or a write path can be on a
+/// mount that stopped answering. A root not made yet is judged by its
+/// nearest folder that exists, plus the names still to be made. None for a
+/// root that isn't absolute or has a `.` or `..` part, or whose landing
+/// can't be told (a link to nowhere, a walk that doesn't finish).
+fn root_at(root: &Path) -> Option<PathBuf> {
+    if !root.is_absolute() || dotted(root) {
         return None;
     }
-    // up to the nearest part that exists; the names above it are new
-    let mut at: &Path = p;
-    let mut new_names = Vec::new();
-    let existing = loop {
-        match std::fs::symlink_metadata(at) {
-            Ok(_) => break at.canonicalize().ok()?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                new_names.push(at.file_name()?);
-                at = at.parent()?;
-            }
-            Err(_) => return None,
+    walk(root.to_path_buf())
+}
+
+/// The walk of an absolute path (`WALK_PATH`) in a child process given
+/// `WALK_WAIT`; a path whose walk didn't finish is remembered for 30
+/// seconds and not walked again meanwhile.
+fn walk(full: PathBuf) -> Option<PathBuf> {
+    static STALLED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    if !full.is_absolute() {
+        return None;
+    }
+    let stalled = STALLED.get_or_init(Default::default);
+    if stalled
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&full)
+        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
+    {
+        return None;
+    }
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(walk_script())
+        .arg("sh")
+        .arg(&full)
+        .env_clear()
+        .envs(crate::child_env::inherited());
+    match crate::child_env::run_within(command, None, WALK_WAIT) {
+        Ok(out) if out.status.success() && !out.stdout.is_empty() => {
+            use std::os::unix::ffi::OsStringExt;
+            Some(PathBuf::from(std::ffi::OsString::from_vec(out.stdout)))
+                .filter(|landed| landed.is_absolute())
         }
-    };
-    Some(
-        new_names
-            .iter()
-            .rev()
-            .fold(existing, |real, name| real.join(name)),
-    )
+        Err(crate::child_env::Unfinished::Stalled) => {
+            stalled
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(full, std::time::Instant::now());
+            None
+        }
+        _ => None,
+    }
 }
 
 const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
@@ -1095,6 +1365,36 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
             .or_else(|| input["notebook_path"].as_str());
         // a relative path is the process's own folder's
         let base_dir = run.as_ref().map(|r| r.cwd.clone()).or_else(|| cwd.clone());
+        // where it lands, walked once, in a child process (`written_at`)
+        let landed = path.and_then(|p| written_at(p, base_dir.as_deref()));
+        // ANOTHER RUN'S FOLDER IS NEVER WRITTEN, whatever the policy: a
+        // procedure runs its approved commit's files from its run folder, so
+        // a write there would run code nobody approved, with that run's
+        // secrets. Refused before any policy — and so is a write whose
+        // landing place can't be told. A fetch writes in its own. (Its
+        // files are read-only besides — `procedure::export` — so a link
+        // swapped in after this decision leads a write nowhere.)
+        if path.is_some() {
+            // every root walked in a child too (`root_at`), only once the
+            // write's own landing is known
+            let clear = landed.is_some() && {
+                let runs = root_at(&run_folders(state));
+                let own = fetch
+                    .then(|| scratch_dir(state, &task.id))
+                    .and_then(|own| root_at(&own));
+                clear_of_other_runs(landed.as_deref(), runs.as_deref(), own.as_deref())
+            };
+            if !clear {
+                return Judgement {
+                    classes: vec!["files"],
+                    why: None,
+                    refuse: Some(
+                        "it writes in another run's own folder, or where Hearthloom can't tell"
+                            .to_string(),
+                    ),
+                };
+            }
+        }
         let roots: Vec<PathBuf> = if fetch {
             vec![scratch_dir(state, &task.id)]
         } else {
@@ -1103,8 +1403,10 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                 .chain(env.write_paths.iter().map(|p| super::expand_home(p)))
                 .collect()
         };
-        let within = match (path, &base_dir) {
-            (Some(p), Some(dir)) => roots.iter().any(|root| inside(p, dir, root)),
+        let within = match (path, &base_dir, &landed) {
+            (Some(p), Some(_), Some(_)) => roots
+                .iter()
+                .any(|root| lands_inside(landed.as_deref(), p, root_at(root).as_deref())),
             _ => false,
         };
         if !within {
@@ -1695,5 +1997,230 @@ mod tests {
             .contains("never reach Hearthloom"));
         std::fs::write(tmp.path().join(".claude/settings.json"), "{ not json").unwrap();
         assert!(folder_widens(tmp.path()).is_some(), "unreadable counts");
+    }
+
+    /// A FOLDER'S SETTINGS ARE READ WITHOUT WAITING: whoever writes in the
+    /// working folder can make its settings a pipe (a read never ends), a
+    /// link to one, or a link into a mount that never answers, and the folder
+    /// itself still answers its probe. None of them is waited on: each is a
+    /// file Hearthloom can't read (so the folder counts as widened).
+    #[test]
+    fn test_a_folders_settings_that_could_hold_the_read_are_not_waited_on() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let within = |cwd: PathBuf| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(folder_widens(&cwd));
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("the read waited on the folder's settings")
+        };
+        let piped = tmp.path().join("piped");
+        std::fs::create_dir_all(piped.join(".claude")).unwrap();
+        let fifo =
+            std::ffi::CString::new(piped.join(".claude/settings.json").as_os_str().as_bytes())
+                .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(within(piped.clone()).unwrap().contains("can't read"));
+        // a link to it
+        let linked = tmp.path().join("linked");
+        std::fs::create_dir_all(linked.join(".claude")).unwrap();
+        std::os::unix::fs::symlink(
+            piped.join(".claude/settings.json"),
+            linked.join(".claude/settings.json"),
+        )
+        .unwrap();
+        assert!(within(linked).unwrap().contains("can't read"));
+        // a linked `.claude` folder holding it
+        let folder = tmp.path().join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::os::unix::fs::symlink(piped.join(".claude"), folder.join(".claude")).unwrap();
+        assert!(within(folder).unwrap().contains("can't read"));
+        // too much to be settings
+        let big = tmp.path().join("big");
+        std::fs::create_dir_all(big.join(".claude")).unwrap();
+        std::fs::write(
+            big.join(".claude/settings.json"),
+            vec![b' '; SETTINGS_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(within(big).unwrap().contains("can't read"));
+        // none at all is still none
+        assert!(within(tmp.path().to_path_buf()).is_none());
+    }
+
+    /// …NOR ON A MOUNT THAT NEVER ANSWERS: `.claude` can be a mount of its
+    /// own (a stalled NFS export, a dead FUSE daemon) while the working
+    /// folder answers its probe, and opening it or reading its settings
+    /// then never returns. The read runs in a child process given
+    /// `SETTINGS_WAIT`: one that never finishes is settings Hearthloom
+    /// can't read (the folder counts as widened), told within moments —
+    /// and remembered for a while, so asking again leaves no more stuck
+    /// children behind.
+    #[test]
+    fn test_a_folders_settings_read_that_never_answers_is_not_waited_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        std::fs::write(tmp.path().join(".claude/settings.json"), "{}").unwrap();
+        assert_eq!(folder_settings(tmp.path()), Ok(Some("{}".to_string())));
+        // the read stalls, as it would on such a mount
+        settings_read_for_test(Some("exec sleep 60"));
+        let started = std::time::Instant::now();
+        let read = folder_settings(tmp.path());
+        let waited = started.elapsed();
+        settings_read_for_test(None);
+        assert_eq!(read, Err(()));
+        assert!(
+            waited < SETTINGS_WAIT + std::time::Duration::from_secs(5),
+            "waited {waited:?}"
+        );
+        // remembered: no new read is started for it for now
+        let again = std::time::Instant::now();
+        assert!(folder_widens(tmp.path()).unwrap().contains("can't read"));
+        assert!(again.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    /// A WRITE TOOL'S PATH IS WALKED IN A CHILD PROCESS: `dead/../x.txt`
+    /// passes through `dead` before the `..`, and on a mount that stopped
+    /// answering that walk never returns. Walked for real it lands beside
+    /// `dead`; a walk that never finishes (as there) is a landing that
+    /// can't be told — the write is refused — told within moments, and
+    /// remembered for a while, so asking again starts no more walks.
+    #[test]
+    fn test_a_write_paths_walk_that_never_answers_is_not_waited_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(work.join("dead")).unwrap();
+        let real_work = work.canonicalize().unwrap();
+        let runs = tmp.path().join("home/agents/scratch");
+        assert_eq!(
+            written_at("dead/../x.txt", Some(&work)),
+            Some(real_work.join("x.txt"))
+        );
+        let through = work.join("dead/../y.txt").display().to_string();
+        // the walk stalls, as it would on such a mount
+        walk_for_test(Some("exec sleep 60"));
+        let started = std::time::Instant::now();
+        let landed = written_at(&through, None);
+        let waited = started.elapsed();
+        walk_for_test(None);
+        assert_eq!(landed, None);
+        assert!(!clear_of_other_runs(
+            landed.as_deref(),
+            root_at(&runs).as_deref(),
+            None
+        ));
+        assert!(
+            waited < WALK_WAIT + std::time::Duration::from_secs(5),
+            "waited {waited:?}"
+        );
+        // remembered: no new walk is started for it for now
+        let again = std::time::Instant::now();
+        assert_eq!(written_at(&through, None), None);
+        assert!(again.elapsed() < std::time::Duration::from_secs(1));
+        // the walk follows links as the system does: `..` after a link is
+        // taken where the link leads
+        #[cfg(unix)]
+        {
+            let away = tmp.path().join("away/deep");
+            std::fs::create_dir_all(&away).unwrap();
+            std::os::unix::fs::symlink(&away, work.join("to-away")).unwrap();
+            assert_eq!(
+                written_at("to-away/../z.txt", Some(&work)),
+                Some(tmp.path().canonicalize().unwrap().join("away/z.txt"))
+            );
+            std::os::unix::fs::symlink(tmp.path().join("nowhere"), work.join("gone")).unwrap();
+            assert_eq!(written_at("gone/../z.txt", Some(&work)), None);
+            assert_eq!(written_at("gone", Some(&work)), None);
+        }
+    }
+
+    /// A ROOT IS WALKED IN A CHILD PROCESS TOO: the working folder, a write
+    /// path or the run folders can be on a mount that stopped answering,
+    /// while the path written is somewhere that answers. A root whose walk
+    /// never finishes (as there) is one whose landing can't be told: a write
+    /// isn't inside it, nor clear of the run folders — told within moments.
+    #[test]
+    fn test_a_roots_walk_that_never_answers_is_not_waited_on() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let runs = tmp.path().join("home/agents/scratch");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        let elsewhere = tmp.path().join("elsewhere/x.txt").display().to_string();
+        let written = work.join("x.txt").display().to_string();
+        assert!(inside(&written, &work, &work));
+        let landed = written_at(&elsewhere, None);
+        assert!(clear_of_other_runs(
+            landed.as_deref(),
+            root_at(&runs).as_deref(),
+            None
+        ));
+        for root in [&work, &runs] {
+            // the walk of that root alone stalls, as it would on such a mount
+            let script: &'static str = Box::leak(
+                format!(
+                    "[ \"$1\" = '{}' ] && exec sleep 60\n{WALK_PATH}",
+                    root.display()
+                )
+                .into_boxed_str(),
+            );
+            walk_for_test(Some(script));
+            let started = std::time::Instant::now();
+            let landed = written_at(&written, None);
+            assert!(landed.is_some(), "the path written answers");
+            let at = root_at(root);
+            let held = if root == &work {
+                lands_inside(landed.as_deref(), &written, at.as_deref())
+            } else {
+                clear_of_other_runs(landed.as_deref(), at.as_deref(), None)
+            };
+            let waited = started.elapsed();
+            walk_for_test(None);
+            assert_eq!(at, None, "{}", root.display());
+            assert!(!held, "{} can't be told", root.display());
+            assert!(
+                waited < WALK_WAIT + std::time::Duration::from_secs(5),
+                "waited {waited:?}"
+            );
+        }
+    }
+
+    /// A CASE ALIAS OF A RUN FOLDER IS THAT FOLDER: on a disk that ignores
+    /// case, `agents/SCRATCH/<run>` is `agents/scratch/<run>`, and the walk
+    /// names it as the disk does — so a write through it is not clear of the
+    /// other runs' folders, and a working folder spelled otherwise still
+    /// holds its writes. (A disk that minds case has no such alias.)
+    #[test]
+    fn test_a_case_alias_of_a_run_folder_is_that_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runs = tmp.path().join("home/agents/scratch");
+        std::fs::create_dir_all(runs.join("t_other")).unwrap();
+        let alias = tmp.path().join("home/agents/SCRATCH");
+        if !alias.exists() {
+            return;
+        }
+        let write = alias.join("t_other/notes.txt").display().to_string();
+        let landed = written_at(&write, None);
+        assert!(landed.is_some());
+        assert!(!clear_of_other_runs(
+            landed.as_deref(),
+            root_at(&runs).as_deref(),
+            None
+        ));
+        // its own folder, under either spelling, is its own
+        let own = root_at(&runs.join("t_other"));
+        assert!(clear_of_other_runs(
+            landed.as_deref(),
+            root_at(&runs).as_deref(),
+            own.as_deref()
+        ));
+        // a working folder named with another spelling holds what's in it
+        let work = tmp.path().join("home/WORK");
+        std::fs::create_dir_all(tmp.path().join("home/work")).unwrap();
+        let written = tmp.path().join("home/work/a.txt").display().to_string();
+        assert!(inside(&written, &work, &work));
+        assert!(inside("b.txt", &work, &tmp.path().join("home/work")));
     }
 }

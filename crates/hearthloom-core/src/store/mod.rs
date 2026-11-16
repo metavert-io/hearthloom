@@ -41,6 +41,7 @@ mod notes;
 mod notifications;
 mod observations;
 mod opportunities;
+mod orders;
 mod owned;
 mod photo;
 mod plugins;
@@ -66,8 +67,8 @@ mod vectors;
 mod verdicts;
 
 pub use agents::{
-    decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, Policy, ACTION_CLASSES,
-    ENVELOPE_KEY, HARNESSES, MAX_BRIEF_LABELS, PRESETS, PRESET_FETCH,
+    decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, Policy, TaskStart,
+    ACTION_CLASSES, ENVELOPE_KEY, HARNESSES, MAX_BRIEF_LABELS, PRESETS, PRESET_FETCH,
 };
 pub use api_keys::{
     Access, ApiKeyClaims, ApiKeyRow, GrantVerdict, KeyGrants, API_KEY_SCOPES, REQUEST_WINDOW_SECS,
@@ -117,6 +118,10 @@ pub use notes::{NoteImport, NoteWriter, AGENT_ORIGIN, NATIVE_ORIGIN, RECIPE_KIND
 pub use notifications::{validate_link, NotificationRow};
 pub use observations::{ObservationIn, StoredObservation};
 pub use opportunities::OpportunityRow;
+pub use orders::{
+    order_slot, order_task_id, parse_order_slot, OrderIn, OrderRow, OrderTask, CONSUMED_DAYS,
+    ORDER_BRIEF_CHARS, PRESET_PROCEDURE, RUN_KINDS,
+};
 pub use owned::{
     git_author, git_commit_concern, git_commit_head, git_repo_key, key_of_ref, not_ownable_reason,
     ownable, owned_id, owned_key, owner_address, substack_host_key, substack_served_from,
@@ -319,7 +324,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 77;
+const SCHEMA_VERSION: i64 = 78;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -2676,6 +2681,86 @@ impl Store {
                 clearance::keep_hosted_agents_clearance(&conn)?;
             }
         }
+        if version < 78 {
+            // v78: STANDING ORDERS (store/orders.rs, daemon agents/orders.rs).
+            // `orders` — work that keeps moving without the owner asking each
+            // time: an agent, the owner's objective and what to report, a
+            // schedule and/or a trigger, an optional procedure (a script at
+            // the git commit the owner approved, run from that commit), and
+            // an enabled flag; `host` — the node it runs on (where it was
+            // last switched on, which must be where its agent lives), and
+            // `resumed_at` — since when. Operational state: mirrored (LWW by
+            // `updated_at`, which only the owner's edits and a move's pause
+            // move — the scheduler never writes the row), journaled with
+            // full post-images, deleted across nodes only by the journal's
+            // tombstone. Each RUN is an agent task: `agent_tasks.order_id`
+            // names the order and `order_slot` the run (`<kind>@<RFC 3339
+            // UTC>`: scheduled@<the slot's time>, trigger@, now@, fix@,
+            // inputs@). A run's task id is derived from the order, the kind
+            // and the time, so a second firing of a slot makes no second
+            // row; the scheduler reads its anchor (the last slot fired)
+            // from these rows, which sync on the agents leg.
+            // `order_consumed` — what each order's trigger runs were started
+            // with (`episode:<id>` kept for good, `notice:<id>@<ts>` 90 days —
+            // older notifications are never looked at).
+            // Node-local by design: only the node hosting the order's agent
+            // fires it, and a move carries it in the agent's bundle.
+            // `agent_tasks.clearance_at` — which clearance of the agent the
+            // run started under on the node that started it, its stamp and a
+            // hash of its value (clearance.rs `clearance_identity`), set
+            // when it starts: an agent's own reports count in its
+            // compartments only from runs started under the clearance it
+            // holds now (compartments.rs `with_own_reports`), whatever the
+            // clocks say. `agent_tasks.order_gen` — the order's generation a
+            // run was made in (`<host>@<resumed_at>`, read from the order in
+            // the transaction that makes the run): a run starts, and counts
+            // as open, only while the order is still in that generation —
+            // never by comparing clocks, so a run its earlier host made never
+            // starts on the node it moved to.
+            //
+            // Made only where missing (as v76's column): a build of this
+            // change from before the renumbering stored all of it as v75,
+            // and a later one numbered it v77.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS orders (
+                     id TEXT PRIMARY KEY,
+                     agent_id TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     objective TEXT NOT NULL,
+                     report TEXT NOT NULL DEFAULT '',
+                     schedule TEXT,
+                     trigger TEXT,
+                     procedure TEXT,
+                     needs TEXT NOT NULL DEFAULT '[]',
+                     enabled INTEGER NOT NULL DEFAULT 1,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL,
+                     host TEXT,
+                     resumed_at TEXT
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_orders_agent ON orders(agent_id);
+                 CREATE TABLE IF NOT EXISTS order_consumed (
+                     order_id TEXT NOT NULL,
+                     item TEXT NOT NULL,
+                     at TEXT NOT NULL,
+                     PRIMARY KEY (order_id, item)
+                 ) WITHOUT ROWID;",
+            )?;
+            for column in ["order_id", "order_slot", "clearance_at", "order_gen"] {
+                let has = conn
+                    .prepare("SELECT 1 FROM pragma_table_info('agent_tasks') WHERE name = ?1")?
+                    .exists([column])?;
+                if !has {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE agent_tasks ADD COLUMN {column} TEXT;"
+                    ))?;
+                }
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_agent_tasks_order
+                     ON agent_tasks(order_id, order_slot);",
+            )?;
+        }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -3684,8 +3769,8 @@ mod tests {
     /// A v73 database an earlier build of v73 made, without
     /// `agent_tasks.harness` or the agent-run indexes, or with the long-run
     /// index on when runs finished alone, gets them when it is opened: a
-    /// task's run then starts and ends there. (It has none of v74's, v75's
-    /// or v76's columns either, which the same open adds.)
+    /// task's run then starts and ends there. (It has none of v74's, v75's,
+    /// v76's or v78's columns and tables either, which the same open adds.)
     #[test]
     fn test_an_earlier_v73_database_gets_the_agent_task_additions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3694,7 +3779,14 @@ mod tests {
             let store = Store::open(&path).unwrap();
             let conn = store.lock();
             conn.execute_batch(
-                "DROP INDEX idx_agent_tasks_finished;
+                "DROP INDEX idx_agent_tasks_order;
+                 ALTER TABLE agent_tasks DROP COLUMN order_id;
+                 ALTER TABLE agent_tasks DROP COLUMN order_slot;
+                 ALTER TABLE agent_tasks DROP COLUMN clearance_at;
+                 ALTER TABLE agent_tasks DROP COLUMN order_gen;
+                 DROP TABLE orders;
+                 DROP TABLE order_consumed;
+                 DROP INDEX idx_agent_tasks_finished;
                  DROP INDEX idx_agent_tasks_span;
                  CREATE INDEX idx_agent_tasks_long ON agent_tasks(finished_at)
                      WHERE started_at IS NOT NULL
@@ -3805,6 +3897,23 @@ mod tests {
             )
             .unwrap();
         assert!(v76_column, "v76's column is added to a v73 file");
+        let v78_made: i64 = store
+            .lock()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM pragma_table_info('agent_tasks')
+                             WHERE name IN ('order_id', 'order_slot', 'clearance_at',
+                                            'order_gen'))
+                      + (SELECT COUNT(*) FROM sqlite_master
+                             WHERE (type = 'table' AND name IN ('orders', 'order_consumed'))
+                                OR (type = 'index' AND name = 'idx_agent_tasks_order'))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            v78_made, 7,
+            "v78's columns and tables are made on a v73 file"
+        );
         let version: i64 = store
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))

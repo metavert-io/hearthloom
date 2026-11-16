@@ -135,6 +135,10 @@ const OPERATIONAL_TABLES: &[&str] = &[
     // v68: the sources the owner says are theirs — the taint checks read
     // them on every node, so every node must hold the same list
     "owned_sources",
+    // v78: standing orders — the owner's, edited on any node, run on the
+    // one that hosts the order's agent (its runs are agent tasks, which
+    // sync on the agents leg)
+    "orders",
     // v46: item shares mirror between a user's own peers so a share
     // flagged on either node is served by the always-on one (shares
     // name the friend; they bite wherever a grant by that name lives).
@@ -206,6 +210,7 @@ const JOURNALED_KINDS: &[(&str, &str, &str)] = &[
         "self_model",
         "COALESCE(updated_at, created_at, '')",
     ),
+    ("order", "orders", "COALESCE(updated_at, created_at, '')"),
 ];
 
 fn journaled_kind(kind: &str) -> Option<(&'static str, &'static str)> {

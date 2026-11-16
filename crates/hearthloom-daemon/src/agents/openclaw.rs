@@ -125,6 +125,8 @@ mod tests {
             preset: None,
             chain_from: None,
             output_labels: vec![],
+            order_id: None,
+            order_slot: None,
         };
         let body = hook_body(
             &agent,

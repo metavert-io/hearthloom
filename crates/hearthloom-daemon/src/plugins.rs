@@ -931,6 +931,9 @@ pub fn plugin_route_allowed(path: &str, method: &str, scopes: &[String]) -> bool
             "/v1/integrations",
             "/v1/monitor",
             "/v1/agents",
+            // standing orders: the owner's words and the agents' runs (v78;
+            // the routes check the owner, and the vault for changes)
+            "/v1/orders",
             // the owner's availability and the Google sign-in (0.5.95)
             "/v1/calendar",
             // Ask runs as the owner (and may hand work to agents): an

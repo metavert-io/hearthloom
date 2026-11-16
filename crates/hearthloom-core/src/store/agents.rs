@@ -292,6 +292,12 @@ pub struct AgentTaskRow {
     /// whatever its brief carried.
     #[serde(default)]
     pub output_labels: Vec<ContentLabel>,
+    /// The standing order this task is a run of (v78), if any.
+    #[serde(default)]
+    pub order_id: Option<String>,
+    /// Which run of it: `<kind>@<RFC 3339 UTC>` (store `orders.rs`).
+    #[serde(default)]
+    pub order_slot: Option<String>,
 }
 
 /// The fetch envelope: a task that brings outside text in, kept apart
@@ -328,7 +334,7 @@ const AGENT_COLS: &str =
     "id, name, harness, config, secret_name, key_id, enabled, created_at, updated_at";
 const TASK_COLS: &str = "id, ask_id, agent_id, request, brief, classes, tainted, sensitive, status,
      result, error, node, actions, created_at, updated_at, inputs, outputs, taint_labels,
-     brief_limited, brief_labels, preset, chain_from, output_labels";
+     brief_limited, brief_labels, preset, chain_from, output_labels, order_id, order_slot";
 
 fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow> {
     Ok(AgentTaskRow {
@@ -367,6 +373,8 @@ fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow> {
                 false,
             )]
         }),
+        order_id: row.get(23)?,
+        order_slot: row.get(24)?,
     })
 }
 
@@ -956,7 +964,9 @@ impl Store {
     /// store/owned.rs tells by it whether Hearthloom stops the run itself,
     /// whatever the agent is set to later). Kept as the run first starts;
     /// a task started again on another harness, or first started before
-    /// harnesses were kept, keeps none (its harness can't be told).
+    /// harnesses were kept, keeps none (its harness can't be told). The
+    /// runner starts a queued task with `start_agent_task`, which keeps the
+    /// harness the same way and holds a standing order's run to its order.
     pub fn start_agent_task_run(
         &self,
         actor: &Actor,
@@ -992,23 +1002,153 @@ impl Store {
         }
         let now = now_utc();
         let conn = self.lock();
+        let under = clearance_under(&conn, task.agent_id.as_deref())?;
         conn.execute(
             "UPDATE agent_tasks SET status = ?2, result = COALESCE(?3, result),
                  error = COALESCE(?4, error), updated_at = ?5,
+                 clearance_at = CASE WHEN ?2 = 'running' AND started_at IS NULL
+                     THEN ?7 ELSE clearance_at END,
                  started_at = CASE WHEN ?2 = 'running' AND started_at IS NULL THEN ?5 ELSE started_at END,
                  finished_at = CASE WHEN ?2 IN ('done','failed','cancelled','refused') THEN ?5 ELSE finished_at END,
                  node = COALESCE(?6, node),
                  harness = CASE WHEN ?2 <> 'running' THEN harness
-                                WHEN started_at IS NULL THEN ?7
-                                WHEN harness = ?7 THEN harness
+                                WHEN started_at IS NULL THEN ?8
+                                WHEN harness = ?8 THEN harness
                                 ELSE NULL END
              WHERE id = ?1",
-            rusqlite::params![id, status, result, error, now, node, harness],
+            rusqlite::params![id, status, result, error, now, node, under, harness],
         )?;
         super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
         drop(conn);
         self.agent_task(id)?
             .ok_or_else(|| anyhow!("task vanished after write"))
+    }
+
+    /// START A QUEUED TASK HERE: queued → running, in one store operation —
+    /// so two starts of one task run it once, and nothing that switches an
+    /// order off passes it. A run of a standing order starts only while its
+    /// order STANDS for this node (on, its agent's, hosted here, named here
+    /// by the agent directory) and was made in the generation it is in now
+    /// (`orders::ORDER_GEN`: this host, since it was last switched on). One
+    /// whose order runs on another node is left alone (`NotHere`); one whose
+    /// order was paused, deleted or given to another agent, or that was made
+    /// in another generation of it (on another host, or before it was last
+    /// switched on), is cancelled, saying why — a run never continues on
+    /// another node, nor across a pause.
+    /// `node_id` this node's id (the order's host), `node` its name (shown
+    /// on the task). `clear_waiting` clears a waiting note. `harness` is
+    /// what this run starts on, kept as `start_agent_task_run` keeps it
+    /// (`agent_tasks.harness`: as the run first starts; a task started again
+    /// on another harness keeps none) — store/owned.rs tells by it whether
+    /// Hearthloom stops the run itself.
+    pub fn start_agent_task(
+        &self,
+        actor: &Actor,
+        id: &str,
+        node_id: &str,
+        node: &str,
+        clear_waiting: bool,
+        harness: &str,
+    ) -> Result<TaskStart> {
+        let now = now_utc();
+        let conn = self.lock();
+        let Some((status, agent, order, made_in)) = conn
+            .query_row(
+                "SELECT status, agent_id, order_id, order_gen FROM agent_tasks WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(TaskStart::NotQueued);
+        };
+        if status != "queued" {
+            return Ok(TaskStart::NotQueued);
+        }
+        if let Some(order) = &order {
+            let held: Option<(String, bool, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT agent_id, enabled, host, resumed_at FROM orders WHERE id = ?1",
+                    [order],
+                    |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let named_here = conn
+                .query_row(
+                    "SELECT 1 FROM agent_directory
+                     WHERE agent_id = ?1 AND node_id = ?2 AND removed = 0",
+                    rusqlite::params![agent, node_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            // runs elsewhere: nothing here (no write — this node may hold a
+            // copy of an agent that moved, and its host runs it)
+            if held
+                .as_ref()
+                .is_some_and(|(owner_agent, enabled, host, _)| {
+                    *enabled
+                        && Some(owner_agent) == agent.as_ref()
+                        && (host.as_deref() != Some(node_id) || !named_here)
+                })
+            {
+                return Ok(TaskStart::NotHere);
+            }
+            let why = match held {
+                None => Some("its standing order was deleted"),
+                Some((owner_agent, ..)) if Some(&owner_agent) != agent.as_ref() => {
+                    Some("its standing order now belongs to another agent")
+                }
+                Some((_, false, ..)) => Some("its standing order was paused"),
+                // made in another generation of the order (on another host,
+                // or before it was last resumed): known by the generation it
+                // keeps, never by comparing clocks — a node's clock can be
+                // ahead of another's, and stamps have whole seconds
+                Some((_, true, host, since))
+                    if made_in.is_none()
+                        || made_in
+                            != super::orders::order_gen(host.as_deref(), since.as_deref()) =>
+                {
+                    Some("it was made before its standing order was last resumed")
+                }
+                Some(_) => None,
+            };
+            if let Some(why) = why {
+                conn.execute(
+                    "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?3,
+                         finished_at = ?3
+                     WHERE id = ?1 AND status = 'queued'",
+                    rusqlite::params![id, why, now],
+                )?;
+                super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+                return Ok(TaskStart::Cancelled(why));
+            }
+        }
+        let under = clearance_under(&conn, agent.as_deref())?;
+        conn.execute(
+            "UPDATE agent_tasks SET status = 'running', updated_at = ?2,
+                 error = CASE WHEN ?3 THEN '' ELSE error END,
+                 clearance_at = CASE WHEN started_at IS NULL THEN ?5 ELSE clearance_at END,
+                 harness = CASE WHEN started_at IS NULL THEN ?6
+                                WHEN harness = ?6 THEN harness
+                                ELSE NULL END,
+                 started_at = COALESCE(started_at, ?2), node = ?4
+             WHERE id = ?1 AND status = 'queued'",
+            rusqlite::params![id, now, clear_waiting, node, under, harness],
+        )?;
+        super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+        drop(conn);
+        Ok(match self.agent_task(id)? {
+            Some(task) => TaskStart::Started(Box::new(task)),
+            None => TaskStart::NotQueued,
+        })
     }
 
     /// Mark a task as having read content the owner didn't write, part-way
@@ -1302,16 +1442,74 @@ impl Store {
         removed: bool,
     ) -> Result<()> {
         let conn = self.lock();
-        conn.execute(
+        publish_on(&conn, agent, node_id, node_name, removed)
+    }
+
+    /// Publish this node's entry naming it the agent's host, with node-local
+    /// state rows (`consolidation_state`) written in the same transaction:
+    /// a move's record of the stays this node took the agent from is never
+    /// on disk without the entry, nor the entry without it (`unpack`).
+    pub fn publish_agent_recording(
+        &self,
+        agent: &AgentRow,
+        node_id: &str,
+        node_name: &str,
+        state: &[(String, String)],
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        for (key, value) in state {
+            tx.execute(
+                "INSERT INTO consolidation_state (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [key, value],
+            )?;
+        }
+        publish_on(&tx, agent, node_id, node_name, false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Publish this node's entry for an agent only where the directory
+    /// names this node for it — never over another node's entry, nor over
+    /// this node's own `removed` one unless `over_removed`. A node that
+    /// packed an agent for a move (its entry `removed`) never names itself
+    /// again on its own (a restart, a rename, an edit): only by taking the
+    /// agent back (`publish_agent` in `unpack`) or a definite refusal of
+    /// the move (`over_removed`). True when it wrote.
+    pub fn publish_agent_here(
+        &self,
+        agent: &AgentRow,
+        node_id: &str,
+        node_name: &str,
+        removed: bool,
+        over_removed: bool,
+    ) -> Result<bool> {
+        let conn = self.lock();
+        Ok(conn.execute(
             "INSERT INTO agent_directory (agent_id, node_id, node_name, name, harness, enabled, removed, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(agent_id) DO UPDATE SET node_id = excluded.node_id, node_name = excluded.node_name,
+             ON CONFLICT(agent_id) DO UPDATE SET node_name = excluded.node_name,
                  name = excluded.name, harness = excluded.harness, enabled = excluded.enabled,
-                 removed = excluded.removed, updated_at = excluded.updated_at",
+                 removed = excluded.removed, updated_at = excluded.updated_at
+             WHERE agent_directory.node_id = excluded.node_id
+               AND (?9 OR agent_directory.removed = 0)",
             rusqlite::params![agent.id, node_id, node_name, agent.name, agent.harness,
-                agent.enabled as i64, removed as i64, now_utc()],
-        )?;
-        Ok(())
+                agent.enabled as i64, removed as i64, now_utc(), over_removed],
+        )? > 0)
+    }
+
+    /// The directory's entry for one agent: the node id that hosts it, or
+    /// None (no entry, or one saying it was removed or is leaving).
+    pub fn agent_host_node(&self, agent_id: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT node_id FROM agent_directory WHERE agent_id = ?1 AND removed = 0",
+                [agent_id],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Every live agent on every node, as AgentRow-shaped entries (config
@@ -1575,6 +1773,10 @@ impl Store {
                     "preset",
                     "chain_from",
                     "output_labels",
+                    "order_id",
+                    "order_slot",
+                    "clearance_at",
+                    "order_gen",
                 ],
             ),
             (
@@ -1649,11 +1851,23 @@ impl Store {
                     .map(|c| format!("{c} = excluded.{c}"))
                     .collect::<Vec<_>>()
                     .join(", ");
+                // the directory settles a tie too (stamps have whole
+                // seconds: a node leaving an agent and the node taking it
+                // can write in the same one): a live entry over a removed
+                // one, then the greater node id — every node keeps the same
+                let tie = if *table == "agent_directory" {
+                    " OR (excluded.updated_at = agent_directory.updated_at
+                          AND (excluded.removed < agent_directory.removed
+                               OR (excluded.removed = agent_directory.removed
+                                   AND excluded.node_id > agent_directory.node_id)))"
+                } else {
+                    ""
+                };
                 applied += tx.execute(
                     &format!(
                         "INSERT INTO {table} ({}) VALUES ({placeholders})
                          ON CONFLICT({key_col}) DO UPDATE SET {updates}
-                         WHERE excluded.updated_at > {table}.updated_at",
+                         WHERE excluded.updated_at > {table}.updated_at{tie}",
                         cols.join(",")
                     ),
                     rusqlite::params_from_iter(values.iter()),
@@ -1689,10 +1903,67 @@ impl Store {
     }
 }
 
+/// What `Store::start_agent_task` did.
+#[derive(Debug)]
+pub enum TaskStart {
+    /// It runs now (the task as it is).
+    Started(Box<AgentTaskRow>),
+    /// It wasn't queued (started already, ended, or gone): nothing done.
+    NotQueued,
+    /// A run of a standing order that runs on another node (its host, or
+    /// the node the directory names): nothing done here.
+    NotHere,
+    /// A run of a standing order that may not start: cancelled, and why.
+    Cancelled(&'static str),
+}
+
+/// This node's directory entry for an agent (`publish_agent`).
+fn publish_on(
+    conn: &rusqlite::Connection,
+    agent: &AgentRow,
+    node_id: &str,
+    node_name: &str,
+    removed: bool,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO agent_directory (agent_id, node_id, node_name, name, harness, enabled, removed, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(agent_id) DO UPDATE SET node_id = excluded.node_id, node_name = excluded.node_name,
+             name = excluded.name, harness = excluded.harness, enabled = excluded.enabled,
+             removed = excluded.removed, updated_at = excluded.updated_at",
+        rusqlite::params![agent.id, node_id, node_name, agent.name, agent.harness,
+            agent.enabled as i64, removed as i64, now_utc()],
+    )?;
+    Ok(())
+}
+
+/// The clearance a run starting now starts under, as this node holds it
+/// (`clearance_identity`: its stamp and its value): its reports count in
+/// the agent's compartments only while that is the clearance it holds.
+fn clearance_under(conn: &rusqlite::Connection, agent: Option<&str>) -> Result<Option<String>> {
+    let Some(agent) = agent else {
+        return Ok(None);
+    };
+    Ok(conn
+        .query_row(
+            "SELECT clearance, clearance_at FROM governance WHERE id = ?1",
+            [agent],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .optional()?
+        .and_then(|(raw, at)| Some(super::clearance::clearance_identity(&raw?, &at?)))
+        .filter(|identity| !identity.is_empty()))
+}
+
 /// The most taint labels kept on one task.
 pub const MAX_TAINT_LABELS: usize = 100;
 
-fn capped_labels(labels: &[ContentLabel]) -> Vec<ContentLabel> {
+pub(super) fn capped_labels(labels: &[ContentLabel]) -> Vec<ContentLabel> {
     let mut out: Vec<ContentLabel> = Vec::new();
     for label in labels {
         if out.len() >= MAX_TAINT_LABELS {
@@ -1716,7 +1987,7 @@ pub const MAX_BRIEF_LABELS: usize = 400;
 /// read again at dispatch, and a memory moved into the vault while the
 /// task waited would still go out. The owner's words never change and
 /// always pass, so only they stop at the cap.
-fn brief_labels_kept(labels: &[ContentLabel]) -> Vec<ContentLabel> {
+pub(super) fn brief_labels_kept(labels: &[ContentLabel]) -> Vec<ContentLabel> {
     let mut out: Vec<ContentLabel> = Vec::new();
     for label in labels {
         if out.contains(label) {

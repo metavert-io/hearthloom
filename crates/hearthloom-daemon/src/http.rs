@@ -495,6 +495,22 @@ pub fn router(state: AppState) -> Router {
             get(agents_secrets_view).post(agents_secrets_set),
         )
         .route("/v1/agents/chain", post(agents_chain))
+        // standing orders (v78, agents/orders.rs): owner-only — reads need
+        // the owner, changes the vault open too; on the ember deny list
+        // (plugins.rs) and in no key table
+        .route("/v1/orders", get(orders_list).post(orders_create))
+        .route(
+            "/v1/orders/{id}",
+            get(orders_get).post(orders_edit).delete(orders_delete),
+        )
+        .route("/v1/orders/{id}/pause", post(orders_pause))
+        .route("/v1/orders/{id}/resume", post(orders_resume))
+        .route("/v1/orders/{id}/run", post(orders_run_now))
+        .route("/v1/orders/{id}/procedure", post(orders_approve))
+        .route(
+            "/v1/orders/{id}/inputs-changed",
+            post(orders_inputs_changed),
+        )
         .route("/v1/agents/approvals", get(agents_approvals))
         .route("/v1/agents/approvals/{id}", post(agents_approval_decide))
         .route("/v1/agents/tasks/{id}", get(agents_task_get))
@@ -14484,6 +14500,9 @@ async fn agents_view(
                 "has_token": crate::agents::secret(&a.id, "TOKEN").is_some(),
                 "has_hook": crate::agents::secret(&a.id, "HOOK").is_some(),
                 "overrides": overrides,
+                // the directory doesn't name this node for it (it was moved,
+                // or is being): its standing orders don't run here
+                "moving": !crate::agents::hosted_here(&state, &a.id),
                 "clearance": clearance_json(&state, &a.id),
                 "charter": charter_json(&state, &a.id),
                 "envelope": (a.harness == "claude_code")
@@ -14934,6 +14953,222 @@ async fn agents_chain(
     Ok(Json(cards))
 }
 
+/* ————— standing orders (v78) —————
+Reads need the owner; every change (make, edit, pause, resume, run now,
+approve a procedure's commit, say its inputs changed, delete) needs the
+owner WITH THE VAULT OPEN, as the rest of how agents are set up does. An
+agent's key, a scoped or ordinary key, a peer's, a friend's and an ember's
+never pass `require_owner` (and the KEY, GRANT and FRIEND ceilings and the
+ember deny list refuse them before it); peers get orders by sync. */
+
+/// An order by its id (404 when there's none).
+fn order_by_id(state: &AppState, id: &str) -> Result<hearthloom_core::store::OrderRow, ApiError> {
+    state
+        .store
+        .order(id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such order".into()))
+}
+
+/// The owner, with the vault open, may change orders.
+fn orders_may_change(state: &AppState, auth: &AuthInfo) -> Result<(), ApiError> {
+    require_owner(auth, "change your standing orders")?;
+    agents_vault_open(state)
+}
+
+/// Every order: its state, its last run, its next run (the Desk and the
+/// Agents page). Owner only.
+async fn orders_list(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your standing orders")?;
+    let st = state.clone();
+    let view = crate::scoped::spawn_blocking(move || crate::agents::orders::list_view(&st))
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))??;
+    Ok(Json(view))
+}
+
+/// One order in full: its runs, and its procedure's status where its agent
+/// lives (what a new commit changes: files and line counts). Owner only.
+async fn orders_get(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your standing orders")?;
+    let order = order_by_id(&state, &id)?;
+    let st = state.clone();
+    let view =
+        crate::scoped::spawn_blocking(move || crate::agents::orders::detail_view(&st, &order))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(Json(view))
+}
+
+async fn orders_create(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<crate::agents::orders::OrderBody>,
+) -> Result<Json<Value>, ApiError> {
+    orders_may_change(&state, &auth)?;
+    let input = crate::agents::orders::checked_input(&state, &body, None)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let order = state
+        .store
+        .order_create(&Actor::new("human:dashboard"), &input)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    crate::agents::kick();
+    Ok(Json(crate::agents::orders::view(
+        &state,
+        &order,
+        chrono::Utc::now(),
+    )))
+}
+
+async fn orders_edit(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Json(body): Json<crate::agents::orders::OrderBody>,
+) -> Result<Json<Value>, ApiError> {
+    orders_may_change(&state, &auth)?;
+    let held = order_by_id(&state, &id)?;
+    order_save(&state, &held, &body)
+}
+
+fn order_save(
+    state: &AppState,
+    held: &hearthloom_core::store::OrderRow,
+    body: &crate::agents::orders::OrderBody,
+) -> Result<Json<Value>, ApiError> {
+    let input = crate::agents::orders::checked_input(state, body, Some(held))
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let order = state
+        .store
+        .order_update(&Actor::new("human:dashboard"), &held.id, &input)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(state, "operational.changed");
+    crate::agents::kick();
+    Ok(Json(crate::agents::orders::view(
+        state,
+        &order,
+        chrono::Utc::now(),
+    )))
+}
+
+async fn orders_pause(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    orders_may_change(&state, &auth)?;
+    let held = order_by_id(&state, &id)?;
+    order_save(
+        &state,
+        &held,
+        &crate::agents::orders::OrderBody {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    )
+}
+
+async fn orders_resume(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    orders_may_change(&state, &auth)?;
+    let held = order_by_id(&state, &id)?;
+    order_save(
+        &state,
+        &held,
+        &crate::agents::orders::OrderBody {
+            enabled: Some(true),
+            ..Default::default()
+        },
+    )
+}
+
+async fn orders_delete(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    orders_may_change(&state, &auth)?;
+    let deleted = state
+        .store
+        .order_delete(&Actor::new("human:dashboard"), &id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such order".into()))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(json!({"deleted": deleted.id, "name": deleted.name})))
+}
+
+/// Run an order now: one run, decided like any other (never a second run
+/// behind an open one).
+async fn orders_run_now(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    orders_may_change(&state, &auth)?;
+    let order = order_by_id(&state, &id)?;
+    let task = crate::agents::orders::run_now(&state, &order)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(crate::agents::task_card(&state, &task)?))
+}
+
+#[derive(Deserialize)]
+struct ApproveBody {
+    /// the commit the owner reviewed (its full id, or a prefix of it)
+    commit: String,
+}
+
+/// THE REVIEW GATE: approve a commit of an order's procedure, where its
+/// agent lives. Until then a changed procedure doesn't run.
+async fn orders_approve(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Json(body): Json<ApproveBody>,
+) -> Result<Json<Value>, ApiError> {
+    orders_may_change(&state, &auth)?;
+    let order = order_by_id(&state, &id)?;
+    let st = state.clone();
+    let saved = crate::scoped::spawn_blocking(move || {
+        crate::agents::orders::approve(&st, &order, &body.commit)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    crate::agents::kick();
+    let st = state.clone();
+    let view =
+        crate::scoped::spawn_blocking(move || crate::agents::orders::detail_view(&st, &saved))
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(Json(view))
+}
+
+/// The owner says what a procedure works on changed: an agent run of the
+/// order is proposed to check (and fix, on a branch) the script.
+async fn orders_inputs_changed(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    orders_may_change(&state, &auth)?;
+    let order = order_by_id(&state, &id)?;
+    let task = crate::agents::orders::inputs_changed(&state, &order)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(crate::agents::task_card(&state, &task)?))
+}
+
 #[derive(Deserialize)]
 struct AgentsMutateBody {
     action: String, // save | delete | mint_key | set_token | hook | test | move_to_peer | move_from_peer | rename_node
@@ -14985,7 +15220,9 @@ async fn agents_mutate(
             let input = body.agent.as_ref().ok_or_else(|| bad_request("agent details are required"))?;
             let input = crate::agents::normalize_input(input);
             let saved = state.store.save_agent(&actor, body.id.as_deref(), &input).map_err(refuse)?;
-            let _ = state.store.publish_agent(&saved, &crate::agents::node_id(&state), &crate::agents::node_name(&state), false);
+            // named here only where the directory names this node (or
+            // nothing): an edit never takes back an agent this node let go
+            let _ = state.store.publish_agent_here(&saved, &crate::agents::node_id(&state), &crate::agents::node_name(&state), false, false);
             // saved either way; say so now rather than at the first task
             let warning = crate::agents::workdir(&saved.config)
                 .filter(|dir| saved.harness == "claude_code" && !dir.is_dir())
@@ -15000,7 +15237,7 @@ async fn agents_mutate(
             let vars: Vec<String> = ["KEY", "TOKEN", "HOOK"].iter().map(|w| crate::agents::secret_var(&agent.id, w)).collect();
             let blank: Vec<(&str, &str)> = vars.iter().map(|v| (v.as_str(), "")).collect();
             let _ = hearthloom_core::secrets::set_env_vars(&home, &blank);
-            let _ = state.store.publish_agent(&agent, &crate::agents::node_id(&state), &crate::agents::node_name(&state), true);
+            let _ = state.store.publish_agent_here(&agent, &crate::agents::node_id(&state), &crate::agents::node_name(&state), true, true);
             json!({"deleted": state.store.delete_agent(&actor, &agent.id)?.is_some()})
         }
         "mint_key" => {
@@ -15075,12 +15312,38 @@ async fn agents_mutate(
                 return Err(bad_request(why));
             }
             let public = public["public"].as_str().ok_or_else(|| bad_request("the other node has no public key"))?.to_string();
+            // the move pauses its standing orders and marks it leaving here
+            // (`pack`); they run again only once you resume them where it
+            // lands. Only a refusal makes this node its host again; with no
+            // answer it may be there now, so it stays leaving here
             let bundle = crate::agents::pack(&state, &agent, &public).map_err(refuse)?;
+            let unsure = |why: String| {
+                bad_request(format!(
+                    "couldn't hear back from {peer_name} ({why}), so {} may be there now. Its standing \
+                     orders stay paused: look on {peer_name}, and move it again if it isn't there.",
+                    agent.name
+                ))
+            };
             let res = client.post(format!("{url}/v1/sync/agents/adopt")).bearer_auth(&key).json(&bundle)
                 .timeout(std::time::Duration::from_secs(30)).send().await
-                .map_err(|e| bad_request(format!("couldn't reach {peer_name}: {e}")))?;
+                .map_err(|e| unsure(e.to_string()))?;
+            if res.status().is_client_error() {
+                let why = res.text().await.unwrap_or_default();
+                let move_id = bundle["move_id"].as_str().unwrap_or_default();
+                if crate::agents::keep_after_refusal(&state, &agent, move_id) {
+                    return Err(bad_request(format!(
+                        "{peer_name} refused it: {why} — it stays here; its standing orders are paused until you resume them"
+                    )));
+                }
+                // another bundle of it is out (a pull's): it may land there
+                return Err(bad_request(format!(
+                    "{peer_name} refused it: {why} — but an earlier move of {} from {peer_name} may still \
+                     bring it there, so it isn't run here: look on {peer_name}, and move it again",
+                    agent.name
+                )));
+            }
             if !res.status().is_success() {
-                return Err(bad_request(format!("{peer_name} refused it: {}", res.text().await.unwrap_or_default())));
+                return Err(unsure(format!("it answered {}", res.status())));
             }
             let there: Value = res.json().await.unwrap_or_default();
             crate::agents::forget(&state, &agent).map_err(refuse)?;
@@ -15097,6 +15360,25 @@ async fn agents_mutate(
             let mine = base64::engine::general_purpose::STANDARD
                 .encode(crate::peerkey::ensure_keypair(&state.home, &state.store)?);
             let client = reqwest::Client::new();
+            // the other node may forget it once it lives here
+            let released = || {
+                let request = client.post(format!("{url}/v1/sync/agents/released")).bearer_auth(&key)
+                    .json(&json!({"id": id})).timeout(std::time::Duration::from_secs(30)).send();
+                async move { request.await.is_ok_and(|r| r.status().is_success()) }
+            };
+            let note = |told: bool| (!told).then(|| format!(
+                "{peer_name} couldn't be told it's here; its standing orders don't run there, and pulling \
+                 it again tells it"));
+            // an earlier pull already brought it here (this node is its
+            // host) and the other node wasn't told: tell it, never pull again
+            if let Some(here) = state.store.agent(id)?.filter(|_| crate::agents::hosted_here(&state, id)) {
+                let told = released().await;
+                return Ok(Json(json!({"agent": here, "settled": told, "note": note(told)})));
+            }
+            // the other node pauses its standing orders and marks it leaving
+            // (`pack`); a pull that doesn't take it leaves it so there — its
+            // orders paused, never running on two nodes — until it is pulled
+            // or moved again
             let res = client.post(format!("{url}/v1/sync/agents/release")).bearer_auth(&key)
                 // this node's id: the other looks up that it keeps the
                 // agent's envelope and charter before handing it over
@@ -15109,9 +15391,8 @@ async fn agents_mutate(
             let bundle: Value = res.json().await.map_err(|e| bad_request(e.to_string()))?;
             let installed = crate::agents::unpack(&state, &bundle).map_err(refuse)?;
             // only now may the old host forget it
-            let _ = client.post(format!("{url}/v1/sync/agents/released")).bearer_auth(&key)
-                .json(&json!({"id": id})).timeout(std::time::Duration::from_secs(30)).send().await;
-            json!({"agent": installed})
+            let told = released().await;
+            json!({"agent": installed, "settled": told, "note": note(told)})
         }
         _ => return Err(bad_request("action must be save|delete|mint_key|set_token|hook|test|rename_node|move_to_peer|move_from_peer")),
     };

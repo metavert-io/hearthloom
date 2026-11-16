@@ -657,11 +657,14 @@ impl Candidate {
 /// before it calls the task failed.
 pub(crate) const LONGEST_AGENT_RUN_SECS: i64 = 86_400 + 300;
 
-/// The harness whose runs Hearthloom stops itself at their time limit:
-/// Claude Code runs as the daemon's child and is killed there. Hermes and
-/// OpenClaw run on their own — Hearthloom only waits on a request, or sends
-/// the task — so nothing says a run there has stopped until it is closed.
-const STOPPED_HARNESS: &str = "claude_code";
+/// The harnesses whose runs Hearthloom stops itself at their time limit:
+/// Claude Code runs as the daemon's child and is killed there, and so does
+/// a standing order's procedure (kept as `procedure`: the approved script,
+/// run by the daemon with no harness, an hour at most — daemon
+/// agents/procedure.rs). Hermes and OpenClaw run on their own — Hearthloom
+/// only waits on a request, or sends the task — so nothing says a run there
+/// has stopped until it is closed.
+const STOPPED_HARNESSES: &[&str] = &["claude_code", super::orders::PRESET_PROCEDURE];
 
 /// One run of one of the owner's agents never closed: from its start to the
 /// latest it can end (None: it may still be going).
@@ -717,7 +720,7 @@ const RUNS_NOT_CLOSED: &str = "SELECT id, started_at, updated_at, harness FROM a
 /// syncs), that were never closed — its agent deleted mid-run, its node
 /// gone. Such a run ended no later than the longest run can last past its
 /// latest stamp (a run writes one as it starts, acts or reads) when it
-/// started on a harness Hearthloom stops itself (`STOPPED_HARNESS`). Any
+/// started on a harness Hearthloom stops itself (`STOPPED_HARNESSES`). Any
 /// other — Hermes, OpenClaw, a run started again on another harness, or
 /// one that started before the harness was kept — may still be going.
 fn open_runs_on(conn: &Connection) -> Result<Vec<AgentRun>> {
@@ -726,7 +729,10 @@ fn open_runs_on(conn: &Connection) -> Result<Vec<AgentRun>> {
         let from: String = r.get(1)?;
         let updated: String = r.get(2)?;
         let harness: Option<String> = r.get(3)?;
-        let to = if harness.as_deref() == Some(STOPPED_HARNESS) {
+        let to = if harness
+            .as_deref()
+            .is_some_and(|h| STOPPED_HARNESSES.contains(&h))
+        {
             latest_possible_end(std::cmp::max(&from, &updated))
         } else {
             None
@@ -2047,7 +2053,8 @@ mod tests {
 
     /// A task that started and was never closed — its agent deleted
     /// mid-run, or its node gone — keeps commits out, when it started on a
-    /// harness Hearthloom stops itself (Claude Code), only as long as a run
+    /// harness Hearthloom stops itself (Claude Code, or a standing order's
+    /// procedure the daemon runs), only as long as a run
     /// can last after its latest stamp, and one still writing stamps as long
     /// as it does. A run Hearthloom doesn't stop (OpenClaw, Hermes), or one
     /// whose harness wasn't kept, keeps them out until it is closed. The
@@ -2110,6 +2117,10 @@ mod tests {
         // it can't be told
         run("UPDATE agent_tasks SET harness = NULL", &[]);
         assert!(!counts(&ids[1]).counts);
+        // a procedure the daemon ran (a standing order's script): stopped
+        // at its time limit, as Claude Code is
+        run("UPDATE agent_tasks SET harness = 'procedure'", &[]);
+        assert!(counts(&ids[1]).counts, "{:?}", counts(&ids[1]).why);
         run("UPDATE agent_tasks SET harness = 'claude_code'", &[]);
         assert!(counts(&ids[1]).counts, "{:?}", counts(&ids[1]).why);
 
@@ -2616,6 +2627,68 @@ mod tests {
         let (stored, more_work) = store.stored_by_key("substack", &keys).unwrap();
         assert_eq!(stored.get("owner.example"), Some(&4));
         assert!(more_work < work + 20, "{work} → {more_work}");
+    }
+
+    /// ONLY RUNS HEARTHLOOM STARTS OPEN AN AGENT WINDOW, NEVER AN ORDER AS A
+    /// WHOLE: a standing order that existed all along opens none, and a run
+    /// of it that never started (it waited for the owner) opens none; a run
+    /// that started does.
+    #[test]
+    fn test_a_standing_order_opens_no_window_only_its_started_runs_do() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (home, store) = node(tmp.path(), "laptop");
+        store
+            .owned_source_add(&Actor::new("human:owner"), "git", REPO, "session")
+            .unwrap();
+        set_card(&store, &["me@own.example"]);
+        apply(
+            &store,
+            &home,
+            "adapter:git",
+            vec![commit(SHA_A, "Owner Name", "me@own.example")],
+        );
+        let mine = crate::ids::episode_id("git", &format!("{REPO}#{SHA_A}"));
+        // an order made long before the commit (authored and committed
+        // 2026-11-01T00:00), alive since
+        store
+            .lock()
+            .execute(
+                "INSERT INTO orders (id, agent_id, name, objective, schedule, created_at, updated_at)
+                 VALUES ('or_x', 'ag_x', 'daily-digest', 'x', '{\"kind\":\"hours\",\"every\":1}',
+                         '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        // a run of it made before the commit that never started
+        store
+            .lock()
+            .execute(
+                "INSERT INTO agent_tasks (id, request, brief, status, created_at, updated_at,
+                                          order_id, order_slot)
+                 VALUES ('at_waiting', 'r', 'b', 'proposed', '2026-10-31T23:00:00Z',
+                         '2026-11-02T00:00:00Z', 'or_x', 'scheduled@2026-10-31T23:00:00Z')",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            untrusted(&store, std::slice::from_ref(&mine)),
+            None,
+            "the order and its unstarted run open no window"
+        );
+        // the run started before the commit and ended after it
+        store
+            .lock()
+            .execute(
+                "UPDATE agent_tasks SET status = 'done', started_at = '2026-10-31T23:30:00Z',
+                     finished_at = '2026-11-01T01:00:00Z' WHERE id = 'at_waiting'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            untrusted(&store, std::slice::from_ref(&mine)),
+            Some(mine.clone()),
+            "a started run does"
+        );
     }
 
     #[test]

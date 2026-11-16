@@ -299,6 +299,47 @@ however long ago it was seen, runs a version that doesn't know fetch
 tasks, naming it; a fetch already queued then waits.
 Needs the owner.
 
+### `orders` — standing orders and procedures
+
+```
+hearthloom orders                                     # every order: state, last run, next run
+hearthloom orders add --agent Docs --name daily-digest \
+    --objective "Summarise what changed in the docs folder" \
+    --report "Three lines, newest first" --daily 07:30 --tz Europe/Paris
+hearthloom orders add --agent Docs --name fetch-listings --objective "Collect the new listings" \
+    --every-hours 6 --procedure scripts/listings.sh
+hearthloom orders add --agent Docs --name on-commits --objective "Note what the new commits change" \
+    --on-episode git --at-most-every 60
+hearthloom orders add --agent Docs --name act-now --objective "Look into the finding" \
+    --on-notification plugin:scanner --key-prefix act-now:
+hearthloom orders show daily-digest                   # its runs; a procedure's status
+hearthloom orders edit daily-digest --weekly mon@09:00 --no-trigger
+hearthloom orders pause|resume|run-now <order>
+hearthloom orders approve-procedure fetch-listings    # what the new commit changes …
+hearthloom orders approve-procedure fetch-listings --commit <id> --yes   # … then approve it
+hearthloom orders inputs-changed fetch-listings       # ask the agent to check its script
+hearthloom orders rm daily-digest --yes
+```
+
+An order is work an agent does on a schedule (`--daily`, `--weekly`,
+`--every-hours`, in `--tz`, this machine's zone by default) or a trigger
+(`--on-episode`, `--on-notification`, `--on-topic`; at most once every
+`--at-most-every` minutes), reporting as the agent's own memory. Every run
+is decided by your agent rules, its clearance, its charter and its
+envelope; only the machine it was last resumed on runs it — where its
+agent lives — and a slot missed while that machine was off runs once.
+Making an order on, or resuming one, works only on the machine its agent
+lives on (elsewhere, `add --paused`, then resume it there). Moving an agent pauses its orders until you resume them on the
+machine it landed on. `--procedure` keeps it as a script of the git
+repository in the agent's working folder that runs with no model — the
+commit you approved, read from git, never the folder's files
+(`approve-procedure` lists the files and line counts a new commit changes;
+`--yes` approves). `run-now` and `inputs-changed` refuse a paused order
+(resume it first), and pausing an order cancels its runs that haven't
+started. Orders are referred to by id or name.
+Reading needs the owner; every change needs the vault unlocked. `--json`
+prints what the server returned.
+
 ### `ember` — install, manage, develop
 
 ```

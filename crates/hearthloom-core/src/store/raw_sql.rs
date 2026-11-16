@@ -363,6 +363,16 @@ pub const RAW_SQL_CLASSES: &[(&str, RawSqlClass, &str)] = &[
         "full post-images of notes, tasks and goals",
     ),
     (
+        "order_consumed",
+        Vault,
+        "what each order's trigger runs consumed: memory ids, private ones too",
+    ),
+    (
+        "orders",
+        Vault,
+        "the owner's standing orders: objectives and what to report",
+    ),
+    (
         "owned_sources",
         Vault,
         "the sources the owner says are theirs",

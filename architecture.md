@@ -307,6 +307,9 @@ They are edited in place and cannot be rebuilt from episodes.
 - `relationships`, `opportunities`, `privacy_rules`, `quarantine`
 - `owned_sources` (v68): the parts of sources others can write that the
   user says are theirs (see "Trust in content")
+- `orders` (v78): standing orders — work an agent does on a schedule or a
+  trigger (see "Agents: standing orders and procedures"); each run is an
+  `agent_tasks` row naming its order and slot
 
 Because they are primary, every create, change and delete appends a
 full-content post-image to `op_journal`. That journal is what makes a
@@ -995,6 +998,227 @@ nodes to upgrade") rather than run without its preset.
   vault access always survive the killswitch so a user can take their
   data.
 
+### Agents: standing orders and procedures
+
+A **standing order** (v78; core `store/orders.rs`, daemon
+`agents/orders.rs`) is work an agent does without the user asking each
+time: an agent, the user's objective and what to report (their own
+words), a schedule (daily at a time in a named time zone, weekly on a day,
+every N hours — counted from the epoch, so every node computes the same
+slots) and/or a trigger, an optional procedure, and an enabled flag. The
+`orders` table is operational state: mirrored with last-writer-wins by
+`updated_at` (which only the user's edits move — the scheduler never
+writes the row), journaled with full post-images, deleted across nodes by
+the journal's tombstone (stamped never before the row's own stamp). Only
+the user with the vault open makes, changes or deletes one (`/v1/orders`,
+owner-only, on the ember deny list, in no key table).
+
+**Each run is an agent task** (`agent_tasks.order_id`, `order_slot` =
+`<kind>@<time>`: scheduled, trigger, now, fix, inputs) whose id is derived
+from the order, the kind and the time (`order_task_id`), inserted only if
+absent — two nodes that fire one slot converge on one row. It is handed
+over exactly as Ask's delegate is (`agents::hand_over` → `dispatch` →
+`decide_all`): the agent's policy, the taint rule, its clearance (the
+brief is the order's words, and trigger ids only where the flow check
+admits each; the runner checks the brief's labels again before every
+start), its charter (a budget pause holds the order) and its envelope.
+"Ask may use" doesn't apply.
+
+**One node runs an order: its host.** An order records the node it was
+last switched on on (made on, resumed, given to another agent — `host`,
+with `resumed_at`), and it can be switched on only on the node where its
+agent lives and the synced agent directory names as the agent's host. A
+run is made (`Store::create_order_task`) and started
+(`Store::start_agent_task`) only while the order stands for that node —
+on, its agent's, its host that node, the directory there naming it — and
+each is checked in the same store operation as the write, so nothing that
+switches the order off can pass it. Every version of the order names one
+host, so no combination of synced copies makes two nodes fire it.
+Switching an order off (a pause, a delete, another agent, a move) cancels
+its runs that haven't started; a resume starts fresh — no slot from before
+it runs, and each run keeps the generation of the order it was made in
+(`agent_tasks.order_gen`: the host and `resumed_at`, read when the run is
+made; every switch-on stamps the switching node's clock, past every one
+that host gave the order before — kept node-local — so a return to an
+earlier host is a generation of its own, and never past another host's
+stamp, whose clock may run ahead and would hold the schedule back), so a
+run made in
+another — by an earlier host whose clock runs ahead, or in the same
+second — never starts and never counts as the order's open run.
+
+**The scheduler** (`orders::tick`, on the runner's tick at most every 20
+seconds, on a blocking thread) fires an order only on its host —
+elsewhere the order waits and says so, and a node that sees the host
+gone quiet escalates the missed run. Its anchor is the last slot fired,
+read from the synced runs, or when the order was last switched on: only
+the latest slot at or before now that is past it is due, so a node that
+was down runs a missed slot once. An order never stacks a run behind an
+open one. Triggers fire at most once per interval and carry ids only: new
+memories of a source (found by a node-local rowid position, never a scan
+of the source; private and superseded ones never, and only those the
+agent's clearance admits), a notification from a named origin whose key
+starts with a prefix, or a bus topic this node publishes (heard by a local
+listener). What each run was started with is the order's consumed list
+(`order_consumed`: `episode:<id>`, `notice:<id>@<ts>` — a notification
+raised again is a new event; written in the same transaction as the run,
+carried when the agent moves; a memory's kept for good — an episode
+trigger looks at every memory that arrives, however long a node was out
+of touch — and a notification's 90 days, past which none is looked at), and every look leaves it out,
+however many runs ago. The node-local mark (`orders::TriggerMark`) only
+says where to look next — since when (the last switch-on: a resume starts
+it afresh), the last memory looked at, the topic last seen — so with no
+mark it watches from when the order was switched on (the start is looked
+for from the end a batch at a time, the store lock let go between
+batches), and a lost mark hands nothing on twice.
+
+**A move pauses the agent's orders.** `agents::pack` — for a push or a
+pull alike — switches every order of the agent off (journaled, its stamp
+moved, so the pause reaches every node) and cancels their runs that
+haven't started, in one store operation that refuses while a task of the
+agent is running (a run in flight finishes where it started, before the
+move); then this node's directory entry says the agent is leaving. The
+bundle carries the agent, its sealed secrets, its clearance and charter
+with their stamps, and what its orders consumed — no runs, no positions,
+no hold. `unpack` pauses the orders it holds there too, before the agent
+lives there. The orders run again only once the owner resumes them on
+the node the agent landed on, which becomes their host. A node names
+itself an agent's host only by making it or taking it, or when the other
+node definitely refused its move and no other bundle of it this node
+handed out is still out (`keep_after_refusal`: each bundle carries a
+`move_id`, kept here until the agent is taken back or forgotten — a pull's
+answer lost on its way can still be installed there, so the refusal of a
+push alone never names this node again while one is out; and while one
+is out, every other bundle goes to the same node, named by its public
+key) — never by a
+restart, a rename or an edit (`publish_agent_here` writes only over this
+node's own live entry). Each bundle also names the stay it ends (`after`:
+the move that brought the agent to the node that packed it), and a node
+refuses a bundle of a stay it already took the agent from (`Stays`, every
+stay kept), so of the bundles one stay hands out — all to one node — only
+one lands: one arriving late, after the agent came back to the node that
+packed it, is refused. Installs take turns, and the stay is recorded as
+taken in the same transaction as the entry naming the node host, so a
+node that stopped part-way took nothing and a fresh bundle still lands. A tie
+of the directory's whole-second stamps
+settles to the live entry, then the greater node id. The runner starts
+tasks only of agents the directory names here, so a copy left behind by a
+lost answer starts nothing.
+
+**One start per task**: `start_agent_task` moves only a queued task to
+running, so a second start of it does nothing; it keeps the harness the
+run starts on (`procedure` for a procedure), as "this source is mine"
+reads it.
+
+**Reports** are the agent's memories (`record_outcome`): an `agent_task`
+episode, trust `agent`, written by `agent:<name>`, its origin naming the
+run (whose labels — `output_labels` — say what it carried), filed in the
+agent's compartment (`agents::report_place`: the first life area its
+clearance names, linked to the Projects it names). Every compartment
+clearance also holds the agent's OWN reports (`CompartmentFilter::
+with_own_reports`, both twins: source `agent`, the recorded origin naming
+one of its tasks — `ContentLabel::report_of` — whose run started under
+the clearance the agent holds now: each run records which clearance when
+it starts — its stamp and a hash of its value in canonical form
+(`clearance_identity`),
+`agent_tasks.clearance_at`, read as `report_clearance_at` — admitted when
+it is the one held now or one stamped later), so an agent
+cleared for sources alone reads its reports back, another agent never
+does, and a report written under a wider clearance stays out once the
+owner narrows it — also when the host started the run after the
+narrowing but before it heard of it, and when two nodes stored different
+clearances under the same second's stamp. Only runs Hearthloom
+starts (status `running`, so `started_at`) open the agent-task windows
+"this source is mine" reads; an order as a whole never does.
+
+**Escalations** — a run that failed or timed out, one waiting for the
+user past two hours, a missed run, a procedure whose approved commit can't
+be run — raise one
+notification per order, kind and day (`order:<id>:<kind>:<day>`, origin
+`system:orders`; never raised twice on a node, merged across nodes by the
+notification exchange's unique key), and the Desk shows the order as a
+card.
+
+A **procedure** (`agents/procedure.rs`) is recurring work turned into
+code the agent maintains: an executable script of the git repository in
+a Claude Code agent's working folder, run by the daemon with no model
+call. WHAT RUNS IS THE APPROVED COMMIT, READ FROM GIT, never the folder's
+files (`procedure::export`): each run fetches that one commit from the
+folder's repository (`git fetch --depth=1`) into a fresh object store in
+a folder of the run's own — the receiving side hashes every object, so an
+object rewritten in the folder's store under the approved id can't arrive
+— with replacement objects and grafts off (`git replace` could make the
+approved id read as another commit), writes its files out raw
+(`ls-tree` and `cat-file --batch`: never a checkout or `git archive`,
+which run filters the folder's config names; no path or link out of the
+commit — each link's whole chain followed through the commit's own links,
+never on disk, going on only through names the commit spells exactly as
+it does (a case-insensitive disk takes `D/UP` as the link `d/up`), each
+link's folder reached through no link, and what was written read back so
+two names a disk takes as one refuse it — no submodule, bounded in files
+and bytes) and runs the script from there. Its files and their folders
+are read-only for the run, to the script too (it writes in its temp
+folder and the working folder): a write that reaches them — through a
+link swapped after the decision that let it run — is refused by the
+system. Root passes those read-only bits (and the agents a root daemon
+starts run as root), so a procedure never runs where the daemon runs as
+root: the run is refused and escalated. Cleanup unseals the run folder
+through descriptors and stops at a link, never following one a leftover
+process swapped in. That run folder is its own for the whole run: a write
+tool of any other run aimed into it (or where Hearthloom can't tell —
+where it lands is walked in a child process, `envelope::written_at`, as
+the path may pass through a mount that never answers, and so is every
+root it is compared with, `envelope::root_at`; folders that exist are
+named as the disk names them, so a case-insensitive disk's spelling can't
+pass for another folder) is
+refused before any policy, and every sandbox — Claude Code's and other
+procedures' — denies the run folders but its own; a process outside every
+sandbox can write whatever the account can, and only the decision that let
+it run stands in its way (an unenforced procedure is `other`, an
+unsandboxed command is judged as unheld; both ask by default). An edit in the working folder — by an agent or anyone — therefore
+changes nothing that runs, and nothing guards the working tree. A commit
+that can't be read refuses the run and waits for the user to approve one;
+a new commit runs only once approved, after the user saw the files and
+line counts it changes (never content). Every git call has a deadline (a
+child process, `child_env::run_within`) and runs after `mount_alive` says
+the folder answers. The process starts from `child_env::inherited()` plus
+exactly the envelope's run secrets, in its run folder's read-only copy of
+the commit (`HEARTHLOOM_WORKDIR` names the working folder, which it may
+write in), with its own temp
+folder, a time limit and bounded output — the limit covers the output
+too: what the script leaves running in its process group is stopped when
+it exits, and its output is read only until the deadline. The folder's
+own `.claude/settings.json` (whether it widens Claude Code's sandbox) is
+read in a child process given two seconds (`child_env::run_within`, as
+`mount_alive` probes a mount), without following a link
+(`envelope::folder_settings`: anything but a plain file in a real
+`.claude` folder, or a read that doesn't finish — `.claude` can be a mount
+of its own — counts as widening the sandbox).
+Writes and the network are held by the platform sandbox the bridge's runs
+rely on — `sandbox-exec` with a write-only-inside profile on macOS,
+bubblewrap on Linux (whose arguments read nothing in the working folder:
+`--ro-bind-try` binds its settings if they're there; the envelope's write
+paths are probed with `mount_alive` first, off the runtime) — when the
+envelope's sandbox is on and possible here
+and its network is `none` or `open`. Anything else (an allowlist needs a
+proxy only Claude Code brings) is UNENFORCED: the order and the run's card
+say so, and the run is decided as `other`, which asks by default. A run
+whose envelope holds less when it starts than when it was decided doesn't
+start. Stdout is the report (JSON kept structured), with the values of its
+secrets taken out; it counts as outside text unless the run was HELD to no
+network (the network `none` and enforced — decided as `files` alone). A
+network of `none` that nothing held could have fetched anything. A failure (non-zero exit, timeout, output that began as JSON and
+isn't) wakes the agent: an agent run of the order is proposed for the same
+slot whose brief carries the exit code and the last lines of stderr inside
+a defused `<procedure-output>` fence — only when the flow check lets the
+failure's memory reach the agent (else the exit code and the user's words),
+cut from its start to fit what the task keeps (`ORDER_BRIEF_CHARS`) so the
+fence and the ask always survive — asking for a fix on a branch, which
+comes back as a commit to approve.
+
+Later phases build on this: orders that message another agent or a live
+Claude Code session go through `Channel::Message` and the board phase's
+`Channel::Board`; a supervision view reads the same runs and states.
+
 ### Trust in content
 
 Agent-proposed memories go to `quarantine` and wait for the user; once
@@ -1028,8 +1252,9 @@ a commit an earlier version imported has neither and stays outside text,
 as does one at a shallow clone's cut-off, whose parents git doesn't show
 (recorded as not fetched). An agent task never closed counts as running
 for at most the longest run can last after its latest stamp when the run
-started in Claude Code, which Hearthloom stops at its time limit (each
-task keeps the harness its run started on; the agent's setting can
+started in Claude Code or is a standing order's procedure, which
+Hearthloom stops at its time limit (each task keeps the harness its run
+started on, `procedure` for a procedure; the agent's setting can
 change while a job is out); a task sent to a harness that runs on its
 own (Hermes, OpenClaw), or whose harness wasn't kept, counts as running
 until it is closed. The idle
