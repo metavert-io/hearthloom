@@ -817,6 +817,89 @@ only once the owner attaches there too.
 The taint rule is unchanged; a task (and an ask) now also records the
 labels of the outside text that tainted it (`taint_labels`), so a later
 phase can tell trusted chains apart.
+
+### Agents: charters, envelopes and fetching apart from acting
+
+Every agent has a **charter** (v75, core `store/charters.rs`), the third
+column of its `governance` row (synced, journaled, LWW with the policy
+and clearance; only the owner with the vault open changes it): a one-line
+`role`, a short list of `strengths`, a monthly `budget_usd` (daemon
+`budget.rs` alerts at 80% and 100% for the agent's own priced runs —
+`llm_usage` rows of purpose `agent` whose ref is one of its tasks — and,
+with `pause_at_budget` on, holds its queued tasks), the `read_commands`
+that count as reading for a Claude Code agent, and `ask_may_use`. Ask may
+hand work only to agents whose switch is on: `agents::propose_with`
+refuses a delegate that names another with a task card and a denied
+dispatch approval, picks only among usable agents otherwise, and Ask's
+system prompt lists only those, each with its role and strengths (built
+once per ask, so the cached block stays byte-stable within it). The v75
+migration switched the switch on for every agent that existed; new ones
+start without it.
+
+A Claude Code agent is governed by the **environment** it runs in, not by
+tool names. Its node-local **envelope** (daemon `agents/envelope.rs`,
+kept in the agent's config and carried when it moves) names the network
+(`none` | `allowlist` of hosts | `open`), the folders it may write beside
+its working folder, the node's run secrets its runs get (sealed as
+`HEARTHLOOM_RUN_SECRET_<NAME>`, handed over as `<NAME>`; none by default)
+and whether Claude Code's sandbox is on. The bridge enforces it with
+Claude Code's own mechanisms: a per-run `--settings` file (sandbox on or
+off, `autoAllowBashIfSandboxed: false` so a sandboxed command still asks
+Hearthloom, `allowUnsandboxedCommands: false`, the writable paths and
+allowed hosts, deny rules for WebFetch/WebSearch with the network shut and
+for the folder's own settings files — never an allow rule), beside the
+unchanged `--setting-sources project --strict-mcp-config
+--permission-prompt-tool …`, and an environment of
+`child_env::inherited()` plus exactly the named secrets.
+
+A `Bash` call is **judged against the envelope**: read as plain words
+(no metacharacter, pipe, chaining or substitution — core
+`plain_command_words`), one of the charter's read commands that crosses
+nothing is `read` — matched as the whole command, word for word, never as
+a prefix: a word past an entry can make a reading command write (an
+option, `git log --output=F`; an output file, `uniq in out`; a name a
+subcommand creates, `git branch x`; a script, `sed -n 'w F'`), and only
+the program knows which; anything
+else is `files`, plus `web` when it could reach a host the envelope doesn't
+allow, plus `other` when it asks to leave the sandbox, decided under the
+strictest (`decide_all`). Nothing is judged more loosely than plain `files`
+unless the owner named it as reading. A write tool (`Write`, `Edit`…),
+which no sandbox holds, aimed outside the working folder and the write
+paths (links resolved; folders still to be made — in the path written or
+in an allowed path — are judged by the nearest that exists) is decided as
+`other` too. What the platform can't
+hold counts as unenforced: with the sandbox off, unavailable (Linux
+without bubblewrap and socat), or widened by the working folder's own
+Claude Code settings, every command but a read command is `web` under
+`none`/`allowlist` —
+Hearthloom can't tell which programs stay off the network. The Agents page
+says so in plain words. A running task is judged by what its process was
+started with: the bridge records the run's envelope and what held
+(`envelope::launch`), and a call counts as held only where both that run
+and the envelope as it is now hold it — an envelope changed mid-run never
+makes the process look more confined than it is.
+
+**The fetch envelope** is the first step of separating fetching from
+acting. A task with `preset = fetch` runs with the network as its agent's
+envelope says, no secrets, no record key, in a scratch folder of its own
+(`<home>/agents/scratch/<task>`) that is its only writable place — a
+write tool aimed elsewhere is refused before any policy, and its commands
+are held there by Claude Code's sandbox, always on for a fetch: a fetch
+doesn't start where the sandbox can't hold it, and a command it runs while
+nothing holds it is refused. The sandbox also leaves Claude Code's
+per-user temp folder writable, so a fetch's run gets `TMPDIR` and
+`CLAUDE_CODE_TMPDIR` set to its scratch folder and its settings deny the
+system's shared temp folders (`envelope::fetch_temp`). Its output is
+stored on the task as data with labels (`output_labels`: outside text,
+plus whatever its brief carried). The owner can chain one fetch task into
+one acting task (`POST /v1/agents/chain`, `agents/chain.rs`): the acting
+task waits, then its brief gets the output quoted inside `<fetched>`
+(defused by `fence::outside`) only if `flow_check` lets those labels reach
+its agent, else the owner's words alone; told the output, it is tainted by
+it, so `decide` asks before it runs and before each action. The taint
+rule is not relaxed; the labels are recorded for a later, separately
+reviewed step. Both agents must live on nodes that publish
+`roles.agent_presets`.
 - **The browser rule**: cross-origin access (CORS) is granted only to
   requests carrying a bearer key. A keyless request that a page on
   another site made (`Sec-Fetch-Site`, or a foreign `Origin`) is refused

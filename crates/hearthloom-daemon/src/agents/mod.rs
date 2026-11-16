@@ -19,9 +19,13 @@
 //!
 //! The Agents page and every task card say which.
 
+pub mod chain;
+#[cfg(test)]
+mod charter_tests;
 pub mod claude_code;
 pub mod claude_pool;
 pub mod clearance;
+pub mod envelope;
 pub mod hermes;
 pub mod openclaw;
 
@@ -31,9 +35,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
-use hearthloom_core::store::{
-    decide, decide_all, Actor, AgentRow, AgentTaskRow, Decision, ACTION_CLASSES,
-};
+use hearthloom_core::store::{decide_all, Actor, AgentRow, AgentTaskRow, Decision, ACTION_CLASSES};
 use serde_json::{json, Value};
 
 use crate::AppState;
@@ -232,7 +234,9 @@ fn join_names(names: &[String]) -> String {
 /// and as the OS resolves them (/tmp is /private/tmp): sessions that ran
 /// there are the agent's, not the owner's.
 pub fn agent_workdirs(state: &AppState) -> Vec<std::path::PathBuf> {
-    let mut dirs = Vec::new();
+    // fetch tasks run in scratch folders under here (envelope.rs)
+    let scratch = state.home.root().join("agents").join("scratch");
+    let mut dirs = vec![scratch];
     for agent in state.store.agents().unwrap_or_default() {
         let Some(dir) = workdir(&agent.config) else {
             continue;
@@ -302,6 +306,9 @@ pub fn publish_self(state: &AppState) {
         // settles owner repairs (v69): a repair waits for every node to
         // say so (repair.rs `REPAIRS_ROLE`, `older_nodes`)
         "repairs": true,
+        // runs fetch tasks under the fetch envelope and hands their output
+        // on to a chained task (v75, chain.rs `PRESETS_ROLE`)
+        "agent_presets": true,
     });
     // where archives should live: always on, room, the owner's choice (0.5.90)
     let mut roles = roles;
@@ -660,6 +667,22 @@ pub fn task_card(state: &AppState, task: &AgentTaskRow) -> Result<Value> {
     }
     if task.agent_id.is_none() {
         card["guidance"] = guidance(&task.classes, !agents.is_empty());
+        // agents there are, but Ask may use none of them
+        let enabled = agents.iter().filter(|(a, _)| a.enabled).count();
+        let usable = agents
+            .iter()
+            .filter(|(a, _)| a.enabled && state.store.ask_may_use(&a.id))
+            .count();
+        if enabled > 0 && usable == 0 {
+            card["guidance"]["title"] = json!("Ask may use none of your agents");
+            card["guidance"]["ask_may_use"] = json!(false);
+            card["guidance"]["steps"] = json!([
+                "Open ☰ → Agents (it asks you to unlock the vault).",
+                "Switch on \"Ask may use this agent\" for the agent that should take this, and give \
+                 it a role so Ask knows what it's for.",
+                "Ask again — the task will go to that agent.",
+            ]);
+        }
     }
     // An agent on another machine that has gone quiet: say so (M8).
     if let Some((agent, node)) = found {
@@ -766,7 +789,20 @@ pub fn propose_with(
 ) -> Result<Value> {
     let actor = Actor::new("system:ask");
     let agents: Vec<AgentRow> = all_agents(state).into_iter().map(|(a, _)| a).collect();
-    let agent = pick_agent(&agents, wanted_agent, classes);
+    // ASK MAY USE ONLY THE AGENTS THE OWNER LET IT (the charter's switch,
+    // synced with the governance; fails closed): enforced here, where the
+    // task is made — never in Ask's prompt.
+    let usable: Vec<AgentRow> = agents
+        .iter()
+        .filter(|a| state.store.ask_may_use(&a.id))
+        .cloned()
+        .collect();
+    if let Some(off) = named_but_not_usable(&agents, &usable, wanted_agent) {
+        return refuse_for_ask(
+            state, &actor, ask_id, sensitive, request, classes, tainted, reads, &off,
+        );
+    }
+    let agent = pick_agent(&usable, wanted_agent, classes);
     let brief = match &agent {
         Some(agent) => clearance::brief_for(state, agent, request, brief, reads, sensitive),
         // guidance only: nothing is dispatched (a task keeps its agent)
@@ -796,8 +832,104 @@ pub fn propose_with(
     let Some(agent) = agent else {
         return task_card(state, &task); // guidance, nothing dispatched
     };
+    dispatch(state, &actor, &agent, &task, sensitive)?;
+    let task = state
+        .store
+        .agent_task(&task.id)?
+        .ok_or_else(|| anyhow!("task vanished"))?;
+    task_card(state, &task)
+}
+
+/// The enabled agent the owner's words named that Ask may not use — when
+/// no agent Ask may use has that name.
+fn named_but_not_usable(
+    agents: &[AgentRow],
+    usable: &[AgentRow],
+    wanted: Option<&str>,
+) -> Option<AgentRow> {
+    let name = wanted.map(str::trim).filter(|n| !n.is_empty())?;
+    let named = |a: &&AgentRow| a.enabled && a.name.eq_ignore_ascii_case(name);
+    if usable.iter().any(|a| named(&a)) {
+        return None;
+    }
+    agents.iter().find(named).cloned()
+}
+
+/// What an ask that named an agent Ask may not use leaves behind: a task
+/// for that agent, refused before anything is sent, with the reason on its
+/// card and a denied dispatch approval (recorded and journaled like any
+/// other). Its brief is the owner's own words — it goes nowhere.
+#[allow(clippy::too_many_arguments)]
+fn refuse_for_ask(
+    state: &AppState,
+    actor: &Actor,
+    ask_id: Option<&str>,
+    sensitive: bool,
+    request: &str,
+    classes: &[String],
+    tainted: Option<&str>,
+    reads: &AskReads,
+    agent: &AgentRow,
+) -> Result<Value> {
+    let reason = format!(
+        "Ask isn't allowed to use {}; change it on the Agents page",
+        agent.name
+    );
+    let task = state.store.create_agent_task_labelled(
+        actor,
+        ask_id,
+        Some(&agent.id),
+        request,
+        request,
+        classes,
+        tainted,
+        sensitive,
+        if tainted.is_some() {
+            &reads.taint_labels
+        } else {
+            &[]
+        },
+        None,
+        &[hearthloom_core::store::ContentLabel::owner_words(request)],
+    )?;
+    let summary = format!(
+        "{} → {}",
+        agent.name,
+        hearthloom_core::unseen::reveal(&request.chars().take(160).collect::<String>())
+    );
+    state.store.add_approval(
+        &task.id,
+        "dispatch",
+        None,
+        &summary,
+        &json!({"reason": reason, "agent": agent.name, "ask_may_use": false}),
+        "denied",
+        Some("system:governance"),
+    )?;
+    let task =
+        state
+            .store
+            .set_agent_task_status(actor, &task.id, "refused", None, Some(&reason), None)?;
+    crate::bus::touch(state, "operational.changed");
+    task_card(state, &task)
+}
+
+/// THE DISPATCH DECISION for a task with its agent chosen: governance
+/// decides whether it goes now, waits for the owner, or is refused —
+/// `decide_all` on what the harness could do, the task's taint, and the
+/// daily limit. Every task that reaches an agent comes through here (Ask's
+/// hand-off, a chained task once its fetch is done).
+pub(crate) fn dispatch(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    sensitive: bool,
+) -> Result<()> {
+    let request = task.request.as_str();
+    let tainted = task.tainted.as_deref();
     let policy = state.store.effective_policy(Some(&agent.id))?;
-    let judged = dispatch_classes(&agent, &task.classes);
+    let judged = dispatch_classes(agent, &task.classes);
     let mut decision = decide_all(&policy, &judged, tainted);
     if judged.len() > task.classes.len() {
         if let Decision::Ask(reason) = &decision {
@@ -821,8 +953,14 @@ pub fn propose_with(
         agent.name,
         hearthloom_core::unseen::reveal(&request.chars().take(160).collect::<String>())
     );
-    let detail = json!({"classes": task.classes, "judged_on": judged, "tainted": tainted, "agent": agent.name,
+    let mut detail = json!({"classes": task.classes, "judged_on": judged, "tainted": tainted, "agent": agent.name,
         "brief_limited": task.brief_limited});
+    if let Some(preset) = &task.preset {
+        detail["preset"] = json!(preset);
+    }
+    if let Some(from) = &task.chain_from {
+        detail["chain_from"] = json!(from);
+    }
     match decision {
         Decision::Never(reason) => {
             state.store.add_approval(
@@ -835,7 +973,7 @@ pub fn propose_with(
                 Some("system:governance"),
             )?;
             state.store.set_agent_task_status(
-                &actor,
+                actor,
                 &task.id,
                 "refused",
                 None,
@@ -863,15 +1001,11 @@ pub fn propose_with(
             )?;
             state
                 .store
-                .set_agent_task_status(&actor, &task.id, "queued", None, None, None)?;
+                .set_agent_task_status(actor, &task.id, "queued", None, None, None)?;
             KICK.notify_one();
         }
     }
-    let task = state
-        .store
-        .agent_task(&task.id)?
-        .ok_or_else(|| anyhow!("task vanished"))?;
-    task_card(state, &task)
+    Ok(())
 }
 
 /// The owner decides a pending approval. A dispatch approval clears the
@@ -1008,7 +1142,7 @@ pub fn outside_content(tool: &str, input: &Value) -> Option<String> {
 /// Whether a shell command fetches from the network. A heuristic that errs
 /// toward yes (a URL anywhere in the command counts): a false yes only
 /// means the owner is asked a little sooner.
-fn reaches_network(command: &str) -> bool {
+pub(crate) fn reaches_network(command: &str) -> bool {
     let words: Vec<String> = command
         .split(|c: char| !(c.is_ascii_alphanumeric() || "-_./".contains(c)))
         .filter(|w| !w.is_empty())
@@ -1143,7 +1277,11 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
         Ok(Some(t)) if t.status == "running" => t,
         _ => return (false, "that task is no longer running".into()),
     };
-    let class = classify_tool(tool);
+    // judged by the agent's ENVELOPE (envelope.rs): a Bash call by what it
+    // could cross, decided under the strictest of its classes
+    let judgement = envelope::judge(state, &task, tool, input);
+    let class = judgement.classes.first().copied().unwrap_or("other");
+    let classes: Vec<String> = judgement.classes.iter().map(|c| c.to_string()).collect();
     let policy = match state.store.effective_policy(task.agent_id.as_deref()) {
         Ok(p) => p,
         Err(_) => return (false, "the agent's settings could not be read".into()),
@@ -1159,7 +1297,28 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
         "{tool}: {}",
         hearthloom_core::unseen::reveal(&input.to_string().chars().take(300).collect::<String>())
     );
-    let detail = json!({"tool": tool, "input": input});
+    let mut detail = json!({"tool": tool, "input": input});
+    if classes.len() > 1 {
+        detail["classes"] = json!(classes);
+    }
+    if let Some(why) = &judgement.why {
+        detail["envelope"] = json!(why);
+    }
+    // what the envelope forbids outright is refused before any policy
+    if let Some(why) = judgement.refuse {
+        let mut detail = detail;
+        detail["reason"] = json!(why);
+        let _ = state.store.add_approval(
+            task_id,
+            "tool",
+            Some(class),
+            &summary,
+            &detail,
+            "denied",
+            Some("system:governance"),
+        );
+        return (false, why);
+    }
     if actions > policy.actions_per_task as i64 {
         let _ = state.store.add_approval(
             task_id,
@@ -1178,7 +1337,7 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
             ),
         );
     }
-    match decide(&policy, class, task.tainted.as_deref()) {
+    match decide_all(&policy, &classes, task.tainted.as_deref()) {
         Decision::Auto => {
             let _ = state.store.add_approval(
                 task_id,
@@ -1335,6 +1494,22 @@ fn record_outcome(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, ok: b
     crate::bus::touch(state, "operational.changed");
 }
 
+/// Let Ask hand this agent work (its charter's switch), for tests whose
+/// agents Ask delegates to.
+#[cfg(test)]
+pub(crate) fn let_ask_use(state: &AppState, agent_id: &str) {
+    let charter = state
+        .store
+        .agent_charter(agent_id)
+        .unwrap()
+        .merged(&json!({"ask_may_use": true}))
+        .unwrap();
+    state
+        .store
+        .agent_charter_set(&Actor::new("human:test"), agent_id, &charter)
+        .unwrap();
+}
+
 /// The runner's start of one task, for tests elsewhere in the crate.
 #[cfg(test)]
 pub(crate) async fn run_one_for_test(state: AppState, agent: AgentRow, task: AgentTaskRow) {
@@ -1344,13 +1519,31 @@ pub(crate) async fn run_one_for_test(state: AppState, agent: AgentRow, task: Age
 async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let actor = Actor::new(format!("agent:{}", agent.name));
     let node = node_name(&state);
+    // its charter's budget used, with "pause new tasks" on: it waits (the
+    // owner raises the budget, or the month turns)
+    if let Some(waiting) = crate::budget::agent_paused(&state, &agent) {
+        note_waiting(
+            &state,
+            &actor,
+            &task,
+            &waiting,
+            "An agent task is waiting for its budget",
+        );
+        return;
+    }
     // Claude Code runs on an account of the pool; when none can take it,
     // the task waits in the queue (the loop asks again every 10 seconds)
     let seat = if agent.harness == "claude_code" {
         match claude_pool::pick(&state, agent.config["model"].as_str()) {
             Ok(seat) => Some(seat),
             Err(waiting) => {
-                note_waiting(&state, &actor, &task, &waiting);
+                note_waiting(
+                    &state,
+                    &actor,
+                    &task,
+                    &waiting,
+                    "An agent task is waiting for Claude",
+                );
                 return;
             }
         }
@@ -1448,6 +1641,19 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
         Ok(text) => ("done", Some(text.as_str()), None),
         Err(err) => ("failed", None, Some(format!("{err:#}"))),
     };
+    // a fetch task's output is data with labels, set before it reads as
+    // done anywhere (a chained task's node acts on "done")
+    if outcome.is_ok() && envelope::is_fetch(&task) {
+        let task = state
+            .store
+            .agent_task(&task.id)
+            .ok()
+            .flatten()
+            .unwrap_or(task.clone());
+        let _ = state
+            .store
+            .set_agent_task_output_labels(&task.id, &chain::output_labels(&agent, &task));
+    }
     let _ =
         state
             .store
@@ -1462,12 +1668,13 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
             .map(String::clone)
             .unwrap_or_else(|e| format!("{e:#}")),
     );
+    chain::catch_up(&state);
 }
 
 /// A task that can't start yet says why (in its `error`, while queued) —
 /// written only when the reason changes: every write syncs. The owner
 /// hears once per wait, not once per task.
-fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str) {
+fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str, title: &str) {
     if task.error.as_deref() == Some(why) {
         return;
     }
@@ -1478,7 +1685,7 @@ fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str)
         &Actor::new("system:governance"),
         "system:governance",
         "info",
-        "An agent task is waiting for Claude",
+        title,
         why.trim_start_matches("waiting: "),
         Some(("#/agents", Some("see it"))),
         Some(&format!("claude-wait:{why}")),
@@ -1510,6 +1717,7 @@ pub fn report(state: &AppState, task_id: &str, ok: bool, text: &str) -> Result<A
     )?;
     revoke_tokens(task_id);
     record_outcome(state, &agent, &task, ok, &text);
+    chain::catch_up(state);
     Ok(task)
 }
 
@@ -1531,6 +1739,9 @@ pub async fn run_loop(state: AppState) {
         }
         // a clearance of none that arrived by sync takes the key away here
         clearance::enforce(&state);
+        // a fetch that finished (here, or elsewhere and synced) hands its
+        // output on to the task waiting for it
+        chain::catch_up(&state);
         let Ok(agents) = state.store.agents() else {
             continue;
         };
@@ -2407,6 +2618,7 @@ mod tests {
                 },
             )
             .unwrap();
+        let_ask_use(&state, &agent.id);
 
         // Default policy: ask first. The dispatch waits for the owner.
         let card = propose(
@@ -2552,7 +2764,8 @@ mod tests {
         assert_eq!(never["task"]["status"], "refused");
     }
 
-    /// The owner set every kind of action to "do it".
+    /// The owner set every kind of action to "do it", and let Ask use the
+    /// agent.
     fn all_auto(state: &AppState, me: &Actor) -> AgentRow {
         let modes: serde_json::Map<String, Value> = ACTION_CLASSES
             .iter()
@@ -2562,7 +2775,7 @@ mod tests {
             .store
             .set_policy(me, "global", &json!({"modes": modes}))
             .unwrap();
-        state
+        let agent = state
             .store
             .save_agent(
                 me,
@@ -2574,7 +2787,9 @@ mod tests {
                     enabled: None,
                 },
             )
-            .unwrap()
+            .unwrap();
+        let_ask_use(state, &agent.id);
+        agent
     }
 
     /// Hermes and OpenClaw read things Hearthloom never sees: once their

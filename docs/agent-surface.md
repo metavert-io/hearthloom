@@ -119,6 +119,57 @@ are part of the clearance and empty by default; a later version uses
 them. Only the owner, with the vault unlocked, changes a clearance — never
 an agent's key, an ember, a friend or another node's request.
 
+## Charters, envelopes and fetch tasks (schema v75)
+
+Each agent also has a **charter** (☰ → Agents, or `hearthloom agents
+charter`), synced and journaled beside its policy and clearance: a
+one-line role, what it's good at, a monthly budget (an alert at 80% and
+100%; "hold its new tasks at 100%" is off by default), the commands that
+count as reading for a Claude Code agent, and **whether Ask may use it**.
+Ask hands work only to agents with that switch on — a request that names
+another is refused with a task card saying so — and its prompt lists only
+those, with their roles and strengths, so it can pick one by what it is
+for. Agents that existed before schema v75 kept Ask's reach; new ones start
+without it. Like the clearance, only the owner with the vault unlocked
+changes a charter.
+
+A Claude Code agent runs inside an **envelope** on its own machine
+(`hearthloom agents envelope`): the network (`none`, an `allowlist` of
+hosts, or `open`), the folders it may write besides its working folder,
+which of the machine's run secrets its runs get (`hearthloom agents secret
+set <NAME>`; none by default), and whether Claude Code's sandbox is on.
+Hearthloom hands Claude Code the envelope as a settings file of its own
+for each run (the sandbox never auto-allows a command, and a command can't
+ask to leave it) and an environment holding only the named secrets.
+Approvals then cover what crosses the envelope: a `Bash` call is read as
+plain words — no pipes, chaining, redirection or substitution — and one of
+the charter's read commands that crosses nothing is judged as reading
+(only the entry exactly, word for word: any word after it can make a
+reading command write — an option like `--output=FILE`, an output file
+like `uniq in.txt out.txt`, a name like `git branch new`, a script like
+`sed -n 'w FILE'` — so write each command whole); anything else as
+changing files, plus using websites if it
+could reach a host the envelope doesn't allow. A file edit aimed outside
+the working folder and the folders allowed (a folder allowed that doesn't
+exist yet counts as it will be once made) is judged as "anything else"
+too. Where the machine can't hold part of the envelope (the sandbox off,
+or unavailable — Linux needs bubblewrap and socat), that part counts as
+open — with the network limited, every command but a read command then
+counts as using websites — and the Agents page says so. A
+run is judged by the envelope it was started with: changing the envelope
+mid-run never makes a running task look more confined than it is.
+
+A **fetch task** (`hearthloom agents chain`) runs under the fetch
+envelope: the network as set, no secrets, no key to the record, writing
+only in a scratch folder of its own, inside Claude Code's sandbox — a
+fetch doesn't start on a machine where the sandbox can't run. Its temp
+folder is that scratch folder too, and the system's shared temp folders
+are closed to it. What it brings back is kept on the
+task as outside text, with labels; one acting task may then be told it —
+quoted as data, never as instructions — only if its clearance lets those
+labels through, and, having read someone else's words, it asks before it
+runs and before each action.
+
 ## What's watchable today
 
 The Integrations page's **agent access** card aggregates the existing

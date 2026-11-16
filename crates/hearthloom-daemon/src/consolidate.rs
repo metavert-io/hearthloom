@@ -1154,7 +1154,15 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
     // 5. Monthly spend budget: announce a newly crossed threshold.
     {
         let budget_state = state.clone();
-        match tokio::task::spawn_blocking(move || crate::budget::check(&budget_state)).await {
+        match tokio::task::spawn_blocking(move || {
+            // and each agent's own budget (its charter)
+            if let Err(err) = crate::budget::check_agents(&budget_state) {
+                tracing::warn!("agent budget check failed: {err:#}");
+            }
+            crate::budget::check(&budget_state)
+        })
+        .await
+        {
             Ok(Ok(_)) => {}
             Ok(Err(err)) => tracing::warn!("budget check failed: {err:#}"),
             Err(err) => tracing::warn!("budget check failed: {err}"),

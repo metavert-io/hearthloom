@@ -122,6 +122,9 @@ mod tests {
             taint_labels: vec![],
             brief_limited: None,
             brief_labels: vec![],
+            preset: None,
+            chain_from: None,
+            output_labels: vec![],
         };
         let body = hook_body(
             &agent,

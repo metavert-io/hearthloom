@@ -482,6 +482,19 @@ pub fn router(state: AppState) -> Router {
             "/v1/agents/clearance",
             get(agents_clearance_view).post(agents_clearance_set),
         )
+        .route(
+            "/v1/agents/charter",
+            get(agents_charter_view).post(agents_charter_set),
+        )
+        .route(
+            "/v1/agents/envelope",
+            get(agents_envelope_view).post(agents_envelope_set),
+        )
+        .route(
+            "/v1/agents/secrets",
+            get(agents_secrets_view).post(agents_secrets_set),
+        )
+        .route("/v1/agents/chain", post(agents_chain))
         .route("/v1/agents/approvals", get(agents_approvals))
         .route("/v1/agents/approvals/{id}", post(agents_approval_decide))
         .route("/v1/agents/tasks/{id}", get(agents_task_get))
@@ -3146,6 +3159,7 @@ mod ingest_origin_tests {
                 },
             )
             .unwrap();
+        crate::agents::let_ask_use(&state, &hand.id);
         crate::agents::clearance::set_clearance(
             &state,
             &hand.id,
@@ -14466,6 +14480,9 @@ async fn agents_view(
                 "has_hook": crate::agents::secret(&a.id, "HOOK").is_some(),
                 "overrides": overrides,
                 "clearance": clearance_json(&state, &a.id),
+                "charter": charter_json(&state, &a.id),
+                "envelope": (a.harness == "claude_code")
+                    .then(|| crate::agents::envelope::view(&state, &a)),
             })
         })
         .collect();
@@ -14484,7 +14501,8 @@ async fn agents_view(
         .map(|(a, _, node)| {
             json!({"id": a.id, "name": a.name, "harness": a.harness, "enabled": a.enabled,
             "node": node, "depth": crate::agents::harness(&a.harness).map(|h| h.depth),
-            "clearance": clearance_json(&state, &a.id)})
+            "clearance": clearance_json(&state, &a.id),
+            "charter": charter_json(&state, &a.id)})
         })
         .collect();
     // the Claude accounts this machine's Claude Code agents run on
@@ -14513,6 +14531,8 @@ async fn agents_view(
         "tasks": state.store.agent_tasks(60, true)?,
         "areas": hearthloom_core::store::LIFE_AREAS,
         "compartment_choices": compartment_choices(&state),
+        "run_secrets": crate::agents::envelope::run_secret_names(),
+        "sandbox_support": crate::agents::envelope::sandbox_support(),
     })))
 }
 
@@ -14627,6 +14647,273 @@ async fn agents_clearance_set(
         "clearance": clearance_json(&state, &agent.id),
         "has_key": crate::agents::secret(&agent.id, "KEY").is_some(),
     })))
+}
+
+/// An agent by its id, or by a name only one agent has (here or on
+/// another of the owner's nodes).
+fn agent_by_id_or_name(
+    state: &AppState,
+    wanted: &str,
+) -> Result<hearthloom_core::store::AgentRow, ApiError> {
+    let wanted = wanted.trim();
+    let agents: Vec<_> = crate::agents::all_agents(state)
+        .into_iter()
+        .map(|(a, _)| a)
+        .collect();
+    if let Some(a) = agents.iter().find(|a| a.id == wanted) {
+        return Ok(a.clone());
+    }
+    let named: Vec<_> = agents
+        .iter()
+        .filter(|a| a.name.eq_ignore_ascii_case(wanted))
+        .collect();
+    match named.as_slice() {
+        [one] => Ok((*one).clone()),
+        _ => Err(bad_request(
+            "no such agent (give its id, or a name only one agent has)",
+        )),
+    }
+}
+
+/// One agent's charter for the owner: as stored (or none), what Ask is
+/// told of it, and this month's spend against its budget.
+fn charter_json(state: &AppState, agent_id: &str) -> Value {
+    let charter = state.store.agent_charter(agent_id).unwrap_or_default();
+    let spent = charter.budget_usd.and_then(|_| {
+        crate::budget::agent_month_spend(state, agent_id, chrono::Utc::now().date_naive()).ok()
+    });
+    json!({
+        "role": charter.role,
+        "strengths": charter.strengths,
+        "budget_usd": charter.budget_usd,
+        "pause_at_budget": charter.pause_at_budget,
+        "read_commands": charter.read_commands,
+        "ask_may_use": charter.ask_may_use,
+        "for_ask": charter.for_ask(),
+        "spent_usd": spent.map(|s| (s * 100.0).round() / 100.0),
+    })
+}
+
+/// Every agent's charter (☰ → Agents; `hearthloom agents charter`).
+/// Owner and an open vault, like the rest of how agents are set up.
+async fn agents_charter_view(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your agents' charters")?;
+    agents_vault_open(&state)?;
+    let agents: Vec<Value> = crate::agents::all_agents(&state)
+        .into_iter()
+        .map(|(a, node)| {
+            json!({"id": a.id, "name": a.name, "harness": a.harness, "node": node,
+                   "enabled": a.enabled, "charter": charter_json(&state, &a.id)})
+        })
+        .collect();
+    Ok(Json(json!({"agents": agents})))
+}
+
+#[derive(Deserialize)]
+struct CharterBody {
+    /// the agent's id, or its exact name
+    id: String,
+    /// the keys to change: role, strengths, budget_usd, pause_at_budget,
+    /// read_commands, ask_may_use (the rest stay)
+    charter: Value,
+}
+
+/// Change an agent's charter — "Ask may use this agent" included. ONLY THE
+/// OWNER WITH THE VAULT OPEN: never an agent's key, an ember, a friend or
+/// a peer (they don't pass `require_owner`; peers sync the result).
+async fn agents_charter_set(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<CharterBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "change your agents' charters")?;
+    agents_vault_open(&state)?;
+    let agent = agent_by_id_or_name(&state, &body.id)?;
+    let charter = state
+        .store
+        .agent_charter(&agent.id)?
+        .merged(&body.charter)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    state
+        .store
+        .agent_charter_set(&Actor::new("human:dashboard"), &agent.id, &charter)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    // a budget already passed says so now, not at the next cycle
+    let budget_state = state.clone();
+    let _ = crate::scoped::spawn_blocking(move || crate::budget::check_agents(&budget_state)).await;
+    Ok(Json(json!({
+        "agent": {"id": agent.id, "name": agent.name},
+        "charter": charter_json(&state, &agent.id),
+    })))
+}
+
+/// The envelopes of the Claude Code agents configured on this node: as
+/// set, and what holds of each here. Owner and an open vault.
+async fn agents_envelope_view(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your agents' envelopes")?;
+    agents_vault_open(&state)?;
+    let agents: Vec<Value> = state
+        .store
+        .agents()?
+        .into_iter()
+        .filter(|a| a.harness == "claude_code")
+        .map(|a| {
+            json!({"id": a.id, "name": a.name,
+                   "envelope": crate::agents::envelope::view(&state, &a)})
+        })
+        .collect();
+    Ok(Json(json!({
+        "agents": agents,
+        "support": crate::agents::envelope::sandbox_support(),
+        "run_secrets": crate::agents::envelope::run_secret_names(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct EnvelopeBody {
+    /// the agent's id, or its exact name (configured on this node)
+    id: String,
+    /// the whole envelope; null puts back the default (open network,
+    /// sandbox off, no further writes, no secrets)
+    #[serde(default)]
+    envelope: Option<Value>,
+}
+
+/// Set a Claude Code agent's envelope. ONLY THE OWNER WITH THE VAULT OPEN;
+/// node-local, so only for an agent configured on this node.
+async fn agents_envelope_set(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<EnvelopeBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "change your agents' envelopes")?;
+    agents_vault_open(&state)?;
+    let found = agent_by_id_or_name(&state, &body.id)?;
+    let agent = state
+        .store
+        .agent(&found.id)?
+        .ok_or_else(|| bad_request("that agent lives on another node — set its envelope there"))?;
+    if agent.harness != "claude_code" {
+        return Err(bad_request(
+            "only Claude Code agents run inside an envelope (Hearthloom can't see inside the others)",
+        ));
+    }
+    let checked = match &body.envelope {
+        None | Some(Value::Null) => None,
+        Some(raw) => Some(
+            crate::agents::envelope::Envelope::check(raw, state.home.root())
+                .map_err(|e| bad_request(format!("{e:#}")))?,
+        ),
+    };
+    let value = checked
+        .as_ref()
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| bad_request(e.to_string()))?;
+    let saved = state
+        .store
+        .set_agent_envelope(&Actor::new("human:dashboard"), &agent.id, value.as_ref())
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({
+        "agent": {"id": saved.id, "name": saved.name},
+        "envelope": crate::agents::envelope::view(&state, &saved),
+    })))
+}
+
+/// The run secrets this node holds — names only, and which agents name
+/// each. Owner and an open vault.
+async fn agents_secrets_view(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your agents' secrets")?;
+    agents_vault_open(&state)?;
+    let agents = state.store.agents()?;
+    let names: Vec<Value> = crate::agents::envelope::run_secret_names()
+        .into_iter()
+        .map(|name| {
+            let used_by: Vec<&str> = agents
+                .iter()
+                .filter(|a| {
+                    crate::agents::envelope::Envelope::of(a)
+                        .secrets
+                        .contains(&name)
+                })
+                .map(|a| a.name.as_str())
+                .collect();
+            json!({"name": name, "used_by": used_by})
+        })
+        .collect();
+    Ok(Json(json!({"secrets": names})))
+}
+
+#[derive(Deserialize)]
+struct SecretBody {
+    name: String,
+    /// empty = forget it
+    #[serde(default)]
+    value: String,
+}
+
+/// Seal (or forget) a run secret. The value is never sent back. ONLY THE
+/// OWNER WITH THE VAULT OPEN.
+async fn agents_secrets_set(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<SecretBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "change your agents' secrets")?;
+    agents_vault_open(&state)?;
+    crate::agents::envelope::set_run_secret(&state, &body.name, &body.value)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({
+        "name": body.name.trim(),
+        "saved": !body.value.trim().is_empty(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ChainStep {
+    /// the agent's id, or its exact name
+    agent: String,
+    task: String,
+    #[serde(default)]
+    needs: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct ChainBody {
+    fetch: ChainStep,
+    act: ChainStep,
+}
+
+/// The owner's chain: one fetch task under the fetch envelope, then one
+/// acting task told its output as quoted data (agents/chain.rs). Both are
+/// decided by governance like any task; the acting one is tainted by
+/// what it is told, so it waits for the owner's OK.
+async fn agents_chain(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<ChainBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "hand work to your agents")?;
+    let cards = crate::agents::chain::propose(
+        &state,
+        &body.fetch.agent,
+        &body.fetch.task,
+        &body.act.agent,
+        &body.act.task,
+        &body.act.needs,
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(cards))
 }
 
 #[derive(Deserialize)]
@@ -15082,6 +15369,13 @@ async fn agents_governance_mcp(
             let input = args.get("input").cloned().unwrap_or_else(|| json!({}));
             let (allow, reason) =
                 crate::agents::tool_permission(&state, &task_id, tool, &input).await;
+            // an allowed command still runs inside the sandbox: the input
+            // handed back never carries the request to leave it (the run's
+            // settings also forbid it — envelope.rs `run_settings`)
+            let mut input = input;
+            if let Some(map) = input.as_object_mut() {
+                map.remove("dangerouslyDisableSandbox");
+            }
             let payload = if allow {
                 json!({"behavior": "allow", "updatedInput": input})
             } else {

@@ -109,7 +109,20 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v74**: v74 agent clearance and content labels
+  **currently v75**: v75 agent charters and the fetch envelope
+  (`governance.charter` — role, strengths, monthly budget, the commands
+  that count as reading, `ask_may_use`; synced and journaled with the
+  policy row, NULL = none, which Ask may not use; the migration set
+  `ask_may_use` on for every agent that existed, adding missing rows at the
+  oldest stamp so they never outrank a newer word; `agent_tasks.preset` —
+  NULL or `fetch`; `agent_tasks.chain_from` — the fetch task an acting
+  task takes its input from; `agent_tasks.output_labels` — the labels of
+  what a task brought back; see CHARTERS AND ENVELOPES; each column is
+  added only when it's missing, and `ask_may_use` is switched on only by
+  the open that adds `governance.charter`: a file an earlier build of
+  these changes made, which numbered them v74, already has them, and an
+  agent made since then started without Ask — so keep both checks),
+  v74 agent clearance and content labels
   (`governance.clearance` — an agent's clearance beside its policy
   override, synced on /v1/sync/agents and journaled with it, NULL = the
   default; `governance.clearance_at` — its own LWW stamp; `agent_tasks.taint_labels` + `ask_log.taint_labels` — the
@@ -574,7 +587,10 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   `ember enable|disable|config`, `mine list|add|remove` ("this source is
   mine", v68 — `add` needs the vault unlocked), `agents clearance
   [<agent>] [--memory all|compartments|none] [--compartments …] [--talk
-  …] [--boards …]` (v74, cli clearance.rs — owner + vault open), `repair mail|calendar
+  …] [--boards …]` (v74, cli clearance.rs — owner + vault open), `agents
+  charter|envelope|secret|chain` (v75, cli charters.rs — owner + vault
+  open, `chain` owner only; a secret's value comes from stdin, never
+  argv), `repair mail|calendar
   --file <ics>…|chatgpt --export <path>|health --export <path>|copies|
   photo-days|list|undo <run> --yes` (v69, cli repair.rs — owner + vault
   open; a dry run unless `--apply`, refused while a node of yours doesn't
@@ -1351,6 +1367,79 @@ the design log 2026-07-14.
   an `all` one. A new path that hands an agent content calls `flow_check`;
   never add a second rule beside it. The taint rule and `decide` are
   unchanged; tasks and asks also record `taint_labels`.
+- **CHARTERS AND ENVELOPES: A CODING AGENT IS GOVERNED BY THE ENVIRONMENT
+  IT RUNS IN (v75, core `store/charters.rs`, daemon `agents/envelope.rs`,
+  `agents/chain.rs`).** A CHARTER sits beside the policy and clearance in
+  `governance` (synced, journaled, LWW with them; `Charter::merged`
+  changes only the keys named; one that can't be read lets Ask use
+  nothing and names no read command): role, strengths, `budget_usd`
+  (budget.rs `check_agents` alerts at 80%/100% on the agent's priced runs,
+  never stating the amount; `pause_at_budget`, default off, holds its
+  queued tasks in `run_one`), `read_commands`, `ask_may_use`. Only the
+  owner with the vault open changes a charter, an envelope or a run secret
+  (`/v1/agents/{charter,envelope,secrets}`: `require_owner` +
+  `agents_vault_open`; `/v1/agents` is on the ember deny list).
+  "ASK MAY USE" IS ENFORCED WHERE THE TASK IS MADE: `propose_with` picks
+  only among agents whose switch is on and refuses a delegate naming
+  another (`refuse_for_ask`: a refused task, a denied dispatch approval,
+  the card's reason) — never only in Ask's prompt, which lists just those
+  agents with their charters (`rlm::agents_prompt_section`, built once per
+  ask so the cached block stays byte-stable). The ENVELOPE is node-local
+  (`config.envelope`, written only through `set_agent_envelope` after
+  `Envelope::check`; a save keeps it, a move carries it; unreadable =
+  `strictest`): network none|allowlist|open, write paths (never the data
+  home), run secrets by name (`HEARTHLOOM_RUN_SECRET_<NAME>` → `<NAME>`;
+  names that steer programs refused), sandbox. THE BRIDGE ENFORCES IT
+  with Claude Code's own settings (`run_settings` via `--settings`, beside
+  the unchanged `--setting-sources project --strict-mcp-config
+  --permission-prompt-tool …`): `autoAllowBashIfSandboxed: false` (it was
+  true before Claude Code 2.1.324 — a sandboxed command would skip
+  Hearthloom), `allowUnsandboxedCommands: false`, deny rules only — NEVER
+  an allow rule (it would skip the permission tool) — and the env is
+  `child_env::inherited()` + exactly the named secrets (`run_env`); the
+  governance MCP strips `dangerouslyDisableSandbox` from what it allows.
+  BASH IS JUDGED BY WHAT IT COULD CROSS (`envelope::judge`, used by
+  `decide_tool`): plain words only (core `plain_command_words`) — one of
+  the charter's read commands crossing nothing is `read`, matched as the
+  WHOLE command word for word (`read_command_match`; never a prefix: a
+  word past an entry can make it write — `git log --output=F`, `uniq in
+  out`, `git branch x`, `sed -n 'w F'` — and only the program knows
+  which); anything else
+  `files`, + `web` if it could reach a host the envelope doesn't allow, +
+  `other` if it asks to leave the sandbox, decided by `decide_all`
+  (strictest) — so nothing is looser than plain `files` unless the owner
+  named it. A WRITE TOOL (`Write`, `Edit`…; no sandbox holds them) aimed
+  outside the working folder and the write paths — links resolved, a link
+  to nowhere counts as outside, folders still to be made (the path's or
+  an allowed root's) judged by the nearest that exists — is `other` +
+  `files`. What the platform
+  can't hold is UNENFORCED (`enforcement_with`: sandbox off, unavailable —
+  Linux without bwrap+socat — or widened by the folder's own
+  `.claude/settings.json`): under `none`/`allowlist` EVERY command but a
+  read command is `web` — `reaches_network` only spots well-known programs, so absence
+  from it is never evidence; the page says so. A RUNNING TASK IS JUDGED BY
+  WHAT ITS PROCESS WAS STARTED WITH: the bridge records the run's envelope
+  and enforcement (`envelope::launch`, in memory, forgotten when the run
+  ends) and `for_run` counts a call as held only where the run was held
+  AND the envelope now would be, within no more than it allows now; no
+  record = nothing held. Never judge a running process by the envelope as
+  it is now alone. THE FETCH ENVELOPE (`preset = fetch`): network as set,
+  no secrets, no record key, the sandbox always on, writes only in
+  `<home>/agents/scratch/<task>` (a write tool aimed elsewhere is refused
+  before any policy; Claude Code's sandbox also leaves its per-user temp
+  folder writable, so the run gets `TMPDIR` and `CLAUDE_CODE_TMPDIR` set
+  to the scratch folder and its settings deny the system's shared temp
+  folders — `envelope::fetch_temp`); `run_plan` refuses to start one where the sandbox
+  can't hold it, and a fetch's command is refused while nothing holds it
+  (or it asks to leave the sandbox); its output is DATA with `output_labels`
+  (outside text + what its brief carried). One acting task may take it
+  (`chain::propose`, owner only) only through `flow_check`, quoted inside
+  defused `<fetched>` tags, and is then TAINTED by it — `decide` and the
+  taint rule are NOT relaxed; trusting labelled chains is a later,
+  separately reviewed change. Both agents' nodes must publish
+  `roles.agent_presets` (an older node would run a fetch with everything).
+  A new path that runs an agent goes through `run_plan`; a new way to
+  classify a tool call goes through `envelope::judge`.
 - **Ask's outbound guard (0.5.67, hardened 0.5.71):** taint is recorded
   per ask (`ask_log.tainted`) and inherited by later turns; a friend's
   answer taints the ask too (0.5.77, `Flow::friend_taint` — another person

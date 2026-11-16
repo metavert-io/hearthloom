@@ -326,7 +326,7 @@ pub struct Brief {
 
 /// An agent's clearance as this node knows it now; one that can't be
 /// read is none (fail closed).
-fn current_clearance(state: &AppState, agent_id: &str) -> ResolvedClearance {
+pub(crate) fn current_clearance(state: &AppState, agent_id: &str) -> ResolvedClearance {
     state
         .store
         .resolve_clearance(agent_id)
@@ -752,8 +752,9 @@ mod tests {
         Actor::new("human:dashboard")
     }
 
+    /// An agent Ask may hand work to (these tests are about its briefs).
     fn agent(state: &AppState, name: &str) -> AgentRow {
-        state
+        let agent = state
             .store
             .save_agent(
                 &owner(),
@@ -765,7 +766,9 @@ mod tests {
                     enabled: Some(true),
                 },
             )
-            .unwrap()
+            .unwrap();
+        crate::agents::let_ask_use(state, &agent.id);
+        agent
     }
 
     fn clear(state: &AppState, agent: &AgentRow, raw: Value) {
@@ -1234,6 +1237,7 @@ mod tests {
                 },
             )
             .unwrap();
+        crate::agents::let_ask_use(&state, &hand.id);
         clear(&state, &hand, json!({"memory": "all"}));
         // a clean, vault-locked ask: Ask's brief goes as written
         let card = crate::agents::propose_with(
