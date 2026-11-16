@@ -131,7 +131,10 @@ another is refused with a task card saying so — and its prompt lists only
 those, with their roles and strengths, so it can pick one by what it is
 for. Agents that existed before schema v75 kept Ask's reach; new ones start
 without it. Like the clearance, only the owner with the vault unlocked
-changes a charter.
+changes a charter, and the latest charter change wins everywhere, judged
+by when the charter itself was changed: a policy edit on another node
+never brings back an older charter (or switches Ask's use back on), and
+moving the agent keeps whichever charter is newer.
 
 A Claude Code agent runs inside an **envelope** on its own machine
 (`hearthloom agents envelope`): the network (`none`, an `allowlist` of
@@ -157,7 +160,11 @@ or unavailable — Linux needs bubblewrap and socat), that part counts as
 open — with the network limited, every command but a read command then
 counts as using websites — and the Agents page says so. A
 run is judged by the envelope it was started with: changing the envelope
-mid-run never makes a running task look more confined than it is.
+mid-run never makes a running task look more confined than it is. The
+envelope moves with the agent, and the machine it moves to checks it
+again: one that names a folder holding that machine's own Hearthloom
+data, or that can't be read, stops the move (the agent stays where it
+is) rather than landing as written or with no envelope at all.
 
 A **fetch task** (`hearthloom agents chain`) runs under the fetch
 envelope: the network as set, no secrets, no key to the record, writing
@@ -167,7 +174,9 @@ folder is that scratch folder too, and the system's shared temp folders
 are closed to it. What it brings back is kept on the
 task as outside text, with labels; one acting task may then be told it —
 quoted as data, never as instructions — only if its clearance lets those
-labels through, and, having read someone else's words, it asks before it
+labels through, as the record reads when the output is handed on (a
+memory that went into the vault since keeps it out), and, having read
+someone else's words, it asks before it
 runs and before each action.
 
 ## What's watchable today

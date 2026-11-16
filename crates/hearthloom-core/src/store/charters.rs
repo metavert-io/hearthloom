@@ -1,5 +1,9 @@
 //! Agent CHARTERS (v75) — what each agent is for, beside its policy and
-//! clearance in `governance` (synced, journaled, LWW with them):
+//! clearance in `governance` (synced and journaled with them, but
+//! last-writer-wins by ITS OWN stamp, `charter_at` — `charter_lww`, as the
+//! clearance has `clearance_at`: a policy edit made elsewhere never brings
+//! back an older charter, a charter change never undoes a newer policy, and
+//! a move settles the charter it carries by that stamp, never by arrival):
 //!
 //! - `role` — one line; `strengths` — a short list. Ask reads both to pick
 //!   an agent by what it is for, not only when the owner names one.
@@ -30,9 +34,9 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::clearance::{agent_id_shaped, governance_row_for};
 use super::{record_mutation, Actor, Store};
 use crate::provider::Usage;
-use crate::time::now_utc;
 
 /// One agent's charter.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -326,6 +330,28 @@ impl Charter {
     }
 }
 
+/// THE CHARTER'S OWN LAST-WRITER-WINS — the clearance's rule
+/// (`clearance_lww`) for the charter: store `raw`, stamped `at`, when it is
+/// newer than the charter held (none held, a later stamp, or — on an equal
+/// stamp — the greater stored form, so two nodes that changed it in the
+/// same second keep the same one). The policy beside it, its `updated_at`
+/// and the clearance are never read or touched. The row must exist. The
+/// number of rows changed.
+pub(crate) fn charter_lww(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    raw: &str,
+    at: &str,
+) -> Result<usize> {
+    Ok(conn.execute(
+        "UPDATE governance SET charter = ?2, charter_at = ?3
+         WHERE id = ?1 AND (
+             charter IS NULL OR charter_at IS NULL OR ?3 > charter_at
+             OR (?3 = charter_at AND ?2 > charter))",
+        rusqlite::params![agent_id, raw, at],
+    )?)
+}
+
 fn string_list(value: &Value, key: &str) -> Result<Vec<String>> {
     match value {
         Value::Null => Ok(Vec::new()),
@@ -358,22 +384,27 @@ impl Store {
             .unwrap_or_default())
     }
 
-    /// May Ask hand this agent work? Fails closed.
+    /// May Ask hand this agent work? Fails closed: never an id that isn't
+    /// an agent's (`agent_id_shaped`, the one rule) — the owner can't set a
+    /// charter for one, so nothing could switch it off.
     pub fn ask_may_use(&self, agent_id: &str) -> bool {
-        self.agent_charter(agent_id).is_ok_and(|c| c.ask_may_use)
+        agent_id_shaped(agent_id) && self.agent_charter(agent_id).is_ok_and(|c| c.ask_may_use)
     }
 
     /// Save an agent's charter beside its policy and clearance: the same
-    /// row, journal and sync leg. The agent must be known here (configured
-    /// on this node, or listed in the synced directory). Only the owner
-    /// with the vault open may call this — the HTTP layer checks.
+    /// row, journal and sync leg, under a stamp of its own (`charter_at`,
+    /// later than the one it replaces) — the policy's `updated_at` is left
+    /// as it is, so neither change can undo the other on a peer. The agent
+    /// must be known here (configured on this node, or listed in the synced
+    /// directory). Only the owner with the vault open may call this — the
+    /// HTTP layer checks.
     pub fn agent_charter_set(
         &self,
         actor: &Actor,
         agent_id: &str,
         charter: &Charter,
     ) -> Result<Charter> {
-        if agent_id == "global" {
+        if agent_id == "global" || !agent_id_shaped(agent_id) {
             return Err(anyhow!("a charter belongs to one agent"));
         }
         let known = self.agent(agent_id)?.is_some()
@@ -384,23 +415,80 @@ impl Store {
         if !known {
             return Err(anyhow!("no such agent"));
         }
-        let now = now_utc();
         let conn = self.lock();
+        let previous: Option<String> = conn
+            .query_row(
+                "SELECT charter_at FROM governance WHERE id = ?1",
+                [agent_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let at = super::repair::stamp_after(previous.as_deref().unwrap_or(""));
+        governance_row_for(&conn, agent_id)?;
         conn.execute(
-            "INSERT INTO governance (id, policy, charter, updated_at) VALUES (?1, '{}', ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET charter = excluded.charter,
-                 updated_at = excluded.updated_at",
-            rusqlite::params![agent_id, serde_json::to_string(charter)?, now],
+            "UPDATE governance SET charter = ?2, charter_at = ?3 WHERE id = ?1",
+            rusqlite::params![agent_id, serde_json::to_string(charter)?, at],
         )?;
         super::journal_row(&conn, actor, "governance", "governance", agent_id, "update")?;
         record_mutation(
             &conn,
             actor,
             "charter_set",
-            &format!("charter_set:{agent_id}:{now}"),
+            &format!("charter_set:{agent_id}:{at}"),
             &json!({"id": agent_id, "charter": charter}),
         )?;
         Ok(charter.clone())
+    }
+
+    /// An agent's charter exactly as stored, with its own stamp
+    /// (`charter_at`) — what a move carries, so the receiver settles it by
+    /// the same rule as the agents leg; None when none is set.
+    pub fn agent_charter_stored(&self, agent_id: &str) -> Result<Option<(String, String)>> {
+        let conn = self.lock();
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT charter, charter_at FROM governance WHERE id = ?1",
+                [agent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(raw), at)) => Some((raw, at.unwrap_or_default())),
+            _ => None,
+        })
+    }
+
+    /// Take a charter as stored on another node (`raw`, stamped `at` — a
+    /// moved agent's bundle) by the same rule as the agents leg: only when
+    /// it is newer than the one held here (`charter_lww`). The stamp is
+    /// kept as it came, never "now" (that would let it outrank a change the
+    /// owner made after the move began); the text is read as any stored
+    /// charter is (`from_stored`, failing closed). Whether it was taken.
+    pub fn agent_charter_adopt(
+        &self,
+        actor: &Actor,
+        agent_id: &str,
+        raw: &str,
+        at: &str,
+    ) -> Result<bool> {
+        if agent_id == "global" || !agent_id_shaped(agent_id) {
+            return Err(anyhow!("a charter belongs to one agent"));
+        }
+        let conn = self.lock();
+        governance_row_for(&conn, agent_id)?;
+        if charter_lww(&conn, agent_id, raw, at)? == 0 {
+            return Ok(false);
+        }
+        super::journal_row(&conn, actor, "governance", "governance", agent_id, "update")?;
+        record_mutation(
+            &conn,
+            actor,
+            "charter_adopted",
+            &format!("charter_adopted:{agent_id}:{at}"),
+            &json!({"id": agent_id, "charter": Charter::from_stored(raw)}),
+        )?;
+        Ok(true)
     }
 
     /// Token totals per model for one agent's runs in `[from, to)`, every
@@ -726,6 +814,7 @@ mod tests {
                 .lock()
                 .execute_batch(
                     "ALTER TABLE governance DROP COLUMN charter;
+                     ALTER TABLE governance DROP COLUMN charter_at;
                      ALTER TABLE agent_tasks DROP COLUMN preset;
                      ALTER TABLE agent_tasks DROP COLUMN chain_from;
                      ALTER TABLE agent_tasks DROP COLUMN output_labels;
@@ -754,6 +843,13 @@ mod tests {
             "a row the migration adds carries the oldest stamp"
         );
         assert_ne!(stamp(&store, &with_policy.id), "1970-01-01T00:00:00Z");
+        for agent in [&here, &with_policy, &elsewhere] {
+            assert_eq!(
+                store.agent_charter_stored(&agent.id).unwrap().unwrap().1,
+                "1970-01-01T00:00:00Z",
+                "the charter the migration sets carries the oldest stamp"
+            );
+        }
         assert_eq!(
             store
                 .effective_policy(Some(&with_policy.id))
@@ -763,9 +859,11 @@ mod tests {
             "its policy is untouched"
         );
         assert!(!store.ask_may_use(&new_agent(&store, "New").id));
-        // the owner's newer "off" from another node wins over the default
+        // the owner's newer "off" from another node wins over the default,
+        // whatever the policy stamp beside it
         let peer = json!({"governance": [{"id": here.id, "policy": "{}", "clearance": null,
-            "charter": "{\"ask_may_use\":false}", "updated_at": crate::time::now_utc()}]});
+            "charter": "{\"ask_may_use\":false}", "charter_at": crate::time::now_utc(),
+            "updated_at": "1970-01-01T00:00:00Z"}]});
         store.agents_sync_apply(&peer).unwrap();
         assert!(!store.ask_may_use(&here.id));
     }
@@ -787,11 +885,12 @@ mod tests {
                 .merged(&json!({"role": "Reads the docs", "ask_may_use": true}))
                 .unwrap();
             store.agent_charter_set(&owner, &with.id, &on).unwrap();
+            let at = store.agent_charter_stored(&with.id).unwrap().unwrap().1;
             store
                 .lock()
                 .pragma_update(None, "user_version", 74)
                 .unwrap();
-            (without, (with, on))
+            (without, (with, on, at))
         };
         let store = Store::open(&path).unwrap();
         assert!(
@@ -800,5 +899,247 @@ mod tests {
         );
         assert_eq!(store.agent_charter(&with.0.id).unwrap(), with.1);
         assert!(store.ask_may_use(&with.0.id));
+        assert_eq!(
+            store.agent_charter_stored(&with.0.id).unwrap().unwrap().1,
+            with.2,
+            "the charter keeps its own stamp"
+        );
+    }
+
+    /// One governance row as a peer sends it.
+    fn peer_row(id: &str, policy: &Value, updated_at: &str, charter: &Value, at: &str) -> Value {
+        json!({"governance": [{"id": id, "policy": policy.to_string(),
+            "updated_at": updated_at, "charter": charter.to_string(), "charter_at": at}]})
+    }
+
+    /// A charter and the policy beside it each win or lose by their own
+    /// stamp: a policy edit made on another node, later, by a node that
+    /// still held an older charter, leaves the newer charter as it is —
+    /// "Ask may use" stays off — and a charter change never takes a newer
+    /// policy back.
+    #[test]
+    fn test_a_policy_edit_elsewhere_never_undoes_a_charter() {
+        let a = Store::open_in_memory().unwrap();
+        let b = Store::open_in_memory().unwrap();
+        let owner = Actor::new("human:dashboard");
+        let agent = new_agent(&a, "Docs hand");
+        b.adopt_agent(&owner, &agent).unwrap();
+        // both nodes hold a charter that lets Ask use it
+        let on = Charter::default()
+            .merged(&json!({"role": "Keeps the docs", "ask_may_use": true}))
+            .unwrap();
+        a.agent_charter_set(&owner, &agent.id, &on).unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        assert!(b.ask_may_use(&agent.id));
+        // node A switches Ask off
+        let off = on.merged(&json!({"ask_may_use": false})).unwrap();
+        a.agent_charter_set(&owner, &agent.id, &off).unwrap();
+        // before that reaches B, the owner changes the policy there, later
+        b.set_policy(&owner, &agent.id, &json!({"modes": {"read": "auto"}}))
+            .unwrap();
+        b.lock()
+            .execute(
+                "UPDATE governance SET updated_at = '2099-01-01T00:00:00Z' WHERE id = ?1",
+                [&agent.id],
+            )
+            .unwrap();
+        // B's row reaches A: its policy, not its older charter
+        a.agents_sync_apply(&b.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(a.agent_charter(&agent.id).unwrap(), off);
+        assert!(!a.ask_may_use(&agent.id), "Ask stays off");
+        assert_eq!(
+            a.effective_policy(Some(&agent.id)).unwrap().mode("read"),
+            "auto"
+        );
+        // A's row reaches B: its charter, and B keeps its newer policy
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(b.agent_charter(&agent.id).unwrap(), off);
+        assert!(!b.ask_may_use(&agent.id));
+        assert_eq!(
+            b.effective_policy(Some(&agent.id)).unwrap().mode("read"),
+            "auto"
+        );
+        // a later charter change on B wins on A, inside the same second too
+        let renamed = off.merged(&json!({"role": "Keeps the API docs"})).unwrap();
+        b.agent_charter_set(&owner, &agent.id, &renamed).unwrap();
+        a.agents_sync_apply(&b.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(a.agent_charter(&agent.id).unwrap(), renamed);
+        // and an older copy never comes back
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(b.agent_charter(&agent.id).unwrap(), renamed);
+        // a charter change never moves the policy's stamp
+        let policy_stamp = |s: &Store| -> String {
+            s.lock()
+                .query_row(
+                    "SELECT updated_at FROM governance WHERE id = ?1",
+                    [&agent.id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let before = policy_stamp(&a);
+        a.agent_charter_set(&owner, &agent.id, &on).unwrap();
+        assert_eq!(policy_stamp(&a), before);
+    }
+
+    /// The newer charter wins in either arrival order, whatever the policy
+    /// stamps beside them say; on an equal stamp both orders keep the same
+    /// one.
+    #[test]
+    fn test_a_newer_charter_wins_in_either_arrival_order() {
+        let id = "ag_ordertest";
+        let older = json!({"role": "Older", "ask_may_use": true});
+        let newer = json!({"role": "Newer", "ask_may_use": false});
+        let (jan, june) = ("2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z");
+        // the older charter rides a row with the NEWER policy stamp
+        let old_row = peer_row(id, &json!({"modes": {"read": "auto"}}), june, &older, jan);
+        let new_row = peer_row(id, &json!({}), jan, &newer, june);
+        for (first, second) in [(&old_row, &new_row), (&new_row, &old_row)] {
+            let s = Store::open_in_memory().unwrap();
+            s.agents_sync_apply(first).unwrap();
+            s.agents_sync_apply(second).unwrap();
+            let held = s.agent_charter(id).unwrap();
+            assert_eq!(held.role, "Newer");
+            assert!(!held.ask_may_use);
+            assert_eq!(
+                s.agent_charter_stored(id).unwrap().unwrap().1,
+                june,
+                "kept with its own stamp"
+            );
+            assert_eq!(
+                s.effective_policy(Some(id)).unwrap().mode("read"),
+                "auto",
+                "the newer policy stands beside it"
+            );
+            // applying either again changes nothing
+            assert_eq!(s.agents_sync_apply(first).unwrap(), 0);
+            assert_eq!(s.agents_sync_apply(second).unwrap(), 0);
+        }
+        // an equal stamp: both nodes keep the same one, either order
+        let one = peer_row(id, &json!({}), jan, &json!({"role": "One"}), june);
+        let two = peer_row(id, &json!({}), jan, &json!({"role": "Two"}), june);
+        let mut kept = Vec::new();
+        for (first, second) in [(&one, &two), (&two, &one)] {
+            let s = Store::open_in_memory().unwrap();
+            s.agents_sync_apply(first).unwrap();
+            s.agents_sync_apply(second).unwrap();
+            kept.push(s.agent_charter(id).unwrap().role);
+        }
+        assert_eq!(kept[0], kept[1], "{kept:?}");
+    }
+
+    /// A peer that sends no charter stamp (a build from before it had one)
+    /// never overwrites a stamped charter — not with its own charter, not
+    /// with none — however new its policy stamp.
+    #[test]
+    fn test_a_charter_without_its_stamp_never_overwrites_a_stamped_one() {
+        let s = Store::open_in_memory().unwrap();
+        let owner = Actor::new("human:dashboard");
+        let agent = new_agent(&s, "Docs hand");
+        let off = Charter::default()
+            .merged(&json!({"role": "Keeps the docs", "ask_may_use": false}))
+            .unwrap();
+        s.agent_charter_set(&owner, &agent.id, &off).unwrap();
+        for charter in [json!("{\"ask_may_use\":true}"), Value::Null] {
+            let unstamped = json!({"governance": [{"id": agent.id,
+                "policy": "{\"modes\":{\"read\":\"auto\"}}",
+                "updated_at": "2099-01-01T00:00:00Z", "charter": charter}]});
+            s.agents_sync_apply(&unstamped).unwrap();
+            assert_eq!(s.agent_charter(&agent.id).unwrap(), off, "{charter}");
+            assert!(!s.ask_may_use(&agent.id));
+        }
+        assert_eq!(
+            s.effective_policy(Some(&agent.id)).unwrap().mode("read"),
+            "auto",
+            "its policy is taken"
+        );
+    }
+
+    /// A charter belongs to an agent, by the one agent-id rule the
+    /// clearance uses (`agent_id_shaped`): an id of another shape — listed
+    /// in the synced directory or not — takes no charter from the owner or
+    /// a peer, and Ask may never use it.
+    #[test]
+    fn test_a_charter_takes_the_one_agent_id_rule() {
+        let s = Store::open_in_memory().unwrap();
+        let owner = Actor::new("human:dashboard");
+        let odd = "ag-not.an-agent";
+        s.agents_sync_apply(
+            &json!({"directory": [{"agent_id": odd, "node_id": "nd_other",
+            "node_name": "Other", "name": "Odd", "harness": "claude_code", "enabled": 1,
+            "removed": 0, "updated_at": crate::time::now_utc()}]}),
+        )
+        .unwrap();
+        assert!(
+            s.agent_directory()
+                .unwrap()
+                .iter()
+                .any(|(a, _, _)| a.id == odd),
+            "known to the directory"
+        );
+        let on = Charter::default()
+            .merged(&json!({"ask_may_use": true}))
+            .unwrap();
+        assert!(s.agent_charter_set(&owner, odd, &on).is_err());
+        assert!(s
+            .agent_clearance_set(&owner, odd, &super::super::clearance::Clearance::nothing())
+            .is_err());
+        // a peer's charter for it is left aside, as its clearance is
+        s.agents_sync_apply(&peer_row(
+            odd,
+            &json!({}),
+            "2026-01-01T00:00:00Z",
+            &json!({"ask_may_use": true}),
+            "2026-06-01T00:00:00Z",
+        ))
+        .unwrap();
+        assert_eq!(s.agent_charter_stored(odd).unwrap(), None);
+        // one already stored (an earlier build took it) still lets Ask
+        // use nothing
+        s.lock()
+            .execute(
+                "UPDATE governance SET charter = '{\"ask_may_use\":true}' WHERE id = ?1",
+                [odd],
+            )
+            .unwrap();
+        assert!(!s.ask_may_use(odd));
+        // an agent's own id is held to the same rule and passes
+        let agent = new_agent(&s, "Docs hand");
+        s.agent_charter_set(&owner, &agent.id, &on).unwrap();
+        assert!(s.ask_may_use(&agent.id));
+    }
+
+    /// Taking a moved agent's charter: only a newer one than the one held,
+    /// with the stamp it came with (never "now").
+    #[test]
+    fn test_adopting_a_carried_charter_keeps_the_newer() {
+        let s = Store::open_in_memory().unwrap();
+        let owner = Actor::new("human:dashboard");
+        let id = "ag_movetest";
+        let (jan, june) = ("2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z");
+        let older = r#"{"role":"Older","ask_may_use":true}"#;
+        let newer = r#"{"role":"Newer","ask_may_use":false}"#;
+        assert!(s.agent_charter_adopt(&owner, id, newer, june).unwrap());
+        assert!(!s.agent_charter_adopt(&owner, id, older, jan).unwrap());
+        assert_eq!(s.agent_charter(id).unwrap().role, "Newer");
+        assert_eq!(
+            s.agent_charter_stored(id).unwrap(),
+            Some((newer.to_string(), june.to_string()))
+        );
+        // one carried without a stamp only stands in for none
+        assert!(!s.agent_charter_adopt(&owner, id, older, "").unwrap());
+        let fresh = "ag_movetest2";
+        assert!(s.agent_charter_adopt(&owner, fresh, older, "").unwrap());
+        assert!(s.agent_charter_adopt(&owner, fresh, newer, jan).unwrap());
+        assert_eq!(s.agent_charter(fresh).unwrap().role, "Newer");
+        assert!(s
+            .agent_charter_adopt(&owner, "global", newer, june)
+            .is_err());
+        assert!(s.agent_charter_adopt(&owner, "nope", newer, june).is_err());
     }
 }

@@ -1351,7 +1351,8 @@ impl Store {
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, harness = excluded.harness,
                  config = excluded.config, enabled = excluded.enabled, updated_at = excluded.updated_at,
                  key_id = NULL",
-            // the envelope travels with it: a move never widens what it may do
+            // the envelope travels with it: a move never widens what it may
+            // do (the daemon checks it against this node first — `unpack`)
             rusqlite::params![agent.id, agent.name, agent.harness,
                 with_envelope(clean_config(&agent.config), &agent.config).to_string(),
                 agent.enabled as i64, now],
@@ -1480,17 +1481,16 @@ impl Store {
         )
     }
 
-    /// Last-writer-wins by `updated_at`, per row. A decided approval is
-    /// never reopened by a stale pending copy (its stamp is newer).
+    /// Last-writer-wins by `updated_at`, per row — except an agent's
+    /// clearance and charter, each by its own stamp (`clearance_at`,
+    /// `charter_at`). A decided approval is never reopened by a stale
+    /// pending copy (its stamp is newer).
     pub fn agents_sync_apply(&self, batch: &Value) -> Result<usize> {
         const TABLES: &[(&str, &str, &[&str])] = &[
-            // the clearance beside the policy has its own stamp and is
-            // applied apart, below (`clearance_lww`)
-            (
-                "governance",
-                "governance",
-                &["id", "policy", "updated_at", "charter"],
-            ),
+            // the clearance and the charter beside the policy each have a
+            // stamp of their own and are applied apart, below
+            // (`clearance_lww`, `charter_lww`)
+            ("governance", "governance", &["id", "policy", "updated_at"]),
             (
                 "nodes",
                 "nodes",
@@ -1631,19 +1631,28 @@ impl Store {
                     ),
                     rusqlite::params_from_iter(values.iter()),
                 )?;
-                // an agent's clearance: last-writer-wins by ITS stamp, so a
-                // policy edit made elsewhere (a newer `updated_at` over a
-                // row that never held the clearance) can't wipe it, and a
-                // clearance change can't undo a newer policy. A sender
-                // that sends no stamp (a node from before clearances)
-                // leaves it as it is.
+                // an agent's clearance and charter: each last-writer-wins
+                // by ITS stamp, so a policy edit made elsewhere (a newer
+                // `updated_at` over a row that never held the newer one)
+                // can't wipe it, and neither change can undo a newer policy
+                // or the other. A sender that sends no stamp (a node from
+                // before it had one) leaves it as it is, and only an agent's
+                // row holds either (`agent_id_shaped`, the one rule).
                 if *table == "governance" {
-                    if let (Some(id), Some(raw), Some(at)) = (
-                        row.get("id").and_then(|v| v.as_str()),
-                        row.get("clearance").and_then(|v| v.as_str()),
-                        row.get("clearance_at").and_then(|v| v.as_str()),
-                    ) {
+                    let id = row
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|id| super::clearance::agent_id_shaped(id));
+                    let text = |c: &str| row.get(c).and_then(|v| v.as_str());
+                    if let (Some(id), Some(raw), Some(at)) =
+                        (id, text("clearance"), text("clearance_at"))
+                    {
                         applied += super::clearance::clearance_lww(&tx, id, raw, at)?;
+                    }
+                    if let (Some(id), Some(raw), Some(at)) =
+                        (id, text("charter"), text("charter_at"))
+                    {
+                        applied += super::charters::charter_lww(&tx, id, raw, at)?;
                     }
                 }
             }

@@ -821,8 +821,12 @@ phase can tell trusted chains apart.
 ### Agents: charters, envelopes and fetching apart from acting
 
 Every agent has a **charter** (v75, core `store/charters.rs`), the third
-column of its `governance` row (synced, journaled, LWW with the policy
-and clearance; only the owner with the vault open changes it): a one-line
+column of its `governance` row (synced and journaled with the policy and
+clearance, but last-writer-wins by its own stamp, `charter_at`, as the
+clearance has `clearance_at`: a policy edit made on another node never
+brings back an older charter, and moving the agent settles the charter
+the bundle carries by that stamp, never by when it arrived; only the
+owner with the vault open changes it): a one-line
 `role`, a short list of `strengths`, a monthly `budget_usd` (daemon
 `budget.rs` alerts at 80% and 100% for the agent's own priced runs —
 `llm_usage` rows of purpose `agent` whose ref is one of its tasks — and,
@@ -838,7 +842,10 @@ start without it.
 
 A Claude Code agent is governed by the **environment** it runs in, not by
 tool names. Its node-local **envelope** (daemon `agents/envelope.rs`,
-kept in the agent's config and carried when it moves) names the network
+kept in the agent's config and carried when it moves — checked again by
+the node it lands on, against that node's data home, which refuses the
+move when it can't hold there or can't be read as an envelope) names the
+network
 (`none` | `allowlist` of hosts | `open`), the folders it may write beside
 its working folder, the node's run secrets its runs get (sealed as
 `HEARTHLOOM_RUN_SECRET_<NAME>`, handed over as `<NAME>`; none by default)
@@ -894,8 +901,10 @@ stored on the task as data with labels (`output_labels`: outside text,
 plus whatever its brief carried). The owner can chain one fetch task into
 one acting task (`POST /v1/agents/chain`, `agents/chain.rs`): the acting
 task waits, then its brief gets the output quoted inside `<fetched>`
-(defused by `fence::outside`) only if `flow_check` lets those labels reach
-its agent, else the owner's words alone; told the output, it is tainted by
+(defused by `fence::outside`) only if `flow_check` lets those labels —
+read again from the record where and when it is handed on, as dispatch
+reads a brief's — reach its agent, else the owner's words alone; told the
+output, it is tainted by
 it, so `decide` asks before it runs and before each action. The taint
 rule is not relaxed; the labels are recorded for a later, separately
 reviewed step. Both agents must live on nodes that publish

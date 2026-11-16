@@ -1806,33 +1806,89 @@ secrets travel sealed to the receiving node's peer public key (the
 LLM-key envelope pattern); its Hearthloom key does not travel — keys
 are node-local — so the receiver mints its own with the same areas. */
 
-/// What travels: the configuration, plus the harness secrets sealed — and
-/// its clearance as this node knows it, so the receiver never mints its
-/// key under the default while the synced one is still on its way.
+/// What travels: the configuration (its envelope included), plus the
+/// harness secrets sealed — and its clearance and charter as this node
+/// knows them, so the receiver never mints its key under the default, nor
+/// runs it without its charter (its read commands, its budget's pause),
+/// while the synced ones are still on their way.
 pub fn pack(state: &AppState, agent: &AgentRow, recipient_public_b64: &str) -> Result<Value> {
     let secrets = json!({"TOKEN": secret(&agent.id, "TOKEN"), "HOOK": secret(&agent.id, "HOOK")});
     let sealed = crate::peerkey::seal_to(recipient_public_b64, secrets.to_string().as_bytes())?;
-    let mut bundle = carried_clearance(state, &agent.id);
+    let mut bundle = carried_governance(state, &agent.id);
     bundle["agent"] = json!(agent);
     bundle["sealed_secrets"] = json!(sealed);
     Ok(bundle)
 }
 
-/// The clearance a move carries: as stored here, with its own stamp
-/// (`clearance_at`), so the receiver settles it by the same last-writer-
-/// wins as the agents leg — a change the owner makes after the move, on
-/// either node, still wins everywhere.
-fn carried_clearance(state: &AppState, agent_id: &str) -> Value {
-    match state.store.agent_clearance_stored(agent_id) {
-        Ok(Some((raw, at))) => json!({"clearance": raw, "clearance_at": at}),
-        _ => json!({"clearance": null, "clearance_at": null}),
-    }
+/// The clearance and charter a move carries: as stored here, each with its
+/// own stamp (`clearance_at`, `charter_at`), so the receiver settles them
+/// by the same last-writer-wins as the agents leg — a change the owner
+/// makes after the move, on either node, still wins everywhere.
+fn carried_governance(state: &AppState, agent_id: &str) -> Value {
+    let (clearance, clearance_at) = match state.store.agent_clearance_stored(agent_id) {
+        Ok(Some((raw, at))) => (json!(raw), json!(at)),
+        _ => (Value::Null, Value::Null),
+    };
+    let (charter, charter_at) = match state.store.agent_charter_stored(agent_id) {
+        Ok(Some((raw, at))) => (json!(raw), json!(at)),
+        _ => (Value::Null, Value::Null),
+    };
+    json!({"clearance": clearance, "clearance_at": clearance_at,
+           "charter": charter, "charter_at": charter_at})
+}
+
+/// A stored text a bundle carries (`key`), with its stamp (`key_at`; one
+/// carried without a stamp only stands in for none), or None.
+fn carried(bundle: &Value, key: &str) -> Option<(String, String)> {
+    let carried = bundle.get(key).filter(|c| !c.is_null())?;
+    let raw = match carried {
+        Value::String(raw) => raw.clone(),
+        other => other.to_string(),
+    };
+    let at = bundle[format!("{key}_at")]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Some((raw, at))
+}
+
+/// The envelope a moved agent brings, checked HERE (`Envelope::check`
+/// against this node's data home, as every envelope this node stores is):
+/// a write path that is fine where it came from can hold this node's data.
+/// Its checked form, or nothing when it brings none; one that can't be
+/// used here refuses the move — the node it leaves keeps it — and is never
+/// stored as sent, nor dropped (no envelope at all is the open default).
+/// One that can't be read as an envelope (a field of the wrong type, or
+/// null) is the strictest where it is (`Envelope::of`), so it refuses the
+/// move too: `check` reads such a field as absent, which is the open
+/// default.
+fn checked_envelope(state: &AppState, agent: &mut AgentRow) -> Result<()> {
+    let Some(raw) = agent
+        .config
+        .get(hearthloom_core::store::ENVELOPE_KEY)
+        .filter(|e| !e.is_null())
+    else {
+        return Ok(());
+    };
+    let checked = serde_json::from_value::<envelope::Envelope>(raw.clone())
+        .map_err(anyhow::Error::from)
+        .and_then(|_| envelope::Envelope::check(raw, state.home.root()))
+        .map_err(|e| {
+            anyhow!(
+                "{}'s envelope can't hold on this node ({e:#}) — change it where the agent is \
+                 now, then move it",
+                agent.name
+            )
+        })?;
+    agent.config[hearthloom_core::store::ENVELOPE_KEY] = serde_json::to_value(checked)?;
+    Ok(())
 }
 
 /// Install a packed agent here: config, secrets, a fresh key, directory.
 pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
-    let agent: AgentRow = serde_json::from_value(bundle["agent"].clone())
+    let mut agent: AgentRow = serde_json::from_value(bundle["agent"].clone())
         .map_err(|e| anyhow!("that agent bundle is malformed: {e}"))?;
+    checked_envelope(state, &mut agent)?;
     let actor = Actor::new("system:agents-move");
     let installed = state.store.adopt_agent(&actor, &agent)?;
     if let Some(sealed) = bundle["sealed_secrets"].as_str() {
@@ -1846,22 +1902,23 @@ pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
             }
         }
     }
-    // its clearance travels on the agents leg too, which may lag this
-    // bundle: the one the bundle carries is settled with the one held here
-    // by their own stamps, as the leg would (the newer wins; one carried
-    // without a stamp only stands in for none) — never stamped now, which
-    // would let it outrank a change the owner made after the move began.
-    // One that can't be read is none (fail closed); an agent that had a
-    // key gets one here, under the clearance that won, unless that is none
-    if let Some(carried) = bundle.get("clearance").filter(|c| !c.is_null()) {
-        let raw = match carried {
-            Value::String(raw) => raw.clone(),
-            other => other.to_string(),
-        };
-        let at = bundle["clearance_at"].as_str().unwrap_or("");
+    // its clearance and charter travel on the agents leg too, which may
+    // lag this bundle: each one the bundle carries is settled with the one
+    // held here by their own stamps, as the leg would (the newer wins; one
+    // carried without a stamp only stands in for none) — never stamped
+    // now, which would let it outrank a change the owner made after the
+    // move began. One that can't be read is none (fail closed); an agent
+    // that had a key gets one here, under the clearance that won, unless
+    // that is none
+    if let Some((raw, at)) = carried(bundle, "clearance") {
         state
             .store
-            .agent_clearance_adopt(&actor, &installed.id, &raw, at)?;
+            .agent_clearance_adopt(&actor, &installed.id, &raw, &at)?;
+    }
+    if let Some((raw, at)) = carried(bundle, "charter") {
+        state
+            .store
+            .agent_charter_adopt(&actor, &installed.id, &raw, &at)?;
     }
     clearance::adopt_legacy_areas(state, &installed);
     if (agent.key_id.is_some() || installed.config.get("areas").is_some())
@@ -1879,8 +1936,9 @@ pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
 
 /// Forget an agent that now lives elsewhere: its key, its secrets, its
 /// configuration. The directory row is left for the new host to update,
-/// and its governance row stays (`release_agent`): a clearance narrowed
-/// here after the move was packed still reaches the new host by sync.
+/// and its governance row stays (`release_agent`): a clearance or charter
+/// changed here after the move was packed still reaches the new host by
+/// sync.
 pub fn forget(state: &AppState, agent: &AgentRow) -> Result<()> {
     let actor = Actor::new("system:agents-move");
     if let Some(key) = &agent.key_id {

@@ -239,7 +239,17 @@ fn continue_one(state: &AppState, waiting: &AgentTaskRow, fetch: &AgentTaskRow) 
     labels.extend(output_labels.iter().cloned());
     let resolved = super::clearance::current_clearance(state, &agent.id);
     let output = fetch.result.as_deref().unwrap_or("");
-    let (brief, limited, labels, told) = match flow_check(&labels, &resolved, Channel::Brief) {
+    // checked as the record reads NOW, here, as dispatch checks a brief
+    // (clearance.rs `brief_at_dispatch`): the labels were recorded when and
+    // where the fetch ran — a memory may have gone into the vault since,
+    // and a label's Projects are the ids of the node that labelled it
+    let now = state.store.labels_read_again(&labels).unwrap_or_else(|_| {
+        vec![ContentLabel::unlabeled(
+            "what the fetch task carried, which couldn't be read again",
+            false,
+        )]
+    });
+    let (brief, limited, labels, told) = match flow_check(&now, &resolved, Channel::Brief) {
         Ok(()) => (chained_brief(&waiting.request, output), None, labels, true),
         Err(why) => (
             waiting.request.clone(),

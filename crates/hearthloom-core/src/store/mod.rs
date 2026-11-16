@@ -2573,7 +2573,12 @@ impl Store {
             // monthly budget, the commands that count as reading, whether
             // Ask may use it), JSON beside its policy and clearance; NULL =
             // none, which Ask may not use. Synced and journaled with the
-            // policy row. `agent_tasks.preset` — the envelope a task runs
+            // policy row, but with a stamp of its own, `governance.
+            // charter_at` (as the clearance has `clearance_at`): a charter
+            // change wins or loses against another charter change by its
+            // own time, never by a policy edit's `updated_at`, and a charter
+            // change never moves `updated_at` (`charter_lww`).
+            // `agent_tasks.preset` — the envelope a task runs
             // under (NULL = its agent's own, `fetch` = network as set, no
             // secrets, writes only in a scratch folder); `chain_from` — the
             // fetch task whose output this task takes as an input;
@@ -2583,9 +2588,9 @@ impl Store {
             //
             // Every agent that exists now keeps Ask's reach (so nothing
             // changes silently); one made from now on starts without it.
-            // A row this adds carries the oldest stamp there is, so it never
-            // overrules a newer word from another node (LWW); a row already
-            // there keeps its stamp.
+            // The charter this sets, and a row this adds, carry the oldest
+            // stamp there is, so they never overrule a newer word from
+            // another node (LWW); a row already there keeps its policy stamp.
             //
             // Each column is added only when it's missing, and Ask's reach
             // is handed out only by the open that adds `governance.charter`:
@@ -2603,6 +2608,7 @@ impl Store {
                 &conn,
                 &[
                     ("governance", "charter", "TEXT"),
+                    ("governance", "charter_at", "TEXT"),
                     ("agent_tasks", "preset", "TEXT"),
                     ("agent_tasks", "chain_from", "TEXT"),
                     ("agent_tasks", "output_labels", "TEXT NOT NULL DEFAULT '[]'"),
@@ -2610,12 +2616,14 @@ impl Store {
             )?;
             if !had_charter {
                 conn.execute_batch(
-                    "UPDATE governance SET charter = '{\"ask_may_use\":true}'
+                    "UPDATE governance SET charter = '{\"ask_may_use\":true}',
+                            charter_at = '1970-01-01T00:00:00Z'
                       WHERE charter IS NULL AND id != 'global'
                         AND id IN (SELECT id FROM agents
                                    UNION SELECT agent_id FROM agent_directory WHERE removed = 0);
-                     INSERT OR IGNORE INTO governance (id, policy, updated_at, charter)
-                      SELECT id, '{}', '1970-01-01T00:00:00Z', '{\"ask_may_use\":true}'
+                     INSERT OR IGNORE INTO governance (id, policy, updated_at, charter, charter_at)
+                      SELECT id, '{}', '1970-01-01T00:00:00Z', '{\"ask_may_use\":true}',
+                             '1970-01-01T00:00:00Z'
                       FROM (SELECT id FROM agents
                             UNION SELECT agent_id AS id FROM agent_directory WHERE removed = 0)
                       WHERE id != 'global';",

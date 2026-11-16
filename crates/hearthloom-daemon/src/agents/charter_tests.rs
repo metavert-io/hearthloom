@@ -1025,6 +1025,157 @@ async fn test_a_fetch_output_passes_the_flow_check_or_stays_out() {
     );
 }
 
+/// The fetch output is checked as the record reads when it is handed on,
+/// as dispatch checks a brief — never by the labels as they were recorded
+/// when the fetch ran: a memory the fetch's labels name that went into the
+/// vault since keeps the output from the acting task, which is told the
+/// owner's words alone.
+#[tokio::test]
+async fn test_a_fetch_output_is_checked_as_the_record_reads_at_hand_off() {
+    let (state, tmp) = state();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    new_agent(&state, "Fetcher", "claude_code", json!({"workdir": work}));
+    new_agent(&state, "Doer", "claude_code", json!({"workdir": work}));
+    // a memory the fetch carried (its brief named it, so its output may
+    // echo it), labelled while it was an ordinary work memory
+    state
+        .store
+        .apply_batch(
+            &state.home,
+            &hearthloom_core::IngestBatch {
+                actor: "human:dashboard".into(),
+                session_id: None,
+                episodes: vec![hearthloom_core::EpisodeDraft {
+                    source: "memory".into(),
+                    source_ref: "launch-plan".into(),
+                    kind: "note".into(),
+                    title: "Launch plan".into(),
+                    body: "Launch plan — written down".into(),
+                    event_time: hearthloom_core::EventTime::parse_rfc3339(
+                        "2026-05-01T09:00:00Z",
+                        hearthloom_core::TimeUncertainty::Exact,
+                    )
+                    .unwrap(),
+                    trust: "self".into(),
+                    scope: Some("work".into()),
+                    entities: vec![],
+                    edges: vec![],
+                }],
+            },
+        )
+        .unwrap();
+    let memory = hearthloom_core::ids::episode_id("memory", "launch-plan");
+    let cards = chain::propose(&state, "Fetcher", "fetch it", "Doer", "use it", &[]).unwrap();
+    let fetch_id = cards["fetch"]["task"]["id"].as_str().unwrap().to_string();
+    let act_id = cards["act"]["task"]["id"].as_str().unwrap().to_string();
+    let mut labels = vec![hearthloom_core::store::ContentLabel::outside(
+        "what the fetch task brought back",
+        true,
+    )];
+    labels.extend(
+        state
+            .store
+            .episode_labels(std::slice::from_ref(&memory))
+            .unwrap(),
+    );
+    state
+        .store
+        .set_agent_task_output_labels(&fetch_id, &labels)
+        .unwrap();
+    state
+        .store
+        .set_agent_task_status(
+            &owner(),
+            &fetch_id,
+            "done",
+            Some("the page said hello, and the launch plan"),
+            None,
+            None,
+        )
+        .unwrap();
+    // the memory goes into the vault before the output is handed on
+    state
+        .store
+        .set_episode_scopes(&owner(), std::slice::from_ref(&memory), "private")
+        .unwrap();
+    chain::catch_up(&state);
+    let act = state.store.agent_task(&act_id).unwrap().unwrap();
+    assert_eq!(act.brief, "use it", "only the owner's words: {}", act.brief);
+    assert!(act
+        .brief_limited
+        .as_deref()
+        .unwrap()
+        .contains("may not reach Doer"));
+    assert!(act.tainted.is_none(), "it was told nothing it didn't write");
+}
+
+/// A moved agent's envelope is checked where it lands, as every envelope
+/// that node stores is: one whose writable paths hold that node's own
+/// data, or one that can't be read (a field of the wrong type or null
+/// included), refuses the move — never stored as sent, and never dropped or
+/// read as the open default. A sound one lands in its checked form.
+#[tokio::test]
+async fn test_a_moved_envelope_is_checked_where_it_lands() {
+    let (src, _a) = state();
+    let (dst, _b) = state();
+    let bundle_of = |agent: &AgentRow| {
+        let mut bundle = carried_governance(&src, &agent.id);
+        bundle["agent"] = json!(src.store.agent(&agent.id).unwrap().unwrap());
+        bundle
+    };
+    // fine where it is: the path is the other node's data home
+    let there = dst.home.root().join("notes");
+    let hand = new_agent(&src, "Hand", "claude_code", json!({}));
+    let hand = set_envelope(
+        &src,
+        &hand,
+        json!({"network": "none", "write_paths": [there.display().to_string()]}),
+    );
+    let err = unpack(&dst, &bundle_of(&hand)).unwrap_err();
+    assert!(format!("{err:#}").contains("envelope"), "{err:#}");
+    assert!(dst.store.agent(&hand.id).unwrap().is_none(), "not moved");
+    // stored on its node as something no build can read (the strictest
+    // there): never moved as nothing
+    let odd = new_agent(&src, "Odd", "claude_code", json!({}));
+    let mut bundle = bundle_of(&odd);
+    bundle["agent"]["config"]["envelope"] = json!("garbage");
+    assert!(unpack(&dst, &bundle).is_err());
+    assert!(dst.store.agent(&odd.id).unwrap().is_none(), "not moved");
+    // a field of the wrong type, or null, is the strictest there too: it
+    // never lands as the open default
+    for stored in [
+        json!({"network": 42}),
+        json!({"network": null}),
+        json!({"network": "none", "sandbox": null}),
+        json!({"network": "none", "hosts": null}),
+        json!({"network": "none", "write_paths": null}),
+        json!({"network": "none", "secrets": null}),
+        json!({"network": "none", "secrets": "DEPLOY_TOKEN"}),
+    ] {
+        let mut row = src.store.agent(&odd.id).unwrap().unwrap();
+        row.config["envelope"] = stored.clone();
+        assert_eq!(
+            envelope::Envelope::of(&row),
+            envelope::Envelope::strictest(),
+            "{stored}"
+        );
+        let mut bundle = bundle_of(&odd);
+        bundle["agent"]["config"]["envelope"] = stored.clone();
+        let err = unpack(&dst, &bundle).unwrap_err();
+        assert!(format!("{err:#}").contains("envelope"), "{stored}: {err:#}");
+        assert!(dst.store.agent(&odd.id).unwrap().is_none(), "{stored}");
+    }
+    // a sound one lands as checked
+    let fine = new_agent(&src, "Fine", "claude_code", json!({}));
+    set_envelope(&src, &fine, json!({"network": "none", "sandbox": true}));
+    let landed = unpack(&dst, &bundle_of(&fine)).unwrap();
+    assert_eq!(
+        envelope::Envelope::of(&landed),
+        envelope::Envelope::of(&src.store.agent(&fine.id).unwrap().unwrap())
+    );
+}
+
 /// "Ask may use this agent": Ask's prompt lists only the agents it may
 /// use, each with its role and strengths; a delegate naming another is
 /// refused with a clear card and recorded; with none usable, the card
@@ -1191,4 +1342,100 @@ async fn test_an_agents_budget_alerts_and_can_hold_its_new_tasks() {
     // a bigger budget lets it go again
     set_charter(&state, &hand, json!({"budget_usd": 50}));
     assert!(crate::budget::agent_paused(&state, &hand).is_none());
+}
+
+/// Moving an agent carries its charter with the charter's own stamp, beside
+/// its clearance (and its envelope, in its settings): the node it lands on
+/// keeps the newer of the carried charter and the one it already holds —
+/// never the carried one because it arrived last — and a change made where
+/// it left, after the bundle was packed, survives the forget and reaches
+/// the new host by the agents leg.
+#[tokio::test]
+async fn test_a_moved_agents_charter_settles_by_its_own_stamp() {
+    let (src, _a) = state();
+    let (dst, _b) = state();
+    let row = |id: &str, charter: Value, at: &str| {
+        json!({"governance": [{"id": id, "policy": "{}",
+            "updated_at": "1970-01-01T00:00:00Z",
+            "charter": charter.to_string(), "charter_at": at}]})
+    };
+    let (jan, june) = ("2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z");
+    let bundle_of = |agent: &AgentRow| {
+        let mut bundle = carried_governance(&src, &agent.id);
+        bundle["agent"] = json!(src.store.agent(&agent.id).unwrap().unwrap());
+        bundle
+    };
+
+    // the bundle carries a newer charter than the one held where it lands
+    let hand = new_agent(&src, "Hand", "claude_code", json!({}));
+    let hand = set_envelope(&src, &hand, json!({"network": "none", "sandbox": true}));
+    let newer = json!({"role": "Newer", "budget_usd": 5.0, "pause_at_budget": true,
+                       "read_commands": ["git status"], "ask_may_use": false});
+    src.store
+        .agents_sync_apply(&row(&hand.id, newer, june))
+        .unwrap();
+    dst.store
+        .agents_sync_apply(&row(
+            &hand.id,
+            json!({"role": "Older", "ask_may_use": true}),
+            jan,
+        ))
+        .unwrap();
+    let installed = unpack(&dst, &bundle_of(&hand)).unwrap();
+    let there = dst.store.agent_charter(&hand.id).unwrap();
+    assert_eq!(there.role, "Newer");
+    assert!(!there.ask_may_use && there.pause_at_budget);
+    assert_eq!(there.read_commands, ["git status"]);
+    assert_eq!(
+        dst.store.agent_charter_stored(&hand.id).unwrap().unwrap().1,
+        june,
+        "kept with the stamp it came with, never the time it arrived"
+    );
+    assert_eq!(
+        installed.config[hearthloom_core::store::ENVELOPE_KEY]["network"],
+        "none",
+        "the envelope travels with its settings"
+    );
+
+    // the node it lands on already holds a newer one than the bundle's
+    let scout = new_agent(&src, "Scout", "claude_code", json!({}));
+    src.store
+        .agents_sync_apply(&row(
+            &scout.id,
+            json!({"role": "Older", "ask_may_use": true}),
+            jan,
+        ))
+        .unwrap();
+    dst.store
+        .agents_sync_apply(&row(
+            &scout.id,
+            json!({"role": "Newer", "ask_may_use": false}),
+            june,
+        ))
+        .unwrap();
+    unpack(&dst, &bundle_of(&scout)).unwrap();
+    assert_eq!(dst.store.agent_charter(&scout.id).unwrap().role, "Newer");
+    assert!(!dst.store.ask_may_use(&scout.id));
+
+    // switched off where it left after the bundle was packed: the forget
+    // keeps that row, and the agents leg takes it to the new host
+    let third = new_agent(&src, "Third", "claude_code", json!({}));
+    set_charter(&src, &third, json!({"role": "Helper", "ask_may_use": true}));
+    let bundle = bundle_of(&third);
+    set_charter(&src, &third, json!({"ask_may_use": false}));
+    unpack(&dst, &bundle).unwrap();
+    assert!(
+        dst.store.ask_may_use(&third.id),
+        "the bundle's, until the leg catches up"
+    );
+    forget(&src, &third).unwrap();
+    assert!(src.store.agent(&third.id).unwrap().is_none());
+    dst.store
+        .agents_sync_apply(&src.store.agents_sync_export("").unwrap())
+        .unwrap();
+    src.store
+        .agents_sync_apply(&dst.store.agents_sync_export("").unwrap())
+        .unwrap();
+    assert!(!dst.store.ask_may_use(&third.id));
+    assert!(!src.store.ask_may_use(&third.id));
 }

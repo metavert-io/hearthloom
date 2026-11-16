@@ -388,14 +388,15 @@ fn clip(s: &str) -> String {
     one_line.chars().take(160).collect()
 }
 
-/// The `updated_at` of a governance row made only to hold a clearance:
-/// earlier than any real policy change, so the empty policy it carries
-/// never replaces a peer's override on the agents leg.
+/// The `updated_at` of a governance row made only to hold a clearance or a
+/// charter: earlier than any real policy change, so the empty policy it
+/// carries never replaces a peer's override on the agents leg.
 const NO_POLICY_STAMP: &str = "1970-01-01T00:00:00Z";
 
-/// Make sure the agent has a governance row to hold a clearance (an empty
-/// override, stamped `NO_POLICY_STAMP`), leaving an existing one as it is.
-fn governance_row_for_clearance(conn: &rusqlite::Connection, agent_id: &str) -> Result<()> {
+/// Make sure the agent has a governance row to hold a clearance or a
+/// charter (an empty override, stamped `NO_POLICY_STAMP`), leaving an
+/// existing one as it is.
+pub(super) fn governance_row_for(conn: &rusqlite::Connection, agent_id: &str) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO governance (id, policy, updated_at) VALUES (?1, '{}', ?2)",
         rusqlite::params![agent_id, NO_POLICY_STAMP],
@@ -618,7 +619,7 @@ impl Store {
             .optional()?
             .flatten();
         let at = super::repair::stamp_after(previous.as_deref().unwrap_or(""));
-        governance_row_for_clearance(&conn, agent_id)?;
+        governance_row_for(&conn, agent_id)?;
         conn.execute(
             "UPDATE governance SET clearance = ?2, clearance_at = ?3 WHERE id = ?1",
             rusqlite::params![agent_id, serde_json::to_string(&stored)?, at],
@@ -651,7 +652,7 @@ impl Store {
             return Err(anyhow!("a clearance belongs to one agent"));
         }
         let conn = self.lock();
-        governance_row_for_clearance(&conn, agent_id)?;
+        governance_row_for(&conn, agent_id)?;
         if clearance_lww(&conn, agent_id, raw, at)? == 0 {
             return Ok(false);
         }
