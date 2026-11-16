@@ -14681,12 +14681,15 @@ fn agent_by_id_or_name(
 }
 
 /// One agent's charter for the owner: as stored (or none), what Ask is
-/// told of it, and this month's spend against its budget.
+/// told of it, and this month's spend against its budget — with the part
+/// that is subscription runs counted at their API-equivalent cost, an
+/// estimate (`budget::agent_spend`).
 fn charter_json(state: &AppState, agent_id: &str) -> Value {
     let charter = state.store.agent_charter(agent_id).unwrap_or_default();
     let spent = charter.budget_usd.and_then(|_| {
-        crate::budget::agent_month_spend(state, agent_id, chrono::Utc::now().date_naive()).ok()
+        crate::budget::agent_spend(state, agent_id, chrono::Utc::now().date_naive()).ok()
     });
+    let cents = |s: f64| (s * 100.0).round() / 100.0;
     json!({
         "role": charter.role,
         "strengths": charter.strengths,
@@ -14695,7 +14698,8 @@ fn charter_json(state: &AppState, agent_id: &str) -> Value {
         "read_commands": charter.read_commands,
         "ask_may_use": charter.ask_may_use,
         "for_ask": charter.for_ask(),
-        "spent_usd": spent.map(|s| (s * 100.0).round() / 100.0),
+        "spent_usd": spent.map(|s| cents(s.total)),
+        "spent_subscription_usd": spent.map(|s| cents(s.subscription)),
     })
 }
 

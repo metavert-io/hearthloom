@@ -313,6 +313,10 @@ pub fn publish_self(state: &AppState) {
         // keeps an agent's charter and envelope: a charter set for an agent
         // it hosts, and an agent moved to it (`CHARTERS_ROLE`)
         "agent_charters": true,
+        // reads an agent with no clearance stored as none, and its upgrade
+        // kept the clearance only of agents it hosted then (v77,
+        // `MEMORY_OPT_IN_ROLE`)
+        "agent_memory_opt_in": true,
     });
     // where archives should live: always on, room, the owner's choice (0.5.90)
     let mut roles = roles;
@@ -358,6 +362,14 @@ pub fn publish_self(state: &AppState) {
 /// envelope, and when that node later upgrades its migration would let
 /// Ask use an agent made since — so neither is handed to it.
 pub const CHARTERS_ROLE: &str = "agent_charters";
+
+/// The roles flag a node publishes when a new agent's memory is the
+/// owner's to give (v77): it reads an agent with no clearance stored as
+/// none, and its own upgrade kept the clearance only of the agents it
+/// hosted then. An older build reads no clearance as the whole record —
+/// and when it later upgrades, its migration would keep that for every
+/// agent it hosts — so an agent is never moved to one.
+pub const MEMORY_OPT_IN_ROLE: &str = "agent_memory_opt_in";
 
 /// A node not seen for this long doesn't hold up what needs every node
 /// (repair.rs uses the same span).
@@ -518,8 +530,10 @@ pub fn host_announces(state: &AppState, agent_id: &str, role: &str) -> bool {
 /// Why an agent may not move to `to_node` (named `to_name`), or None. A
 /// move hands the receiver the agent's whole configuration — its envelope
 /// and charter included — so only a node that announces it keeps them
-/// (`CHARTERS_ROLE`) takes one; a node the list doesn't hold, or that sent
-/// no id (an older build), doesn't.
+/// (`CHARTERS_ROLE`) takes one, and only one that reads a missing clearance
+/// as no memory (`MEMORY_OPT_IN_ROLE`): an older build would let it read the
+/// whole record, and keep that on its later upgrade. A node the list
+/// doesn't hold, or that sent no id (an older build), doesn't.
 pub fn move_refusal(
     state: &AppState,
     agent: &AgentRow,
@@ -527,7 +541,18 @@ pub fn move_refusal(
     to_name: &str,
 ) -> Option<String> {
     match to_node {
-        Some(node) if node_announces(state, node, CHARTERS_ROLE) => None,
+        Some(node)
+            if node_announces(state, node, CHARTERS_ROLE)
+                && node_announces(state, node, MEMORY_OPT_IN_ROLE) =>
+        {
+            None
+        }
+        Some(node) if node_announces(state, node, CHARTERS_ROLE) => Some(format!(
+            "{to_name} runs a Hearthloom too old to know that an agent's memory is yours to give \
+             (it could let {} read your whole record) — update it, let the nodes sync, then move \
+             the agent",
+            agent.name
+        )),
         _ => Some(format!(
             "{to_name} runs a Hearthloom too old to keep {}'s envelope and charter (it would run \
              there without them) — update it, let the nodes sync, then move the agent",

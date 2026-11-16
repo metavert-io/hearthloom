@@ -84,7 +84,7 @@ pub use cascades::{CascadeContext, CascadeSeed};
 pub use charters::{check_read_command, plain_command_words, read_command_match, Charter};
 pub use clearance::{
     flow_check, Channel, Clearance, ContentLabel, MemoryLevel, ReadAccess, ResolvedClearance,
-    OWNER_WORDS,
+    OWNER_WORDS, READ_IN_PLACE,
 };
 pub use compartments::{
     check_compartments, enter_area_filter, enter_compartments, Compartment, CompartmentFilter,
@@ -319,7 +319,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 76;
+const SCHEMA_VERSION: i64 = 77;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -2652,6 +2652,29 @@ impl Store {
                 ),
                 [charters::OLDEST_STAMP],
             )?;
+        }
+        if version < 77 {
+            // v77: A NEW AGENT STARTS WITH NO MEMORY. An agent with no
+            // clearance stored now reads as `none` (it read as `all`), and
+            // one made from now on has `none` stored when it is made
+            // (store/clearance.rs `start_with_no_memory`). No column: every
+            // agent this node HOSTS that has none stored keeps what it reads
+            // today, now stored (`all`, or its legacy key areas as
+            // compartments) under the oldest stamp, so it never outranks a
+            // clearance the owner set elsewhere. Never an agent known here
+            // only from the synced directory — the host's own migration
+            // decides, as v75 did for "Ask may use".
+            //
+            // An earlier build of this change numbered it v76, so a file at
+            // v76 may have had it already: every agent hosted then has a
+            // clearance stored, and one moved here since without one reads
+            // none — running it again would make that one `all`. Such a file
+            // holds a clearance under the oldest stamp, which only this
+            // change writes (`clearance::started_with_no_memory`); a file at
+            // v76 without one, and every earlier one, has it run.
+            if version < 76 || !clearance::started_with_no_memory(&conn)? {
+                clearance::keep_hosted_agents_clearance(&conn)?;
+            }
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

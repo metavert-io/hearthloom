@@ -131,7 +131,12 @@ fn charter_lines(agent: &Value) -> String {
             "\n    budget: ${b:.2} a month{}{}",
             c["spent_usd"]
                 .as_f64()
-                .map(|s| format!(" (${s:.2} so far)"))
+                .map(|s| match c["spent_subscription_usd"].as_f64() {
+                    // subscription runs count at their API-equivalent cost
+                    Some(sub) if sub > 0.0 =>
+                        format!(" (${s:.2} so far, of which ${sub:.2} estimated (subscription))"),
+                    _ => format!(" (${s:.2} so far)"),
+                })
                 .unwrap_or_default(),
             if c["pause_at_budget"] == json!(true) {
                 ", new tasks pause at 100%"

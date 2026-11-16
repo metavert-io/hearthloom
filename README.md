@@ -340,7 +340,13 @@ task has read things you didn't write, every action asks you first,
 whatever you set (a switch on the same page turns that off). Hermes and
 OpenClaw count as having read such things from the moment they start, since
 Hearthloom can't see what they read. Each agent reads your record through its own
-read-only key, limited to the life areas you choose; everything it does
+read-only key, limited to what you choose (everything but the vault, some
+life areas, sources and Projects, or nothing); a new agent starts with
+nothing — no key, and its tasks carry only your own words — until you
+raise it on its card ("What it can read of your record") or with
+`hearthloom agents clearance <agent> --memory all`. After Ask has searched
+your mail or a mounted folder, a task it hands on carries only your own
+words, whatever the agent may read. Everything an agent does
 is recorded, and approvals work from anywhere you're signed in. An
 approval shows the whole of what would run, with any hidden characters
 marked.
@@ -359,7 +365,9 @@ you if it had already changed something. Optionally, when no account can
 run, this node's Anthropic API key takes over, billed to the key (off
 until you turn it on). Usage readings come from Claude Code itself as it
 runs; agent runs appear on ☰ → Spend, at no cost when a subscription
-paid for them.
+paid for them. An agent's own monthly budget counts those runs anyway, at
+what the same tokens would cost through the API — shown on its card as
+"estimated (subscription)".
 
 ### Sharing with other people's Hearthlooms
 

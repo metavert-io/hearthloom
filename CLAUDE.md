@@ -109,7 +109,19 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v76**: v76 `governance.charter_at` — a charter's own LWW
+  **currently v77**: v77 A NEW AGENT STARTS WITH NO MEMORY — no column; an
+  agent with no clearance stored now reads as `none` (it read as `all`),
+  a new agent has `none` stored when it is made, under the oldest stamp,
+  in the same transaction (`clearance::start_with_no_memory`), and the
+  migration stored what every agent THIS NODE HOSTS could read (`all`, or
+  its legacy key areas as compartments — `keep_hosted_agents_clearance`),
+  under the oldest stamp — never an agent known only from the directory,
+  whose host decides (the `ask_may_use` rule of v75); see AGENT CLEARANCE.
+  A file at v76 that already holds a clearance under the oldest stamp
+  skips it (`clearance::started_with_no_memory`): an earlier build of
+  these changes numbered it v76 and ran it, and running it again would
+  widen an agent moved there since without one — so keep the check.
+  v76 `governance.charter_at` — a charter's own LWW
   stamp, as the clearance's `clearance_at` (`charter_lww` on the agents
   leg; a policy edit's `updated_at` never moves a charter, and a charter
   change never touches `updated_at`; only a real whole-second UTC stamp no
@@ -1279,7 +1291,7 @@ the design log 2026-07-14.
   agents leg; a policy edit's `updated_at` never moves a clearance, and a
   clearance change never touches `updated_at`, so neither can undo the
   other on a peer): `memory` =
-  `all` (no compartment limit — the default, today's reach) |
+  `all` (no compartment limit — what agents could read before) |
   `compartments` (a list: `area:<life area>`, `source:<name>`,
   `project:<Project NAME>` — names, because entity ids are minted per
   node and a clearance syncs and moves; each node resolves the name to its
@@ -1291,6 +1303,20 @@ the design log 2026-07-14.
   `none` (no key at all;
   still orchestrated, told only the owner's words); `talk` (agents it may
   message) and `boards` (boards it may use), empty, for later phases.
+  A NEW AGENT STARTS WITH `none` (v77): `Store::save_agent` stores it with
+  the agent, in one transaction, under the oldest stamp
+  (`start_with_no_memory` — so any clearance the owner sets anywhere wins,
+  and older nodes, which read a missing clearance as `all`, receive it);
+  a missing clearance reads as `none` (`MemoryLevel`'s default,
+  `agent_clearance`) and `key_access` refuses its key (never revoking —
+  `agent_cleared_for_none` stays false for it). The v77 migration kept
+  what every agent the node HOSTED read, under the oldest stamp, never one
+  known only from the directory (its host decides — so a late-upgrading
+  node never widens an agent made since). A move goes only to a node that
+  publishes `roles.agent_memory_opt_in` (`agents::MEMORY_OPT_IN_ROLE`, in
+  `move_refusal` beside `roles.agent_charters`); one moved here from an
+  older node without a clearance reads none. The Agents page and `hearthloom
+  agents clearance` say a new agent starts with none and how to raise it.
   THE VAULT NEVER REACHES AN AGENT, at any level. Only the owner with the
   vault open changes a clearance (`/v1/agents/clearance`: `require_owner`
   + `agents_vault_open`; never an agent's key, an ember, a friend or a
@@ -1358,7 +1384,26 @@ the design log 2026-07-14.
   never the first N), and `flow_check` refuses record content with no id
   (`unlabeled`: a raw query, graph names — a traverse, or a day's view
   that shows entities or edges — a clipped result) on
-  `Channel::Brief` at any clearance.
+  `Channel::Brief` at any clearance. NO ASK BRIEF AFTER A MAIL OR MOUNT
+  READ: anything Ask read through a virtual-source handle (`vsearch`,
+  `vfetch`, `vquery` — archived mail, the `gmail` source, HearthFS and
+  other mounts, a numeric sidecar, here or through a lookup) is labelled
+  `read_in_place` (`ContentLabel::read_in_place`, from `transcript_reads`)
+  and `flow_check` refuses it on `Channel::Brief` at EVERY clearance, `all`
+  included — it is read in place and its privacy judged only as it is
+  read, so a privacy rule added before dispatch couldn't reach a brief
+  quoting it. The brief is then the owner's words plus the memories the
+  agent may open, and `brief_limited` says why (`cut_back`). A step read
+  nothing only when the run recorded it failed (the transcript step's
+  `failed`, from the call's outcome) — never by its text: a mounted file
+  or a friend's answer can begin "TOOL ERROR", and a step recorded before
+  `failed` existed counts as a read. A virtual-source lookup that FAILED
+  still counts as a read, label and taint (`rlm::reads_in_place`): its
+  error reaches the model and the source can write it (a sidecar's view
+  naming a missing table, another node's error). The `outside`
+  label "a mounted source (…)" a v74–v76 build wrote for the same reads
+  counts too (`is_read_in_place`), so an older node's task is cut back at
+  dispatch.
   A Project compartment widens to another Project only through the
   owner's own attach (`compartments::owner_attached`: the latest attach
   or detach of the pair in the mutations log — under any member of either
@@ -1418,7 +1463,14 @@ the design log 2026-07-14.
   Charter fields: role, strengths, `budget_usd`
   (budget.rs `check_agents` alerts at 80%/100% on the agent's priced runs,
   never stating the amount; `pause_at_budget`, default off, holds its
-  queued tasks in `run_one`), `read_commands`, `ask_may_use`. Only the
+  queued tasks in `run_one`; a SUBSCRIPTION RUN COUNTS: the ledger keeps
+  it at $0 as `subscription:<model>` — the Spend page and the node's own
+  budget (`budget::check`) still count it so — but `budget::agent_spend`
+  prices the same tokens for `<model>` by the same table (`http::priced`,
+  then `pricing_for`) for the agent's budget, kept apart as the estimate
+  the Agents page shows as "estimated (subscription)"; only what the run
+  reported is used — never an endpoint or a credential),
+  `read_commands`, `ask_may_use`. Only the
   owner with the vault open changes a charter, an envelope or a run secret
   (`/v1/agents/{charter,envelope,secrets}`: `require_owner` +
   `agents_vault_open`; `/v1/agents` is on the ember deny list).
@@ -1441,6 +1493,9 @@ the design log 2026-07-14.
   `node_id` when it asks — must publish `roles.agent_charters` in the
   synced node list; an older build sends no id and would drop both (the
   agent unconfined there, and its later migration grandfathering Ask).
+  It must also publish `roles.agent_memory_opt_in` (v77): an older build
+  reads a missing clearance as `all`, and its later migration would keep
+  that.
   `unpack` opens the sealed secrets and settles the clearance and charter
   BEFORE it installs the agent, and undoes the install if a later step
   fails, so a failed move never leaves the agent on both nodes. Envelope

@@ -45,6 +45,19 @@ fn new_agent(state: &AppState, name: &str, harness: &str, config: Value) -> Agen
         .unwrap()
 }
 
+/// Let an agent read the whole record but the vault (a new one reads none
+/// until the owner raises it — v77).
+fn clear_for_all(state: &AppState, agent: &AgentRow) {
+    state
+        .store
+        .agent_clearance_set(
+            &owner(),
+            &agent.id,
+            &hearthloom_core::store::Clearance::all(),
+        )
+        .unwrap();
+}
+
 fn set_charter(state: &AppState, agent: &AgentRow, change: Value) {
     let charter = state
         .store
@@ -721,6 +734,7 @@ async fn test_a_fetch_feeds_an_acting_task_only_as_fenced_data() {
         json!({"network": "open", "secrets": ["FETCHTEST_TOKEN"]}),
     );
     let doer = new_agent(&state, "Doer", "claude_code", json!({"workdir": work}));
+    clear_for_all(&state, &doer);
 
     let cards = chain::propose(
         &state,
@@ -1344,6 +1358,92 @@ async fn test_an_agents_budget_alerts_and_can_hold_its_new_tasks() {
     assert!(crate::budget::agent_paused(&state, &hand).is_none());
 }
 
+/// A run on a Claude subscription is recorded at $0 — the node's own
+/// budget keeps counting only what is billed — but an agent's budget
+/// counts it at what the same tokens would cost through the API, from the
+/// price table (an estimate, shown apart as "estimated (subscription)"),
+/// so the alert and the pause see it.
+#[tokio::test]
+async fn test_subscription_runs_count_toward_an_agents_budget_at_api_prices() {
+    let (state, _tmp) = state();
+    let hand = new_agent(&state, "Hand", "claude_code", json!({}));
+    set_charter(
+        &state,
+        &hand,
+        json!({"budget_usd": 10, "pause_at_budget": true}),
+    );
+    crate::budget::set(&state, Some(10.0)).unwrap();
+    let task = state
+        .store
+        .create_agent_task(&owner(), None, Some(&hand.id), "r", "b", &[], None, false)
+        .unwrap();
+    let run = |model: &str, input: i64, output: i64| {
+        state
+            .store
+            .record_llm_usage(
+                "local",
+                "agent",
+                Some(&task.id),
+                "claude-code",
+                model,
+                "agent",
+                &hearthloom_core::provider::Usage {
+                    input_tokens: input,
+                    output_tokens: output,
+                    ..Default::default()
+                },
+                1,
+                "ok",
+            )
+            .unwrap()
+    };
+    let today = chrono::Utc::now().date_naive();
+    // Sonnet 5.5 through the API: $2 in, $10 out per million tokens — so
+    // 2M in and 0.6M out would cost $4 + $6, the whole budget
+    run(
+        &format!(
+            "{}claude-sonnet-5-5",
+            hearthloom_core::provider::SUBSCRIPTION_MODEL_PREFIX
+        ),
+        2_000_000,
+        600_000,
+    );
+    let spend = crate::budget::agent_spend(&state, &hand.id, today).unwrap();
+    assert_eq!((spend.total, spend.subscription), (10.0, 10.0));
+    assert_eq!(
+        crate::budget::check_agents(&state).unwrap(),
+        vec![(hand.id.clone(), 100)]
+    );
+    assert!(crate::budget::agent_paused(&state, &hand).is_some());
+    // the node's own budget still counts it at $0
+    assert_eq!(crate::budget::check(&state).unwrap(), None);
+    // an API-billed run beside it counts at its price, not as an estimate
+    run("claude-opus-4-8", 1_000_000, 0);
+    let spend = crate::budget::agent_spend(&state, &hand.id, today).unwrap();
+    assert_eq!((spend.total, spend.subscription), (15.0, 10.0));
+
+    // the Agents page shows the estimate apart
+    let (admin_row, admin) = state
+        .store
+        .create_api_key_scoped(&owner(), "cli", &["admin".into()], None, None)
+        .unwrap();
+    {
+        let _me = hearthloom_core::store::enter_viewer(&format!("key:{}", admin_row.id));
+        state.store.vault_unlock(5);
+    }
+    let app = crate::http::router(state.clone());
+    let (status, view) = call_json(&app, "GET", "/v1/agents/charter", Value::Null, &admin).await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let charter = &view["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == json!(hand.id))
+        .unwrap()["charter"];
+    assert_eq!(charter["spent_usd"], json!(15.0));
+    assert_eq!(charter["spent_subscription_usd"], json!(10.0));
+}
+
 /// Moving an agent carries its charter with the charter's own stamp, beside
 /// its clearance (and its envelope, in its settings): the node it lands on
 /// keeps the newer of the carried charter and the one it already holds —
@@ -1718,14 +1818,29 @@ async fn test_an_agent_moves_only_to_a_node_that_keeps_its_envelope_and_charter(
         )
         .unwrap();
     assert!(move_refusal(&state, &hand, Some("nd_old"), "Old").is_some());
+    // keeps charters, but reads an agent with no clearance as the whole
+    // record (before v77) — and its upgrade would keep that
+    state
+        .store
+        .publish_node(
+            "nd_charters",
+            "Charters",
+            "laptop",
+            &json!({"agent_charters": true}),
+            "0.5.101",
+        )
+        .unwrap();
+    assert!(move_refusal(&state, &hand, Some("nd_charters"), "Charters")
+        .unwrap()
+        .contains("memory is yours to give"));
     state
         .store
         .publish_node(
             "nd_new",
             "New",
             "laptop",
-            &json!({"agent_charters": true}),
-            "0.5.101",
+            &json!({"agent_charters": true, "agent_memory_opt_in": true}),
+            "0.5.102",
         )
         .unwrap();
     assert!(move_refusal(&state, &hand, Some("nd_new"), "New").is_none());
@@ -1738,7 +1853,12 @@ async fn test_an_agent_moves_only_to_a_node_that_keeps_its_envelope_and_charter(
     let app = crate::http::router(state.clone());
     use base64::Engine;
     let recipient = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
-    for asking in [json!(null), json!("nd_old"), json!("nd_unknown")] {
+    for asking in [
+        json!(null),
+        json!("nd_old"),
+        json!("nd_unknown"),
+        json!("nd_charters"),
+    ] {
         let (status, body) = call_json(
             &app,
             "POST",

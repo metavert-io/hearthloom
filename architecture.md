@@ -767,11 +767,24 @@ each win or lose by their own time, and a moved agent's clearance is
 settled by the stamp it travelled with; the node it left keeps the
 agent's governance row, so a change made there mid-move still syncs), and
 changed only by the owner with the vault open: `memory` is `all`
-(everything but the vault — the default, what agents could read before),
+(everything but the vault, what agents could read before),
 `compartments` (a list, as above) or `none` (no key at all; still
 orchestrated, but told only the owner's words); `talk` and `boards` name
 the agents it may message and the boards it may use (empty; later phases
 use them). The vault never reaches an agent at any level.
+
+**A new agent starts with `none`** (v77): it is stored when the agent is
+made, under the oldest stamp, in the same transaction (`clearance::
+start_with_no_memory`), so any clearance the owner sets on any node wins
+over it and the row older nodes receive says so; an agent with no
+clearance stored reads as `none`, and its key is refused (never revoked).
+The v77 migration kept what every agent the migrating node HOSTED could
+read (`all`, or its legacy key areas as compartments), under the oldest
+stamp — never an agent it knew only from the synced directory, whose host
+decides (the "Ask may use" rule below), so a node that upgrades late never
+widens an agent made since. An agent moves only to a node that publishes
+`roles.agent_memory_opt_in` (`agents::MEMORY_OPT_IN_ROLE`): an older one
+would read a missing clearance as `all` and keep that on its upgrade.
 
 Content moving toward an agent carries a **label**, computed from the
 record when asked, never stored per row: its compartments (area, source,
@@ -803,7 +816,17 @@ the agent:
   can't be read again then can't be in Ask's own brief: record content
   with no id (a raw query, the graph's names — a traverse, or the people
   and relations a day's view shows — a clipped result), or more
-  than a task keeps labels for — such a brief is cut back at once;
+  than a task keeps labels for — such a brief is cut back at once. Nor
+  can anything Ask read through a virtual-source handle (`vsearch`,
+  `vfetch`, `vquery`: archived mail, the `gmail` source, HearthFS and other
+  mounts, a numeric sidecar — label kind `read_in_place`; a lookup that
+  failed too, since its error reaches the model and the source can write
+  it), at ANY clearance, `all` included: it is read in place and its privacy is judged
+  only as it is read, so a privacy rule added before dispatch couldn't
+  reach a brief quoting it. The flow check refuses it on `Channel::Brief`
+  (as it does `unlabeled`), and also the label an earlier build wrote for
+  such a read (an `outside` label "a mounted source (…)"), so a task an
+  older node made is cut back at dispatch; the card says why;
 - later: messages between agents (`Channel::Message`, the sender's `talk`)
   and board entries (`Channel::Board`).
 
@@ -838,7 +861,13 @@ owner with the vault open changes it, and only for an agent whose host
 publishes `roles.agent_charters` — an older host would drop it): a one-line
 `role`, a short list of `strengths`, a monthly `budget_usd` (daemon
 `budget.rs` alerts at 80% and 100% for the agent's own priced runs —
-`llm_usage` rows of purpose `agent` whose ref is one of its tasks — and,
+`llm_usage` rows of purpose `agent` whose ref is one of its tasks; a run on
+a Claude subscription, recorded at $0 as `subscription:<model>`, counts
+there at its API-equivalent cost, the same tokens priced for `<model>` by
+the same table (`budget::agent_spend`, an estimate from what the run
+reported — no endpoint or credential is read), shown apart on the Agents
+page as "estimated (subscription)"; the Spend page and the node's own
+budget still count it as $0 — and,
 with `pause_at_budget` on, holds its queued tasks), the `read_commands`
 that count as reading for a Claude Code agent, and `ask_may_use`. Ask may
 hand work only to agents whose switch is on: `agents::propose_with`

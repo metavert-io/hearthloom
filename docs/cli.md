@@ -218,10 +218,14 @@ hearthloom agents clearance Writer --talk ag_… --boards launch
 `--memory` is `all`, `compartments` or `none`; naming `--compartments`
 (`area:<work|personal|family|health>`, `source:<name>`,
 `project:<Project name>`, matched exactly) implies `compartments`. Flags you leave out keep
-their current value; `""` empties a list. Nothing in the vault ever
-reaches an agent. A change applies to tasks already waiting too: each
-task's brief is checked again against the clearance right before it
-starts. Takes `--json`, needs the owner and the vault open.
+their current value; `""` empties a list. **A new agent starts with
+`none`** — no key, its tasks carry only your words — until you raise it
+here (`--memory all`, or `--compartments …`) or on the Agents page;
+agents you had before the upgrade keep what they could read. Nothing in
+the vault ever reaches an agent. A change applies to tasks already
+waiting too: each task's brief is checked again against the clearance
+right before it starts. Takes `--json`, needs the owner and the vault
+open.
 
 ### `agents charter` — what each agent is for
 
@@ -238,8 +242,10 @@ hearthloom agents charter Docs --budget none --ask off
 that existed before schema v75 kept it on the machine that runs them). A
 charter is refused for an agent that lives on a machine whose Hearthloom
 is too old to keep one — update that machine first. The budget is dollars a month for
-the agent's own priced runs — runs on a Claude subscription count as $0 —
-with an alert at 80% and 100%; `--pause-at-budget on` holds its new tasks
+the agent's own priced runs — a run on a Claude subscription counts at
+what the same tokens would cost through the API, an estimate shown as
+"estimated (subscription)" (the Spend page and the node's own budget
+still count it as $0) — with an alert at 80% and 100%; `--pause-at-budget on` holds its new tasks
 once it's used. `--read-commands` (Claude Code agents) names commands whose
 `Bash` calls count as reading: plain words only, no programs that run
 other programs (`sh`, `python`, `env`, `xargs`…). A call counts only when

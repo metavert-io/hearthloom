@@ -1361,8 +1361,10 @@ mod tests {
                     "2026-03-01T00:00:00Z",
                 ),
             ] {
+                // (a new agent has a governance row already: its clearance)
                 conn.execute(
-                    "INSERT INTO governance (id, policy, updated_at, charter) VALUES (?1, '{}', ?3, ?2)",
+                    "INSERT INTO governance (id, policy, updated_at, charter) VALUES (?1, '{}', ?3, ?2)
+                     ON CONFLICT(id) DO UPDATE SET updated_at = ?3, charter = ?2",
                     rusqlite::params![id, charter, at],
                 )
                 .unwrap();

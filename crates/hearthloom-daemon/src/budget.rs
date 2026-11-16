@@ -163,13 +163,17 @@ pub fn check(state: &AppState) -> Result<Option<u8>> {
 /* ————— each agent's own budget (its charter, v75) —————
 The same alert for one agent's runs: its charter names a monthly figure,
 the cycle prices the month's ledger rows for that agent's tasks (every
-node; a run on a Claude subscription records its tokens at no cost, so it
-adds nothing — the plan's limits bound it, see claude_pool.rs) and raises
-one notification at 80% and one at 100%, never stating the amount spent.
-Which thresholds were announced is node-local (same dedupe key on every
-node). With the charter's "pause new tasks at 100%" on — off by default —
-its queued tasks wait (`agent_paused`) until the budget is raised or the
-month turns; a task already running finishes. */
+node) and raises one notification at 80% and one at 100%, never stating
+the amount spent. A run on a Claude subscription records its tokens at no
+cost (`subscription:<model>`, $0 on the Spend page and in the node's own
+budget above, which keeps counting what is billed); for the AGENT's budget
+it counts at what the same tokens would cost through the API — the price
+table's figure for that model (`agent_spend`): an estimate, from what the
+run itself reported, never from any account or endpoint. Which thresholds
+were announced is node-local (same dedupe key on every node). With the
+charter's "pause new tasks at 100%" on — off by default — its queued tasks
+wait (`agent_paused`) until the budget is raised or the month turns; a task
+already running finishes. */
 
 /// `<YYYY-MM>@<budget>:<level>` per agent: the highest threshold announced
 /// this month against this figure (a new figure is measured afresh).
@@ -177,17 +181,57 @@ fn agent_alerted_key(agent_id: &str) -> String {
     format!("agent.budget.alerted.{agent_id}")
 }
 
-/// This month's estimated spend on one agent's runs, every node.
-pub fn agent_month_spend(state: &AppState, agent_id: &str, today: NaiveDate) -> Result<f64> {
+/// One agent's spend this month, as its budget counts it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AgentSpend {
+    /// Everything its budget counts: API-billed runs at their price, and
+    /// subscription runs at their API-equivalent cost.
+    pub total: f64,
+    /// The part that is subscription runs' API-equivalent cost — an
+    /// estimate ("estimated (subscription)" on the Agents page).
+    pub subscription: f64,
+}
+
+/// The model a ledger row names, without the subscription mark, when it is
+/// a subscription run's (`subscription:<model>`).
+fn subscription_model(model: &str) -> Option<&str> {
+    let prefix = hearthloom_core::provider::SUBSCRIPTION_MODEL_PREFIX;
+    model
+        .get(..prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(prefix))
+        .map(|_| &model[prefix.len()..])
+}
+
+/// This month's spend on one agent's runs, every node: each model's tokens
+/// at its price; a subscription run's at the API price of the model it ran
+/// (the same tokens, the same table — config overrides first, then
+/// `pricing_for`). A model with no price on file adds nothing.
+pub fn agent_spend(state: &AppState, agent_id: &str, today: NaiveDate) -> Result<AgentSpend> {
     let (from, to) = month_bounds(today);
-    Ok(state
-        .store
-        .agent_usage_totals(agent_id, &from, &to)?
-        .iter()
-        .filter_map(|(model, usage)| {
-            crate::http::priced(&state.home, model).map(|p| usage_cost_usd(&p, usage))
-        })
-        .sum())
+    let mut spend = AgentSpend::default();
+    for (model, usage) in state.store.agent_usage_totals(agent_id, &from, &to)? {
+        match subscription_model(&model) {
+            Some(api_model) => {
+                if let Some(p) = crate::http::priced(&state.home, api_model) {
+                    let cost = usage_cost_usd(&p, &usage);
+                    spend.total += cost;
+                    spend.subscription += cost;
+                }
+            }
+            None => {
+                if let Some(p) = crate::http::priced(&state.home, &model) {
+                    spend.total += usage_cost_usd(&p, &usage);
+                }
+            }
+        }
+    }
+    Ok(spend)
+}
+
+/// This month's estimated spend on one agent's runs, every node, as its
+/// budget counts it (`agent_spend`).
+pub fn agent_month_spend(state: &AppState, agent_id: &str, today: NaiveDate) -> Result<f64> {
+    Ok(agent_spend(state, agent_id, today)?.total)
 }
 
 /// Every agent's budget against its month: announce a newly crossed
@@ -232,7 +276,8 @@ pub fn check_agents(state: &AppState) -> Result<Vec<(String, u8)>> {
         };
         let body = format!(
             "Its budget for {} is ${budget:.2}, counted across your nodes from the price table \
-             (runs on a Claude subscription count as $0). {}",
+             (runs on a Claude subscription count at what the same tokens would cost through \
+             the API — an estimate). {}",
             today.format("%B"),
             if level >= 100 && pauses {
                 "Its new tasks wait until you raise the budget or the month turns."

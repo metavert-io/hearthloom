@@ -612,8 +612,10 @@ enum AgentsCmd {
     },
     /// What each agent may read of your record: all (everything but the
     /// vault), compartments (only the areas, sources and Projects named)
-    /// or none (no key; its tasks carry only your own words). With no
-    /// agent, lists every agent's. Needs the vault unlocked.
+    /// or none (no key; its tasks carry only your own words). A new agent
+    /// starts with none until you raise it (`--memory all`, or
+    /// `--compartments …`); agents you had before keep what they could
+    /// read. With no agent, lists every agent's. Needs the vault unlocked.
     Clearance {
         /// The agent's id or name (omit to list every agent's).
         agent: Option<String>,

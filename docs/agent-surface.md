@@ -91,9 +91,21 @@ and moving the agent to another node keeps whichever is newer):
 
 | memory | its key reads | a task Ask hands it carries |
 |---|---|---|
-| `all` (default) | the whole record but the vault | Ask's brief, when nothing behind it was in the vault and all of it can be checked again before the task runs (else as below) |
+| `all` | the whole record but the vault | Ask's brief, when nothing behind it was in the vault and all of it can be checked again before the task runs (else as below) |
 | `compartments` | what its compartments admit | the owner's words, plus references to the memories it may read |
-| `none` | nothing — it gets no key | the owner's words only |
+| `none` (where a new agent starts) | nothing — it gets no key | the owner's words only |
+
+**A new agent starts with `none`** (schema v77): no key, and a task Ask
+hands it carries only the owner's words, until the owner raises it — on
+the Agents page (open the agent, choose under "What it can read of your
+record") or with `hearthloom agents clearance <agent> --memory all` (or
+`--compartments …`). Agents a machine ran when it upgraded to v77 keep
+what they could read (the whole record, or the life areas their key was
+limited to); a machine upgrading later decides only for the agents it
+runs, never for ones it knows only from another machine, so it never
+widens an agent made since. An agent moves only to a machine that runs a
+version that knows this; one moved from a machine still on an older
+version, without a clearance, arrives reading none.
 
 The agent's key is bound to the agent, so a change applies to its next
 request — no new key needed (a key can't carry areas of its own beside
@@ -107,7 +119,15 @@ Ask's own brief therefore only goes when everything behind it can be read
 again then: an ask that used a raw query, walked the graph's names, or
 recalled a day whose view named people, places or relations (no memory
 behind those names to check), or read more than a task keeps track
-of, hands on the owner's words and memory references instead.
+of, hands on the owner's words and memory references instead. So does an
+ask that searched or read mail or a mounted folder — archived mail, the
+live `gmail` source, a HearthFS mount, a health sidecar (`vsearch`,
+`vfetch`, `vquery`, in this turn or an earlier one of the conversation,
+even a lookup that failed: its error can quote the source) —
+whatever the agent's clearance, `all` included: those are read in place,
+and whether a message is private is decided only as it is read, so a
+privacy rule added before the task starts couldn't be checked against
+Ask's brief. The task card says so.
 Only a question the owner asked hands work to an agent: an ask made with
 another key (a scoped key with the Ask grant) makes no task, and its
 question is never passed on as the owner's words. Neither is a question
@@ -124,7 +144,11 @@ an agent's key, an ember, a friend or another node's request.
 Each agent also has a **charter** (☰ → Agents, or `hearthloom agents
 charter`), synced and journaled beside its policy and clearance: a
 one-line role, what it's good at, a monthly budget (an alert at 80% and
-100%; "hold its new tasks at 100%" is off by default), the commands that
+100%; "hold its new tasks at 100%" is off by default; a run on a Claude
+subscription counts at what the same tokens would cost through the API —
+the price table's figure for its model, from what the run reported,
+shown as "estimated (subscription)" — while the Spend page and the
+machine's own budget still count it as $0), the commands that
 count as reading for a Claude Code agent, and **whether Ask may use it**.
 Ask hands work only to agents with that switch on — a request that names
 another is refused with a task card saying so — and its prompt lists only

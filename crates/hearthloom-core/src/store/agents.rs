@@ -494,12 +494,18 @@ impl Store {
             None => {
                 let id = new_id("ag");
                 let config = clean_config(&input.config).to_string();
-                let conn = self.lock();
-                conn.execute(
+                let mut conn = self.lock();
+                let tx = conn.transaction()?;
+                tx.execute(
                     "INSERT INTO agents (id, name, harness, config, enabled, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
                     rusqlite::params![id, name, input.harness, config, input.enabled.unwrap_or(true) as i64, now],
                 )?;
+                // a new agent starts with no memory of the record, stored
+                // with it (v77), until the owner raises it
+                super::clearance::start_with_no_memory(&tx, &id)?;
+                tx.commit()?;
+                super::journal_row(&conn, actor, "governance", "governance", &id, "update")?;
                 id
             }
         };

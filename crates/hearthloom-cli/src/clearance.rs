@@ -5,11 +5,20 @@
 //! key; tasks carry only your own words). `talk` and `boards` name the
 //! agents it may message and the boards it may use (empty by default; a
 //! later version uses them). Reading and changing it needs the owner and
-//! the vault unlocked; nothing in the vault ever reaches an agent.
+//! the vault unlocked; nothing in the vault ever reaches an agent. A new
+//! agent starts with `none` (v77) until the owner raises it here or on the
+//! Agents page; the agents a node had when it upgraded keep what they had.
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
 use crate::client::Client;
+
+/// Said with every listing, and when an agent reads none: where a new
+/// agent starts, and how to raise it.
+pub const STARTS_WITH_NONE: &str = "a new agent starts with no memory of your record (no key; \
+     tasks Ask hands it carry only your own words) until you raise it:\n  \
+     hearthloom agents clearance <agent> --memory all\n  \
+     hearthloom agents clearance <agent> --compartments area:work,source:substack";
 
 pub struct Change {
     pub memory: Option<String>,
@@ -52,7 +61,7 @@ pub fn merged(current: &Value, change: &Change) -> Value {
         .memory
         .clone()
         .or_else(|| change.compartments.as_ref().map(|_| "compartments".into()))
-        .unwrap_or_else(|| current["memory"].as_str().unwrap_or("all").to_string());
+        .unwrap_or_else(|| current["memory"].as_str().unwrap_or("none").to_string());
     let compartments = if memory == "compartments" {
         change
             .compartments
@@ -81,7 +90,7 @@ fn line(agent: &Value) -> String {
         if c["set"] == json!(true) {
             ""
         } else {
-            " (the default)"
+            " (nothing chosen yet — where a new agent starts)"
         },
     );
     for (key, what) in [("talk", "may message"), ("boards", "boards")] {
@@ -115,8 +124,9 @@ pub async fn run(
         for a in &agents {
             println!("{}", line(a));
         }
+        println!("\n{STARTS_WITH_NONE}");
         println!(
-            "\nnothing in the vault ever reaches an agent. Compartments: area:<{}>, \
+            "nothing in the vault ever reaches an agent. Compartments: area:<{}>, \
              source:<name>, project:<Project name>",
             view["choices"]["areas"]
                 .as_array()
@@ -148,6 +158,9 @@ pub async fn run(
             println!("{agent}");
         } else {
             println!("{}", line(agent));
+            if agent["clearance"]["memory"] == json!("none") {
+                println!("\n{STARTS_WITH_NONE}");
+            }
         }
         return Ok(());
     }
@@ -204,5 +217,23 @@ mod tests {
         );
         assert_eq!(out["compartments"], json!(["area:work", "source:substack"]));
         assert_eq!(out["boards"], json!(["launch"]));
+    }
+
+    /// A change that names no level keeps the agent's; one whose level the
+    /// view doesn't say is none — where a new agent starts — never all.
+    #[test]
+    fn test_a_change_never_raises_an_unknown_level_to_all() {
+        let talk_only = Change {
+            memory: None,
+            compartments: None,
+            talk: Some(list("ag_b")),
+            boards: None,
+        };
+        assert_eq!(merged(&json!({}), &talk_only)["memory"], "none");
+        assert_eq!(
+            merged(&json!({"memory": "all"}), &talk_only)["memory"],
+            "all"
+        );
+        assert!(STARTS_WITH_NONE.contains("--memory all"));
     }
 }

@@ -30,8 +30,13 @@ const MODE_LABEL = { auto: "do it", ask: "ask me first", never: "never" };
 export const MEMORY_LEVEL = {
   all: ["everything", "Your whole record — never what's in the vault. Its key reads it, and Ask may tell it what it found."],
   compartments: ["only what I choose", "Only the life areas, sources and Projects (with the repos you put under them) ticked below — never the vault. A task Ask hands it carries only what those allow, checked again when the task starts; anything more is cut back to your own words."],
-  none: ["nothing", "None of your record: it gets no key, and a task Ask hands it carries only your own words. It still works under the rules below."],
+  none: ["nothing", "None of your record: it gets no key, and a task Ask hands it carries only your own words. It still works under the rules below. Every new agent starts here."],
 };
+// Said wherever an agent is added or its clearance shown (v77).
+const STARTS_WITH_NONE = "A new agent starts with no memory of your record — no key, and a task Ask hands it "
+  + "carries only your own words — until you raise it: open the agent (set up…), choose \"everything\" or "
+  + "\"only what I choose\" under \"What it can read of your record\", and save. From a terminal: "
+  + "hearthloom agents clearance <agent> --memory all (or --compartments area:work,…).";
 export const DEPTH = {
   full: ["full control", "every action it wants to take comes back here for a decision"],
   partial: ["partial control", "Hearthloom decides whether a task is sent, and asks you about every command it flags as dangerous"],
@@ -172,8 +177,12 @@ function paint() {
    your machines. */
 function charterSection(id, c = {}, harness) {
   const lines = (list) => (list || []).join("\n");
+  // subscription runs count at what the same tokens would cost through the
+  // API: an estimate, shown apart
+  const sub = Number(c.spent_subscription_usd || 0);
   const spent = c.budget_usd != null && c.spent_usd != null
-    ? ` — $${Number(c.spent_usd).toFixed(2)} so far this month` : "";
+    ? ` — $${Number(c.spent_usd).toFixed(2)} so far this month${sub > 0
+      ? `, of which $${sub.toFixed(2)} estimated (subscription)` : ""}` : "";
   return `
     <div class="agent-charter" data-charter-id="${esc(id)}">
       <div class="meta" style="margin-top:var(--s3)"><b>What it's for</b> — its charter. Ask reads the role and
@@ -194,8 +203,9 @@ function charterSection(id, c = {}, harness) {
         <label class="meta"><input type="checkbox" class="charter-pause" ${c.pause_at_budget ? "checked" : ""}>
           hold its new tasks once the budget is used</label>
       </div>
-      <p class="meta">You're told at 80% and at 100%${esc(spent)}. Runs on a Claude subscription count as $0 here —
-        the subscription's own limits apply to them.</p>
+      <p class="meta">You're told at 80% and at 100%${esc(spent)}. Runs on a Claude subscription count at what the
+        same tokens would cost through the API — estimated (subscription), from what each run reported; the
+        subscription itself isn't charged more, and its own limits still apply.</p>
       ${harness === "claude_code" ? `
       <label class="meta agent-field" style="display:block">commands that count as reading — one per line
         <textarea class="charter-reads" rows="3" placeholder="git log&#10;git status&#10;cargo tree">${esc(lines(c.read_commands))}</textarea></label>
@@ -450,7 +460,7 @@ function agentCard(entry) {
    Three levels, each said plainly; "only what I choose" opens the list of
    life areas, sources and Projects. The vault never reaches an agent. */
 function clearanceSection(entry) {
-  const c = entry.clearance || { memory: "all", compartments: [] };
+  const c = entry.clearance || { memory: "none", compartments: [] };
   const chosen = new Set(c.compartments || []);
   const ch = data.compartment_choices || {};
   const box = (label, text) => `<label class="meta"><input type="checkbox" class="agent-comp" value="${esc(label)}"
@@ -476,7 +486,8 @@ function clearanceSection(entry) {
         ${unknown.length ? `<p class="meta">also kept: ${unknown.map(esc).join(", ")} (not on this machine's lists)</p>` : ""}
       </div>
       ${level("none")}
-      ${c.says ? `<p class="meta">Now it ${esc(c.says)}${c.set ? "." : " (the default — nothing chosen yet)."}</p>` : ""}
+      ${c.says ? `<p class="meta">Now it ${esc(c.says)}${c.set ? "." : " (nothing chosen yet — where every new agent starts)."}</p>` : ""}
+      ${c.memory === "none" ? `<p class="meta agent-starts-none">${esc(STARTS_WITH_NONE)}</p>` : ""}
       <div class="searchbar" style="flex-wrap:wrap">
         <button class="btn btn-quiet agent-clearance-save">save what it can read</button>
         <button class="btn btn-quiet agent-mint" ${c.memory === "none" ? "disabled" : ""}>${entry.has_key ? "replace its key" : "give it its key"}</button>
@@ -549,7 +560,8 @@ function addAgent() {
   return `
   <div class="card">
     <b>Add an agent</b>
-    <p class="meta">What do you want agents to do? Hearthloom suggests a fit, and starts every agent on "ask me first".</p>
+    <p class="meta">What do you want agents to do? Hearthloom suggests a fit, and starts every agent on "ask me first"
+      and with no memory of your record (you choose what it can read once it's added).</p>
     <div class="searchbar" style="flex-wrap:wrap">${goalBoxes}</div>
     <div class="agent-catalog">${data.catalog.map((h) => `
       <button class="agent-choice${pick === h.id ? " on" : ""}" data-harness="${esc(h.id)}">
@@ -642,7 +654,8 @@ function wire(body) {
     if (res) {
       ui.openAgent = res.agent.id; ui.adding = null; ui.goal = [];
       await load();
-      if (res.warning) note(document.querySelector(`[data-agent="${CSS.escape(res.agent.id)}"] .agent-status`), `added — but ${res.warning}`);
+      note(document.querySelector(`[data-agent="${CSS.escape(res.agent.id)}"] .agent-status`),
+        `added${res.warning ? ` — but ${res.warning}` : ""}. It reads none of your record yet: choose what it can read below.`);
     }
   };
 
@@ -682,7 +695,7 @@ function wire(body) {
       };
     });
     card.querySelector(".agent-clearance-save").onclick = async () => {
-      const memory = card.querySelector(".agent-memory:checked")?.value || "all";
+      const memory = card.querySelector(".agent-memory:checked")?.value || "none";
       const known = new Set([...card.querySelectorAll(".agent-comp")].map((b) => b.value));
       const kept = (entry.clearance?.compartments || []).filter((l) => !known.has(l));
       const compartments = memory === "compartments"
@@ -934,8 +947,11 @@ export async function mount(target, helpers) {
     <p class="subhead">Hearthloom remembers; agents act — under the rules you set here. Every agent starts on
       "ask me first", and everything they do is recorded. Each agent also has a clearance — what it may read
       of your record: everything, only the life areas, sources and Projects you choose, or nothing at all.
+      A new agent starts with nothing until you raise it (open it with "set up…" and choose under "What it can
+      read of your record"); agents you had before keep what they could read.
       Nothing in the vault ever reaches an agent, and a task Ask hands one carries only what its clearance
-      allows (otherwise just your own words — the task card says when).</p>
+      allows (otherwise just your own words — the task card says when). After Ask searches your mail or a
+      mounted folder, a task it hands on carries only your own words, whatever the clearance.</p>
     <p class="subhead">Each agent has a charter — what it's for, a monthly budget, and whether Ask may use it (new
       agents start without). A Claude Code agent also has an envelope on its machine: the hosts it may reach, the
       folders it may write, the secrets its runs get, and Claude Code's sandbox. Approvals cover what crosses the
