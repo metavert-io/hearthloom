@@ -16,9 +16,15 @@
 //! for; any trust built on them is a later, separately reviewed change.
 //!
 //! Chains are made by the owner (`POST /v1/agents/chain`, `hearthloom
-//! agents chain`) — not yet by Ask. Both agents must live on a node that
-//! knows presets (`roles.agent_presets`): an older one would run a fetch
-//! task with everything its agent has, or never hand the output on.
+//! agents chain`) — not yet by Ask. Every node of the owner's seen in the
+//! last 30 days must know presets (`roles.agent_presets`, `nodes_lacking`)
+//! — the agents' hosts, and the hub a task passes through on its way (the
+//! node this one syncs through, however long ago it was seen): an
+//! older host would run a fetch task with everything its agent has, and an
+//! older hub keeps only the columns its build knows, so the fetch task
+//! would reach its host as an ordinary one (secrets, the record key). A
+//! fetch or chained task already queued when such a node appears waits
+//! ("waiting: for … to upgrade", the runner's `run_one`) rather than run.
 
 use anyhow::{anyhow, Result};
 use hearthloom_core::store::{
@@ -37,21 +43,21 @@ pub const PRESETS_ROLE: &str = "agent_presets";
 /// Does the node that hosts this agent know presets? This node does; one
 /// elsewhere says so in the synced node list.
 pub fn knows_presets(state: &AppState, agent_id: &str) -> bool {
-    if matches!(state.store.agent(agent_id), Ok(Some(_))) {
-        return true;
-    }
-    let Some(node_id) = state
-        .store
-        .agent_directory()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|(a, _, _)| a.id == agent_id)
-        .map(|(_, node, _)| node)
-    else {
-        return false;
-    };
-    state.store.nodes().unwrap_or_default().iter().any(|n| {
-        n["node_id"].as_str() == Some(node_id.as_str()) && n["roles"][PRESETS_ROLE] == json!(true)
+    super::host_announces(state, agent_id, PRESETS_ROLE)
+}
+
+/// Why a fetch task or chain can't be made or run now, or None: a node a
+/// task may pass through doesn't know presets (`super::nodes_lacking`).
+pub fn presets_unknown_to(state: &AppState) -> Option<String> {
+    let older = super::nodes_lacking(state, PRESETS_ROLE);
+    (!older.is_empty()).then(|| {
+        format!(
+            "{} {} a Hearthloom too old for fetch tasks: a task passing through {} would lose its \
+             fetch envelope and could run with its agent's secrets and record key",
+            older.join(", "),
+            if older.len() == 1 { "runs" } else { "run" },
+            if older.len() == 1 { "it" } else { "them" },
+        )
     })
 }
 
@@ -129,6 +135,10 @@ pub fn propose(
                 agent.name
             ));
         }
+    }
+    // every node the tasks may pass through, the hub included
+    if let Some(why) = presets_unknown_to(state) {
+        return Err(anyhow!("{why}. Update first, then make the chain"));
     }
     let actor = Actor::new("human:dashboard");
     let fetch = state.store.create_agent_task_labelled(

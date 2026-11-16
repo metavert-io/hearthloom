@@ -1,9 +1,10 @@
 //! Agent CHARTERS (v75) — what each agent is for, beside its policy and
 //! clearance in `governance` (synced and journaled with them, but
-//! last-writer-wins by ITS OWN stamp, `charter_at` — `charter_lww`, as the
-//! clearance has `clearance_at`: a policy edit made elsewhere never brings
-//! back an older charter, a charter change never undoes a newer policy, and
-//! a move settles the charter it carries by that stamp, never by arrival):
+//! last-writer-wins by ITS OWN stamp, `charter_at` (v76) — `charter_lww`,
+//! as the clearance has `clearance_at`: a policy edit made elsewhere never
+//! brings back an older charter, a charter change never undoes a newer
+//! policy, and a move settles the charter it carries by that stamp, never
+//! by arrival):
 //!
 //! - `role` — one line; `strengths` — a short list. Ask reads both to pick
 //!   an agent by what it is for, not only when the owner names one.
@@ -21,9 +22,20 @@
 //!   —, a script — `sed -n 'w F'`), and only the program knows which.
 //!   Anything in doubt is judged under the stricter class.
 //! - `ask_may_use` — whether Ask may hand this agent work. Off for an agent
-//!   made from v75 on; the migration switched it on for every agent that
-//!   existed then, so nothing changed silently. Enforced where tasks are
-//!   made (daemon `agents::propose_with`), never in Ask's prompt.
+//!   made from v75 on; the migration switched it on for every agent the
+//!   migrating node hosted then, so nothing changed silently where it runs —
+//!   never for one it knew only from the directory (a node upgrading after
+//!   the host can't tell whether it was made since; the host decides).
+//!   Enforced where tasks are made (daemon `agents::propose_with`), never in
+//!   Ask's prompt.
+//!
+//! A stamp is taken from another node only when it is one (`takes_stamp`:
+//! a real whole-second UTC time in the form nodes write, no more than a
+//! day past this node's clock, whatever it holds); one held that doesn't
+//! count (`valid_stamp`) loses to any it takes, and a row whose stamp a
+//! node behind may not take yet rides every agents page until a day past
+//! it (`sends_again`). The migration's default carries the oldest
+//! (`OLDEST_STAMP`), so it never outranks a setting.
 //!
 //! Only the owner with the vault open changes a charter (the HTTP layer
 //! checks; this module records who). A stored charter that can't be read
@@ -330,24 +342,147 @@ impl Charter {
     }
 }
 
+/// The oldest stamp: what a charter the v75 migration grandfathered
+/// carries (it never outranks a real setting), and what one carried
+/// without a stamp is stored under.
+pub(crate) const OLDEST_STAMP: &str = "1970-01-01T00:00:00Z";
+
+/// A charter stamp's shape as SQLite's GLOB reads it: whole-second UTC,
+/// the form this node writes (`time::now_utc`). Only the v76 migration
+/// reads stamps in SQL; every other check is `valid_stamp`/`takes_stamp`.
+pub(crate) const STAMP_GLOB: &str =
+    "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z";
+
+/// How far past a node's clock a charter stamp may be taken: a day (clocks
+/// that differ by less still trade charters), judged by the clock alone —
+/// never by the stamp held, or stamps taken one after another could climb
+/// past any limit, and a node that missed one in between would refuse the
+/// owner's next change. A stamp held here counts up to twice that past the
+/// clock (`valid_stamp`), so the owner's changes made over one taken at the
+/// limit — each a second past the last (`stamp_after`) — count here, and
+/// every other node takes each once its clock is within a day of it.
+const STAMP_AHEAD_SECS: i64 = 86_400;
+
+/// `at` read as a time when it is one in the one form nodes write — whole
+/// seconds, UTC, `YYYY-MM-DDTHH:MM:SSZ`, written back the same (so ordering
+/// the text orders the times) — else None.
+fn stamp_time(at: &str) -> Option<chrono::NaiveDateTime> {
+    let t = chrono::NaiveDateTime::parse_from_str(at, "%Y-%m-%dT%H:%M:%SZ").ok()?;
+    (t.format("%Y-%m-%dT%H:%M:%SZ").to_string() == at).then_some(t)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's stand-in for this node's clock (`clock`), so tests can give
+    /// two nodes different clocks and move them on.
+    static TEST_CLOCK: std::cell::Cell<Option<chrono::NaiveDateTime>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn clock() -> chrono::NaiveDateTime {
+    #[cfg(test)]
+    if let Some(now) = TEST_CLOCK.with(|c| c.get()) {
+        return now;
+    }
+    chrono::Utc::now().naive_utc()
+}
+
+fn valid_stamp_at(at: &str, now: chrono::NaiveDateTime) -> bool {
+    stamp_time(at).is_some_and(|t| t <= now + chrono::Duration::seconds(2 * STAMP_AHEAD_SECS))
+}
+
+/// Does a charter stamp HELD here count? A real time in the one form nodes
+/// write, no more than two days past this node's clock. One that doesn't —
+/// stored before stamps were checked (`zzzz`, `9999-99-99T99:99:99Z`, the
+/// last second there is) — loses to any stamp this node takes
+/// (`charter_lww`), and the owner's change over it is stamped now, not
+/// after it (`agent_charter_set`), so no stamp can leave the owner's next
+/// change nothing to be stamped past it that every node takes.
+pub(crate) fn valid_stamp(at: &str) -> bool {
+    valid_stamp_at(at, clock())
+}
+
+fn takes_stamp_at(at: &str, now: chrono::NaiveDateTime) -> bool {
+    stamp_time(at).is_some_and(|t| t <= now + chrono::Duration::seconds(STAMP_AHEAD_SECS))
+}
+
+/// Is `at` a charter stamp this node takes from a peer or a bundle? A real
+/// time in the one form nodes write, no more than a day past this node's
+/// clock, whatever stamp it holds (`STAMP_AHEAD_SECS`): so no stamp taken
+/// fails to count here (`valid_stamp`), and the owner's change a second
+/// past any stamp a node took reaches every node whose clock is within a
+/// day of it. A stamp that isn't one (`zzzz`, the last second there is, a
+/// year ahead) is never taken: it would win everywhere and leave the
+/// owner's next change — however it is stamped — refused by every other
+/// node.
+pub(crate) fn takes_stamp(at: &str) -> bool {
+    takes_stamp_at(at, clock())
+}
+
+fn sends_again_at(at: &str, now: chrono::NaiveDateTime) -> bool {
+    valid_stamp_at(at, now)
+        && stamp_time(at).is_some_and(|t| t > now - chrono::Duration::seconds(STAMP_AHEAD_SECS))
+}
+
+/// Does a governance row whose charter is stamped `at` ride every agents
+/// page, outside the cursor (`Store::agents_sync_export`)? While the stamp
+/// counts here and is no more than a day behind this node's clock. A node
+/// whose clock is behind may not take it yet (`takes_stamp`) — the owner's
+/// change a second past a stamp taken at the limit, say — and once the
+/// page that carried it is behind that node's cursor the leg would never
+/// send it again; sent again until a day past it, it reaches every node
+/// whose clock is within a day of this one's. A node that holds it already
+/// changes nothing.
+pub(crate) fn sends_again(at: &str) -> bool {
+    sends_again_at(at, clock())
+}
+
+/// The lower bound `sends_again` puts on a stamp, as text (stamps in the
+/// one form nodes write order as their text does): for the query.
+pub(crate) fn sends_again_after() -> String {
+    (clock() - chrono::Duration::seconds(STAMP_AHEAD_SECS))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
 /// THE CHARTER'S OWN LAST-WRITER-WINS — the clearance's rule
 /// (`clearance_lww`) for the charter: store `raw`, stamped `at`, when it is
 /// newer than the charter held (none held, a later stamp, or — on an equal
 /// stamp — the greater stored form, so two nodes that changed it in the
 /// same second keep the same one). The policy beside it, its `updated_at`
-/// and the clearance are never read or touched. The row must exist. The
-/// number of rows changed.
+/// and the clearance are never read or touched. A stamp this node doesn't
+/// take (`takes_stamp`) changes nothing; one held here that doesn't count
+/// (`valid_stamp`) loses to any it takes. Both are judged here, in Rust,
+/// by the same rules. The row must exist. The number of rows changed.
 pub(crate) fn charter_lww(
     conn: &rusqlite::Connection,
     agent_id: &str,
     raw: &str,
     at: &str,
 ) -> Result<usize> {
+    let held: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT charter, charter_at FROM governance WHERE id = ?1",
+            [agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((charter, held_at)) = held else {
+        return Ok(0);
+    };
+    let held_at = held_at.filter(|h| valid_stamp(h));
+    if !takes_stamp(at) {
+        return Ok(0);
+    }
+    let newer = match (charter.as_deref(), held_at.as_deref()) {
+        (Some(charter), Some(held_at)) => at > held_at || (at == held_at && raw > charter),
+        _ => true,
+    };
+    if !newer {
+        return Ok(0);
+    }
     Ok(conn.execute(
-        "UPDATE governance SET charter = ?2, charter_at = ?3
-         WHERE id = ?1 AND (
-             charter IS NULL OR charter_at IS NULL OR ?3 > charter_at
-             OR (?3 = charter_at AND ?2 > charter))",
+        "UPDATE governance SET charter = ?2, charter_at = ?3 WHERE id = ?1",
         rusqlite::params![agent_id, raw, at],
     )?)
 }
@@ -420,10 +555,14 @@ impl Store {
             .query_row(
                 "SELECT charter_at FROM governance WHERE id = ?1",
                 [agent_id],
-                |r| r.get(0),
+                |r| r.get::<_, Option<String>>(0),
             )
             .optional()?
-            .flatten();
+            .flatten()
+            // one that doesn't count (stored before stamps were checked, or
+            // too far ahead) is no time to go past: every node lets a
+            // stamp it takes win over it
+            .filter(|p| valid_stamp(p));
         let at = super::repair::stamp_after(previous.as_deref().unwrap_or(""));
         governance_row_for(&conn, agent_id)?;
         conn.execute(
@@ -464,7 +603,10 @@ impl Store {
     /// it is newer than the one held here (`charter_lww`). The stamp is
     /// kept as it came, never "now" (that would let it outrank a change the
     /// owner made after the move began); the text is read as any stored
-    /// charter is (`from_stored`, failing closed). Whether it was taken.
+    /// charter is (`from_stored`, failing closed). One carried with a stamp
+    /// this node doesn't take (`takes_stamp`) only stands in for none: it
+    /// is taken where no charter is held, under the oldest stamp. Whether
+    /// it was taken.
     pub fn agent_charter_adopt(
         &self,
         actor: &Actor,
@@ -477,7 +619,17 @@ impl Store {
         }
         let conn = self.lock();
         governance_row_for(&conn, agent_id)?;
-        if charter_lww(&conn, agent_id, raw, at)? == 0 {
+        // where no charter is held, a stamp taken lands by the rule; one
+        // that isn't, under the oldest stamp
+        let taken = match charter_lww(&conn, agent_id, raw, at)? {
+            0 => conn.execute(
+                "UPDATE governance SET charter = ?2, charter_at = ?3
+                 WHERE id = ?1 AND charter IS NULL",
+                rusqlite::params![agent_id, raw, OLDEST_STAMP],
+            )?,
+            n => n,
+        };
+        if taken == 0 {
             return Ok(false);
         }
         super::journal_row(&conn, actor, "governance", "governance", agent_id, "update")?;
@@ -788,8 +940,8 @@ mod tests {
         assert!(!b.ask_may_use(&agent.id));
     }
 
-    /// The v75 migration: every agent that existed keeps Ask's reach — one
-    /// configured here, and one another node hosts (the directory) — and
+    /// The v75 migration: every agent this node hosts keeps Ask's reach —
+    /// never one it knows only from the directory, whose host decides — and
     /// a row it adds never outranks a newer word from elsewhere.
     #[test]
     fn test_agents_that_existed_before_v75_keep_ask_and_new_ones_start_without() {
@@ -834,16 +986,21 @@ mod tests {
                 .unwrap()
         };
         let store = Store::open(&path).unwrap();
-        for agent in [&here, &with_policy, &elsewhere] {
+        for agent in [&here, &with_policy] {
             assert!(store.ask_may_use(&agent.id), "{} keeps Ask", agent.name);
         }
+        assert!(
+            !store.ask_may_use(&elsewhere.id),
+            "an agent known here only from the directory: its host decides"
+        );
+        assert_eq!(store.agent_charter_stored(&elsewhere.id).unwrap(), None);
         assert_eq!(
             stamp(&store, &here.id),
             "1970-01-01T00:00:00Z",
             "a row the migration adds carries the oldest stamp"
         );
         assert_ne!(stamp(&store, &with_policy.id), "1970-01-01T00:00:00Z");
-        for agent in [&here, &with_policy, &elsewhere] {
+        for agent in [&here, &with_policy] {
             assert_eq!(
                 store.agent_charter_stored(&agent.id).unwrap().unwrap().1,
                 "1970-01-01T00:00:00Z",
@@ -1112,6 +1269,517 @@ mod tests {
         let agent = new_agent(&s, "Docs hand");
         s.agent_charter_set(&owner, &agent.id, &on).unwrap();
         assert!(s.ask_may_use(&agent.id));
+    }
+
+    /// Set a store back to the build before charters (v74).
+    fn back_to_v74(store: &Store) {
+        store
+            .lock()
+            .execute_batch(
+                "ALTER TABLE governance DROP COLUMN charter;
+                 ALTER TABLE governance DROP COLUMN charter_at;
+                 ALTER TABLE agent_tasks DROP COLUMN preset;
+                 ALTER TABLE agent_tasks DROP COLUMN chain_from;
+                 ALTER TABLE agent_tasks DROP COLUMN output_labels;
+                 PRAGMA user_version = 74;",
+            )
+            .unwrap();
+    }
+
+    /// A node that upgrades after another never lets Ask use an agent made
+    /// on that other node since it had charters: the agent is known to the
+    /// late node only from the directory, so its migration leaves it to its
+    /// host — and nothing switches Ask on for it on either node. An agent
+    /// the late node hosts keeps Ask's reach, and its host's word reaches
+    /// the other node.
+    #[test]
+    fn test_a_late_upgrade_never_lets_ask_use_an_agent_made_since() {
+        // node Y already has charters; the owner makes an agent there
+        let y = Store::open_in_memory().unwrap();
+        let made = new_agent(&y, "Made since");
+        y.publish_agent(&made, "nd_y", "Y", false).unwrap();
+        // node X, still on the build before charters, hosts an agent of its
+        // own and learns of Y's by sync
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hearthloom.db");
+        let own = {
+            let x = Store::open(&path).unwrap();
+            let own = new_agent(&x, "Own");
+            x.agents_sync_apply(&y.agents_sync_export("").unwrap())
+                .unwrap();
+            back_to_v74(&x);
+            own
+        };
+        // X upgrades late
+        let x = Store::open(&path).unwrap();
+        assert!(
+            x.agent_directory()
+                .unwrap()
+                .iter()
+                .any(|(a, _, _)| a.id == made.id),
+            "X knows it from the directory"
+        );
+        assert!(!x.ask_may_use(&made.id), "X's migration leaves it alone");
+        assert!(x.ask_may_use(&own.id), "X's own agent keeps Ask");
+        // X's rows reach Y, and Y's reach X
+        y.agents_sync_apply(&x.agents_sync_export("").unwrap())
+            .unwrap();
+        x.agents_sync_apply(&y.agents_sync_export("").unwrap())
+            .unwrap();
+        assert!(!y.ask_may_use(&made.id), "never switched on at its host");
+        assert!(!x.ask_may_use(&made.id));
+        assert!(y.ask_may_use(&own.id), "the host's word reaches the others");
+    }
+
+    /// A database an earlier v75 build stored has charters with no stamp
+    /// of their own: opening it adds the column and stamps them — the
+    /// grandfathered default with the oldest stamp, a charter the owner set
+    /// with the time that build moved with it — so a grandfathered default
+    /// from another node never outranks the owner's, and changes work.
+    #[test]
+    fn test_charters_stored_before_their_own_stamp_get_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hearthloom.db");
+        let owner = Actor::new("human:dashboard");
+        let set_then = Charter::default()
+            .merged(&json!({"role": "Keeps the docs", "ask_may_use": false}))
+            .unwrap();
+        let (grandfathered, set) = {
+            let store = Store::open(&path).unwrap();
+            let grandfathered = new_agent(&store, "Grandfathered");
+            let set = new_agent(&store, "Set by the owner");
+            let conn = store.lock();
+            for (id, charter, at) in [
+                (
+                    &grandfathered.id,
+                    r#"{"ask_may_use":true}"#.to_string(),
+                    "2026-02-01T00:00:00Z",
+                ),
+                (
+                    &set.id,
+                    serde_json::to_string(&set_then).unwrap(),
+                    "2026-03-01T00:00:00Z",
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO governance (id, policy, updated_at, charter) VALUES (?1, '{}', ?3, ?2)",
+                    rusqlite::params![id, charter, at],
+                )
+                .unwrap();
+            }
+            // as that build stored it: no charter_at, at v75
+            conn.execute_batch(
+                "ALTER TABLE governance DROP COLUMN charter_at;
+                 PRAGMA user_version = 75;",
+            )
+            .unwrap();
+            drop(conn);
+            (grandfathered, set)
+        };
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.agent_charter_stored(&grandfathered.id).unwrap(),
+            Some((
+                r#"{"ask_may_use":true}"#.to_string(),
+                OLDEST_STAMP.to_string()
+            ))
+        );
+        assert!(store.ask_may_use(&grandfathered.id));
+        assert_eq!(
+            store.agent_charter_stored(&set.id).unwrap().unwrap().1,
+            "2026-03-01T00:00:00Z"
+        );
+        // another node's grandfathered default never outranks the owner's
+        store
+            .agents_sync_apply(&peer_row(
+                &set.id,
+                &json!({}),
+                OLDEST_STAMP,
+                &json!({"ask_may_use": true}),
+                OLDEST_STAMP,
+            ))
+            .unwrap();
+        assert_eq!(store.agent_charter(&set.id).unwrap(), set_then);
+        // a change is stamped past the one held, and sticks
+        let off = Charter::default();
+        store
+            .agent_charter_set(&owner, &grandfathered.id, &off)
+            .unwrap();
+        assert!(!store.ask_may_use(&grandfathered.id));
+        assert!(
+            store
+                .agent_charter_stored(&grandfathered.id)
+                .unwrap()
+                .unwrap()
+                .1
+                .as_str()
+                > OLDEST_STAMP
+        );
+        // opening it again changes nothing
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        assert!(!store.ask_may_use(&grandfathered.id));
+    }
+
+    /// A charter stamp that isn't one (not whole-second UTC in the form
+    /// nodes write, not a real time, the last second there is, or further
+    /// ahead of the clock than a node takes) is never taken from a peer or
+    /// a bundle — one that sorted high would win everywhere and refuse the
+    /// owner's next change on every other node. One stored before stamps
+    /// were checked — shaped like a date or not — loses to any real one,
+    /// and the owner's change over it gets a real stamp.
+    #[test]
+    fn test_a_charter_stamp_that_isnt_one_is_never_taken() {
+        let owner = Actor::new("human:dashboard");
+        let s = Store::open_in_memory().unwrap();
+        let agent = new_agent(&s, "Docs hand");
+        s.publish_agent(&agent, "nd_s", "S", false).unwrap();
+        let on = Charter::default()
+            .merged(&json!({"ask_may_use": true}))
+            .unwrap();
+        s.agent_charter_set(&owner, &agent.id, &on).unwrap();
+        for bad in [
+            "zzzz",
+            "",
+            "2026-13-01T00:00:00Z",
+            "2026-06-01 00:00:00Z",
+            "2026-06-01T00:00:00+00:00",
+            "9999-99-99T99:99:99Z",
+            "9999-12-31T23:59:59Z",
+            "9999-12-31T23:59:58Z",
+            "2100-01-01T00:00:00Z",
+        ] {
+            s.agents_sync_apply(&peer_row(
+                &agent.id,
+                &json!({}),
+                "2026-01-01T00:00:00Z",
+                &json!({"role": "taken", "ask_may_use": false}),
+                bad,
+            ))
+            .unwrap();
+            assert!(s.ask_may_use(&agent.id), "{bad:?}");
+            // a bundle carrying it only stands in for none
+            assert!(
+                !s.agent_charter_adopt(&owner, &agent.id, r#"{"role":"taken"}"#, bad)
+                    .unwrap(),
+                "{bad:?}"
+            );
+            assert!(valid_stamp(
+                &s.agent_charter_stored(&agent.id).unwrap().unwrap().1
+            ));
+        }
+        // a broken stamp stored before stamps were checked, on both nodes
+        for broken in [
+            "zzzz",
+            "9999-99-99T99:99:99Z",
+            "9999-12-31T23:59:59Z",
+            "9999-12-31T23:59:58Z",
+        ] {
+            let peer = Store::open_in_memory().unwrap();
+            peer.agents_sync_apply(&peer_row(
+                &agent.id,
+                &json!({}),
+                "2026-01-01T00:00:00Z",
+                &json!({"role": "old", "ask_may_use": true}),
+                "2026-01-01T00:00:00Z",
+            ))
+            .unwrap();
+            let break_it = |st: &Store| {
+                st.lock()
+                    .execute(
+                        "UPDATE governance SET charter_at = ?2 WHERE id = ?1",
+                        rusqlite::params![agent.id, broken],
+                    )
+                    .unwrap();
+            };
+            break_it(&peer);
+            // the owner switches Ask off: the node holding the broken
+            // stamp takes it
+            let off = on.merged(&json!({"ask_may_use": false})).unwrap();
+            s.agent_charter_set(&owner, &agent.id, &off).unwrap();
+            peer.agents_sync_apply(&s.agents_sync_export("").unwrap())
+                .unwrap();
+            assert!(!peer.ask_may_use(&agent.id), "{broken}");
+            // a change made where a broken stamp is held gets a real one,
+            // which a node holding the broken stamp too takes
+            break_it(&peer);
+            break_it(&s);
+            peer.agent_charter_set(&owner, &agent.id, &on).unwrap();
+            let (_, at) = peer.agent_charter_stored(&agent.id).unwrap().unwrap();
+            assert!(valid_stamp(&at), "{broken}: {at}");
+            s.agents_sync_apply(&peer.agents_sync_export("").unwrap())
+                .unwrap();
+            assert!(s.ask_may_use(&agent.id), "{broken}");
+            assert_eq!(
+                s.agent_charter_stored(&agent.id).unwrap(),
+                peer.agent_charter_stored(&agent.id).unwrap(),
+                "{broken}"
+            );
+        }
+    }
+
+    /// A stamp as far ahead as a node takes — a day past its clock — never
+    /// leaves the owner's next changes without a stamp past it that every
+    /// node takes: each change, one after another on either node, reaches
+    /// the other (a change a second past a stamp at the very limit, once
+    /// the other's clock is a second on). One further ahead is never taken.
+    #[test]
+    fn test_the_owners_next_changes_go_past_the_furthest_stamp_taken() {
+        let fmt = |t: chrono::NaiveDateTime| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let secs = chrono::Duration::seconds;
+        let now = stamp_time(&fmt(clock())).unwrap();
+        let limit = now + secs(STAMP_AHEAD_SECS);
+        assert!(takes_stamp_at(&fmt(limit), now));
+        assert!(!takes_stamp_at(&fmt(limit + secs(1)), now));
+        assert!(takes_stamp_at(&fmt(limit + secs(1)), now + secs(1)));
+        assert!(valid_stamp_at(&fmt(limit + secs(1)), now));
+        let owner = Actor::new("human:dashboard");
+        let (a, b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let agent = new_agent(&a, "Docs hand");
+        a.publish_agent(&agent, "nd_a", "A", false).unwrap();
+        let on = Charter::default()
+            .merged(&json!({"ask_may_use": true}))
+            .unwrap();
+        a.agent_charter_set(&owner, &agent.id, &on).unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        let ahead = |secs: i64| {
+            (chrono::Utc::now() + chrono::Duration::seconds(secs))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        };
+        let from_peer = |st: &Store, role: &str, at: &str| {
+            st.agents_sync_apply(&peer_row(
+                &agent.id,
+                &json!({}),
+                "2026-01-01T00:00:00Z",
+                &json!({"role": role, "ask_may_use": true}),
+                at,
+            ))
+            .unwrap();
+            st.agent_charter(&agent.id).unwrap().role == role
+        };
+        for far in [
+            ahead(STAMP_AHEAD_SECS + 3600),
+            "9999-12-31T23:59:58Z".to_string(),
+        ] {
+            for st in [&a, &b] {
+                assert!(!from_peer(st, "far", &far), "{far}");
+            }
+        }
+        // near the furthest a node takes (a minute short: the changes below
+        // run inside a second)
+        let edge = ahead(STAMP_AHEAD_SECS - 60);
+        for st in [&a, &b] {
+            assert!(from_peer(st, "edge", &edge));
+        }
+        // the owner's changes, one right after another, alternating nodes
+        let mut charter = a.agent_charter(&agent.id).unwrap();
+        for (i, may) in [false, true, false, true].into_iter().enumerate() {
+            charter = charter.merged(&json!({"ask_may_use": may})).unwrap();
+            let (from, to) = if i % 2 == 0 { (&a, &b) } else { (&b, &a) };
+            from.agent_charter_set(&owner, &agent.id, &charter).unwrap();
+            let (_, at) = from.agent_charter_stored(&agent.id).unwrap().unwrap();
+            assert!(at > edge, "change {i}: {at}");
+            to.agents_sync_apply(&from.agents_sync_export("").unwrap())
+                .unwrap();
+            assert_eq!(to.ask_may_use(&agent.id), may, "change {i}");
+            assert_eq!(
+                to.agent_charter_stored(&agent.id).unwrap(),
+                from.agent_charter_stored(&agent.id).unwrap(),
+                "change {i}"
+            );
+        }
+        // a bundle carrying a stamp further ahead only stands in for none
+        assert!(!a
+            .agent_charter_adopt(
+                &owner,
+                &agent.id,
+                r#"{"role":"far"}"#,
+                &ahead(3 * STAMP_AHEAD_SECS)
+            )
+            .unwrap());
+    }
+
+    fn hours_ahead(hours: i64) -> String {
+        (chrono::Utc::now() + chrono::Duration::hours(hours))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string()
+    }
+
+    /// Stamps taken one after another never climb past a day ahead of the
+    /// clock: each is judged by the clock alone, never by the stamp held,
+    /// so a run of stamps each within a day of the last stops at the first.
+    /// The stamp held keeps counting, and the owner's next change goes past
+    /// it.
+    #[test]
+    fn test_stamps_taken_one_after_another_never_climb_past_a_day_ahead() {
+        let owner = Actor::new("human:dashboard");
+        let s = Store::open_in_memory().unwrap();
+        let agent = new_agent(&s, "Docs hand");
+        s.publish_agent(&agent, "nd_s", "S", false).unwrap();
+        for (hours, taken) in [(23, true), (46, false), (69, false)] {
+            let role = format!("{hours}h");
+            s.agents_sync_apply(&peer_row(
+                &agent.id,
+                &json!({}),
+                "2026-01-01T00:00:00Z",
+                &json!({"role": role, "ask_may_use": true}),
+                &hours_ahead(hours),
+            ))
+            .unwrap();
+            assert_eq!(s.agent_charter(&agent.id).unwrap().role == role, taken);
+        }
+        let (_, held) = s.agent_charter_stored(&agent.id).unwrap().unwrap();
+        assert!(valid_stamp(&held), "{held}");
+        let off = s
+            .agent_charter(&agent.id)
+            .unwrap()
+            .merged(&json!({"ask_may_use": false}))
+            .unwrap();
+        s.agent_charter_set(&owner, &agent.id, &off).unwrap();
+        let (_, at) = s.agent_charter_stored(&agent.id).unwrap().unwrap();
+        assert!(at > held, "{at} past {held}");
+        assert!(!s.ask_may_use(&agent.id));
+    }
+
+    /// A node that missed the stamps another node took in between still
+    /// takes the owner's change made there: the agents leg sends only the
+    /// row as it is now, and what a node takes doesn't depend on the stamp
+    /// it holds.
+    #[test]
+    fn test_a_node_that_missed_stamps_in_between_takes_the_owners_change() {
+        let owner = Actor::new("human:dashboard");
+        let (a, b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let agent = new_agent(&a, "Docs hand");
+        a.publish_agent(&agent, "nd_a", "A", false).unwrap();
+        let on = Charter::default()
+            .merged(&json!({"ask_may_use": true}))
+            .unwrap();
+        a.agent_charter_set(&owner, &agent.id, &on).unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        // A hears from a third node twice; B hears neither
+        for hours in [23, 46] {
+            a.agents_sync_apply(&peer_row(
+                &agent.id,
+                &json!({}),
+                "2026-01-01T00:00:00Z",
+                &json!({"role": format!("{hours}h"), "ask_may_use": true}),
+                &hours_ahead(hours),
+            ))
+            .unwrap();
+        }
+        // the owner switches Ask off on A
+        let off = a
+            .agent_charter(&agent.id)
+            .unwrap()
+            .merged(&json!({"ask_may_use": false}))
+            .unwrap();
+        a.agent_charter_set(&owner, &agent.id, &off).unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        assert!(!b.ask_may_use(&agent.id));
+        assert_eq!(
+            b.agent_charter_stored(&agent.id).unwrap(),
+            a.agent_charter_stored(&agent.id).unwrap()
+        );
+    }
+
+    /// The owner's change a node can't take yet — a second past a stamp
+    /// taken at the limit, or past one taken a day ahead of a clock two
+    /// hours ahead of that node's — reaches it once its clock allows,
+    /// although its cursor is past the page that first carried the row: a
+    /// charter still within reach rides every page, until a day past its
+    /// stamp. A node that holds it already changes nothing.
+    #[test]
+    fn test_a_change_a_node_cant_take_yet_reaches_it_later() {
+        let fmt = |t: chrono::NaiveDateTime| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let set_clock = |t: chrono::NaiveDateTime| TEST_CLOCK.with(|c| c.set(Some(t)));
+        let (hours, secs) = (chrono::Duration::hours, chrono::Duration::seconds);
+        let owner = Actor::new("human:dashboard");
+        let now = stamp_time(&fmt(chrono::Utc::now().naive_utc())).unwrap();
+        // how far B's clock is behind A's; how far ahead a third node's stamp
+        for (behind, third) in [(hours(2), hours(23)), (secs(0), secs(STAMP_AHEAD_SECS))] {
+            let (a, b) = (
+                Store::open_in_memory().unwrap(),
+                Store::open_in_memory().unwrap(),
+            );
+            set_clock(now);
+            let agent = new_agent(&a, "Docs hand");
+            a.publish_agent(&agent, "nd_a", "A", false).unwrap();
+            let on = Charter::default()
+                .merged(&json!({"ask_may_use": true}))
+                .unwrap();
+            a.agent_charter_set(&owner, &agent.id, &on).unwrap();
+            // B pulls from A as the agents leg does: one page, then its cursor
+            let mut cursor = String::new();
+            let mut pull = |a_now, b_now| {
+                set_clock(a_now);
+                let page = a.agents_sync_export(&cursor).unwrap();
+                set_clock(b_now);
+                let applied = b.agents_sync_apply(&page).unwrap();
+                let next = page["next"].as_str().unwrap_or("").to_string();
+                if next > cursor {
+                    cursor = next;
+                }
+                applied
+            };
+            pull(now, now - behind);
+            assert!(b.ask_may_use(&agent.id));
+            // A takes a third node's stamp; the owner then switches Ask off
+            // there, a second past it
+            set_clock(now);
+            a.agents_sync_apply(&peer_row(
+                &agent.id,
+                &json!({}),
+                "2026-01-01T00:00:00Z",
+                &json!({"role": "third", "ask_may_use": true}),
+                &fmt(now + third),
+            ))
+            .unwrap();
+            assert_eq!(a.agent_charter(&agent.id).unwrap().role, "third");
+            let off = a
+                .agent_charter(&agent.id)
+                .unwrap()
+                .merged(&json!({"ask_may_use": false}))
+                .unwrap();
+            a.agent_charter_set(&owner, &agent.id, &off).unwrap();
+            let (_, at) = a.agent_charter_stored(&agent.id).unwrap().unwrap();
+            assert_eq!(at, fmt(now + third + secs(1)));
+            // B can't take it yet, and its cursor moves past the row
+            for _ in 0..2 {
+                pull(now, now - behind);
+                assert!(b.ask_may_use(&agent.id), "{behind}");
+            }
+            // the clocks move on: B takes it, from a page past its cursor
+            let later = now + behind + secs(1);
+            pull(later, now + secs(1));
+            assert!(!b.ask_may_use(&agent.id), "{behind}");
+            assert_eq!(
+                b.agent_charter_stored(&agent.id).unwrap(),
+                a.agent_charter_stored(&agent.id).unwrap()
+            );
+            assert_eq!(pull(later, now + secs(1)), 0, "held: nothing changes");
+            // a day past its stamp, the row rides no more pages
+            let stamp = stamp_time(&at).unwrap();
+            for (a_now, rides) in [
+                (stamp + secs(STAMP_AHEAD_SECS) - secs(1), true),
+                (stamp + secs(STAMP_AHEAD_SECS), false),
+            ] {
+                set_clock(a_now);
+                let page = a.agents_sync_export(&cursor).unwrap();
+                let rows = page["governance"].as_array().unwrap();
+                assert_eq!(rows.len(), usize::from(rides), "{behind} {a_now}");
+            }
+        }
+        TEST_CLOCK.with(|c| c.set(None));
     }
 
     /// Taking a moved agent's charter: only a newer one than the one held,

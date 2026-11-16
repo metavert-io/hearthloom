@@ -1418,12 +1418,10 @@ impl Store {
 
     pub fn agents_sync_export(&self, since: &str) -> Result<Value> {
         let conn = self.lock();
-        let dump = |table: &str| -> Result<Vec<Value>> {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT * FROM {table} WHERE synced_at > ?1 ORDER BY synced_at LIMIT 500"
-            ))?;
+        let rows_of = |sql: &str, arg: &str| -> Result<Vec<Value>> {
+            let mut stmt = conn.prepare(sql)?;
             let cols: Vec<String> = stmt.column_names().map(String::from).collect();
-            let rows = stmt.query_map([since], |row| {
+            let rows = stmt.query_map([arg], |row| {
                 let mut obj = serde_json::Map::new();
                 for (i, c) in cols.iter().enumerate() {
                     let v: rusqlite::types::Value = row.get(i)?;
@@ -1443,7 +1441,13 @@ impl Store {
             rows.collect::<std::result::Result<_, _>>()
                 .map_err(Into::into)
         };
-        let governance = dump("governance")?;
+        let dump = |table: &str| -> Result<Vec<Value>> {
+            rows_of(
+                &format!("SELECT * FROM {table} WHERE synced_at > ?1 ORDER BY synced_at LIMIT 500"),
+                since,
+            )
+        };
+        let mut governance = dump("governance")?;
         let tasks = dump("agent_tasks")?;
         let approvals = dump("agent_approvals")?;
         let directory = dump("agent_directory")?;
@@ -1475,6 +1479,23 @@ impl Store {
             .min()
             .or_else(|| ends.into_iter().max())
             .unwrap_or_else(|| since.to_string());
+        // A charter a node whose clock is behind may not take yet rides
+        // every page, outside the cursor, until a day past its stamp
+        // (`charters::sends_again`): the page that first carried it may be
+        // behind that node's cursor already.
+        let id_of = |row: &Value| row.get("id").and_then(|v| v.as_str()).map(String::from);
+        let mut sent: std::collections::HashSet<String> =
+            governance.iter().filter_map(id_of).collect();
+        for row in rows_of(
+            "SELECT * FROM governance WHERE charter IS NOT NULL AND charter_at > ?1
+             ORDER BY id",
+            &super::charters::sends_again_after(),
+        )? {
+            let at = row.get("charter_at").and_then(|v| v.as_str()).unwrap_or("");
+            if super::charters::sends_again(at) && id_of(&row).is_some_and(|id| sent.insert(id)) {
+                governance.push(row);
+            }
+        }
         Ok(
             json!({"governance": governance, "tasks": tasks, "approvals": approvals,
                   "directory": directory, "nodes": nodes, "next": next}),

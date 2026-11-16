@@ -129,12 +129,16 @@ count as reading for a Claude Code agent, and **whether Ask may use it**.
 Ask hands work only to agents with that switch on — a request that names
 another is refused with a task card saying so — and its prompt lists only
 those, with their roles and strengths, so it can pick one by what it is
-for. Agents that existed before schema v75 kept Ask's reach; new ones start
-without it. Like the clearance, only the owner with the vault unlocked
-changes a charter, and the latest charter change wins everywhere, judged
-by when the charter itself was changed: a policy edit on another node
-never brings back an older charter (or switches Ask's use back on), and
-moving the agent keeps whichever charter is newer.
+for. Agents that existed before schema v75 kept Ask's reach on the machine
+that runs them (a machine upgrading later doesn't decide for agents that
+live elsewhere: it can't tell whether they were made since); new ones
+start without it. Like the clearance, only the owner with the vault
+unlocked changes a charter, and the latest charter change wins
+everywhere, judged by when the charter itself was changed: a policy edit
+on another node never brings back an older charter (or switches Ask's use
+back on), and moving the agent keeps whichever charter is newer. A
+charter can be set only once the machine the agent lives on runs a
+version that keeps charters — update it first.
 
 A Claude Code agent runs inside an **envelope** on its own machine
 (`hearthloom agents envelope`): the network (`none`, an `allowlist` of
@@ -160,18 +164,34 @@ or unavailable — Linux needs bubblewrap and socat), that part counts as
 open — with the network limited, every command but a read command then
 counts as using websites — and the Agents page says so. A
 run is judged by the envelope it was started with: changing the envelope
-mid-run never makes a running task look more confined than it is. The
+mid-run never makes a running task look more confined than it is. A folder
+allowed never holds Hearthloom's own data, directly or through a link —
+checked when you save it and again each time a run starts, so a folder
+swapped for a link since is left out of what the run may write. The
 envelope moves with the agent, and the machine it moves to checks it
 again: one that names a folder holding that machine's own Hearthloom
 data, or that can't be read, stops the move (the agent stays where it
-is) rather than landing as written or with no envelope at all.
+is) rather than landing as written or with no envelope at all. An agent
+moves only to a machine whose Hearthloom keeps envelopes and charters —
+an older one would run it without them — and a move that fails part-way
+leaves the agent where it was, never on both machines.
 
 A **fetch task** (`hearthloom agents chain`) runs under the fetch
 envelope: the network as set, no secrets, no key to the record, writing
 only in a scratch folder of its own, inside Claude Code's sandbox — a
 fetch doesn't start on a machine where the sandbox can't run. Its temp
 folder is that scratch folder too, and the system's shared temp folders
-are closed to it. What it brings back is kept on the
+are closed to it. Of Hearthloom's data it can read only that scratch
+folder — not your record, not another run's files (which hold that
+agent's key) — whether through Claude Code's file tools or a command, and
+its commands can't read your home folder's files (credentials such as
+`~/.git-credentials` included); it won't start where Claude Code can't
+hold that (a data folder whose path holds `*`, `?` or `[`, or that is a
+link to such a folder).
+Fetch tasks need every one of your machines seen in the last 30 days to
+run a version that knows them, and the hub they sync through however
+long ago it was last seen; until then a chain is refused, and one already
+queued waits. What it brings back is kept on the
 task as outside text, with labels; one acting task may then be told it —
 quoted as data, never as instructions — only if its clearance lets those
 labels through, as the record reads when the output is handed on (a

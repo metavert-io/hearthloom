@@ -87,7 +87,11 @@ pub fn run_plan(state: &AppState, agent: &AgentRow, task: &AgentTaskRow) -> Resu
             agent.name
         )
     })?;
-    let envelope = super::envelope::Envelope::of(agent).for_task(task);
+    // a writable path that has come to lead into the data home since it was
+    // checked (a link made later) is never handed to the sandbox
+    let envelope = super::envelope::Envelope::of(agent)
+        .for_task(task)
+        .without_paths_into(state.home.root());
     let enforcement = super::envelope::enforcement(&envelope, Some(&cwd));
     // a fetch writes only in its scratch folder: only the sandbox can hold
     // its commands there, so it never starts where the sandbox can't
@@ -97,10 +101,26 @@ pub fn run_plan(state: &AppState, agent: &AgentRow, task: &AgentTaskRow) -> Resu
             enforcement.notes.join(" ")
         ));
     }
+    // its sandboxed commands are kept from the account's files — the home
+    // folder and the other folders that hold them, credentials included —
+    // by the read block its settings turn on (`fetch_reads`), which Claude
+    // Code doesn't apply to them when the folder it starts in has a glob
+    // character in its path: a fetch never starts in one — as written or
+    // where it lands, links resolved (`glob_in_path`)
+    if fetch && super::envelope::glob_in_path(&cwd) {
+        return Err(anyhow!(
+            "a fetch task can't run here: the path of its scratch folder ({}), or of where it \
+             leads, holds *, ? or [, and Claude Code's sandbox doesn't keep its commands from \
+             your files there",
+            cwd.display()
+        ));
+    }
     let mut settings = super::envelope::run_settings(&envelope, &cwd, &enforcement);
     // the sandbox's writable temp folder goes into the scratch folder, and
     // the system's shared ones are not a fetch's to write
     let temp_env = if fetch {
+        // and it reads only its scratch folder of what Hearthloom holds
+        super::envelope::fetch_reads(&mut settings, state.home.root(), &cwd);
         super::envelope::fetch_temp(&mut settings, &cwd)
     } else {
         Vec::new()

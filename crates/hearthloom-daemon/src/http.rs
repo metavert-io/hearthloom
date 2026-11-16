@@ -9452,6 +9452,11 @@ async fn peer_pubkey(
     let public = crate::peerkey::ensure_keypair(&state.home, &state.store)?;
     Ok(Json(json!({
         "public": base64::engine::general_purpose::STANDARD.encode(public),
+        // which node this is, so a node moving an agent here can look up
+        // what this one keeps (the node list's roles — agents::move_refusal),
+        // and one that syncs through this one what it relays
+        // (agents::check_relay)
+        "node_id": crate::agents::node_id(&state),
     })))
 }
 
@@ -14732,6 +14737,15 @@ async fn agents_charter_set(
     require_owner(&auth, "change your agents' charters")?;
     agents_vault_open(&state)?;
     let agent = agent_by_id_or_name(&state, &body.id)?;
+    // an older host drops a charter; when it upgrades, its migration would
+    // grandfather the agent over the one set here (agents::CHARTERS_ROLE)
+    if !crate::agents::host_announces(&state, &agent.id, crate::agents::CHARTERS_ROLE) {
+        return Err(bad_request(format!(
+            "{} lives on a node whose Hearthloom is too old to keep a charter — update it, let \
+             the nodes sync, then set it",
+            agent.name
+        )));
+    }
     let charter = state
         .store
         .agent_charter(&agent.id)?
@@ -15051,6 +15065,11 @@ async fn agents_mutate(
                 .timeout(std::time::Duration::from_secs(15)).send().await
                 .map_err(|e| bad_request(format!("couldn't reach {peer_name}: {e}")))?
                 .json::<Value>().await.map_err(|e| bad_request(e.to_string()))?;
+            // only to a node that keeps its envelope and charter (an older
+            // one sends no node id)
+            if let Some(why) = crate::agents::move_refusal(&state, &agent, public["node_id"].as_str(), &peer_name) {
+                return Err(bad_request(why));
+            }
             let public = public["public"].as_str().ok_or_else(|| bad_request("the other node has no public key"))?.to_string();
             let bundle = crate::agents::pack(&state, &agent, &public).map_err(refuse)?;
             let res = client.post(format!("{url}/v1/sync/agents/adopt")).bearer_auth(&key).json(&bundle)
@@ -15075,7 +15094,9 @@ async fn agents_mutate(
                 .encode(crate::peerkey::ensure_keypair(&state.home, &state.store)?);
             let client = reqwest::Client::new();
             let res = client.post(format!("{url}/v1/sync/agents/release")).bearer_auth(&key)
-                .json(&json!({"id": id, "recipient_public": mine}))
+                // this node's id: the other looks up that it keeps the
+                // agent's envelope and charter before handing it over
+                .json(&json!({"id": id, "recipient_public": mine, "node_id": crate::agents::node_id(&state)}))
                 .timeout(std::time::Duration::from_secs(30)).send().await
                 .map_err(|e| bad_request(format!("couldn't reach {peer_name}: {e}")))?;
             if !res.status().is_success() {
@@ -15907,10 +15928,14 @@ struct AgentReleaseBody {
     id: String,
     #[serde(default)]
     recipient_public: String,
+    /// the asking node's id (an older build sends none)
+    #[serde(default)]
+    node_id: Option<String>,
 }
 
 /// Peer: hand one of this node's agents to the other node (packed and
-/// sealed to it). Nothing is forgotten until `released` confirms.
+/// sealed to it). Nothing is forgotten until `released` confirms. Only to
+/// a node that keeps its envelope and charter (`agents::move_refusal`).
 async fn sync_agents_release(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
@@ -15921,6 +15946,11 @@ async fn sync_agents_release(
         .store
         .agent(&body.id)?
         .ok_or_else(|| bad_request("no such agent on this node"))?;
+    if let Some(why) =
+        crate::agents::move_refusal(&state, &agent, body.node_id.as_deref(), "the node asking")
+    {
+        return Err(bad_request(why));
+    }
     crate::agents::movable(&state, &agent.id).map_err(|e| bad_request(format!("{e:#}")))?;
     Ok(Json(
         crate::agents::pack(&state, &agent, &body.recipient_public)

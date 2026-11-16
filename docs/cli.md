@@ -235,7 +235,9 @@ hearthloom agents charter Docs --budget none --ask off
 ```
 
 `--ask on` lets Ask hand the agent work (new agents start off; agents
-that existed before schema v75 kept it). The budget is dollars a month for
+that existed before schema v75 kept it on the machine that runs them). A
+charter is refused for an agent that lives on a machine whose Hearthloom
+is too old to keep one — update that machine first. The budget is dollars a month for
 the agent's own priced runs — runs on a Claude subscription count as $0 —
 with an alert at 80% and 100%; `--pause-at-budget on` holds its new tasks
 once it's used. `--read-commands` (Claude Code agents) names commands whose
@@ -281,10 +283,15 @@ hearthloom agents chain --fetch-agent Docs --fetch "the release notes on the doc
 
 The fetch runs under the fetch envelope (network as set, no secrets, no
 key to your record, writes only in a scratch folder — its temp folder too —
-inside Claude Code's sandbox — it won't start on a machine where the
-sandbox can't run); the second task
+and of Hearthloom's data reads only that folder, inside Claude Code's
+sandbox — it won't start on a machine where the sandbox can't run); the
+second task
 waits for it, is told its output as quoted data — only if its clearance
-lets it — and asks for your OK before it runs. Needs the owner.
+lets it — and asks for your OK before it runs. Refused while any of your
+machines seen in the last 30 days, or the hub this one syncs through
+however long ago it was seen, runs a version that doesn't know fetch
+tasks, naming it; a fetch already queued then waits.
+Needs the owner.
 
 ### `ember` — install, manage, develop
 
@@ -711,7 +718,8 @@ the old one — even where the old one is retired, or private on that node
 alone — doesn't re-mint its own copies for `copies`, and as a hub it
 doesn't pass an undo between your other nodes. Every node publishes
 whether it knows repairs in the node list; the dry run names any node
-seen in the last 30 days that doesn't, and `--apply` is refused while
+seen in the last 30 days that doesn't (and the node this one syncs
+through, however long ago it was seen), and `--apply` is refused while
 there is one, unless you add `--allow-older-nodes` (for a node you know
 is gone). Once it is upgraded, the run reaches it and it settles the
 records: the old copies go behind the corrected ones, and private labels

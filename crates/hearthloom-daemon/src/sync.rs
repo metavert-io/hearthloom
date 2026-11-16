@@ -498,6 +498,10 @@ async fn sync_inner(state: &AppState) -> Result<Value> {
     // the counterpart displaying the PREVIOUS cycle's (stale) progress
     // for hours (the 100%-vs-53% confusion, 2026-07-18).
     send_heartbeat(state, &url, &key, false).await;
+    // which node this one's rows pass through: what needs every node they
+    // may pass through checks it however long ago it was last seen
+    // (agents::nodes_lacking)
+    crate::agents::check_relay(state, &client, &url, &key).await;
 
     // — push: local episodes the peer hasn't seen —
     let mut pushed = 0usize;

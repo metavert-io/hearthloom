@@ -307,8 +307,12 @@ pub fn publish_self(state: &AppState) {
         // say so (repair.rs `REPAIRS_ROLE`, `older_nodes`)
         "repairs": true,
         // runs fetch tasks under the fetch envelope and hands their output
-        // on to a chained task (v75, chain.rs `PRESETS_ROLE`)
+        // on to a chained task, and relays them whole (v75, chain.rs
+        // `PRESETS_ROLE`)
         "agent_presets": true,
+        // keeps an agent's charter and envelope: a charter set for an agent
+        // it hosts, and an agent moved to it (`CHARTERS_ROLE`)
+        "agent_charters": true,
     });
     // where archives should live: always on, room, the owner's choice (0.5.90)
     let mut roles = roles;
@@ -345,6 +349,190 @@ pub fn publish_self(state: &AppState) {
             });
         }
         Tell::No => {}
+    }
+}
+
+/// The roles flag a node publishes when it keeps an agent's charter and
+/// envelope (v75): a charter set for an agent it hosts, and an agent moved
+/// to it. An older build drops both — the agent would run there with no
+/// envelope, and when that node later upgrades its migration would let
+/// Ask use an agent made since — so neither is handed to it.
+pub const CHARTERS_ROLE: &str = "agent_charters";
+
+/// A node not seen for this long doesn't hold up what needs every node
+/// (repair.rs uses the same span).
+const NODE_RECENT_DAYS: i64 = 30;
+
+/// The other nodes seen since `cutoff` that don't publish `role`, each as
+/// `name (version)`. Pure, for tests.
+pub(crate) fn nodes_lacking_from(
+    me: &str,
+    nodes: &[Value],
+    cutoff: &str,
+    role: &str,
+) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|n| n["node_id"].as_str().is_some_and(|id| id != me))
+        .filter(|n| n["last_seen"].as_str().is_some_and(|t| t > cutoff))
+        .filter(|n| n["roles"][role] != json!(true))
+        .map(|n| {
+            format!(
+                "{} ({})",
+                n["name"].as_str().unwrap_or("a node"),
+                n["version"].as_str().unwrap_or("an older version")
+            )
+        })
+        .collect()
+}
+
+/// This person's other nodes, seen in the last 30 days, that don't publish
+/// `role` — every node a synced row may pass through (a spoke reaches
+/// another only through the hub, which keeps only the columns its build
+/// knows) — and the node this one syncs through (`relay_lacking`) however
+/// long ago it was last seen.
+pub fn nodes_lacking(state: &AppState, role: &str) -> Vec<String> {
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(NODE_RECENT_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut lacking = nodes_lacking_from(
+        &node_id(state),
+        &state.store.nodes().unwrap_or_default(),
+        &cutoff,
+        role,
+    );
+    if let Some(relay) = relay_lacking(state, role) {
+        if !lacking.contains(&relay) {
+            lacking.push(relay);
+        }
+    }
+    lacking
+}
+
+/// Where this node keeps which node its rows pass through: the paired
+/// node's address and the node id it gave (`note_relay`).
+const RELAY_KEY: &str = "peer.relay";
+
+/// Record which node this one syncs through: the paired node at `url`
+/// gave `node_id`, or none (a build from before it said — `/v1/peer/pubkey`
+/// answers with its id only where it keeps presets and charters).
+pub fn note_relay(state: &AppState, url: &str, node_id: Option<&str>) {
+    let _ = state.store.set_consolidation_state(
+        RELAY_KEY,
+        &json!({"url": url, "node_id": node_id}).to_string(),
+    );
+}
+
+/// Ask the paired node which node it is (each sync cycle, sync.rs). A node
+/// that doesn't answer leaves what was noted; one too old to know the
+/// route (404/405) or to say its id is noted as giving none.
+pub async fn check_relay(state: &AppState, client: &reqwest::Client, url: &str, key: &str) {
+    let Ok(res) = client
+        .get(format!("{url}/v1/peer/pubkey"))
+        .bearer_auth(key)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    else {
+        return;
+    };
+    let status = res.status();
+    let id = if status.is_success() {
+        let Ok(body) = res.json::<Value>().await else {
+            return;
+        };
+        body["node_id"].as_str().map(String::from)
+    } else if status == reqwest::StatusCode::NOT_FOUND
+        || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        None
+    } else {
+        return;
+    };
+    note_relay(state, url, id.as_deref());
+}
+
+/// The node this one's rows pass through — the paired node, the hub for a
+/// spoke — as `name (version)` when it doesn't publish `role`, however long
+/// ago it was last seen: a hub from before 0.5.74 announced itself only
+/// when it started, so it can fall out of the 30 days while it still
+/// relays. One not checked yet at the address paired with now, or that
+/// gave no id, counts as lacking it (fail closed). None when this node
+/// pairs with no other (the hub itself).
+fn relay_lacking(state: &AppState, role: &str) -> Option<String> {
+    let (name, url) = state.store.peer().ok().flatten()?;
+    let noted: Value = state
+        .store
+        .consolidation_state(RELAY_KEY)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if noted["url"].as_str() != Some(url.as_str()) {
+        return Some(format!("{name} (not checked yet — let the nodes sync)"));
+    }
+    let Some(id) = noted["node_id"].as_str() else {
+        return Some(format!("{name} (an older version)"));
+    };
+    if node_announces(state, id, role) {
+        return None;
+    }
+    let nodes = state.store.nodes().unwrap_or_default();
+    let listed = nodes.iter().find(|n| n["node_id"].as_str() == Some(id));
+    Some(format!(
+        "{} ({})",
+        listed.and_then(|n| n["name"].as_str()).unwrap_or(&name),
+        listed
+            .and_then(|n| n["version"].as_str())
+            .unwrap_or("an older version")
+    ))
+}
+
+/// Does this node (in the synced node list) publish `role`? This node
+/// does; one the list doesn't hold doesn't (fail closed).
+pub fn node_announces(state: &AppState, node: &str, role: &str) -> bool {
+    node == node_id(state)
+        || state
+            .store
+            .nodes()
+            .unwrap_or_default()
+            .iter()
+            .any(|n| n["node_id"].as_str() == Some(node) && n["roles"][role] == json!(true))
+}
+
+/// Does the node that hosts this agent publish `role`? This node does; one
+/// elsewhere says so in the synced node list; an agent whose host isn't
+/// known doesn't (fail closed).
+pub fn host_announces(state: &AppState, agent_id: &str, role: &str) -> bool {
+    if matches!(state.store.agent(agent_id), Ok(Some(_))) {
+        return true;
+    }
+    state
+        .store
+        .agent_directory()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|(a, _, _)| a.id == agent_id)
+        .is_some_and(|(_, node, _)| node_announces(state, &node, role))
+}
+
+/// Why an agent may not move to `to_node` (named `to_name`), or None. A
+/// move hands the receiver the agent's whole configuration — its envelope
+/// and charter included — so only a node that announces it keeps them
+/// (`CHARTERS_ROLE`) takes one; a node the list doesn't hold, or that sent
+/// no id (an older build), doesn't.
+pub fn move_refusal(
+    state: &AppState,
+    agent: &AgentRow,
+    to_node: Option<&str>,
+    to_name: &str,
+) -> Option<String> {
+    match to_node {
+        Some(node) if node_announces(state, node, CHARTERS_ROLE) => None,
+        _ => Some(format!(
+            "{to_name} runs a Hearthloom too old to keep {}'s envelope and charter (it would run \
+             there without them) — update it, let the nodes sync, then move the agent",
+            agent.name
+        )),
     }
 }
 
@@ -1531,6 +1719,20 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
         );
         return;
     }
+    // a fetch task or chained task waits while a node it may pass through
+    // doesn't know presets (chain.rs): never run without its preset
+    if envelope::is_fetch(&task) || task.chain_from.is_some() {
+        if let Some(why) = chain::presets_unknown_to(&state) {
+            note_waiting(
+                &state,
+                &actor,
+                &task,
+                &format!("waiting: for nodes to upgrade — {why}"),
+                "An agent task is waiting for nodes to upgrade",
+            );
+            return;
+        }
+    }
     // Claude Code runs on an account of the pool; when none can take it,
     // the task waits in the queue (the loop asks again every 10 seconds)
     let seat = if agent.harness == "claude_code" {
@@ -1885,14 +2087,63 @@ fn checked_envelope(state: &AppState, agent: &mut AgentRow) -> Result<()> {
 }
 
 /// Install a packed agent here: config, secrets, a fresh key, directory.
+/// What can fail before the agent runs here — the envelope's check, the
+/// sealed secrets, its clearance and charter — is done before it is
+/// installed; should a later step fail, the install is undone. Either way
+/// an error leaves the agent where it was (its old host keeps it, since
+/// only a success lets that host forget it), never on both nodes.
 pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
     let mut agent: AgentRow = serde_json::from_value(bundle["agent"].clone())
         .map_err(|e| anyhow!("that agent bundle is malformed: {e}"))?;
     checked_envelope(state, &mut agent)?;
     let actor = Actor::new("system:agents-move");
+    let opened: Option<Value> = match bundle["sealed_secrets"].as_str() {
+        Some(sealed) => Some(serde_json::from_slice(&crate::peerkey::open_local(
+            sealed,
+        )?)?),
+        None => None,
+    };
+    // its clearance and charter travel on the agents leg too, which may
+    // lag this bundle: each one the bundle carries is settled with the one
+    // held here by their own stamps, as the leg would (the newer wins; one
+    // carried without a stamp only stands in for none) — never stamped
+    // now, which would let it outrank a change the owner made after the
+    // move began. One that can't be read is none (fail closed); an agent
+    // that had a key gets one here, under the clearance that won, unless
+    // that is none. Settled before the agent is installed: neither needs
+    // it, and a governance row left by a move that fails afterwards holds
+    // nothing the agents leg wouldn't bring
+    if let Some((raw, at)) = carried(bundle, "clearance") {
+        state
+            .store
+            .agent_clearance_adopt(&actor, &agent.id, &raw, &at)?;
+    }
+    if let Some((raw, at)) = carried(bundle, "charter") {
+        state
+            .store
+            .agent_charter_adopt(&actor, &agent.id, &raw, &at)?;
+    }
+    let here_before = state.store.agent(&agent.id)?.is_some();
     let installed = state.store.adopt_agent(&actor, &agent)?;
-    if let Some(sealed) = bundle["sealed_secrets"].as_str() {
-        let opened: Value = serde_json::from_slice(&crate::peerkey::open_local(sealed)?)?;
+    let finished = finish_unpack(state, &actor, &agent, installed, opened.as_ref());
+    if finished.is_err() && !here_before {
+        if let Ok(Some(current)) = state.store.agent(&agent.id) {
+            let _ = forget(state, &current);
+        }
+    }
+    finished
+}
+
+/// The rest of `unpack`, once the agent is installed: its secrets, its key,
+/// the directory.
+fn finish_unpack(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    installed: AgentRow,
+    opened: Option<&Value>,
+) -> Result<AgentRow> {
+    if let Some(opened) = opened {
         for what in ["TOKEN", "HOOK"] {
             if let Some(value) = opened[what].as_str() {
                 hearthloom_core::secrets::set_env_vars(
@@ -1902,29 +2153,11 @@ pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
             }
         }
     }
-    // its clearance and charter travel on the agents leg too, which may
-    // lag this bundle: each one the bundle carries is settled with the one
-    // held here by their own stamps, as the leg would (the newer wins; one
-    // carried without a stamp only stands in for none) — never stamped
-    // now, which would let it outrank a change the owner made after the
-    // move began. One that can't be read is none (fail closed); an agent
-    // that had a key gets one here, under the clearance that won, unless
-    // that is none
-    if let Some((raw, at)) = carried(bundle, "clearance") {
-        state
-            .store
-            .agent_clearance_adopt(&actor, &installed.id, &raw, &at)?;
-    }
-    if let Some((raw, at)) = carried(bundle, "charter") {
-        state
-            .store
-            .agent_charter_adopt(&actor, &installed.id, &raw, &at)?;
-    }
     clearance::adopt_legacy_areas(state, &installed);
     if (agent.key_id.is_some() || installed.config.get("areas").is_some())
         && may_read_memory(state, &installed.id)
     {
-        mint_agent_key(state, &installed, &actor)?;
+        mint_agent_key(state, &installed, actor)?;
     }
     let installed = state.store.agent(&installed.id)?.unwrap_or(installed);
     state

@@ -59,7 +59,16 @@
 //! refused, and a write tool aimed anywhere else is refused. Claude Code's
 //! temp folder, which its sandbox leaves writable, is moved into the
 //! scratch folder and the system's shared temp folders are denied
-//! (`fetch_temp`).
+//! (`fetch_temp`). Of what Hearthloom holds it READS only its scratch
+//! folder, which lies inside the data home beside the record and every
+//! other run's MCP config (`fetch_reads` in its settings; `judge` refuses
+//! any call naming a path outside it).
+//!
+//! A WRITABLE PATH never holds the data home, nor leads into it through a
+//! link (`touches_data_home`) — checked when the envelope is saved or
+//! arrives, and again when a run starts (`run_plan`: one that has come to
+//! lead there is never handed to the sandbox) and by `judge`, since a link
+//! can be made later (`without_paths_into`).
 
 use std::path::{Path, PathBuf};
 
@@ -230,9 +239,31 @@ fn check_host(raw: &str) -> Result<String> {
     Ok(host)
 }
 
+/// Does `path` — as written, or where it lands on disk, links resolved
+/// (`resolved`) — hold the Hearthloom data folder or lie inside it? One
+/// whose landing can't be told (a link to nowhere, a part that can't be
+/// read) counts as holding it (fail closed).
+fn touches_data_home(path: &Path, data_home: &Path) -> bool {
+    let homes = [
+        Some(data_home.to_path_buf()),
+        data_home.canonicalize().ok(),
+        resolved(data_home),
+    ];
+    let Some(real) = resolved(path) else {
+        return true;
+    };
+    [path.to_path_buf(), real].iter().any(|p| {
+        homes
+            .iter()
+            .flatten()
+            .any(|home| p.starts_with(home) || home.starts_with(p))
+    })
+}
+
 /// A writable path, checked: absolute (or `~/…`), no `.` or `..` parts,
 /// never the whole disk or home folder, and never the Hearthloom data
-/// folder nor one that holds it (the daemon is its sole writer).
+/// folder nor one that holds it (the daemon is its sole writer) — as
+/// written, or through a link to it.
 fn check_write_path(raw: &str, data_home: &Path) -> Result<String> {
     let path = super::expand_home(raw);
     if !path.is_absolute() {
@@ -252,16 +283,10 @@ fn check_write_path(raw: &str, data_home: &Path) -> Result<String> {
     if path.parent().is_none() || home.as_deref() == Some(path.as_path()) {
         return Err(anyhow!("{raw:?} is too wide — name a folder inside it"));
     }
-    let data = data_home
-        .canonicalize()
-        .unwrap_or_else(|_| data_home.to_path_buf());
-    if path.starts_with(data_home)
-        || data_home.starts_with(&path)
-        || path.starts_with(&data)
-        || data.starts_with(&path)
-    {
+    if touches_data_home(&path, data_home) {
         return Err(anyhow!(
-            "{raw:?} holds Hearthloom's own data, which only Hearthloom writes"
+            "{raw:?} holds Hearthloom's own data, which only Hearthloom writes (or leads \
+             somewhere Hearthloom can't tell)"
         ));
     }
     Ok(path.display().to_string())
@@ -387,6 +412,16 @@ impl Envelope {
         } else {
             self.clone()
         }
+    }
+
+    /// The envelope without the writable paths that now lead into the data
+    /// home (`touches_data_home`: a folder swapped for a link since it was
+    /// checked): what a run is started with — the sandbox is never handed
+    /// one — and what its calls are judged by.
+    pub fn without_paths_into(mut self, data_home: &Path) -> Envelope {
+        self.write_paths
+            .retain(|p| !touches_data_home(&super::expand_home(p), data_home));
+        self
     }
 }
 
@@ -795,6 +830,70 @@ pub fn fetch_temp(settings: &mut Value, scratch: &Path) -> Vec<(String, String)>
     ]
 }
 
+/// A FETCH READS ONLY ITS SCRATCH FOLDER of what Hearthloom holds, and
+/// none of the account's own files. Its scratch folder lies inside the data
+/// home, beside the record, every other run's MCP config (which carries
+/// that agent's record key) and every other fetch's scratch folder. The
+/// run's settings turn on Claude Code's read block
+/// (`blockReadsOutsideWorkingDirectories`): its file tools refuse reads
+/// outside the working folder (the scratch folder), and its sandboxed
+/// commands lose the home folder and the other roots that hold the
+/// account's files (`/Users`, `/home`, `/Volumes`…) save the working
+/// folder, the session's temp folder (also the scratch folder —
+/// `fetch_temp`) and what Claude Code re-opens for git (never
+/// `~/.git-credentials`); a fetch never starts where the block doesn't
+/// reach its commands (`run_plan`). Its sandbox also denies sandboxed
+/// commands the data home wherever it lies (`denyRead`) save the scratch
+/// folder itself (`allowRead`). Each path is given as written and resolved
+/// (the sandbox matches real paths). `judge` holds the same line for every
+/// call that names a path.
+pub fn fetch_reads(settings: &mut Value, data_home: &Path, scratch: &Path) {
+    let forms = |p: &Path| -> Vec<Value> {
+        let mut out: Vec<String> = vec![p.display().to_string()];
+        if let Some(real) = resolved(p) {
+            let real = real.display().to_string();
+            if !out.contains(&real) {
+                out.push(real);
+            }
+        }
+        out.into_iter().map(Value::from).collect()
+    };
+    settings["permissions"]["blockReadsOutsideWorkingDirectories"] = json!(true);
+    settings["sandbox"]["filesystem"]["denyRead"] = Value::Array(forms(data_home));
+    settings["sandbox"]["filesystem"]["allowRead"] = Value::Array(forms(scratch));
+}
+
+/// Why a fetch task's tool call reaches outside its scratch folder, or
+/// None. Every path a call names (`file_path`, `notebook_path`, `path`,
+/// relative to the run's folder) must lie inside the scratch folder, links
+/// resolved; a file pattern (`Glob`'s `pattern`, `Grep`'s `glob`) must be
+/// relative with no `..` part. Fails closed: a path whose landing can't be
+/// told is outside.
+fn fetch_reaches_out(tool: &str, input: &Value, base: &Path, scratch: &Path) -> Option<String> {
+    let outside = "a fetch task reads and writes only in its own scratch folder";
+    for key in ["file_path", "notebook_path", "path"] {
+        match input.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(p)) if inside(p, base, scratch) => {}
+            Some(_) => return Some(outside.to_string()),
+        }
+    }
+    let patterns = [
+        (tool == "Glob").then(|| input.get("pattern")).flatten(),
+        input.get("glob"),
+    ];
+    for pattern in patterns.into_iter().flatten() {
+        let Some(p) = pattern.as_str() else {
+            return Some(outside.to_string());
+        };
+        if p.starts_with('/') || p.starts_with('~') || p.split(['/', '\\']).any(|part| part == "..")
+        {
+            return Some(outside.to_string());
+        }
+    }
+    None
+}
+
 /// The run secrets the envelope names, as the run gets them (`NAME`,
 /// value). A name with nothing sealed under it is left out.
 pub fn run_env(env: &Envelope) -> Vec<(String, String)> {
@@ -922,6 +1021,16 @@ fn inside(path: &str, cwd: &Path, root: &Path) -> bool {
     }
 }
 
+/// Does a run's folder have a glob character (`*`, `?`, `[`) in its path —
+/// as written, or where it lands on disk, links resolved, folders still to
+/// be made laid on the nearest that exists (`resolved`)? The process runs
+/// in the folder it lands in. One whose landing can't be told counts as
+/// having one (fail closed).
+pub fn glob_in_path(cwd: &Path) -> bool {
+    let glob = |p: &Path| p.to_string_lossy().contains(['*', '?', '[']);
+    glob(cwd) || resolved(cwd).is_none_or(|real| glob(&real))
+}
+
 /// Where a path lands on disk: links resolved up to the nearest part that
 /// exists, the names still to be made laid on it. None when that can't be
 /// told — a `.` or `..` part, a link to nowhere (a write through it lands
@@ -970,7 +1079,11 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
     else {
         return Judgement::one(base);
     };
-    let env = Envelope::of(&agent).for_task(task);
+    // a writable path that has come to lead to the data home since it was
+    // checked (a link made later) allows nothing, to a write tool or Bash
+    let env = Envelope::of(&agent)
+        .for_task(task)
+        .without_paths_into(state.home.root());
     let cwd = run_cwd(state, &agent, task);
     let run = launched(&task.id);
     let fetch = is_fetch(task);
@@ -1009,6 +1122,23 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                         .to_string(),
                 ),
                 refuse: None,
+            };
+        }
+    }
+    // a fetch reads only its scratch folder (`fetch_reads`): any call that
+    // names a path outside it is refused before any policy — Read, Glob,
+    // Grep, LS and the rest alike
+    if fetch {
+        let scratch = scratch_dir(state, &task.id);
+        let from = run
+            .as_ref()
+            .map(|r| r.cwd.clone())
+            .unwrap_or_else(|| scratch.clone());
+        if let Some(why) = fetch_reaches_out(tool, input, &from, &scratch) {
+            return Judgement {
+                classes: vec![base],
+                why: None,
+                refuse: Some(why),
             };
         }
     }
@@ -1506,6 +1636,43 @@ mod tests {
             ..agent
         };
         assert_eq!(Envelope::of(&none_set), Envelope::default());
+    }
+
+    /// A writable path is judged by where it lands: a link to the data
+    /// home, into it, or to a folder that holds it is refused as the data
+    /// home itself is, and so is a link to nowhere (it lands wherever it
+    /// will point). A link to a folder elsewhere, and a folder not made
+    /// yet, are fine.
+    #[test]
+    fn test_a_writable_path_through_a_link_to_the_data_home_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = |name: &str, to: &Path| {
+            let at = elsewhere.path().join(name);
+            std::os::unix::fs::symlink(to, &at).unwrap();
+            at
+        };
+        let to_data = link("to-data", &data);
+        let to_parent = link("to-parent", tmp.path());
+        let to_nowhere = link("to-nowhere", &elsewhere.path().join("missing"));
+        let out = elsewhere.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let to_out = link("to-out", &out);
+        let shown = |p: &Path| p.display().to_string();
+        for bad in [
+            to_data.clone(),
+            to_data.join("notes"),
+            to_data.join("not/made/yet"),
+            to_parent.clone(),
+            to_nowhere,
+        ] {
+            assert!(check_write_path(&shown(&bad), &data).is_err(), "{bad:?}");
+        }
+        for fine in [to_out, out.join("sub"), elsewhere.path().join("new/folder")] {
+            assert!(check_write_path(&shown(&fine), &data).is_ok(), "{fine:?}");
+        }
     }
 
     #[test]
