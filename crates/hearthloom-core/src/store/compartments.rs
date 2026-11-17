@@ -205,6 +205,20 @@ impl CompartmentFilter {
         &self.labels
     }
 
+    /// The compartments this filter AND every filter joined to it (`and`)
+    /// name — what a reader of their intersection is cleared for BY NAME
+    /// (an agent's words, `written_within`; a board's one compartment,
+    /// `board_check`). Narrow: two filters that meet only in what they
+    /// admit (an area and a Project in it) name none in common.
+    pub fn common_labels(&self) -> Vec<String> {
+        let mut out = self.labels.clone();
+        if let Some(also) = &self.also {
+            let theirs = also.common_labels();
+            out.retain(|l| theirs.contains(l));
+        }
+        out
+    }
+
     /// The same filter, also admitting this agent's own reports of runs
     /// started under the clearance `since` names (`clearance_identity`) or
     /// under one stamped later. An id or an identity of another shape — an

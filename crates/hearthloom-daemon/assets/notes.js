@@ -265,6 +265,7 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
       <div id="ne-history" class="ne-rendered" hidden></div>
       <div id="ne-mention-pop" class="ne-mention-pop" hidden></div>
       <div id="ne-refs" class="ne-refs" hidden></div>
+      <div id="ne-board" class="ne-refs" hidden></div>
       <div class="meta" id="ne-status"></div>
     </div>`;
   void container; // lifecycle owner varies; the overlay lives on body
@@ -565,6 +566,85 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
     close();
   };
 
+  // — a BOARD (v79): the text above is yours, edited like any note; its
+  // entries below each say who wrote them (yours stay yours). Agents add
+  // entries, update a section or propose a post for you to make — never
+  // rewrite the board. Held entries wait for your OK; trimming files the
+  // log in your record as the agents' words.
+  const boardEl = overlay.querySelector("#ne-board");
+  const paintBoard = async (note) => {
+    if (!note || note.kind !== "board" || !note.board) {
+      boardEl.hidden = true;
+      boardEl.innerHTML = "";
+      return;
+    }
+    const data = await api(`/v1/boards/${encodeURIComponent(note.board)}`).catch(() => null);
+    if (!data) { boardEl.hidden = true; return; }
+    const marked = (t) => esc(t).replace(/⟦U\+[0-9A-F]{4,6}⟧/g, (m) => `<mark class="unseen">${m}</mark>`);
+    const entries = (data.entries || []).filter((e) => e.status !== "refused");
+    const who = (e) => e.owners ? "you" : e.writer_name || e.writer;
+    const act = (e, action, label) =>
+      `<button class="btn btn-quiet board-act" data-entry="${esc(e.id)}" data-action="${action}">${label}</button>`;
+    const row = (e) => `
+      <div class="board-entry ${e.owners ? "by-owner" : ""}" data-status="${esc(e.status)}">
+        <div class="meta"><b>${esc(who(e))}</b>${e.kind === "section" ? ` · section <b>${esc(e.section || "")}</b>` : ""}${
+          e.kind === "proposal" ? ` · proposed post for ${esc(e.target || "elsewhere")} — ${esc(e.outcome || "waiting for you")}` : ""}
+          · ${esc((e.created_at || "").slice(0, 16).replace("T", " "))}${e.status === "held" ? " · waiting for your OK" : ""}</div>
+        ${e.reason && e.status === "held" ? `<div class="meta agent-why">${esc(e.reason)}</div>` : ""}
+        <pre class="board-entry-body">${marked(e.body)}</pre>
+        ${e.status === "held" ? `<div class="tend-actions">${act(e, "approve", "let it stand")}${act(e, "refuse", "don't")}</div>` : ""}
+        ${e.kind === "proposal" && e.status === "live" && !e.outcome
+          ? `<div class="tend-actions">${act(e, "posted", "I posted it")}${act(e, "dismissed", "dismiss")}</div>` : ""}
+      </div>`;
+    boardEl.innerHTML = `
+      <div class="meta"><b>Board ${esc(data.board.name)}</b> · ${esc(data.board.compartment)} · seen by
+        ${(data.readers || []).map((r) => esc(r.name)).join(", ") || "no agent yet (name it in an agent's boards, on ☰ → Agents)"}</div>
+      <p class="meta">The text above is yours. Below, each entry says who wrote it: yours stay your words, an agent's
+        are its words. Agents never rewrite the board; Hearthloom posts nothing anywhere.</p>
+      ${entries.map(row).join("") || `<p class="meta">No entries yet.</p>`}
+      <div class="searchbar" style="flex-wrap:wrap">
+        <input id="board-entry-text" placeholder="add an entry (your words)…" style="flex:1" maxlength="8000">
+        <input id="board-entry-section" placeholder="…or a section's name" style="max-width:12em" maxlength="80">
+        <button class="btn btn-quiet" id="board-entry-add">add</button>
+        <button class="btn btn-quiet" id="board-trim" title="file the log in your record as the agents' words, then empty it">trim the log…</button>
+      </div>
+      <p class="meta" id="board-note" hidden></p>`;
+    boardEl.hidden = false;
+    const noteEl = boardEl.querySelector("#board-note");
+    const say = (t) => { noteEl.hidden = false; noteEl.textContent = t; };
+    boardEl.querySelectorAll(".board-act").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await apiPost(`/v1/board-entries/${encodeURIComponent(btn.dataset.entry)}`, { action: btn.dataset.action });
+        } catch (err) { say(`✗ ${err.message}`); return; }
+        paintBoard(note);
+      };
+    });
+    boardEl.querySelector("#board-entry-add").onclick = async () => {
+      const text = boardEl.querySelector("#board-entry-text").value.trim();
+      const section = boardEl.querySelector("#board-entry-section").value.trim();
+      if (!text) { say("write the entry first"); return; }
+      try {
+        await apiPost(`/v1/boards/${encodeURIComponent(note.board)}/entries`, { text, section: section || null });
+      } catch (err) { say(`✗ ${err.message}`); return; }
+      paintBoard(note);
+    };
+    boardEl.querySelector("#board-trim").onclick = async () => {
+      const ok = await confirmDanger({
+        title: `Trim the board ${note.board}?`,
+        body: "Its log is filed in your record as the agents' words — in the vault, as everything a board holds " +
+          "is, so it reaches agents only through the board — then emptied. Each section's current text stays.",
+        action: "trim",
+      });
+      if (!ok) return;
+      try {
+        const res = await apiPost(`/v1/boards/${encodeURIComponent(note.board)}/trim`, {});
+        say(`trimmed ${res.trimmed}${res.summary ? " — filed in your record" : ""}`);
+      } catch (err) { say(`✗ ${err.message}`); return; }
+      paintBoard(note);
+    };
+  };
+
   openSelf = async function openNoteEditor(noteId, prefill) {
     // The singleton may have been replaced by another view's editor
     // (each mount removes the previous overlay) — a detached overlay
@@ -577,6 +657,7 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
     statusEl.textContent = "";
     suppress = true; // loading fields must not trigger autosave
     paintRefs(null);
+    paintBoard(null);
     if (noteId) {
       const data = await api(`/v1/notes/${noteId}`);
       current = { id: noteId, version: data.note.version };
@@ -586,6 +667,7 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
       scopeEl.value = data.note.scope || "personal";
       if (scopeEl.value !== "private") lastOpenScope = scopeEl.value;
       paintRefs(data);
+      paintBoard(data.note);
       // Notes the consolidator drafts/maintains (origin 'loom') carry an
       // explicit AI badge — the user should know Loom may revise them, while
       // still being free to edit (item 8).
@@ -619,6 +701,11 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
 }
 
 /* — a compact list of notes; the Desk shows 5, the Notes view all — */
+// a board (v79) says so in a list
+const boardTag = (n) => n.kind === "board"
+  ? `<span class="task-tag" title="a board: entries by you and your agents, each with its writer">board · ${esc(n.board || "")}</span>`
+  : "";
+
 export async function paintNoteList(listEl, openNoteEditor, { q = "", limit = 200 } = {}) {
   const data = await api(`/v1/notes?limit=${limit}${q ? `&q=${encodeURIComponent(q)}` : ""}`);
   const notes = data.notes || [];
@@ -627,6 +714,7 @@ export async function paintNoteList(listEl, openNoteEditor, { q = "", limit = 20
       <div class="note-row" data-note="${esc(n.id)}">
         <span class="note-title">${noteTitle(n.title)}
           ${n.kind === "template" ? `<span class="task-tag" title="tasks tagged #name use this">template</span>` : ""}
+          ${boardTag(n)}
           ${(n.tags || []).map((t) => `<span class="task-tag plain-tag">#${esc(t)}</span>`).join("")}</span>
         <span class="meta">${n.origin && n.origin !== "hearthloom" ? `<span class="task-tag plain-tag" title="how this note got here">${esc(n.origin)}</span> ` : ""}${n.updated_at ? esc(n.updated_at.slice(0, 10)) : "—"}${n.status === "archived" ? " · archived" : ""}${n.scope === "private" ? " · 🔒" : ""}</span>
       </div>`).join("")
@@ -661,6 +749,21 @@ export async function mount(container, { confirmDanger }) {
       <button class="btn" id="notes-new">+ note</button>
       <button class="btn btn-quiet" id="notes-new-template"
         title="a template is a note: frontmatter defines the task form, the body is the note skeleton">+ template</button>
+      <button class="btn btn-quiet" id="notes-new-board"
+        title="a board: a shared note for one workstream, where your agents add entries">+ board</button>
+    </div>
+    <div class="card" id="notes-board-form" hidden>
+      <p class="meta">A board belongs to one compartment. An agent sees it only when its clearance names the board
+        and covers that compartment (☰ → Agents). Agents add entries, update sections and propose posts — each
+        entry keeps its writer, and they never rewrite your text.</p>
+      <div class="searchbar" style="flex-wrap:wrap; align-items:end">
+        <label class="meta agent-field">name <input id="nb-name" placeholder="release-board" maxlength="64"></label>
+        <label class="meta agent-field">title <input id="nb-title" placeholder="Release" maxlength="120"></label>
+        <label class="meta agent-field">compartment <select id="nb-compartment"></select></label>
+        <button class="btn" id="nb-create">make the board</button>
+        <button class="btn btn-quiet" id="nb-cancel">cancel</button>
+      </div>
+      <p class="meta" id="nb-note" hidden></p>
     </div>
     <div id="notes-tabs" class="desk-tagbar"></div>
     <div id="notes-active-filter" class="meta" hidden></div>
@@ -702,7 +805,7 @@ export async function mount(container, { confirmDanger }) {
 
   const rowHtml = (n) => `
     <div class="note-row" data-note="${esc(n.id)}">
-      <span class="note-title">${noteTitle(n.title)}
+      <span class="note-title">${noteTitle(n.title)} ${boardTag(n)}
         ${(n.tags || []).map((t) => `<span class="task-tag plain-tag">#${esc(t)}</span>`).join("")}${
           (noteShares[n.id] || []).map((s) => window.friendAvatar?.(s.friend, {
             label: s.label, title: `shared with ${s.label || s.friend}` }) || "").join("")}</span>
@@ -815,6 +918,39 @@ export async function mount(container, { confirmDanger }) {
   qEl.addEventListener("blur", () => setTimeout(hidePop, 150));
 
   container.querySelector("#notes-new").onclick = () => openNoteEditor(null, null);
+  // + board (v79): an inline form — the compartment it belongs to decides
+  // which cleared agents may see it
+  const boardForm = container.querySelector("#notes-board-form");
+  const boardNote = boardForm.querySelector("#nb-note");
+  container.querySelector("#notes-new-board").onclick = async () => {
+    boardForm.hidden = !boardForm.hidden;
+    if (boardForm.hidden) return;
+    const listed = await api("/v1/boards").catch(() => ({}));
+    const ch = listed.compartment_choices || {};
+    boardForm.querySelector("#nb-compartment").innerHTML = [
+      ...(ch.areas || []).map((a) => `<option value="area:${esc(a)}">area: ${esc(a)}</option>`),
+      ...(ch.projects || []).map((p) => `<option value="project:${esc(p.name)}">project: ${esc(p.name)}</option>`),
+      ...(ch.sources || []).map((s) => `<option value="source:${esc(s)}">source: ${esc(s)}</option>`),
+    ].join("");
+    boardForm.querySelector("#nb-name").focus();
+  };
+  boardForm.querySelector("#nb-cancel").onclick = () => { boardForm.hidden = true; };
+  boardForm.querySelector("#nb-create").onclick = async () => {
+    const name = boardForm.querySelector("#nb-name").value.trim();
+    if (!name) { boardNote.hidden = false; boardNote.textContent = "give it a name (lowercase, - and _)"; return; }
+    try {
+      const res = await apiPost("/v1/boards", {
+        name, title: boardForm.querySelector("#nb-title").value.trim(),
+        compartment: boardForm.querySelector("#nb-compartment").value,
+      });
+      boardForm.hidden = true;
+      refresh();
+      openNoteEditor(res.board.id, null);
+    } catch (err) {
+      boardNote.hidden = false;
+      boardNote.textContent = `✗ ${err.message}`;
+    }
+  };
   container.querySelector("#notes-new-template").onclick = () => openNoteEditor(null, {
     kind: "template",
     title: "my template name",

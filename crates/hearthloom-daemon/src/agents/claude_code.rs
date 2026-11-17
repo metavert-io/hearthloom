@@ -287,6 +287,7 @@ const LOOK_ONLY: &[&str] = &[
     "mcp__hearthloom__search",
     "mcp__hearthloom__recall",
     "mcp__hearthloom__traverse",
+    "mcp__hearthloom__inbox",
 ];
 
 pub fn did_something(tools: &[String]) -> bool {

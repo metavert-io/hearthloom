@@ -201,6 +201,10 @@ pub fn router(state: AppState) -> Router {
             get(sync_mail_matches_get).post(sync_mail_matches_post),
         )
         .route(
+            "/v1/sync/messages",
+            get(sync_messages_get).post(sync_messages_post),
+        )
+        .route(
             "/v1/sync/locations",
             get(sync_locations_get).post(sync_locations_post),
         )
@@ -495,6 +499,24 @@ pub fn router(state: AppState) -> Router {
             get(agents_secrets_view).post(agents_secrets_set),
         )
         .route("/v1/agents/chain", post(agents_chain))
+        // coordination (v79, agents/coordination.rs): owner-only — the
+        // agents use MCP's coordination tools; talk lists need the vault
+        // open too. On the ember deny list (plugins.rs: /v1/agents,
+        // /v1/board) and in no key table.
+        .route(
+            "/v1/agents/messages",
+            get(messages_list).post(messages_send),
+        )
+        .route(
+            "/v1/agents/messages/{id}",
+            get(messages_get).post(messages_act),
+        )
+        .route("/v1/agents/talk", post(agents_talk_set))
+        .route("/v1/boards", get(boards_list).post(boards_create))
+        .route("/v1/boards/{name}", get(boards_get))
+        .route("/v1/boards/{name}/entries", post(boards_entry_add))
+        .route("/v1/boards/{name}/trim", post(boards_trim))
+        .route("/v1/board-entries/{id}", post(boards_entry_act))
         // standing orders (v78, agents/orders.rs): owner-only — reads need
         // the owner, changes the vault open too; on the ember deny list
         // (plugins.rs) and in no key table
@@ -834,6 +856,9 @@ const KEY_ROUTES: &[(&str, &str, &[&str])] = &[
     ("POST", "/v1/sync/llm_usage", &["peer"]),
     ("GET", "/v1/sync/mail_matches", &["peer"]),
     ("POST", "/v1/sync/mail_matches", &["peer"]),
+    // v79: messages between agents and the owner, to every node of theirs
+    ("GET", "/v1/sync/messages", &["peer"]),
+    ("POST", "/v1/sync/messages", &["peer"]),
     ("GET", "/v1/sync/locations", &["peer"]),
     ("POST", "/v1/sync/locations", &["peer"]),
     ("GET", "/v1/sync/contacts", &["peer"]),
@@ -4668,6 +4693,13 @@ async fn auth_middleware(
             scope
         }
         None => ReadScope::new(&viewer, None),
+    };
+    // a key that isn't the owner's never reads a board through the note
+    // routes (store `note_guard`): an agent sees a board only through the
+    // board tool, as its clearance allows (`board_check`)
+    let scope = match &claims {
+        Some(c) if !is_owner_key(&c.scopes, c.grants.is_some()) => scope.not_the_owner(),
+        _ => scope,
     };
     req.extensions_mut().insert(AuthInfo(claims));
     crate::scoped::Scoped::new(scope, next.run(req)).await
@@ -9644,6 +9676,30 @@ async fn sync_mail_matches_post(
     let applied = state.store.mail_matches_apply(&batch)?;
     if applied > 0 {
         crate::bus::touch(&state, crate::mail_embers::TOPIC);
+    }
+    Ok(Json(json!({"applied": applied})))
+}
+
+/// v79: messages between agents and the owner travel to every node of
+/// theirs (LWW by `updated_at`, paged by the relay stamp).
+async fn sync_messages_get(
+    State(state): State<AppState>,
+    Query(params): Query<TelemetrySinceParams>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_scope(&auth, "peer")?;
+    Ok(Json(state.store.messages_since(&params.since, 500)?))
+}
+
+async fn sync_messages_post(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(batch): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require_scope(&auth, "peer")?;
+    let applied = state.store.messages_apply(&batch)?;
+    if applied > 0 {
+        crate::bus::touch(&state, "operational.changed");
     }
     Ok(Json(json!({"applied": applied})))
 }
@@ -14951,6 +15007,392 @@ async fn agents_chain(
     )
     .map_err(|e| bad_request(format!("{e:#}")))?;
     Ok(Json(cards))
+}
+
+/* ————— coordination (v79): messages, talk lists, boards —————
+Agents reach these through MCP's coordination tools (agents/coordination.rs),
+named by their keys. These routes are the OWNER's: reads and the owner's own
+messages and entries need the owner; a talk list — how an agent is set up —
+needs the vault open too. On the ember deny list; in no key table. */
+
+/// A message as the owner reads it: every character they couldn't see
+/// shown as a mark (as approval cards do — a held message is one).
+fn message_view(m: &hearthloom_core::store::MessageRow) -> Value {
+    let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
+    v["body"] = json!(hearthloom_core::unseen::reveal(&m.body));
+    v["hidden"] = json!(hearthloom_core::unseen::count(&m.body));
+    v
+}
+
+fn entry_view(e: &hearthloom_core::store::BoardEntryRow) -> Value {
+    let mut v = serde_json::to_value(e).unwrap_or(Value::Null);
+    v["body"] = json!(hearthloom_core::unseen::reveal(&e.body));
+    v["hidden"] = json!(hearthloom_core::unseen::count(&e.body));
+    v["owners"] = json!(e.by_owner());
+    v
+}
+
+#[derive(Deserialize)]
+struct MessagesQuery {
+    /// an agent (id or name), or `owner` — its messages only
+    agent: Option<String>,
+    #[serde(default)]
+    held: bool,
+    limit: Option<usize>,
+}
+
+/// Every message (☰ → Agents; `hearthloom inbox`), newest first.
+async fn messages_list(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Query(q): Query<MessagesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your agents' messages")?;
+    let party = match q.agent.as_deref().map(str::trim) {
+        Some("owner") => Some("owner".to_string()),
+        Some(wanted) if !wanted.is_empty() => Some(agent_by_id_or_name(&state, wanted)?.id),
+        _ => None,
+    };
+    let rows =
+        state
+            .store
+            .messages_list(party.as_deref(), q.held, q.limit.unwrap_or(100).min(500))?;
+    let unread = state.store.inbox("owner", true, 500)?.len();
+    Ok(Json(json!({
+        "messages": rows.iter().map(message_view).collect::<Vec<_>>(),
+        "unread": unread,
+    })))
+}
+
+/// One message and its thread.
+async fn messages_get(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your agents' messages")?;
+    let message = state
+        .store
+        .message(&id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such message".into()))?;
+    let thread = state.store.thread_messages(&message.thread, false)?;
+    Ok(Json(json!({
+        "message": message_view(&message),
+        "thread": thread.iter().map(message_view).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct MessageSend {
+    to: String,
+    text: String,
+    thread: Option<String>,
+    #[serde(default)]
+    settles: bool,
+}
+
+/// The owner messages an agent: the owner's words.
+async fn messages_send(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<MessageSend>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "message your agents")?;
+    let row = crate::agents::coordination::send_from_owner(
+        &state,
+        &body.to,
+        &body.text,
+        body.thread.as_deref(),
+        body.settles,
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({"message": message_view(&row)})))
+}
+
+#[derive(Deserialize)]
+struct MessageAct {
+    /// send | refuse (a held message), read | ack (one sent to the owner)
+    action: String,
+}
+
+async fn messages_act(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Json(body): Json<MessageAct>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "decide your agents' messages")?;
+    let row = match body.action.as_str() {
+        "send" | "refuse" => {
+            crate::agents::coordination::decide_held(&state, &id, body.action == "send")
+                .map_err(|e| bad_request(format!("{e:#}")))?
+        }
+        "read" | "ack" => {
+            if !state
+                .store
+                .message_mark(&id, "owner", body.action == "ack")?
+            {
+                return Err(bad_request("no such message to you"));
+            }
+            crate::bus::touch(&state, "operational.changed");
+            state
+                .store
+                .message(&id)?
+                .ok_or_else(|| bad_request("no such message"))?
+        }
+        _ => return Err(bad_request("action must be send, refuse, read or ack")),
+    };
+    Ok(Json(json!({"message": message_view(&row)})))
+}
+
+#[derive(Deserialize)]
+struct TalkBody {
+    /// the agent's id, or its exact name
+    id: String,
+    /// agents (ids or names) and `owner`
+    talk: Vec<String>,
+}
+
+/// AN AGENT'S TALK LIST — who it may message. Owner and an open vault,
+/// like the rest of its clearance (it is the clearance's `talk`, synced and
+/// journaled with it).
+async fn agents_talk_set(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<TalkBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "change whom your agents may message")?;
+    agents_vault_open(&state)?;
+    let agent = agent_by_id_or_name(&state, &body.id)?;
+    let mut talk = Vec::new();
+    for name in &body.talk {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case(hearthloom_core::store::TALK_OWNER) {
+            talk.push(hearthloom_core::store::TALK_OWNER.to_string());
+        } else if !name.is_empty() {
+            let other = agent_by_id_or_name(&state, name)?;
+            if other.id == agent.id {
+                return Err(bad_request("an agent doesn't message itself"));
+            }
+            talk.push(other.id);
+        }
+    }
+    let mut clearance = state.store.agent_clearance(&agent.id)?;
+    clearance.talk = talk;
+    let checked = hearthloom_core::store::Clearance::check(
+        &serde_json::to_value(&clearance).map_err(anyhow::Error::from)?,
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::agents::clearance::set_clearance(
+        &state,
+        &agent.id,
+        &checked,
+        &Actor::new("human:dashboard"),
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({
+        "agent": {"id": agent.id, "name": agent.name},
+        "clearance": clearance_json(&state, &agent.id),
+    })))
+}
+
+/// A board the owner may see now: a vaulted one only with their vault open.
+fn owners_board(
+    state: &AppState,
+    name: &str,
+) -> Result<hearthloom_core::store::BoardRow, ApiError> {
+    state
+        .store
+        .board_by_name(name.trim())?
+        .filter(|b| b.scope != "private" || !state.store.vault_status().0)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such board".into()))
+}
+
+/// Every board, with what waits on the owner.
+async fn boards_list(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your boards")?;
+    let mut out = Vec::new();
+    for board in state.store.boards()? {
+        let entries = state.store.board_entries(&board.id, false)?;
+        out.push(json!({
+            "board": board,
+            "entries": entries.iter().filter(|e| e.status == "live").count(),
+            "held": entries.iter().filter(|e| e.status == "held").count(),
+            "proposals": entries
+                .iter()
+                .filter(|e| e.kind == "proposal" && e.status == "live" && e.outcome.is_none())
+                .count(),
+        }));
+    }
+    Ok(Json(json!({
+        "boards": out,
+        "compartment_choices": compartment_choices(&state),
+    })))
+}
+
+#[derive(Deserialize)]
+struct BoardCreate {
+    name: String,
+    #[serde(default)]
+    title: String,
+    compartment: String,
+    /// its life area when the compartment isn't one (default personal)
+    scope: Option<String>,
+    #[serde(default)]
+    text: String,
+}
+
+/// Make a board (the owner's).
+async fn boards_create(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<BoardCreate>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "make a board")?;
+    let board = state
+        .store
+        .create_board(
+            &Actor::new("human:dashboard"),
+            &state.home,
+            &body.name,
+            &body.title,
+            &body.text,
+            &body.compartment,
+            body.scope.as_deref().unwrap_or("personal"),
+        )
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(json!({"board": board})))
+}
+
+/// One board: its text (the owner's), its entries with their writers, and
+/// which agents may see it.
+async fn boards_get(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your boards")?;
+    let board = owners_board(&state, &name)?;
+    let entries = state.store.board_entries(&board.id, false)?;
+    let readers: Vec<Value> = crate::agents::all_agents(&state)
+        .into_iter()
+        .filter(|(a, _)| {
+            state.store.resolve_clearance(&a.id).is_ok_and(|r| {
+                hearthloom_core::store::board_check(
+                    &r,
+                    &board.name,
+                    &board.compartment,
+                    &board.scope,
+                )
+                .is_ok()
+            })
+        })
+        .map(|(a, _)| json!({"id": a.id, "name": a.name}))
+        .collect();
+    Ok(Json(json!({
+        "board": board,
+        "text": state.store.board_text(&state.home, &board),
+        "entries": entries.iter().map(entry_view).collect::<Vec<_>>(),
+        "readers": readers,
+    })))
+}
+
+#[derive(Deserialize)]
+struct BoardEntryBody {
+    text: String,
+    /// update this section (the owner's words) instead of adding an entry
+    section: Option<String>,
+}
+
+async fn boards_entry_add(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(name): Path<String>,
+    Json(body): Json<BoardEntryBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "write on your boards")?;
+    let board = owners_board(&state, &name)?;
+    let row = crate::agents::coordination::owner_board_write(
+        &state,
+        &board,
+        body.section.as_deref().filter(|s| !s.trim().is_empty()),
+        &body.text,
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({"entry": entry_view(&row)})))
+}
+
+#[derive(Deserialize)]
+struct BoardEntryAct {
+    /// approve | refuse (a held entry), posted | dismissed (a proposal)
+    action: String,
+}
+
+async fn boards_entry_act(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Json(body): Json<BoardEntryAct>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "decide what is written on your boards")?;
+    let entry = state
+        .store
+        .board_entry(&id)?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such entry".into()))?;
+    let board = state
+        .store
+        .board_by_id(&entry.board_id)?
+        .filter(|b| b.scope != "private" || !state.store.vault_status().0)
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "no such entry".into()))?;
+    let row = state
+        .store
+        .board_entry_decide(
+            &Actor::new("human:dashboard"),
+            &state.home,
+            &id,
+            &body.action,
+        )
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(
+        json!({"board": board.name, "entry": entry_view(&row)}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct BoardTrim {
+    /// trim what was written before this RFC 3339 time (all when absent)
+    before: Option<String>,
+}
+
+/// Trim a board's log: filed in the record as the agents' words, then
+/// emptied (each section's current text stays).
+async fn boards_trim(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(name): Path<String>,
+    Json(body): Json<BoardTrim>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "trim your boards")?;
+    let board = owners_board(&state, &name)?;
+    let st = state.clone();
+    let (trimmed, summary) = crate::scoped::spawn_blocking(move || {
+        st.store.board_trim(
+            &Actor::new("human:dashboard"),
+            &st.home,
+            &board.id,
+            body.before.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(json!({"trimmed": trimmed, "summary": summary})))
 }
 
 /* ————— standing orders (v78) —————

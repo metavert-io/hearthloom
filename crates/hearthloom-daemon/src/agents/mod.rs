@@ -25,6 +25,7 @@ mod charter_tests;
 pub mod claude_code;
 pub mod claude_pool;
 pub mod clearance;
+pub mod coordination;
 pub mod envelope;
 pub mod hermes;
 pub mod openclaw;
@@ -772,6 +773,11 @@ pub fn classify_tool(tool: &str) -> &'static str {
         "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Bash" | "BashOutput" | "KillShell"
         | "KillBash" | "PowerShell" => "files",
         "mcp__hearthloom__propose_memory" => "write_record",
+        // the coordination tools (v79): a message is sent to someone; a
+        // board write changes what Hearthloom holds. (Both are decided again
+        // when they arrive — coordination.rs `decided_on_arrival`.)
+        "mcp__hearthloom__send" => "communicate",
+        "mcp__hearthloom__board" => "write_record",
         t if t.starts_with("mcp__hearthloom__") => "read",
         t => {
             let t = t.to_lowercase();
@@ -1622,6 +1628,23 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
             ),
         );
     }
+    // a message or a board write is decided WHEN IT ARRIVES, under the same
+    // policy and taint (coordination.rs) — every harness's alike; asking
+    // here too would ask the owner twice
+    if coordination::decided_on_arrival(tool, input) {
+        let mut detail = detail;
+        detail["reason"] = json!("decided by Hearthloom when it arrives (coordination)");
+        let _ = state.store.add_approval(
+            task_id,
+            "tool",
+            Some(class),
+            &summary,
+            &detail,
+            "auto",
+            Some("system:governance"),
+        );
+        return (true, String::new());
+    }
     match decide_all(&policy, &classes, task.tainted.as_deref()) {
         Decision::Auto => {
             let _ = state.store.add_approval(
@@ -1757,6 +1780,26 @@ pub fn report_place(state: &AppState, task: &AgentTaskRow) -> (String, Vec<Strin
         .map(String::from)
         .collect();
     (area, projects)
+}
+
+/// The life area an agent's CURRENT clearance names, as a place to PROPOSE
+/// for words that aren't one of its runs (a settled thread's summary):
+/// `personal` unless it is cleared for compartments naming an area. Only a
+/// proposal — `summary_area` files the summary there only when a reader
+/// cleared for exactly that area could read everything it holds, else in
+/// the vault. A run's report is filed by `report_place`, never by this.
+pub fn proposed_area(state: &AppState, agent_id: &str) -> String {
+    let clearance = state.store.agent_clearance(agent_id).unwrap_or_default();
+    if clearance.memory != hearthloom_core::store::MemoryLevel::Compartments {
+        return "personal".into();
+    }
+    clearance
+        .compartments
+        .iter()
+        .find_map(|c| c.strip_prefix("area:"))
+        .filter(|a| *a != "private")
+        .unwrap_or("personal")
+        .to_string()
 }
 
 /// Record the outcome in the record (attributed, undoable via the journal
@@ -1946,6 +1989,8 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     // THE FLOW CHECK AT DISPATCH: what the brief carries, read again, must
     // pass the agent's clearance as it is NOW — every start, a restart too
     let task = clearance::brief_at_dispatch(&state, &agent, &task);
+    // the messages waiting in its inbox, as references (coordination.rs)
+    let task = coordination::with_inbox(&state, &agent, task);
     // a waiting note goes once the task runs
     let clear = task
         .error
@@ -2191,6 +2236,8 @@ pub async fn run_loop(state: AppState) {
         // standing orders: fire what is due here, escalate what waits
         // (off the runtime, at most every 20 seconds, one at a time)
         orders::tick_soon(&state);
+        // settled threads into the record, old messages trimmed
+        coordination::tend_soon(&state);
         let Ok(agents) = state.store.agents() else {
             continue;
         };

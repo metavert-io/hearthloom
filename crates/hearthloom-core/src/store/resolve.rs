@@ -110,7 +110,7 @@ impl Store {
     }
 
     fn resolve_note(&self, id: &str) -> Result<Option<ResolvedRef>> {
-        let guard = self.scope_guard("scope");
+        let guard = self.note_guard("");
         let conn = self.lock();
         let hit: Option<(String, Option<String>)> = conn
             .query_row(
@@ -200,7 +200,7 @@ impl Store {
             if let Some(rest) = source_ref.strip_prefix("note:") {
                 if let Some((note_id, _)) = rest.split_once(':') {
                     // only if the live note still exists + is visible
-                    let note_guard = self.scope_guard("scope");
+                    let note_guard = self.note_guard("");
                     let exists: Option<String> = conn
                         .query_row(
                             &format!(

@@ -123,6 +123,10 @@ fn canonical(obj: &serde_json::Map<String, serde_json::Value>) -> String {
 
 const OPERATIONAL_TABLES: &[&str] = &[
     "notes_index",
+    // v79: a board's entries ride the notes mirror, one row per entry (LWW
+    // by updated_at): two nodes' agents adding to one board both keep
+    // theirs, where a whole-file copy would keep one
+    "board_entries",
     "tasks",
     // v63: what waits on the owner in their mail, and their mail rules
     "mail_threads",
@@ -211,6 +215,12 @@ const JOURNALED_KINDS: &[(&str, &str, &str)] = &[
         "COALESCE(updated_at, created_at, '')",
     ),
     ("order", "orders", "COALESCE(updated_at, created_at, '')"),
+    // v79: a board's entries, each with its writer (store coordination.rs)
+    (
+        "board_entry",
+        "board_entries",
+        "COALESCE(updated_at, created_at, '')",
+    ),
 ];
 
 fn journaled_kind(kind: &str) -> Option<(&'static str, &'static str)> {
@@ -526,6 +536,7 @@ impl Store {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         let mut applied = 0usize;
+        let mut boards: std::collections::BTreeSet<String> = Default::default();
         for (table, rows) in state.as_object().into_iter().flatten() {
             // `llm` is the Phase-5 key-sync envelope (provider + sealed key +
             // clear tier models), handled by the daemon's /v1/sync/operational
@@ -749,6 +760,24 @@ impl Store {
                         None => vec![],
                     };
                 tx.execute(&sql, rusqlite::params_from_iter(params))?;
+                // a board whose entries (or row) changed: its search index
+                // is written again once its file is here (below)
+                match table.as_str() {
+                    "board_entries" => {
+                        if let Some(board) = obj.get("board_id").and_then(|v| v.as_str()) {
+                            boards.insert(board.to_string());
+                        }
+                    }
+                    "notes_index"
+                        if obj.get("kind").and_then(|v| v.as_str())
+                            == Some(super::coordination::BOARD_KIND) =>
+                    {
+                        if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                            boards.insert(id.to_string());
+                        }
+                    }
+                    _ => {}
+                }
                 if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
                     for (c, v) in keep {
                         tx.execute(
@@ -916,6 +945,15 @@ impl Store {
                 if let Some(body) = body.as_str() {
                     let _ = std::fs::write(dir.join(name), body);
                 }
+            }
+        }
+        // v79: a board's search index holds its live entries, each with its
+        // writer (coordination.rs `board_index_body`) — written again for
+        // every board the mirror changed
+        if !boards.is_empty() {
+            let conn = self.lock();
+            for board in &boards {
+                super::coordination::reindex_board(&conn, home, board)?;
             }
         }
         Ok(applied)

@@ -5,8 +5,9 @@
 //!   `memory` — `all` (no compartment limit), `compartments` (a list, as
 //!   in `compartments.rs`) or `none` (no memory at all: the agent is still
 //!   orchestrated, but gets no key and only the owner's own words);
-//!   `talk` — the agents it may message; `boards` — the boards it may read
-//!   and write (both empty by default; later phases use them). Synced and
+//!   `talk` — who it may message (agents, and `owner`); `boards` — the
+//!   boards it may read and write (both empty by default; v79, store
+//!   `coordination.rs`). Synced and
 //!   journaled with the policy row. THE VAULT NEVER REACHES AN AGENT, at
 //!   any level: an agent's key can't unlock, and the flow check refuses
 //!   private content whatever the clearance.
@@ -24,8 +25,11 @@
 //!   already holds, when asked — never stored per row.
 //! - THE FLOW CHECK (`flow_check`): the one function that decides whether
 //!   content with given labels may reach a given agent, by a given
-//!   channel — the agent's own reads, a brief, and (later phases) a
-//!   message from another agent or a board entry. An agent's key enters
+//!   channel — the agent's own reads, a brief, a message from another
+//!   agent, or a board entry (v79). An agent's own words carry the
+//!   clearance it wrote under (`ContentLabel::agent_wrote`): a
+//!   compartment-limited reader takes them only from a writer cleared for
+//!   no more than it is. An agent's key enters
 //!   the same clearance as a compartment filter (`ResolvedClearance::
 //!   read_access`), whose SQL is the set form of the same rule.
 //!
@@ -89,26 +93,41 @@ pub struct Clearance {
     /// The compartments `memory: compartments` admits (canonical labels).
     #[serde(default)]
     pub compartments: Vec<String>,
-    /// The agents it may send messages to (agent ids; a later phase).
+    /// ITS TALK LIST (v79, store `coordination.rs`): who it may send
+    /// messages to — agent ids, and `owner` (`TALK_OWNER`) for the owner.
+    /// Empty by default; a send to anyone else is refused and recorded.
     #[serde(default)]
     pub talk: Vec<String>,
-    /// The boards it may read and write (a later phase).
+    /// The boards it may read and write, by name (v79): a board shows to it
+    /// only when this names it AND it is cleared for the board's
+    /// compartment (`board_check`).
     #[serde(default)]
     pub boards: Vec<String>,
 }
 
 const MAX_LIST: usize = 64;
 
+/// The talk-list entry that lets an agent message the owner.
+pub const TALK_OWNER: &str = "owner";
+
+/// Can this name sit on a talk list: an agent id, or the owner?
+pub fn talk_shaped(name: &str) -> bool {
+    name == TALK_OWNER || agent_id_shaped(name)
+}
+
 /// THE agent-id shape: `ag_` and at least one more character, at most 80,
 /// letters, digits and `_` only. Every check of an agent id uses it (a
 /// clearance, its `talk` list, a key's `grants.agent`).
-pub(crate) fn agent_id_shaped(id: &str) -> bool {
+pub fn agent_id_shaped(id: &str) -> bool {
     id.starts_with("ag_")
         && (4..=80).contains(&id.len())
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn board_shaped(id: &str) -> bool {
+/// THE board-name shape: lowercase letters, digits, `-` and `_`, starting
+/// with a letter or digit, at most 64 — a clearance's `boards` and a board
+/// note's name (v79) both use it.
+pub fn board_shaped(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id.as_bytes()[0].is_ascii_alphanumeric()
         && id
@@ -160,7 +179,7 @@ impl Clearance {
         if c.memory != MemoryLevel::Compartments {
             c.compartments.clear();
         }
-        c.talk.retain(|a| agent_id_shaped(a));
+        c.talk.retain(|a| talk_shaped(a));
         c.boards.retain(|b| board_shaped(b));
         Some(c)
     }
@@ -211,8 +230,10 @@ impl Clearance {
             _ => Vec::new(),
         };
         let mut talk = list("talk")?;
-        if let Some(bad) = talk.iter().find(|a| !agent_id_shaped(a)) {
-            return Err(anyhow!("{bad:?} isn't an agent id (ag_…)"));
+        if let Some(bad) = talk.iter().find(|a| !talk_shaped(a)) {
+            return Err(anyhow!(
+                "{bad:?} isn't an agent id (ag_…) or {TALK_OWNER:?}"
+            ));
         }
         talk.sort();
         talk.dedup();
@@ -293,12 +314,29 @@ pub enum Channel<'a> {
     Read,
     /// A task's brief, written for the agent when Ask hands work on.
     Brief,
-    /// A message from another agent (a later phase): the sender's `talk`
-    /// must name this agent, and the content must suit this agent.
+    /// A message from another agent (v79, store `coordination.rs`): the
+    /// sender's `talk` must name this agent, and the content must suit this
+    /// agent.
     Message { sender: &'a ResolvedClearance },
-    /// An entry on a board (a later phase): this agent's `boards` must
-    /// name it, and the content must suit this agent.
+    /// An entry on a board (v79): this agent's `boards` must name it, and
+    /// the content must suit this agent. (Whether it may see the board at
+    /// all — its compartment — is `board_check`.)
     Board { board: &'a str },
+}
+
+/// The kind of label an agent's own words carry (a message it sent, an
+/// entry it wrote on a board — v79): not the owner's words, and bounded by
+/// what the agent could read when it wrote them (`written_under`).
+pub const AGENT_WORDS: &str = "agent_words";
+
+/// What an agent was cleared for when it wrote something: its memory level
+/// and, for `compartments`, the compartments (canonical labels). What it
+/// wrote can carry no more of the record than that.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WrittenUnder {
+    pub memory: MemoryLevel,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compartments: Vec<String>,
 }
 
 /// A content label: where something came from, who wrote it, whether
@@ -311,7 +349,8 @@ pub struct ContentLabel {
     /// `read_in_place` (read through a virtual-source handle: archived
     /// mail, the `gmail` source, a mount — never in a brief) | `unlabeled`
     /// (record content with no id to label, e.g. a raw query) | `ask` (what
-    /// Ask's model wrote). Later: `message`, `board`.
+    /// Ask's model wrote) | `agent_words` (what an agent wrote: a message,
+    /// a board entry — v79, `AGENT_WORDS`).
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -353,9 +392,37 @@ pub struct ContentLabel {
     /// heard of a narrowing starts runs under the old clearance after it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_clearance_at: Option<String>,
+    /// For an agent's own words (`AGENT_WORDS`): what it was cleared for
+    /// when it wrote them. A compartment-limited reader takes them only
+    /// when that is no wider than its own clearance (`flow_check`). None
+    /// on such a label = not known: no compartment-limited reader takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written_under: Option<WrittenUnder>,
 }
 
 impl ContentLabel {
+    /// What an agent wrote (a message, a board entry), labelled with the
+    /// clearance it wrote under: outside text (never the owner's words),
+    /// written with the vault shut (an agent's key never opens it).
+    pub fn agent_wrote(agent_id: &str, agent_name: &str, clearance: &Clearance) -> Self {
+        ContentLabel {
+            kind: AGENT_WORDS.into(),
+            writer: Some(format!("agent:{agent_id}")),
+            outside: true,
+            locked: true,
+            what: Some(clip(&format!("what the agent {agent_name} wrote"))),
+            written_under: Some(WrittenUnder {
+                memory: clearance.memory,
+                compartments: if clearance.memory == MemoryLevel::Compartments {
+                    clearance.compartments.clone()
+                } else {
+                    Vec::new()
+                },
+            }),
+            ..Default::default()
+        }
+    }
+
     /// The owner's own words (a question they asked), kept WHOLE: a brief
     /// cut back at dispatch is rebuilt from these labels, and must carry
     /// each of the owner's turns as the brief written at the ask did.
@@ -436,6 +503,21 @@ impl ContentLabel {
             "entity" => "a person, place or thing in your record".to_string(),
             "note" => "a note".to_string(),
             "ask" => "a brief Ask wrote from what it read".to_string(),
+            AGENT_WORDS => match &self.written_under {
+                Some(w) if w.memory == MemoryLevel::Compartments => format!(
+                    "{}, cleared for {}",
+                    self.what.as_deref().unwrap_or("what an agent wrote"),
+                    w.compartments.join(", ")
+                ),
+                Some(w) if w.memory == MemoryLevel::All => format!(
+                    "{}, cleared for all of your record",
+                    self.what.as_deref().unwrap_or("what an agent wrote")
+                ),
+                _ => self
+                    .what
+                    .clone()
+                    .unwrap_or_else(|| "what an agent wrote".into()),
+            },
             _ => self
                 .what
                 .clone()
@@ -716,7 +798,14 @@ pub fn flow_check(
                 }
             }
             MemoryLevel::Compartments => {
-                let admitted = to.filter.as_ref().is_some_and(|f| f.admits(label));
+                // an agent's words carry at most what it was cleared for:
+                // taken only from a writer cleared for no more than this
+                // reader (no memory, or compartments it holds too)
+                let admitted = if label.kind == AGENT_WORDS {
+                    written_within(label, &to.clearance.compartments)
+                } else {
+                    to.filter.as_ref().is_some_and(|f| f.admits(label))
+                };
                 if !admitted {
                     return Err(format!(
                         "{} is outside its compartments ({})",
@@ -730,6 +819,62 @@ pub fn flow_check(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Were these agent's words written under a clearance no wider than
+/// `compartments` — by an agent cleared for none of the record, or for
+/// compartments all of which these name too? Fails closed: an unknown
+/// clearance, `all`, or one compartment more is wider.
+fn written_within(label: &ContentLabel, compartments: &[String]) -> bool {
+    match &label.written_under {
+        Some(w) => match w.memory {
+            MemoryLevel::None => true,
+            MemoryLevel::Compartments => {
+                !w.compartments.is_empty()
+                    && w.compartments.iter().all(|c| compartments.contains(c))
+            }
+            MemoryLevel::All => false,
+        },
+        None => false,
+    }
+}
+
+/// MAY THIS AGENT SEE THIS BOARD AT ALL (v79)? Its `boards` must name the
+/// board, and it must be cleared for the board's ONE compartment: `all`
+/// is cleared for every compartment, `compartments` only for those it
+/// names (the exact canonical label — `area:work` doesn't reach a board of
+/// `project:Launch`), `none` for none. A board in the vault never reaches
+/// an agent. What each ENTRY may carry to it is `flow_check` on the
+/// entry's labels (`Channel::Board`). Fails closed.
+pub fn board_check(
+    to: &ResolvedClearance,
+    board: &str,
+    compartment: &str,
+    area: &str,
+) -> std::result::Result<(), String> {
+    if area == "private" {
+        return Err(format!(
+            "the board {board} is in your vault, and the vault never reaches an agent"
+        ));
+    }
+    if !to.clearance.boards.iter().any(|b| b == board) {
+        return Err(format!(
+            "{} isn't cleared for the board {board}",
+            to.agent_id
+        ));
+    }
+    let cleared = match to.clearance.memory {
+        MemoryLevel::None => false,
+        MemoryLevel::All => Compartment::parse(compartment).is_some(),
+        MemoryLevel::Compartments => to.clearance.compartments.iter().any(|c| c == compartment),
+    };
+    if !cleared {
+        return Err(format!(
+            "{} isn't cleared for {compartment}, the compartment the board {board} belongs to",
+            to.agent_id
+        ));
     }
     Ok(())
 }
@@ -941,6 +1086,38 @@ impl Store {
         Ok(true)
     }
 
+    /// Did every task of this agent running now start under the clearance
+    /// it holds now (`agent_tasks.clearance_at` is the identity of the one
+    /// held, `clearance_identity`)? False when one started under another —
+    /// the owner changed the clearance while it ran, and what it read then
+    /// can be more than the clearance now admits — or recorded none, or the
+    /// agent holds no clearance with a stamp. True when none is running.
+    pub fn agent_runs_under_its_clearance(&self, agent_id: &str) -> Result<bool> {
+        let now = self
+            .agent_clearance_stored(agent_id)?
+            .map(|(raw, at)| clearance_identity(&raw, &at))
+            .unwrap_or_default();
+        let conn = self.lock();
+        let running: bool = conn
+            .prepare(
+                "SELECT 1 FROM agent_tasks WHERE agent_id = ?1 AND status = 'running' LIMIT 1",
+            )?
+            .exists([agent_id])?;
+        if !running {
+            return Ok(true);
+        }
+        if now.is_empty() {
+            return Ok(false);
+        }
+        let other: bool = conn
+            .prepare(
+                "SELECT 1 FROM agent_tasks WHERE agent_id = ?1 AND status = 'running'
+                   AND (clearance_at IS NULL OR clearance_at != ?2) LIMIT 1",
+            )?
+            .exists([agent_id, &now])?;
+        Ok(!other)
+    }
+
     /// An agent's clearance with its compartments resolved here.
     pub fn resolve_clearance(&self, agent_id: &str) -> Result<ResolvedClearance> {
         let clearance = self.agent_clearance(agent_id)?;
@@ -1022,6 +1199,7 @@ impl Store {
                     // filled below, from the recorded origin
                     report_of: None,
                     report_clearance_at: None,
+                    written_under: None,
                 });
             }
             out
@@ -1392,6 +1570,66 @@ mod tests {
             Channel::Board { board: "launch" }
         )
         .is_err());
+    }
+
+    /// v79: an agent's words reach a compartment-limited agent only from a
+    /// writer cleared for no more than it (and `all` takes any of them, as
+    /// written with the vault shut); a talk list may name the owner; a
+    /// board shows only to an agent whose `boards` names it and that is
+    /// cleared for the board's one compartment.
+    #[test]
+    fn test_agents_words_carry_the_clearance_they_were_written_under() {
+        let comp = |labels: &[&str]| {
+            let c = Clearance {
+                memory: MemoryLevel::Compartments,
+                compartments: labels.iter().map(|l| l.to_string()).collect(),
+                boards: vec!["launch".into()],
+                ..Default::default()
+            };
+            let areas: Vec<String> = labels
+                .iter()
+                .filter_map(|l| l.strip_prefix("area:").map(String::from))
+                .collect();
+            resolved(c, Some(CompartmentFilter::areas_only(&areas)))
+        };
+        let work = comp(&["area:work"]);
+        let work_health = comp(&["area:health", "area:work"]);
+        let by_work = ContentLabel::agent_wrote("ag_a", "a", &work.clearance);
+        let by_both = ContentLabel::agent_wrote("ag_b", "b", &work_health.clearance);
+        let by_all = ContentLabel::agent_wrote("ag_c", "c", &Clearance::all());
+        let unknown = ContentLabel {
+            kind: AGENT_WORDS.into(),
+            outside: true,
+            locked: true,
+            ..Default::default()
+        };
+        assert!(flow_check(std::slice::from_ref(&by_work), &work, Channel::Read).is_ok());
+        assert!(flow_check(std::slice::from_ref(&by_work), &work_health, Channel::Read).is_ok());
+        assert!(flow_check(std::slice::from_ref(&by_both), &work, Channel::Read).is_err());
+        assert!(flow_check(std::slice::from_ref(&by_all), &work, Channel::Read).is_err());
+        assert!(flow_check(std::slice::from_ref(&unknown), &work, Channel::Read).is_err());
+        let all = resolved(Clearance::all(), None);
+        for label in [&by_work, &by_both, &by_all, &unknown] {
+            assert!(flow_check(std::slice::from_ref(label), &all, Channel::Read).is_ok());
+        }
+        let none = resolved(Clearance::nothing(), None);
+        assert!(flow_check(std::slice::from_ref(&by_work), &none, Channel::Read).is_err());
+        // the owner on a talk list
+        let c = Clearance::check(&json!({"memory": "all", "talk": ["owner", "ag_x"]})).unwrap();
+        assert_eq!(c.talk, vec!["ag_x", "owner"]);
+        assert_eq!(
+            Clearance::from_stored(r#"{"memory":"all","talk":["owner","nobody"]}"#).talk,
+            vec!["owner"]
+        );
+        // boards: named, and cleared for the board's compartment
+        assert!(board_check(&work, "launch", "area:work", "work").is_ok());
+        assert!(board_check(&work, "launch", "project:Launch", "work").is_err());
+        assert!(board_check(&work, "other", "area:work", "work").is_err());
+        assert!(board_check(&work, "launch", "area:work", "private").is_err());
+        let mut all_on_board = all.clone();
+        all_on_board.clearance.boards = vec!["launch".into()];
+        assert!(board_check(&all_on_board, "launch", "project:Launch", "work").is_ok());
+        assert!(board_check(&all, "launch", "project:Launch", "work").is_err());
     }
 
     #[test]

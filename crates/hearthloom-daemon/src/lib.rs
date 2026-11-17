@@ -302,6 +302,19 @@ pub async fn run(home: Home) -> Result<()> {
     export::apply_incoming_restore(&home)?;
     let store = Store::open(&home.db_path())
         .with_context(|| format!("opening {}", home.db_path().display()))?;
+    // Boards' search indexes are written again before anything reads them:
+    // one an earlier build wrote can hold an entry's text that the index
+    // now leaves out (coordination.rs `board_index_body`). One that can't
+    // be written is taken out; a node that can do neither doesn't start,
+    // since the old index can quote a memory that is private now.
+    let (_, taken_out) = store
+        .reindex_boards(&home)
+        .context("rewriting the boards' search indexes")?;
+    for (board, e) in taken_out {
+        tracing::warn!(
+            "board {board}: its search index couldn't be written again and was taken out: {e:#}"
+        );
+    }
     // User consent (Settings toggle, else the distribution default) —
     // gates every event/transaction client-side from this moment.
     apm::set_consent(apm::resolve_consent(&store));

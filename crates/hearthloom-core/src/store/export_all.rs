@@ -55,6 +55,11 @@ pub const TABLE_CLASSES: &[(&str, TableClass)] = &[
     // v78: what each order's trigger consumed — kept where the order's
     // agent lives so nothing is handed on twice; restored with it.
     ("order_consumed", TableClass::Exported),
+    // v79: coordination — messages between agents and the owner (who sent
+    // what to whom, held and refused ones too) and the entries of boards
+    // with their writers: primary state, rebuildable from nothing else.
+    ("agent_messages", TableClass::Exported),
+    ("board_entries", TableClass::Exported),
     (
         "nodes",
         TableClass::Excluded("each node republishes its own row; a restore is a new node"),

@@ -248,6 +248,11 @@ pub const RAW_SQL_CLASSES: &[(&str, RawSqlClass, &str)] = &[
         "approval cards hold an agent's whole tool input",
     ),
     (
+        "agent_messages",
+        Vault,
+        "messages between agents and the owner can quote the record",
+    ),
+    (
         "agent_tasks",
         Vault,
         "requests, briefs and results can quote the record",
@@ -261,6 +266,11 @@ pub const RAW_SQL_CLASSES: &[(&str, RawSqlClass, &str)] = &[
         "consolidation_state",
         Vault,
         "settings and watermarks whose keys can name memories",
+    ),
+    (
+        "board_entries",
+        Vault,
+        "board entries can quote the record, a vaulted board's included",
     ),
     (
         "contact_card",
@@ -1236,7 +1246,9 @@ mod tests {
     use crate::ingest::{EpisodeDraft, IngestBatch};
     use crate::paths::Home;
     use crate::store::{enter_viewer, Actor, Store};
-    use crate::store::{LIVE_SHADOW_VIEWS, MAIL_HELD_SHADOW_VIEWS, VAULT_SHADOW_VIEWS};
+    use crate::store::{
+        BOARDS_HIDDEN_SHADOW_VIEWS, LIVE_SHADOW_VIEWS, MAIL_HELD_SHADOW_VIEWS, VAULT_SHADOW_VIEWS,
+    };
     use crate::time::EventTime;
 
     fn table_names(store: &Store) -> Vec<String> {
@@ -1311,6 +1323,7 @@ mod tests {
             VAULT_SHADOW_VIEWS,
             LIVE_SHADOW_VIEWS,
             MAIL_HELD_SHADOW_VIEWS,
+            BOARDS_HIDDEN_SHADOW_VIEWS,
         ] {
             let shadow = ShadowViews::new(&[batch]);
             assert_eq!(
