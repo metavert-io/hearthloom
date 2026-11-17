@@ -128,6 +128,13 @@ pub struct OrderIn {
     /// The node switching it on (this node, where its agent lives): taken
     /// only when this write switches it on.
     pub host: Option<String>,
+    /// An edit: the order as it was read when the edit was made. The edit is
+    /// refused when the order holds anything else by the time it is written
+    /// — a pause, a move's pause or a peer's change that landed since —
+    /// never written over it. The whole row, never its stamp alone: a peer's
+    /// change can land under the same stamp (the mirror settles a tie to the
+    /// greater copy). None: written over whatever is held.
+    pub based_on: Option<OrderRow>,
 }
 
 const ORDER_COLS: &str = "id, agent_id, name, objective, report, schedule, trigger, procedure,
@@ -295,6 +302,21 @@ pub(crate) fn order_gen(host: Option<&str>, resumed_at: Option<&str>) -> Option<
     host.map(|h| format!("{h}@{}", resumed_at.unwrap_or("")))
 }
 
+/// AN ORDER'S OPEN RUN: the ids of the runs of order `?1` still open — made,
+/// waiting or running — in the generation it is in (`ORDER_GEN`), and any
+/// run of it that is running, whatever generation made it (`and` narrows it
+/// further). ONE RULE, read where a run is made (`create_order_task`) and
+/// where one starts (`start_agent_task`), each in the same store operation
+/// as its write: an order never has a second run behind an open one, of any
+/// kind, nor one that arrived from another node.
+pub(crate) fn open_runs_sql(and: &str) -> String {
+    format!(
+        "SELECT t.id FROM agent_tasks t LEFT JOIN orders o ON o.id = t.order_id
+         WHERE t.order_id = ?1 AND t.status IN ('proposed', 'queued', 'running')
+           AND (t.status = 'running' OR t.order_gen = {ORDER_GEN}){and}"
+    )
+}
+
 /// SINCE WHEN AN ORDER SWITCHED ON AT `host` (this node) RUNS — its
 /// `resumed_at`, which is also where its schedule counts from: this node's
 /// clock, but past every `resumed_at` this host gave the order before, so
@@ -452,9 +474,31 @@ impl Store {
     /// `input.host` and starts fresh from now; one that switches it OFF
     /// (or gives it to another agent) cancels its runs that haven't
     /// started. Any other edit keeps where and since when it runs.
+    ///
+    /// ONE TRANSACTION: the order is read, compared with what the edit was
+    /// made from (`input.based_on`, the whole row — a peer's change can keep
+    /// the stamp) and written in one store operation, so a pause (the
+    /// owner's, a move's) or a peer's change that lands between the caller's
+    /// look and this write refuses the edit — it is never written over, nor
+    /// switched on again from a stale look.
     pub fn order_update(&self, actor: &Actor, id: &str, input: &OrderIn) -> Result<OrderRow> {
         let input = checked(input)?;
-        let held = self.order(id)?.ok_or_else(|| anyhow!("no such order"))?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let held = tx
+            .query_row(
+                &format!("SELECT {ORDER_COLS} FROM orders WHERE id = ?1"),
+                [id],
+                row_to_order,
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("no such order"))?;
+        if input.based_on.as_ref().is_some_and(|seen| *seen != held) {
+            return Err(anyhow!(
+                "the order changed since it was read (paused, moved or edited elsewhere) — \
+                 look at it again"
+            ));
+        }
         let other_agent = held.agent_id != input.agent_id;
         let switching_on = input.enabled && (!held.enabled || other_agent);
         let switching_off = held.enabled && (!input.enabled || other_agent);
@@ -464,18 +508,17 @@ impl Store {
         } else {
             None
         };
-        let conn = self.lock();
         // since when: this node's clock (the LWW stamp can run ahead of it),
         // past every switch-on of this host before (`since_on`), so each
         // switch-on is a generation of its own (`ORDER_GEN`)
         let (host, resumed_at) = match host {
             Some(host) => {
-                let since = since_on(&conn, id, &host, Some(&held))?;
+                let since = since_on(&tx, id, &host, Some(&held))?;
                 (Some(host), Some(since))
             }
             None => (held.host.clone(), held.resumed_at.clone()),
         };
-        conn.execute(
+        tx.execute(
             "UPDATE orders SET agent_id = ?2, name = ?3, objective = ?4, report = ?5,
                  schedule = ?6, trigger = ?7, procedure = ?8, needs = ?9, enabled = ?10,
                  updated_at = ?11, host = ?12, resumed_at = ?13
@@ -502,16 +545,17 @@ impl Store {
             } else {
                 "its standing order was paused"
             };
-            cancel_unstarted(&conn, actor, &[id.to_string()], why)?;
+            cancel_unstarted(&tx, actor, &[id.to_string()], why)?;
         }
-        super::journal_row(&conn, actor, "order", "orders", id, "update")?;
+        super::journal_row(&tx, actor, "order", "orders", id, "update")?;
         record_mutation(
-            &conn,
+            &tx,
             actor,
             "order_changed",
             &format!("order_changed:{id}:{at}"),
             &json!({"id": id, "name": input.name, "enabled": input.enabled}),
         )?;
+        tx.commit()?;
         drop(conn);
         self.order(id)?
             .ok_or_else(|| anyhow!("order vanished after write"))
@@ -624,11 +668,13 @@ impl Store {
 
     /// Make one run of an order — only while the order STANDS for the run's
     /// node (`ORDER_STANDS`: on, the agent's, hosted there, named there by
-    /// the directory) and no task holds its id yet, checked in the same
-    /// transaction as the write: a pause or a move can't pass it. What its
-    /// trigger consumed is recorded with it. Journaled like any task. The
-    /// task when this call made it; None when the order doesn't stand there
-    /// or the slot's run exists.
+    /// the directory), no run of it is open (`open_runs_sql` — of any kind:
+    /// scheduled, trigger, now, inputs, fix) and no task holds its id yet,
+    /// all checked in the same transaction as the write: a pause, a move or
+    /// a run made a moment before can't pass it. What its trigger consumed
+    /// is recorded with it. Journaled like any task. The task when this call
+    /// made it; None when the order doesn't stand there, a run of it is
+    /// open, or the slot's run exists.
     pub fn create_order_task(
         &self,
         actor: &Actor,
@@ -669,6 +715,14 @@ impl Store {
             .optional()?
             .is_some();
         if !stands {
+            return Ok(None);
+        }
+        // never a second run behind an open one
+        let open = tx
+            .query_row(&open_runs_sql(" LIMIT 1"), [task.order_id], |_| Ok(()))
+            .optional()?
+            .is_some();
+        if open {
             return Ok(None);
         }
         let made = tx.execute(
@@ -840,12 +894,7 @@ impl Store {
         let id: Option<String> = {
             let conn = self.lock();
             conn.query_row(
-                &format!(
-                    "SELECT t.id FROM agent_tasks t LEFT JOIN orders o ON o.id = t.order_id
-                     WHERE t.order_id = ?1 AND t.status IN ('proposed', 'queued', 'running')
-                       AND (t.status = 'running' OR t.order_gen = {ORDER_GEN})
-                     ORDER BY t.created_at DESC LIMIT 1"
-                ),
+                &open_runs_sql(" ORDER BY t.created_at DESC LIMIT 1"),
                 [order_id],
                 |r| r.get(0),
             )
@@ -872,10 +921,13 @@ impl Store {
     }
 
     /// New memories of a source (and kind) past a rowid, for an order's
-    /// trigger: at most `limit` ids of live, not-private ones, and the last
-    /// rowid looked at (at most `scan` rows past `after`, by rowid — never
-    /// a scan of the whole source). Node-local positions: only the node
-    /// that hosts the order's agent asks.
+    /// trigger: at most `limit` of live, not-private ones, each `(rowid,
+    /// id)` in rowid order, and the POSITION every row up to which was
+    /// looked at — at most `scan` rows past `after`, by rowid (never a scan
+    /// of the whole source), but no further than the last one returned when
+    /// `limit` cut the list: a row past it may match too, so a look that
+    /// moves on to the position never passes a match it wasn't shown.
+    /// Node-local positions: only the node that hosts the order's agent asks.
     pub fn episodes_after_rowid(
         &self,
         after: i64,
@@ -883,7 +935,7 @@ impl Store {
         kind: Option<&str>,
         scan: usize,
         limit: usize,
-    ) -> Result<(Vec<String>, i64)> {
+    ) -> Result<(Vec<(i64, String)>, i64)> {
         let conn = self.lock();
         let last: i64 = conn.query_row(
             "SELECT COALESCE(MAX(rowid), ?1) FROM (
@@ -893,17 +945,21 @@ impl Store {
             |r| r.get(0),
         )?;
         let mut stmt = conn.prepare(
-            "SELECT id FROM episodes
+            "SELECT rowid, id FROM episodes
              WHERE rowid > ?1 AND rowid <= ?2 AND source = ?3 AND (?4 IS NULL OR kind = ?4)
                AND superseded_by IS NULL AND scope != 'private'
              ORDER BY rowid LIMIT ?5",
         )?;
         let rows = stmt.query_map(
             rusqlite::params![after, last, source, kind, limit as i64],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let ids = rows.collect::<std::result::Result<Vec<String>, _>>()?;
-        Ok((ids, last))
+        let found = rows.collect::<std::result::Result<Vec<(i64, String)>, _>>()?;
+        let looked = match found.last() {
+            Some((rowid, _)) if found.len() >= limit => *rowid,
+            _ => last,
+        };
+        Ok((found, looked))
     }
 
     /// Where an episode trigger starts watching when it has no position yet:
@@ -1014,6 +1070,7 @@ mod tests {
             needs: vec!["read".into()],
             enabled: true,
             host: Some(NODE.into()),
+            based_on: None,
         }
     }
 
@@ -1241,6 +1298,204 @@ mod tests {
             .unwrap()
             .is_none());
         assert!(s.order_open_run(&order.id).unwrap().is_none());
+    }
+
+    /// NEVER A SECOND RUN BEHIND AN OPEN ONE, OF ANY KIND: while a run of an
+    /// order is made, waiting or running, no other run of it is made — a
+    /// scheduled one, a trigger's, the owner's "run now", "inputs changed",
+    /// a fix — whatever the caller looked at before; once it ends, one is.
+    #[test]
+    fn test_no_run_of_any_kind_is_made_behind_an_open_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (s, _) = store_at(tmp.path());
+        let owner = Actor::new("human:dashboard");
+        hosted(&s, NODE);
+        let order = s.order_create(&owner, &input("daily-digest")).unwrap();
+        let first = s
+            .create_order_task(
+                &owner,
+                &run(&order.id, "scheduled@2026-11-15T07:30:00Z", &[]),
+            )
+            .unwrap()
+            .expect("made");
+        let others = [
+            "trigger@2026-11-15T07:31:00Z",
+            "now@2026-11-15T07:32:00Z",
+            "inputs@2026-11-15T07:33:00Z",
+            "fix@2026-11-15T07:34:00Z",
+        ];
+        for status in ["proposed", "queued", "running"] {
+            if status != "proposed" {
+                s.set_agent_task_status(&owner, &first.id, status, None, None, None)
+                    .unwrap();
+            }
+            for slot in others {
+                assert!(
+                    s.create_order_task(&owner, &run(&order.id, slot, &[]))
+                        .unwrap()
+                        .is_none(),
+                    "{slot} beside a {status} run"
+                );
+            }
+        }
+        assert_eq!(s.order_runs(&order.id, 10).unwrap().len(), 1);
+        s.set_agent_task_status(&owner, &first.id, "done", None, None, None)
+            .unwrap();
+        assert!(s
+            .create_order_task(&owner, &run(&order.id, others[1], &[]))
+            .unwrap()
+            .is_some());
+    }
+
+    /// A RUN THAT ARRIVED BESIDE AN OPEN ONE NEVER STARTS: a run another node
+    /// made (from its own, older view) arrives queued while a run made here
+    /// is open; the host starts one of them and cancels the other, whichever
+    /// it tries first — and starts the remaining one once nothing else is
+    /// open.
+    #[test]
+    fn test_a_run_from_another_node_never_starts_beside_an_open_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (s, _) = store_at(tmp.path());
+        let owner = Actor::new("human:dashboard");
+        hosted(&s, NODE);
+        let order = s.order_create(&owner, &input("daily-digest")).unwrap();
+        let here = s
+            .create_order_task(
+                &owner,
+                &run(&order.id, "scheduled@2026-11-15T07:30:00Z", &[]),
+            )
+            .unwrap()
+            .unwrap();
+        s.set_agent_task_status(&owner, &here.id, "queued", None, None, None)
+            .unwrap();
+        // the same order's "run now", made on another node, arrives
+        let arrive = |slot: &str| {
+            let mut copy = s.agents_sync_export("").unwrap()["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == json!(here.id))
+                .unwrap()
+                .clone();
+            let id = order_task_id(&order.id, slot);
+            copy["id"] = json!(id);
+            copy["order_slot"] = json!(slot);
+            copy["status"] = json!("queued");
+            s.agents_sync_apply(&json!({ "tasks": [copy] })).unwrap();
+            id
+        };
+        let start = |id: &str| {
+            s.start_agent_task(&owner, id, NODE, NODE, false, "claude_code")
+                .unwrap()
+        };
+        let from_there = arrive("now@2026-11-15T07:31:00Z");
+        assert_eq!(s.agent_task(&from_there).unwrap().unwrap().status, "queued");
+        // both queued: the first tried is cancelled, the other runs
+        assert!(
+            matches!(start(&from_there), super::super::TaskStart::Cancelled(_)),
+            "it waits behind nothing"
+        );
+        assert!(matches!(
+            start(&here.id),
+            super::super::TaskStart::Started(_)
+        ));
+        // one arriving while a run is under way never starts
+        let later = arrive("now@2026-11-15T07:32:00Z");
+        assert!(matches!(
+            start(&later),
+            super::super::TaskStart::Cancelled(_)
+        ));
+        assert_eq!(s.agent_task(&later).unwrap().unwrap().status, "cancelled");
+        // once it ended, one that arrives starts
+        s.set_agent_task_status(&owner, &here.id, "done", None, None, None)
+            .unwrap();
+        let after = arrive("now@2026-11-15T07:33:00Z");
+        assert!(matches!(start(&after), super::super::TaskStart::Started(_)));
+    }
+
+    /// AN EDIT NEVER WRITES OVER A PEER'S CHANGE UNDER THE SAME STAMP: the
+    /// owner's edit is made from the order as read; a peer's change carrying
+    /// the same stamp lands before it is written (the mirror settles the tie
+    /// to the greater copy). The edit is refused and the peer's change stays.
+    #[test]
+    fn test_an_edit_never_writes_over_a_peer_change_under_the_same_stamp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (s, home) = store_at(tmp.path());
+        let owner = Actor::new("human:dashboard");
+        hosted(&s, NODE);
+        let order = s.order_create(&owner, &input("daily-digest")).unwrap();
+        let looked = s.order(&order.id).unwrap().unwrap();
+        let mut stale = input("daily-digest");
+        stale.report = "Five lines.".into();
+        stale.based_on = Some(looked.clone());
+        // the peer's copy: another objective, the same stamp
+        let mut row = s.export_operational(&home).unwrap()["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == json!(order.id))
+            .unwrap()
+            .clone();
+        let theirs = "Weekly: summarise the week.";
+        row["objective"] = json!(theirs);
+        s.apply_operational(&home, &json!({ "orders": [row] }))
+            .unwrap();
+        let held = s.order(&order.id).unwrap().unwrap();
+        assert_eq!(held.updated_at, looked.updated_at, "the same stamp");
+        assert_eq!(held.objective, theirs, "the peer's copy took the tie");
+        assert!(s.order_update(&owner, &order.id, &stale).is_err());
+        let held = s.order(&order.id).unwrap().unwrap();
+        assert_eq!(held.objective, theirs, "never written over");
+        assert_eq!(held.report, looked.report);
+        // from a fresh look it goes through
+        stale.based_on = Some(held.clone());
+        stale.objective = theirs.into();
+        let saved = s.order_update(&owner, &order.id, &stale).unwrap();
+        assert_eq!(
+            (saved.objective.as_str(), saved.report.as_str()),
+            (theirs, "Five lines.")
+        );
+    }
+
+    /// A TASK STARTS ONLY WHERE ITS AGENT LIVES, standing order or not: once
+    /// the directory here says the agent is leaving (a move marks it so
+    /// before checking that nothing of it runs) or lives on another node, an
+    /// ordinary queued task of it doesn't start here and stays queued — it
+    /// follows the agent.
+    #[test]
+    fn test_an_ordinary_task_never_starts_where_its_agent_is_leaving() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (s, _) = store_at(tmp.path());
+        let owner = Actor::new("human:dashboard");
+        hosted(&s, NODE);
+        let queued = || {
+            let task = s
+                .create_agent_task(&owner, None, Some("ag_digest"), "r", "b", &[], None, false)
+                .unwrap();
+            s.set_agent_task_status(&owner, &task.id, "queued", None, None, None)
+                .unwrap();
+            task.id
+        };
+        let agent = s.agent_directory().unwrap().remove(0).0;
+        let start = |id: &str| {
+            s.start_agent_task(&owner, id, NODE, NODE, false, "claude_code")
+                .unwrap()
+        };
+        // named here: it starts
+        let first = queued();
+        assert!(matches!(start(&first), super::super::TaskStart::Started(_)));
+        // leaving: it doesn't
+        assert!(s
+            .publish_agent_here(&agent, NODE, NODE, true, false)
+            .unwrap());
+        let second = queued();
+        assert!(matches!(start(&second), super::super::TaskStart::NotHere));
+        assert_eq!(s.agent_task(&second).unwrap().unwrap().status, "queued");
+        // named for another node: it doesn't either
+        s.publish_agent(&agent, "nd_other", "nd_other", false)
+            .unwrap();
+        assert!(matches!(start(&second), super::super::TaskStart::NotHere));
+        assert_eq!(s.agent_task(&second).unwrap().unwrap().status, "queued");
     }
 
     /// A RETURN TO A HOST IS A NEW GENERATION: an order resumed on one node,

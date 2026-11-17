@@ -755,6 +755,55 @@ impl Store {
         })
     }
 
+    /// THE CLEARANCE A TASK'S RUN STARTED UNDER, while its agent still holds
+    /// it: the run recorded which one as it started (`agent_tasks.
+    /// clearance_at`, `clearance_identity` — none when none was stored), and
+    /// that is the one held now. None when it changed since (narrowed,
+    /// widened, replaced under the same stamp) or can't be told — what the
+    /// run read was cleared under a clearance whose value is no longer
+    /// known here. Where a run's report is filed rests on it.
+    pub fn agent_task_clearance_unchanged(&self, task_id: &str) -> Result<Option<Clearance>> {
+        let conn = self.lock();
+        let Some((agent, under)) = conn
+            .query_row(
+                "SELECT agent_id, clearance_at FROM agent_tasks WHERE id = ?1",
+                [task_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let Some(agent) = agent else {
+            return Ok(None);
+        };
+        let (raw, at): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT clearance, clearance_at FROM governance WHERE id = ?1",
+                [&agent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None));
+        let now = match (&raw, &at) {
+            (Some(raw), Some(at)) => Some(clearance_identity(raw, at)),
+            _ => None,
+        }
+        .filter(|identity| !identity.is_empty());
+        if now != under.filter(|u| !u.is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(match raw {
+            Some(raw) => Clearance::from_stored(&raw),
+            None => Clearance::nothing(),
+        }))
+    }
+
     /// Is this agent's stored clearance one that this build can read and
     /// that clears it for none of the record? False for no clearance stored
     /// and for one that can't be read — reads refuse both anyway

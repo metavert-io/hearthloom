@@ -60,6 +60,15 @@ const MAX_BYTES: u64 = 256 * 1024 * 1024;
 /// How long one git command in the agent's folder may take (a fetch of the
 /// commit included): the folder can be on a mount that stops answering.
 const GIT_WAIT: Duration = Duration::from_secs(120);
+/// THE LONGEST A PROCEDURE'S RUN CAN LAST from its start, whatever its
+/// order's limit: reading the approved commit (`export`'s four git calls,
+/// each given `GIT_WAIT`), the longest time limit an order may set, and
+/// reading what it printed after (`DRAIN_GRACE`). The runner's backstop
+/// (`expire_overdue`) fails a procedure still marked running only past this
+/// (plus its grace) — never by its agent's time limit, which governs agent
+/// runs, nor by its order's limit as it is now, which the owner can lower
+/// while a run under the longer one goes on.
+pub const LONGEST_RUN_SECS: u64 = 4 * GIT_WAIT.as_secs() + MAX_TIMEOUT_SECS + DRAIN_GRACE.as_secs();
 
 /// An order's procedure as stored: the script's path in the agent's
 /// working folder, the commit the owner approved (None = not yet), when,
@@ -990,6 +999,15 @@ pub fn seatbelt_profile(
 /// that never answers, which no thread of the daemon may touch. Another
 /// run's folder is bound read-only over whatever made it writable, then the
 /// run's own again.
+///
+/// NEVER `--new-session`: it starts the script in a session — and a
+/// process group — of its own, so `kill_group` (the run's group, led by
+/// bubblewrap) would never reach the script nor what it starts, and those
+/// would outlive the run on every end (`--die-with-parent` kills only the
+/// script, never its children). What it guards against — input pushed into
+/// the terminal the daemon was started from — is kept by the run starting a
+/// session of its own without one (`own_session`), which bubblewrap and the
+/// script share.
 pub fn bwrap_args(
     folder: &str,
     writable: &[String],
@@ -998,7 +1016,6 @@ pub fn bwrap_args(
 ) -> Vec<String> {
     let mut args: Vec<String> = [
         "--die-with-parent",
-        "--new-session",
         "--ro-bind",
         "/",
         "/",
@@ -1347,8 +1364,7 @@ pub async fn run(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
-    #[cfg(unix)]
-    command.process_group(0);
+    own_session(&mut command);
     let mut child = command
         .spawn()
         .map_err(|e| not_run(format!("it couldn't be started ({e})")))?;
@@ -1382,13 +1398,17 @@ pub async fn run(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
+    // NOTHING IT STARTED OUTLIVES IT, however it ended: what it left in its
+    // process group goes with it — also when the script exited on its own
+    // and a child it started (`cmd >/dev/null 2>&1 &`) closed its output,
+    // so that nothing below holds the run open. The group exists while a
+    // member does, so the id names no other process.
+    kill_group(pid);
     // THE DEADLINE COVERS THE OUTPUT TOO. A run that left nothing behind
-    // has closed its output already. Otherwise something it started still
-    // holds it open (a background child outlives the script): that goes
-    // with the run — its process group, which exists while a member does,
-    // so the id names no other process — and the output is read only until
-    // the deadline, so a process that left the group can't hold the run or
-    // the runner past it
+    // has closed its output already, and its group is gone now. Only a
+    // process that left the group can still hold the output open: it is
+    // read only until the deadline, so such a process can't hold the run
+    // or the runner past it
     let [out_reader, err_reader] = readers;
     let (out_abort, err_abort) = (out_reader.abort_handle(), err_reader.abort_handle());
     let mut drain = Box::pin(async {
@@ -1426,6 +1446,28 @@ pub async fn run(
     }
     let scrubbed = scrub(&String::from_utf8_lossy(&stdout), &plan.secrets);
     read_report(scrubbed.as_bytes(), cut).map_err(|kind| Failure { kind, stderr_tail })
+}
+
+/// A RUN IS A SESSION OF ITS OWN: the process a run starts (the sandbox, or
+/// the script) begins a new session (`setsid`), which makes it the leader of
+/// a new process group whose id is its pid — the group `kill_group` signals,
+/// and everything the run starts stays in it unless it leaves — and leaves
+/// it without a controlling terminal, so nothing the run starts can push
+/// input into the terminal the daemon was started from.
+fn own_session(command: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    // SAFETY: runs in the child between fork and exec; `setsid` is
+    // async-signal-safe and touches nothing of the parent's
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = command;
 }
 
 /// Stop a run and everything it started (its process group).
@@ -1784,6 +1826,126 @@ mod tests {
         assert!(a.windows(3).any(|w| w == ["--bind", "/w", "/w"]));
         assert!(a.contains(&"--unshare-net".to_string()));
         assert!(!bwrap_args("/w", &[], &runs(), false).contains(&"--unshare-net".to_string()));
+    }
+
+    /// THE SCRIPT STAYS IN THE RUN'S PROCESS GROUP UNDER BUBBLEWRAP: no
+    /// `--new-session`, which would start it in a group of its own that
+    /// `kill_group` never reaches (the run's own session stands in for it).
+    #[test]
+    fn test_bubblewrap_keeps_the_script_in_the_runs_group() {
+        for network_none in [true, false] {
+            let a = bwrap_args("/w", &["/t".into()], &runs(), network_none);
+            assert!(!a.contains(&"--new-session".to_string()), "{a:?}");
+            assert!(a.contains(&"--die-with-parent".to_string()));
+        }
+    }
+
+    /// A RUN IS A SESSION OF ITS OWN: the process a run starts leads a new
+    /// session and a new process group, both named by its pid — the group
+    /// `kill_group` signals — so it has no controlling terminal, and what it
+    /// starts shares the group.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_a_run_starts_a_session_and_group_of_its_own() {
+        let mut command = tokio::process::Command::new("/bin/sleep");
+        command
+            .arg("5")
+            .env_clear()
+            .envs(crate::child_env::inherited())
+            .kill_on_drop(true);
+        own_session(&mut command);
+        let mut child = command.spawn().unwrap();
+        let pid = child.id().unwrap() as i32;
+        // SAFETY: reads another process's ids
+        let (sid, group, ours) =
+            unsafe { (libc::getsid(pid), libc::getpgid(pid), libc::getsid(0)) };
+        kill_group(child.id());
+        let _ = child.wait().await;
+        assert_eq!(sid, pid, "a session of its own");
+        assert_eq!(group, pid, "a process group of its own");
+        assert_ne!(sid, ours, "not the daemon's session");
+    }
+
+    /// ON LINUX, UNDER BUBBLEWRAP, NOTHING THE SCRIPT STARTS OUTLIVES THE
+    /// RUN: a script that leaves a background child is stopped with its run's
+    /// group, and the child goes with it. Skipped where bubblewrap can't
+    /// start here (no user namespaces, as in many containers).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn test_under_bubblewrap_a_scripts_child_goes_with_its_group() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (folder, scratch) = (root.join("work"), root.join("scratch"));
+        let own = scratch.join("tk_1");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&own).unwrap();
+        let runs = RunFolders {
+            runs: scratch.display().to_string(),
+            own: own.display().to_string(),
+        };
+        let pid_file = folder.join("child.pid");
+        let mut args = bwrap_args(&folder.display().to_string(), &[], &runs, false);
+        args.extend([
+            "--".to_string(),
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "sleep 60 >/dev/null 2>&1 & echo $! > '{}'; sleep 60",
+                pid_file.display()
+            ),
+        ]);
+        let mut command = tokio::process::Command::new("bwrap");
+        command
+            .args(&args)
+            .env_clear()
+            .envs(crate::child_env::inherited())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        own_session(&mut command);
+        let Ok(mut child) = command.spawn() else {
+            eprintln!("skipped: no bwrap here");
+            return;
+        };
+        let mut started = false;
+        for _ in 0..50 {
+            if std::fs::read_to_string(&pid_file).is_ok_and(|p| !p.trim().is_empty()) {
+                started = true;
+                break;
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !started {
+            kill_group(child.id());
+            eprintln!("skipped: bwrap can't start a sandbox here");
+            return;
+        }
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        kill_group(child.id());
+        let _ = child.wait().await;
+        // SAFETY: signal 0 only asks whether the process exists
+        let alive = || unsafe { libc::kill(pid, 0) } == 0;
+        let mut gone = false;
+        for _ in 0..30 {
+            if !alive() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if !gone {
+            // SAFETY: the test's own leftover child
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(gone, "the script's child outlived its run's group");
     }
 
     /// ANOTHER RUN'S FOLDER ISN'T A PROCEDURE'S TO WRITE, even when its

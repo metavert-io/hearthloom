@@ -1649,7 +1649,13 @@ the design log 2026-07-14.
   `store/orders.rs`, daemon `agents/orders.rs` + `agents/procedure.rs`).**
   Only the owner with the vault open makes, changes or deletes an order
   (`/v1/orders*`: reads `require_owner`, changes + `agents_vault_open`; on
-  the ember deny list, in no key table). The scheduler never writes the
+  the ember deny list, in no key table). An edit is read, compared and
+  written in ONE transaction (`order_update`) and refused when the order
+  changed since the look it was made from (`OrderIn::based_on`, the WHOLE
+  row `checked_input` read — never its stamp alone: the mirror settles a
+  same-stamp tie to the greater copy, so a peer's change can keep it): a
+  pause, a move's pause or a peer's change landing in between is never
+  written over. The scheduler never writes the
   order row (its LWW stamp is the owner's, and a move's pause): its anchor
   is read from the runs. AN ORDER RUNS ON ONE NODE, ITS `host`: the node
   it was last SWITCHED ON on (made on, resumed, given to another agent —
@@ -1677,11 +1683,21 @@ the design log 2026-07-14.
   ahead, and `resumed_at` is where the schedule counts from) — one made in
   another is cancelled at start and never counts as open. Never compare a run's `created_at` with `resumed_at`: the old
   host's clock can be ahead, and stamps have whole seconds. A MOVE PAUSES THE AGENT'S ORDERS:
-  `agents::pack` (push and pull alike) calls `pause_agent_orders` — every
-  order of it off, journaled, its stamp moved, its unstarted runs
-  cancelled, refused while a task of it runs (a run in flight finishes
-  there, before the move) — and marks this node's directory entry leaving
-  (`publish_agent_here`, only over its own); `unpack` pauses them too
+  `agents::pack` (push and pull alike) FIRST records the bundle out
+  (`MovesOut`, node-local, `store::MOVES_OUT_KEY`) and marks this node's
+  directory entry leaving (`publish_agent_here`, only over its own) — from
+  then no task of the agent starts here, a standing order's run or any
+  other (`start_agent_task` reads that record in the same store operation
+  as the start, `NotHere`, left queued; never the directory alone: a peer
+  can send back a live copy of this node's entry under the leaving entry's
+  stamp, and the directory's tie goes to the live entry — an ordinary task
+  whose agent the directory says lives elsewhere or is leaving is
+  `NotHere` too) — THEN calls
+  `pause_agent_orders` — every order of it off, journaled, its stamp moved,
+  its unstarted runs cancelled, refused while a task of it runs (a run in
+  flight finishes there, before the move; the agent then stays,
+  `keep_after_refusal`) — so no start slips in between the check and the
+  move. Never check before marking; `unpack` pauses them too
   before the agent lives there. They run again only once the owner resumes
   them on the node it landed on. A move carries no runs, no positions and
   no hold: never add a cross-node hold, release or hand-over protocol for
@@ -1689,7 +1705,9 @@ the design log 2026-07-14.
   agent's host only by making it or taking it (`unpack`), or after a
   definite refusal of its move while no other bundle of it is out
   (`keep_after_refusal`: each `pack` records its `move_id` node-locally,
-  `MovesOut`, cleared only by taking the agent back or forgetting it — a
+  `MovesOut`, cleared only by taking the agent back — never by forgetting
+  it once it landed elsewhere: it is what keeps a task of it queued there
+  from starting while the directory still names that node — a
   pull's lost answer can still be installed there, so a refused push
   never names this node again while one is out; and while one is out,
   every other bundle goes to the SAME node, by its public key —
@@ -1708,8 +1726,15 @@ the design log 2026-07-14.
   one); a tie of stamps settles to the live entry, then the greater node
   id (`agents_sync_apply`); and the runner starts tasks only of agents the
   directory names here. Only the LATEST slot at or before now past the
-  anchor is due (`Schedule::due`): a missed slot runs once, and no run
-  stacks behind an open one. Every run goes through `agents::hand_over` →
+  anchor is due (`Schedule::due`): a missed slot runs once. NO RUN STACKS
+  BEHIND AN OPEN ONE, of any kind (scheduled, trigger, now, inputs, fix):
+  ONE RULE (`open_runs_sql` — made, waiting or running in the order's
+  generation, or running in any) read in the transaction that makes a run
+  (`create_order_task` makes none while one is open) and in the one that
+  starts it (`start_agent_task` cancels a run whose order has another open
+  — one another node made from its older view arrives queued); the callers'
+  own looks (`run_now`, `inputs_changed`, the scheduler) only word the
+  refusal. Every run goes through `agents::hand_over` →
   `dispatch` (policy, taint rule, daily limit); "Ask may use" is the one
   thing that doesn't apply. Its brief is the owner's words; a trigger adds
   IDS ONLY, each admitted by `flow_check` for the agent (a trigger whose
@@ -1721,17 +1746,34 @@ the design log 2026-07-14.
   `CONSUMED_DAYS` (none older is looked at) — carried by a move in
   the bundle — node-local by design: only the host fires it) and every look
   leaves it out, however many runs ago; a notification raised again is a
-  new event. The node-local mark (`orders::TriggerMark`) is only where to
+  new event. WHAT EVERY RUN RAISES ITSELF NEVER STARTS ONE: every agent
+  run's end notifies (origins `system:governance`, `system:orders`) and
+  publishes `operational.changed` and `notification.created`, so no trigger
+  names them (`RAISED_BY_RUNS_ORIGINS`/`_TOPICS`: refused by
+  `Trigger::check`, out of `TRIGGER_TOPICS`; one saved before never fires
+  and its order says why, and `checked_input` keeps it unchecked only for
+  an edit that doesn't name it and leaves the order off — so a pause always
+  goes through, and it is never switched on with it) — a run would start itself, or two orders each
+  other, for ever. The node-local mark (`orders::TriggerMark`) is only where to
   look next — since when (`resumed_at`: a resume starts it afresh), the
   episode rowid looked at, the topic last seen — saved once the run is
   made; with none it watches from when the order was switched on
   (`episodes_rowid_before` walks back in batches, the lock let go between
-  them). A REPORT is the agent's memory (`record_outcome`: trust `agent`,
+  them). It NEVER MOVES PAST A MEMORY THE LOOK WASN'T SHOWN: the store's
+  look stops at the last id it returns when its limit cut the list
+  (`episodes_after_rowid`), and a look with more to hand on than one run
+  takes stops before the first it left. A REPORT is the agent's memory (`record_outcome`: trust `agent`,
   writer `agent:<name>`, origin task, `output_labels` on the task, filed
   by `report_place` in the agent's compartment; every compartment
   clearance holds the agent's own reports of runs started under it as it
   is now — `agent_tasks.clearance_at`, `with_own_reports`, both twins) —
-  never the owner's words. ONE START PER TASK: `start_agent_task` moves
+  never the owner's words. A REPORT IS FILED BY THE CLEARANCE ITS RUN
+  STARTED UNDER, never the one held at its end: only while the agent still
+  holds that one (`agent_task_clearance_unchanged`) is the report placed by
+  it; a run whose clearance changed while it ran, or can't be told, files
+  its report in the vault (no agent reaches it at any level) — placed by
+  the narrower one, its area would let that area's agents read what the
+  run read under the wider. ONE START PER TASK: `start_agent_task` moves
   only a queued task to running, keeping the harness the run starts on
   (`agent_tasks.harness`; `procedure` for a procedure). Only STARTED runs
   set `started_at`, the window "this source is mine" reads; never give an
@@ -1780,8 +1822,17 @@ the design log 2026-07-14.
   `.env_clear().envs(child_env::inherited())` + only the envelope's run
   secrets, in its run folder (`HEARTHLOOM_WORKDIR` names the working
   folder, writable), with a temp folder of its own, a time limit that
-  covers its output too (what it leaves in its process group is killed;
-  the pipes are read only until the deadline) and bounded output. Its
+  covers its output too (the pipes are read only until the deadline) and
+  bounded output. NOTHING IT STARTS OUTLIVES ITS RUN: it starts a SESSION
+  OF ITS OWN (`own_session`: `setsid` — a new process group, named by its
+  pid, with no controlling terminal), and that group is killed at EVERY end
+  — a stop, the deadline, and a script that exited on its own leaving a
+  child with its output closed. Never give bubblewrap `--new-session`: it
+  puts the script in a group of its own, which `kill_group` misses
+  (`--die-with-parent` kills only the script, never its children); the
+  run's own session already keeps the terminal out of reach. The runner's
+  backstop (`expire_overdue`) fails a procedure still marked running only
+  past `procedure::LONGEST_RUN_SECS`, never by its agent's time limit. Its
   envelope
   is held by `sandbox-exec`/bubblewrap only when the sandbox is on and
   possible and the network is `none` or `open`; ANYTHING ELSE IS

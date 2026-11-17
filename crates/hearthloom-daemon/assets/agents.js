@@ -411,7 +411,7 @@ function ordersSection(agent) {
           <label class="meta agent-field order-w order-w-notification" hidden>origin <input class="order-origin" placeholder="plugin:scanner"></label>
           <label class="meta agent-field order-w order-w-notification" hidden>key starts with <input class="order-prefix" placeholder="act-now:"></label>
           <label class="meta agent-field order-w order-w-topic" hidden>event
-            <select class="order-topic">${(data.order_topics || ["operational.changed", "notification.created", "mail.matched"])
+            <select class="order-topic">${(data.order_topics || ["privacy.changed", "entity.renamed", "mail.matched"])
               .map((t) => `<option>${esc(t)}</option>`).join("")}</select></label>
           <label class="meta agent-field order-w order-w-episode order-w-notification order-w-topic" hidden>at most every
             <input class="order-gap" type="number" min="5" value="60" style="width:5em"> minutes</label>

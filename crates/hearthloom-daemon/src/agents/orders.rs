@@ -71,16 +71,26 @@ const TRIGGER_SCAN: usize = 5000;
 /// thinking lease counts it).
 const ALIVE_MINUTES: i64 = 20;
 
-/// Bus topics this node publishes that a trigger may name.
+/// Bus topics this node publishes that a trigger may name — never one in
+/// `RAISED_BY_RUNS_TOPICS`.
 pub const TRIGGER_TOPICS: &[&str] = &[
-    "operational.changed",
-    "notification.created",
     "privacy.changed",
     "entity.renamed",
     "extraction.applied",
     "nodes.changed",
     "mail.matched",
 ];
+
+/// WHAT EVERY RUN RAISES ITSELF NEVER STARTS ONE. Each agent run's end
+/// notifies (origin `system:governance`: its outcome, a wait; `ORIGIN`: an
+/// order's escalations) and publishes these topics on the bus (relayed to
+/// the other nodes). A trigger on any of them would be started again by its
+/// own run — or by another order's run, which its own run then starts in
+/// turn — for ever, once per interval. So no trigger names them: refused
+/// when the owner sets one (`Trigger::check`), and one saved before never
+/// fires (`trigger_hits`) and says why.
+pub const RAISED_BY_RUNS_ORIGINS: &[&str] = &[ORIGIN, "system:governance"];
+pub const RAISED_BY_RUNS_TOPICS: &[&str] = &["operational.changed", "notification.created"];
 
 /* ————— the schedule ————— */
 
@@ -362,9 +372,10 @@ impl Trigger {
             },
             Some("notification") => {
                 let origin = plain_token(raw["origin"].as_str().unwrap_or(""), "the origin", 80)?;
-                if origin == ORIGIN {
+                if RAISED_BY_RUNS_ORIGINS.contains(&origin.as_str()) {
                     return Err(anyhow!(
-                        "an order can't be started by orders' own notifications"
+                        "an order can't be started by notifications from {origin}: every agent \
+                         run raises them, so its own runs would start it again"
                     ));
                 }
                 let prefix = raw["key_prefix"].as_str().unwrap_or("").trim();
@@ -379,6 +390,12 @@ impl Trigger {
             }
             _ => {
                 let topic = raw["topic"].as_str().unwrap_or("").trim().to_string();
+                if RAISED_BY_RUNS_TOPICS.contains(&topic.as_str()) {
+                    return Err(anyhow!(
+                        "an order can't be started by {topic}: every agent run publishes it, so \
+                         its own runs would start it again"
+                    ));
+                }
                 if !TRIGGER_TOPICS.contains(&topic.as_str()) {
                     return Err(anyhow!(
                         "{topic:?} isn't a topic this node publishes (one of {TRIGGER_TOPICS:?})"
@@ -396,6 +413,18 @@ impl Trigger {
         serde_json::from_value(order.trigger.clone()?).ok()
     }
 
+    /// Does it name something every run raises itself (an order saved
+    /// before such triggers were refused)? Such a trigger never fires.
+    pub fn raised_by_runs(&self) -> bool {
+        match self {
+            Trigger::Notification { origin, .. } => {
+                RAISED_BY_RUNS_ORIGINS.contains(&origin.as_str())
+            }
+            Trigger::Topic { topic, .. } => RAISED_BY_RUNS_TOPICS.contains(&topic.as_str()),
+            Trigger::Episode { .. } => false,
+        }
+    }
+
     pub fn every(&self) -> Duration {
         let minutes = match self {
             Trigger::Episode { every_minutes, .. }
@@ -406,6 +435,16 @@ impl Trigger {
     }
 
     pub fn describe(&self) -> String {
+        if self.raised_by_runs() {
+            return format!(
+                "{} — never starts it: every agent run raises that itself",
+                self.describe_as_set()
+            );
+        }
+        self.describe_as_set()
+    }
+
+    fn describe_as_set(&self) -> String {
         let gap = |m: &u32| {
             if m.is_multiple_of(60) {
                 format!("at most every {} h", m / 60)
@@ -523,12 +562,30 @@ pub fn checked_input(
             None => held.cloned().flatten(),
         }
     };
+    let enabled = body.enabled.or(held.map(|h| h.enabled)).unwrap_or(true);
     let schedule = pick(&body.schedule, held.map(|h| &h.schedule))
         .map(|raw| Schedule::check(&raw).and_then(|s| Ok(serde_json::to_value(s)?)))
         .transpose()?;
-    let trigger = pick(&body.trigger, held.map(|h| &h.trigger))
-        .map(|raw| Trigger::check(&raw).and_then(|t| Ok(serde_json::to_value(t)?)))
-        .transpose()?;
+    let trigger = match pick(&body.trigger, held.map(|h| &h.trigger)) {
+        None => None,
+        Some(raw) => match Trigger::check(&raw) {
+            Ok(checked) => Some(serde_json::to_value(checked)?),
+            // one saved before triggers on what every run raises were
+            // refused, kept as it is (this edit doesn't name it) by an edit
+            // that leaves the order off — a pause: it never fires
+            // (`trigger_hits`), and the order can always be stopped. Never
+            // switched on with it.
+            Err(_)
+                if body.trigger.is_none()
+                    && !enabled
+                    && serde_json::from_value::<Trigger>(raw.clone())
+                        .is_ok_and(|t| t.raised_by_runs()) =>
+            {
+                Some(raw)
+            }
+            Err(err) => return Err(err),
+        },
+    };
     // an approval belongs to the folder of the agent it was given for:
     // another agent's folder needs its own
     let held_procedure = held.and_then(Procedure::of).map(|mut p| {
@@ -565,7 +622,6 @@ pub fn checked_input(
     // SWITCHED ON ONLY WHERE ITS AGENT LIVES: made on, resumed, or given to
     // another agent — it then runs here, from now (the store records this
     // node as its host)
-    let enabled = body.enabled.or(held.map(|h| h.enabled)).unwrap_or(true);
     let switching_on = enabled && held.is_none_or(|h| !h.enabled || h.agent_id != agent.id);
     let host = if switching_on {
         Some(switch_on_here(state, &agent)?)
@@ -583,6 +639,10 @@ pub fn checked_input(
         needs,
         enabled,
         host,
+        // the store refuses the edit if the order changed since this look
+        // (a pause, a move's pause, a peer's change — under the same stamp
+        // too): never written over
+        based_on: held.cloned(),
     })
 }
 
@@ -749,34 +809,63 @@ pub enum Host {
 }
 
 pub fn host(state: &AppState, agent_id: &str) -> Host {
-    if let Ok(Some(agent)) = state.store.agent(agent_id) {
-        return if !super::hosted_here(state, agent_id) {
-            Host::Leaving(agent)
-        } else if agent.enabled {
-            Host::Here(agent)
-        } else {
-            Host::Disabled(agent)
+    Hosts::default().of(state, agent_id)
+}
+
+/// WHERE AGENTS LIVE, AS ONE PASS SEES IT (a tick of the scheduler, a list
+/// of the orders' views): the agent directory and the node list are each
+/// read at most once for the whole pass — when an order's agent first
+/// lives elsewhere — never once per order. An agent configured here is
+/// looked up by its own row. What the pass decides is checked again by the
+/// store as it writes (`create_order_task`), so a look a moment old is
+/// never what lets a run be made.
+#[derive(Default)]
+pub struct Hosts {
+    directory: std::cell::OnceCell<HashMap<String, (AgentRow, String, String)>>,
+    alive: std::cell::OnceCell<std::collections::HashSet<String>>,
+}
+
+impl Hosts {
+    pub fn of(&self, state: &AppState, agent_id: &str) -> Host {
+        if let Ok(Some(agent)) = state.store.agent(agent_id) {
+            return if !super::hosted_here(state, agent_id) {
+                Host::Leaving(agent)
+            } else if agent.enabled {
+                Host::Here(agent)
+            } else {
+                Host::Disabled(agent)
+            };
+        }
+        let directory = self.directory.get_or_init(|| {
+            state
+                .store
+                .agent_directory()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(a, node_id, node)| (a.id.clone(), (a, node_id, node)))
+                .collect()
+        });
+        let Some((agent, node_id, node)) = directory.get(agent_id).cloned() else {
+            return Host::Gone;
         };
-    }
-    let Some((agent, node_id, node)) = state
-        .store
-        .agent_directory()
-        .unwrap_or_default()
-        .into_iter()
-        .find(|(a, _, _)| a.id == agent_id)
-    else {
-        return Host::Gone;
-    };
-    let cutoff = stamp(Utc::now() - Duration::minutes(ALIVE_MINUTES));
-    let alive = state.store.nodes().unwrap_or_default().iter().any(|n| {
-        n["node_id"].as_str() == Some(node_id.as_str())
-            && n["last_seen"].as_str().is_some_and(|t| t > cutoff.as_str())
-    });
-    Host::Elsewhere {
-        agent,
-        node_id,
-        node,
-        alive,
+        let alive = self.alive.get_or_init(|| {
+            let cutoff = stamp(Utc::now() - Duration::minutes(ALIVE_MINUTES));
+            state
+                .store
+                .nodes()
+                .unwrap_or_default()
+                .iter()
+                .filter(|n| n["last_seen"].as_str().is_some_and(|t| t > cutoff.as_str()))
+                .filter_map(|n| n["node_id"].as_str().map(String::from))
+                .collect()
+        });
+        let alive = alive.contains(&node_id);
+        Host::Elsewhere {
+            agent,
+            node_id,
+            node,
+            alive,
+        }
     }
 }
 
@@ -790,8 +879,10 @@ pub fn tick(state: &AppState, now: DateTime<Utc>) {
         return;
     };
     let me = super::node_id(state);
+    // where agents live: one look for the whole tick
+    let hosts = Hosts::default();
     for order in orders.iter().filter(|o| o.enabled) {
-        match host(state, &order.agent_id) {
+        match hosts.of(state, &order.agent_id) {
             Host::Here(agent) if order.host.as_deref() == Some(me.as_str()) => {
                 if let Err(err) = run_here(state, order, &agent, now) {
                     tracing::warn!("order {}: {err:#}", order.id);
@@ -944,6 +1035,11 @@ pub fn trigger_hits(
     trigger: &Trigger,
     now: DateTime<Utc>,
 ) -> Result<Option<Hits>> {
+    // one saved before such triggers were refused: every run raises what it
+    // names, so it would start itself again for ever
+    if trigger.raised_by_runs() {
+        return Ok(None);
+    }
     if last_fired(state, order, "trigger").is_some_and(|t| now - t < trigger.every()) {
         return Ok(None);
     }
@@ -959,14 +1055,14 @@ pub fn trigger_hits(
                 Some(after) => after,
                 None => state.store.episodes_rowid_before(&since, START_SCAN)?,
             };
-            let (ids, last_row) = state.store.episodes_after_rowid(
+            let (found, looked) = state.store.episodes_after_rowid(
                 after,
                 source,
                 episode_kind.as_deref(),
                 TRIGGER_SCAN,
                 TRIGGER_IDS * 5,
             )?;
-            mark.episode_rowid = Some(last_row);
+            let ids: Vec<String> = found.iter().map(|(_, id)| id.clone()).collect();
             let items: Vec<String> = ids.iter().map(|id| format!("episode:{id}")).collect();
             let consumed = state.store.order_consumed_among(&order.id, &items)?;
             let resolved = super::clearance::current_clearance(state, &agent.id);
@@ -980,24 +1076,44 @@ pub fn trigger_hits(
                 ),
                 ..Default::default()
             };
-            for label in state.store.episode_labels(&ids)? {
-                let Some(id) = label.id.clone() else {
+            // THE MARK MOVES ONLY PAST WHAT WAS LOOKED AT: each memory in
+            // rowid order is handed on, already consumed, or refused by the
+            // clearance; the look stops at the first one it may hand on but
+            // has no room for (it is left for the next look, which the
+            // consumed list keeps from handing on the others twice), and
+            // otherwise ends where the store's look did — never past a
+            // memory it wasn't shown (`episodes_after_rowid`)
+            let mut labels: HashMap<String, ContentLabel> = state
+                .store
+                .episode_labels(&ids)?
+                .into_iter()
+                .filter_map(|l| Some((l.id.clone()?, l)))
+                .collect();
+            let mut position = looked;
+            for (rowid, id) in &found {
+                let Some(label) = labels.remove(id) else {
                     continue;
                 };
-                if consumed.contains(&format!("episode:{id}")) {
-                    continue;
-                }
-                if flow_check(std::slice::from_ref(&label), &resolved, Channel::Brief).is_err() {
+                if consumed.contains(&format!("episode:{id}"))
+                    || flow_check(std::slice::from_ref(&label), &resolved, Channel::Brief).is_err()
+                {
                     continue;
                 }
                 if hits.ids.len() >= TRIGGER_IDS {
                     hits.more = true;
+                    position = found
+                        .iter()
+                        .take_while(|(r, _)| r < rowid)
+                        .last()
+                        .map(|(r, _)| *r)
+                        .unwrap_or(after);
                     break;
                 }
                 hits.consumed.push(format!("episode:{id}"));
-                hits.ids.push(id);
+                hits.ids.push(id.clone());
                 hits.labels.push(label);
             }
+            mark.episode_rowid = Some(position);
             if hits.ids.is_empty() {
                 // nothing it may hand on: what it looked over is behind it
                 mark.save(state, &order.id)?;
@@ -1216,7 +1332,8 @@ pub fn run_now(state: &AppState, order: &OrderRow) -> Result<AgentTaskRow> {
     fire(state, order, &agent, "now", &stamp(Utc::now()), None)?.ok_or_else(|| {
         anyhow!(
             "it can't run now: it runs only on the node it was last resumed on, while its agent \
-             lives there (or a run for this second exists)"
+             lives there, and never beside another run of it that hasn't finished (or a run for \
+             this second exists)"
         )
     })
 }
@@ -1230,6 +1347,15 @@ pub fn inputs_changed(state: &AppState, order: &OrderRow) -> Result<AgentTaskRow
     }
     let agent = find_agent(state, &order.agent_id)
         .map_err(|_| anyhow!("its agent is gone — give the order another"))?;
+    // never a second run behind an open one (the store checks it again as
+    // it makes the run)
+    if let Some(open) = state.store.order_open_run(&order.id)? {
+        return Err(anyhow!(
+            "it already has a run that hasn't finished ({}, {}) — say so again once it has",
+            open.id,
+            open.status
+        ));
+    }
     let at = stamp(Utc::now());
     let (mut brief, labels) = order_brief(order, "inputs", &at, None);
     brief.push_str(&format!(
@@ -1308,7 +1434,7 @@ fn agent_run(
         .ok_or_else(|| {
             anyhow!(
                 "it can't run now: it runs only on the node it was last resumed on, while its \
-                 agent lives there"
+                 agent lives there, and never beside another run of it that hasn't finished"
             )
         })
 }
@@ -1700,6 +1826,14 @@ pub fn state_of(
             "approve a commit of its procedure — it has nothing to run until then".into(),
         );
     }
+    if Schedule::of(order).is_none() && Trigger::of(order).is_some_and(|t| t.raised_by_runs()) {
+        return (
+            "waiting",
+            "its trigger never starts it: every agent run raises what it names — give it \
+             another trigger or a schedule"
+                .into(),
+        );
+    }
     if let Some(open) = open {
         return match open.status.as_str() {
             "running" => ("running", "a run is under way".into()),
@@ -1741,7 +1875,12 @@ pub fn state_of(
 /// An order as the owner sees it: the order, its agent and where it
 /// lives, its state, its last run, its next run.
 pub fn view(state: &AppState, order: &OrderRow, now: DateTime<Utc>) -> Value {
-    let host = host(state, &order.agent_id);
+    view_with(state, order, now, &Hosts::default())
+}
+
+/// `view`, where agents live read from the pass's one look (`Hosts`).
+fn view_with(state: &AppState, order: &OrderRow, now: DateTime<Utc>, hosts: &Hosts) -> Value {
+    let host = hosts.of(state, &order.agent_id);
     let (agent, node, here) = match &host {
         Host::Here(a) | Host::Disabled(a) => (Some(a.clone()), super::node_name(state), true),
         Host::Leaving(a) => (Some(a.clone()), String::new(), false),
@@ -1793,11 +1932,13 @@ pub fn view(state: &AppState, order: &OrderRow, now: DateTime<Utc>) -> Value {
 /// Every order as the owner sees it (the Desk and the Agents page).
 pub fn list_view(state: &AppState) -> Result<Value> {
     let now = Utc::now();
+    // where agents live: one look for the whole list
+    let hosts = Hosts::default();
     let orders: Vec<Value> = state
         .store
         .orders()?
         .iter()
-        .map(|o| view(state, o, now))
+        .map(|o| view_with(state, o, now, &hosts))
         .collect();
     let attention = orders
         .iter()

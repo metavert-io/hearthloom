@@ -1719,11 +1719,27 @@ pub fn preamble(agent: &AgentRow) -> String {
 /// another agent's — of runs started under the clearance it holds now (its
 /// stamp and value, `clearance_identity`): a report written under a wider
 /// clearance is not kept once it narrows.
-pub fn report_place(state: &AppState, agent_id: &str, sensitive: bool) -> (String, Vec<String>) {
-    if sensitive {
+///
+/// FILED BY THE CLEARANCE THE RUN STARTED UNDER, never the one held at the
+/// end: what the run read was cleared under the clearance it started with
+/// (`agent_tasks.clearance_at`), so a report filed under a clearance changed
+/// since — narrowed to another area while the run went on — would put what
+/// it read where that area's agents read it (by its area, past the
+/// own-reports rule). Only that value is known here, and only while the
+/// agent still holds it (`agent_task_clearance_unchanged`); a run whose
+/// clearance changed while it ran, or whose start clearance can't be told,
+/// files its report in the vault, which no agent reaches at any level — the
+/// owner reads it with the vault open. The vault here is a place no agent
+/// reads, not a label on what the text holds: the vault never reaches an
+/// agent, so a run not born of a vault-open ask quotes nothing private, and
+/// its task card shows its output to the owner as every such card does.
+pub fn report_place(state: &AppState, task: &AgentTaskRow) -> (String, Vec<String>) {
+    if task.sensitive {
         return ("private".into(), Vec::new());
     }
-    let clearance = state.store.agent_clearance(agent_id).unwrap_or_default();
+    let Ok(Some(clearance)) = state.store.agent_task_clearance_unchanged(&task.id) else {
+        return ("private".into(), Vec::new());
+    };
     if clearance.memory != hearthloom_core::store::MemoryLevel::Compartments {
         return ("personal".into(), Vec::new());
     }
@@ -1774,7 +1790,7 @@ fn record_outcome(
     } else {
         agent.harness.as_str()
     };
-    let (scope, projects) = report_place(state, &agent.id, task.sensitive);
+    let (scope, projects) = report_place(state, task);
     let draft = hearthloom_core::EpisodeDraft {
         source: "agent".into(),
         source_ref: format!("task:{}", task.id),
@@ -2150,7 +2166,8 @@ pub fn report(state: &AppState, task_id: &str, ok: bool, text: &str) -> Result<A
 
 /// The runner: takes tasks cleared to run for agents configured on THIS
 /// node (a task approved on the other node arrives by sync), and fails
-/// tasks that ran far past their agent's timeout.
+/// tasks that ran far past their time limit (their agent's; a procedure's,
+/// the longest one can last — `procedure::LONGEST_RUN_SECS`).
 pub async fn run_loop(state: AppState) {
     publish_all(&state);
     publish_self(&state);
@@ -2198,15 +2215,15 @@ pub async fn run_loop(state: AppState) {
                 }
             }
         }
-        expire_overdue(&state, &agents);
+        expire_overdue(&state, &agents, chrono::Utc::now());
     }
 }
 
-fn expire_overdue(state: &AppState, agents: &[AgentRow]) {
+/// Fail the running tasks that went far past their time limit by `now`.
+fn expire_overdue(state: &AppState, agents: &[AgentRow], now: chrono::DateTime<chrono::Utc>) {
     let Ok(tasks) = state.store.agent_tasks(200, true) else {
         return;
     };
-    let now = chrono::Utc::now();
     for task in tasks.iter().filter(|t| t.status == "running") {
         let Some(agent) = agents
             .iter()
@@ -2214,11 +2231,17 @@ fn expire_overdue(state: &AppState, agents: &[AgentRow]) {
         else {
             continue;
         };
-        let limit = agent.config["timeout_secs"]
-            .as_i64()
-            .unwrap_or(1800)
-            .clamp(60, 86_400)
-            + 300;
+        // a procedure runs by its own time limit (procedure.rs stops it
+        // there), never its agent's: the backstop waits out the longest a
+        // procedure's run can last
+        let limit = if task.preset.as_deref() == Some(hearthloom_core::store::PRESET_PROCEDURE) {
+            procedure::LONGEST_RUN_SECS as i64
+        } else {
+            agent.config["timeout_secs"]
+                .as_i64()
+                .unwrap_or(1800)
+                .clamp(60, 86_400)
+        } + 300;
         let started = chrono::DateTime::parse_from_rfc3339(&task.updated_at)
             .map(|t| t.with_timezone(&chrono::Utc));
         if started.is_ok_and(|t| (now - t).num_seconds() > limit) {
@@ -2254,21 +2277,29 @@ are node-local — so the receiver mints its own with the same areas. */
 /// while the synced ones are still on their way.
 ///
 /// A MOVE PAUSES THE AGENT'S STANDING ORDERS, here and before anything
-/// leaves: `pause_agent_orders` switches every order of it off (journaled,
-/// so the pause reaches every node) and cancels their runs that haven't
-/// started, in one store operation that also refuses while a task of it
-/// runs (a run in flight finishes here first) — no run of it is made or
-/// started here past it. This node's directory entry then says it is
-/// leaving (`publish_agent_here`, only over its own entry): from here this
-/// node names itself again only by taking the agent back, or when the other
-/// node definitely refused it and no other bundle of it this node handed
-/// out may still land there (`keep_after_refusal`). The orders run again
+/// leaves. This node first records the bundle as out (`MovesOut`,
+/// node-local) and its directory entry says it is leaving
+/// (`publish_agent_here`, only over its own entry), so no task of it — a
+/// standing order's run or any other — starts here past it
+/// (`start_agent_task` reads that record in the same store operation as
+/// the start; never the directory alone, which a live copy of this node's
+/// entry a peer sends back under the same stamp would turn live again).
+/// Then `pause_agent_orders` switches every order of it off
+/// (journaled, so the pause reaches every node) and cancels their runs that
+/// haven't started, in one store operation that also refuses while a task
+/// of it runs (a run in flight finishes here first; the agent then stays,
+/// `keep_after_refusal`) — a start can't slip in between the check and the
+/// move. From here this node names itself again only by taking the agent
+/// back, or when the other node definitely refused it and no other bundle
+/// of it this node handed out may still land there (`keep_after_refusal`).
+/// The orders run again
 /// only once the owner resumes them on the node the agent lands on — which
 /// records that node as their host — so no answer, a lost one, two moves at
 /// once or a refusal can leave an order running on two nodes. What its
 /// orders' triggers consumed travels too, so nothing is handed on twice.
 /// Each bundle carries a `move_id`, kept here among the agent's bundles
-/// still out (`MovesOut`) until the agent is taken back or forgotten, and
+/// still out (`MovesOut`) until the agent is taken back (forgetting it
+/// once it landed elsewhere keeps them, and with them the barrier), and
 /// names the stay it ends (`after`, `Stays`): of the bundles one stay hands
 /// out, a node takes the agent from one only — any other is refused there.
 /// And while one is out, every other bundle of it goes to the SAME node (its
@@ -2277,27 +2308,39 @@ are node-local — so the receiver mints its own with the same areas. */
 pub fn pack(state: &AppState, agent: &AgentRow, recipient_public_b64: &str) -> Result<Value> {
     let secrets = json!({"TOKEN": secret(&agent.id, "TOKEN"), "HOOK": secret(&agent.id, "HOOK")});
     let sealed = crate::peerkey::seal_to(recipient_public_b64, secrets.to_string().as_bytes())?;
-    {
+    let move_id = format!("mv_{}", uuid::Uuid::new_v4().simple());
+    let marked = {
+        // out before it says leaving, under the moves' lock: a refusal of
+        // another bundle of it never names this node again past this one
         let _turn = moves_turn();
         MovesOut::may_go_to(state, agent, recipient_public_b64)?;
+        MovesOut::add(state, agent, &move_id, recipient_public_b64)?;
+        state
+            .store
+            .publish_agent_here(agent, &node_id(state), &node_name(state), true, false)
+    };
+    if let Err(err) = marked {
+        // nothing left: it stays (its record of this bundle taken off)
+        keep_after_refusal(state, agent, &move_id);
+        return Err(err);
     }
-    state.store.pause_agent_orders(
+    crate::bus::touch(state, "operational.changed");
+    // OUT FIRST, THEN NOTHING RUNNING: from the moment this bundle is
+    // recorded out no task of it starts here (`start_agent_task` reads that
+    // node-local record as it starts one — a live copy of this node's entry
+    // a peer sends back can't undo it, as it can the entry saying leaving),
+    // so the pause's check that none runs can't be passed by a start in
+    // between. Refused (one runs), nothing left: it stays, as a definite
+    // refusal of its move would leave it.
+    if let Err(err) = state.store.pause_agent_orders(
         &Actor::new("system:agents-move"),
         &agent.id,
         true,
         "its agent is moving to another node",
-    )?;
-    let move_id = format!("mv_{}", uuid::Uuid::new_v4().simple());
-    {
-        // out before it says leaving, under the moves' lock: a refusal of
-        // another bundle of it never names this node again past this one
-        let _turn = moves_turn();
-        MovesOut::add(state, agent, &move_id, recipient_public_b64)?;
-        state
-            .store
-            .publish_agent_here(agent, &node_id(state), &node_name(state), true, false)?;
+    ) {
+        keep_after_refusal(state, agent, &move_id);
+        return Err(err);
     }
-    crate::bus::touch(state, "operational.changed");
     let consumed = match state.store.order_consumed_export(&agent.id) {
         Ok(consumed) => consumed,
         Err(err) => {
@@ -2323,7 +2366,8 @@ pub fn pack(state: &AppState, agent: &AgentRow, recipient_public_b64: &str) -> R
 /// only one of them may land: once this node has taken the agent from a
 /// stay (`taken`), any other bundle of that stay is out of date — the agent
 /// may have moved on since, even back to the node that packed it, which
-/// then forgot the bundles it had out (`MovesOut::clear`). `unpack` refuses
+/// then forgot the bundles it had out (`settle_adopted` clears `MovesOut`).
+/// `unpack` refuses
 /// such a bundle. Every stay taken is kept (one short name per move into
 /// this node): one dropped would let a late bundle of it land again.
 /// A stay is recorded as taken only in the transaction that names this
@@ -2418,7 +2462,9 @@ fn moves_turn() -> std::sync::MutexGuard<'static, ()> {
 /// THE BUNDLES OF AN AGENT THIS NODE HANDED OUT that may still land on the
 /// other node (node-local, `consolidation_state`, which doesn't sync): each
 /// `pack` adds its `move_id`; a definite refusal of one takes that one off;
-/// taking the agent back (`unpack`) or forgetting it clears them. A refusal
+/// only taking the agent back (`unpack`) clears them — forgetting it once
+/// it landed elsewhere doesn't, so no task of it starts here in between
+/// (`start_agent_task`). A refusal
 /// of one bundle says nothing of another — a pull's answer lost on its way
 /// can still be installed there — so this node names itself the agent's
 /// host again only once none is out. While any is out, the node they go to
@@ -2426,8 +2472,10 @@ fn moves_turn() -> std::sync::MutexGuard<'static, ()> {
 struct MovesOut;
 
 impl MovesOut {
+    /// Read by the store too: while one is out, no task of the agent starts
+    /// here (`start_agent_task`).
     fn key(agent_id: &str) -> String {
-        format!("agents.move.out.{agent_id}")
+        format!("{}{agent_id}", hearthloom_core::store::MOVES_OUT_KEY)
     }
 
     fn to_key(agent_id: &str) -> String {
@@ -2476,10 +2524,6 @@ impl MovesOut {
             .store
             .set_consolidation_state(&Self::to_key(&agent.id), recipient)?;
         Self::save(state, &agent.id, &out)
-    }
-
-    fn clear(state: &AppState, agent_id: &str) {
-        let _ = Self::save(state, agent_id, &[]);
     }
 }
 
@@ -2735,7 +2779,11 @@ fn settle_adopted(
 /// configuration. The directory row is left for the new host to update,
 /// and its governance row stays (`release_agent`): a clearance or charter
 /// changed here after the move was packed still reaches the new host by
-/// sync.
+/// sync. Its record of the bundles out stays too (`MovesOut`): it is what
+/// keeps a task of it queued here from starting — a runner that read the
+/// task before the move, and a directory entry naming this node live
+/// again (a peer's copy under the same stamp) while the new host's hasn't
+/// arrived — until the agent is taken back (`settle_adopted` clears it).
 pub fn forget(state: &AppState, agent: &AgentRow) -> Result<()> {
     let actor = Actor::new("system:agents-move");
     if let Some(key) = &agent.key_id {
@@ -2751,7 +2799,6 @@ pub fn forget(state: &AppState, agent: &AgentRow) -> Result<()> {
         let _ = hearthloom_core::secrets::set_env_vars(state.home.root(), &blank);
     }
     let _turn = moves_turn();
-    MovesOut::clear(state, &agent.id);
     state.store.release_agent(&actor, &agent.id)?;
     Ok(())
 }

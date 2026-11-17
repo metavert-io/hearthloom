@@ -245,8 +245,11 @@ or a peer's request.
   directory names as its host. If that machine is off, the order waits and
   says so (and you're told it missed a run); no other machine runs it. A
   slot that passed while it was off runs once when it's back — never once
-  per slot missed — and an order never queues a second run behind one that
-  hasn't finished.
+  per slot missed — and an order never queues a second run of any kind
+  ("run now", "inputs changed" and a fix included) behind one that hasn't
+  finished; one another machine made before it heard of the first is
+  cancelled instead of starting. An edit made from an order as it was
+  before a pause or another change reached it is refused — look again.
 - **Triggers** (new memories of a source, a notification from a named
   origin whose key starts with a prefix, or an event this node publishes
   on its bus) fire at most once in their interval and hand the run only
@@ -256,17 +259,26 @@ or a peer's request.
   older is looked at — and carried when its agent moves), so something it
   already handed on never starts it again, however many runs or months ago
   (a notification raised again by its origin does, reading one doesn't); and it watches from when the order was switched on, so what
-  arrives before the first look still counts.
+  arrives before the first look still counts, and no memory is passed over
+  however many arrive at once. A trigger can't name what every agent run
+  raises itself — notifications from `system:governance` or
+  `system:orders`, the events `operational.changed` and
+  `notification.created` — since its own runs would start it again for
+  ever; an order saved with one before never fires and says so. It can
+  still be paused (its trigger kept as it is); to switch it on again, give
+  it another trigger or none.
 - **Pausing or deleting ends what hasn't started**: a run still waiting
   (for its budget, an account, or your OK) is cancelled when its order is
   paused or deleted. A resume starts fresh: no slot from before it runs,
   and no run made before it — or on another machine — starts, whatever
   the machines' clocks say.
-- **Moving the agent pauses its orders**: the move switches every order of
-  the agent off (recorded like any change) and cancels their runs that
-  haven't started, on the machine it leaves before anything leaves it, and
-  again on the machine it lands on. A run already under way finishes where
-  it started (a move waits for it). The orders run again only once you
+- **Moving the agent pauses its orders**: the move first marks the agent
+  as leaving (on the machine itself, where nothing another machine sends
+  back can undo it), so no task of it starts there any more, then switches every
+  order of the agent off (recorded like any change) and cancels their runs
+  that haven't started, on the machine it leaves before anything leaves it,
+  and again on the machine it lands on. A run already under way finishes
+  where it started (a move waits for it; the agent stays). The orders run again only once you
   resume them on the machine the agent landed on. A move that gets no
   answer, two moves at once or a refused one can't leave an order running
   on two machines: each order runs only on the one machine it was resumed
@@ -284,7 +296,10 @@ or a peer's request.
 - **Reports are the agent's memories**: an `agent_task` memory written by
   the agent (trust `agent`, never your words), its origin naming the run,
   filed in the agent's compartment (the first life area its clearance
-  names, linked to the Projects it names). Every compartment clearance
+  names, linked to the Projects it names) as its clearance was when the
+  run started; if you change the clearance while a run is under way, that
+  run's report goes into the vault instead, where no agent reads it — you
+  do, with the vault unlocked. Every compartment clearance
   holds the agent's own reports, so an agent limited to sources alone
   (`source:git`) reads its reports back too — never another agent's. Only
   reports of runs started under its clearance as it is now count this
@@ -333,7 +348,9 @@ environment plus the run secrets its agent's envelope names, in its run's
 read-only copy of the commit (`HEARTHLOOM_WORKDIR` names the agent's
 working folder, where it may write), with a temp folder of its own
 (`TMPDIR`), under a time limit that covers its
-output too (what it leaves running is stopped when it exits); its
+output too, in a session of its own with no terminal (what it leaves
+running is stopped when it exits, is stopped, or runs out of time — also a
+background program whose output it closed); its
 writes and network are held by the platform sandbox the bridge uses
 (`sandbox-exec` on macOS, bubblewrap on Linux) when the envelope's sandbox
 is on and its network is `none` or `open`. Where that can't hold (the

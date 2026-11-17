@@ -1053,7 +1053,12 @@ gone quiet escalates the missed run. Its anchor is the last slot fired,
 read from the synced runs, or when the order was last switched on: only
 the latest slot at or before now that is past it is due, so a node that
 was down runs a missed slot once. An order never stacks a run behind an
-open one. Triggers fire at most once per interval and carry ids only: new
+open one, of any kind (scheduled, trigger, "run now", "inputs changed", a
+fix): one rule (`open_runs_sql`) read in the store operation that makes a
+run — none is made while one is open — and in the one that starts it — a
+run that arrived from another node beside an open one is cancelled. Where
+agents live is read once per tick (and once per list of the orders'
+views, `orders::Hosts`), never once per order. Triggers fire at most once per interval and carry ids only: new
 memories of a source (found by a node-local rowid position, never a scan
 of the source; private and superseded ones never, and only those the
 agent's clearance admits), a notification from a named origin whose key
@@ -1069,14 +1074,34 @@ says where to look next — since when (the last switch-on: a resume starts
 it afresh), the last memory looked at, the topic last seen — so with no
 mark it watches from when the order was switched on (the start is looked
 for from the end a batch at a time, the store lock let go between
-batches), and a lost mark hands nothing on twice.
+batches), and a lost mark hands nothing on twice. The mark never moves past
+a memory a look wasn't shown: a look cut by its limit stops at the last
+memory it returned, and one with more to hand on than a run takes stops
+before the first it left for the next run. No trigger names what every
+agent run raises itself — notifications from `system:governance` or
+`system:orders`, the topics `operational.changed` and
+`notification.created` — or a run would start itself (or two orders each
+other) for ever; one saved before never fires and says why, and an edit
+that leaves its order off (a pause) keeps it as it is — it is never
+switched on again with it.
+
+An edit of an order is read, compared and written in one transaction and
+is refused when the order changed since the look it was made from (a
+pause, a move's pause, a peer's change — compared as the whole row, since
+a peer's change can carry the same stamp), never written over it.
 
 **A move pauses the agent's orders.** `agents::pack` — for a push or a
-pull alike — switches every order of the agent off (journaled, its stamp
-moved, so the pause reaches every node) and cancels their runs that
-haven't started, in one store operation that refuses while a task of the
-agent is running (a run in flight finishes where it started, before the
-move); then this node's directory entry says the agent is leaving. The
+pull alike — first records the bundle as out (node-local) and has this
+node's directory entry say the agent is leaving, so no task of it starts
+here from then (`start_agent_task` reads that node-local record as it
+starts any task, a standing order's run or not — a live copy of this
+node's entry a peer sends back under the same stamp can turn the
+directory live again, never the record); then
+it switches every order of the agent off (journaled, its stamp moved, so
+the pause reaches every node) and cancels their runs that haven't
+started, in one store operation that refuses while a task of the agent is
+running (a run in flight finishes where it started, before the move, and
+the agent stays) — so no start slips in between that check and the move. The
 bundle carries the agent, its sealed secrets, its clearance and charter
 with their stamps, and what its orders consumed — no runs, no positions,
 no hold. `unpack` pauses the orders it holds there too, before the agent
@@ -1085,7 +1110,9 @@ the node the agent landed on, which becomes their host. A node names
 itself an agent's host only by making it or taking it, or when the other
 node definitely refused its move and no other bundle of it this node
 handed out is still out (`keep_after_refusal`: each bundle carries a
-`move_id`, kept here until the agent is taken back or forgotten — a pull's
+`move_id`, kept here until the agent is taken back — forgetting it once
+it landed elsewhere keeps them, so no task of it queued here starts while
+this node's directory still names it — a pull's
 answer lost on its way can still be installed there, so the refusal of a
 push alone never names this node again while one is out; and while one
 is out, every other bundle goes to the same node, named by its public
@@ -1113,7 +1140,11 @@ reads it.
 episode, trust `agent`, written by `agent:<name>`, its origin naming the
 run (whose labels — `output_labels` — say what it carried), filed in the
 agent's compartment (`agents::report_place`: the first life area its
-clearance names, linked to the Projects it names). Every compartment
+clearance names, linked to the Projects it names) — by the clearance the
+run STARTED under, never the one held at its end: a run whose clearance
+changed while it ran (or can't be told) files its report in the vault,
+which no agent reaches, since filed by the narrower clearance its area
+would let that area's agents read what the run read under the wider. Every compartment
 clearance also holds the agent's OWN reports (`CompartmentFilter::
 with_own_reports`, both twins: source `agent`, the recorded origin naming
 one of its tasks — `ContentLabel::report_of` — whose run started under
@@ -1185,8 +1216,14 @@ exactly the envelope's run secrets, in its run folder's read-only copy of
 the commit (`HEARTHLOOM_WORKDIR` names the working folder, which it may
 write in), with its own temp
 folder, a time limit and bounded output — the limit covers the output
-too: what the script leaves running in its process group is stopped when
-it exits, and its output is read only until the deadline. The folder's
+too, and its output is read only until the deadline. Nothing it starts
+outlives the run: it starts in a session of its own (a new process group
+with no controlling terminal), and that group is killed at every end — a
+stop, the deadline, and a script that exited leaving a child behind with
+its output closed (bubblewrap gets no `--new-session`, which would move the
+script into a group of its own the kill misses). The runner's backstop
+for runs that never came back fails a procedure only past the longest a
+procedure's run can last, never by its agent's time limit. The folder's
 own `.claude/settings.json` (whether it widens Claude Code's sandbox) is
 read in a child process given two seconds (`child_env::run_within`, as
 `mount_alive` probes a mount), without following a link

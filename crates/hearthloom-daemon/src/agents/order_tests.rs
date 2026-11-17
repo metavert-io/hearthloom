@@ -112,6 +112,7 @@ fn order_in(
         needs: vec!["read".into()],
         enabled: true,
         host: Some(node_id(state)),
+        based_on: None,
     }
 }
 
@@ -3178,4 +3179,698 @@ fn publish_agent_here_left(state: &AppState, agent: &AgentRow) {
         .store
         .publish_agent_here(agent, &node_id(state), &node_name(state), true, false)
         .unwrap();
+}
+
+/// A clearance of these life areas.
+fn areas(names: &[&str]) -> hearthloom_core::store::Clearance {
+    hearthloom_core::store::Clearance::check(&json!({
+        "memory": "compartments",
+        "compartments": names.iter().map(|a| format!("area:{a}")).collect::<Vec<_>>(),
+    }))
+    .unwrap()
+}
+
+/// A task of `agent`, queued and started here (its run records the
+/// clearance it starts under).
+fn started_task(state: &AppState, agent: &AgentRow) -> AgentTaskRow {
+    let task = state
+        .store
+        .create_agent_task(&owner(), None, Some(&agent.id), "r", "b", &[], None, false)
+        .unwrap();
+    state
+        .store
+        .set_agent_task_status(&owner(), &task.id, "queued", None, None, None)
+        .unwrap();
+    match state
+        .store
+        .start_agent_task(
+            &owner(),
+            &task.id,
+            &node_id(state),
+            "here",
+            false,
+            "claude_code",
+        )
+        .unwrap()
+    {
+        hearthloom_core::store::TaskStart::Started(task) => *task,
+        other => panic!("not started: {other:?}"),
+    }
+}
+
+/// Memories of `source` in one life area, in the order given.
+fn land(state: &AppState, source: &str, refs: &[String], scope: &str) {
+    let episodes = refs
+        .iter()
+        .map(|r| hearthloom_core::EpisodeDraft {
+            source: source.into(),
+            source_ref: r.clone(),
+            kind: "entry".into(),
+            title: format!("entry {r}"),
+            body: format!("words of {r}"),
+            event_time: hearthloom_core::EventTime::parse_rfc3339(
+                "2026-11-15T09:00:00Z",
+                hearthloom_core::TimeUncertainty::Exact,
+            )
+            .unwrap(),
+            trust: "self".into(),
+            scope: Some(scope.into()),
+            entities: vec![],
+            edges: vec![],
+        })
+        .collect();
+    state
+        .store
+        .apply_batch(
+            &state.home,
+            &hearthloom_core::IngestBatch {
+                actor: "human:dashboard".into(),
+                session_id: None,
+                episodes,
+            },
+        )
+        .unwrap();
+}
+
+/// A REPORT IS FILED BY THE CLEARANCE ITS RUN STARTED UNDER: a run starts
+/// while its agent is cleared for health, and the owner narrows the agent
+/// to work before the run ends. Its report never lands in work — neither the
+/// narrowed agent nor another agent cleared for work reads it, by the flow
+/// check (`admits`) or by a read under their compartments (the SQL twin) —
+/// while a run that ends under the clearance it started with files its
+/// report in that clearance's compartment.
+#[tokio::test]
+async fn test_a_report_is_filed_by_the_clearance_its_run_started_under() {
+    let (state, _tmp) = state();
+    let hand = new_agent(&state, "Hand", json!({}));
+    let other = new_agent(&state, "Other", json!({}));
+    for (agent, area) in [(&hand, "health"), (&other, "work")] {
+        state
+            .store
+            .agent_clearance_set(&owner(), &agent.id, &areas(&[area]))
+            .unwrap();
+    }
+    let reads = |agent: &AgentRow, report: &str| {
+        let labels = state.store.episode_labels(&[report.to_string()]).unwrap();
+        let by_check = flow_check(
+            &labels,
+            &clearance::current_clearance(&state, &agent.id),
+            Channel::Read,
+        )
+        .is_ok();
+        let filter = state.store.resolve_clearance(&agent.id).unwrap().filter;
+        let scope = hearthloom_core::store::ReadScope::with_compartments("agent:test", filter);
+        let _as_the_agent = scope.enter();
+        let by_read = state.store.episode(report).unwrap().is_some();
+        assert_eq!(by_check, by_read, "the two twins agree");
+        by_check
+    };
+    // ended under the clearance it started with: in its compartment
+    let kept = started_task(&state, &hand);
+    let report = record_outcome(&state, &hand, &kept, true, "a health reading");
+    let labels = state
+        .store
+        .episode_labels(std::slice::from_ref(&report))
+        .unwrap();
+    assert_eq!(labels[0].area.as_deref(), Some("health"));
+    assert!(reads(&hand, &report), "its own report, in its compartment");
+    assert!(!reads(&other, &report));
+    // narrowed to work while it ran
+    let narrowed = started_task(&state, &hand);
+    state
+        .store
+        .agent_clearance_set(&owner(), &hand.id, &areas(&["work"]))
+        .unwrap();
+    let report = record_outcome(&state, &hand, &narrowed, true, "a health reading");
+    let labels = state
+        .store
+        .episode_labels(std::slice::from_ref(&report))
+        .unwrap();
+    assert_ne!(labels[0].area.as_deref(), Some("work"), "{labels:?}");
+    assert!(!reads(&hand, &report), "the narrowed agent");
+    assert!(!reads(&other, &report), "another agent cleared for work");
+}
+
+/// AN EPISODE TRIGGER NEVER LOOKS PAST A MEMORY IT WASN'T SHOWN: more
+/// memories its agent may not read come first than one look returns, then
+/// one it may read — that one still starts a run; and of more memories it
+/// may read than one run hands on, the rest start the next run, none twice.
+#[tokio::test]
+async fn test_an_episode_trigger_never_skips_what_a_look_left_out() {
+    let (state, _tmp) = state();
+    let worker = new_agent(&state, "Worker", json!({}));
+    state
+        .store
+        .agent_clearance_set(&owner(), &worker.id, &areas(&["work"]))
+        .unwrap();
+    let order = state
+        .store
+        .order_create(
+            &owner(),
+            &order_in(
+                &state,
+                &worker,
+                None,
+                Some(json!({"kind": "episode", "source": "journal", "every_minutes": 5})),
+            ),
+        )
+        .unwrap();
+    let now = Utc::now();
+    orders::tick(&state, now); // the first look starts watching
+    let refs = |prefix: &str, n: usize| (0..n).map(|i| format!("{prefix}{i}")).collect::<Vec<_>>();
+    land(&state, "journal", &refs("health-", 100), "health");
+    land(&state, "journal", &refs("work-", 1), "work");
+    for _ in 0..3 {
+        orders::tick(&state, now);
+    }
+    let runs = state.store.order_runs(&order.id, 10).unwrap();
+    assert_eq!(runs.len(), 1, "the memory past the first look was skipped");
+    assert!(runs[0]
+        .brief
+        .contains(&hearthloom_core::ids::episode_id("journal", "work-0")));
+    finish(&state, &runs[0]);
+    // more than one run hands on
+    land(&state, "journal", &refs("more-", 25), "work");
+    orders::tick(&state, now + Duration::minutes(6));
+    let first = state.store.order_runs(&order.id, 10).unwrap().remove(0);
+    finish(&state, &first);
+    orders::tick(&state, now + Duration::minutes(12));
+    let second = state.store.order_runs(&order.id, 10).unwrap().remove(0);
+    assert_ne!(first.id, second.id, "the rest started no run");
+    for i in 0..25 {
+        let id = hearthloom_core::ids::episode_id("journal", &format!("more-{i}"));
+        let handed = [&first, &second]
+            .iter()
+            .filter(|r| r.brief.contains(&id))
+            .count();
+        assert_eq!(handed, 1, "more-{i} handed on {handed} times");
+    }
+}
+
+/// NOTHING A PROCEDURE STARTED OUTLIVES ITS RUN, however it ended: a script
+/// that starts a background child with its output closed and exits at once
+/// is done — and that child is gone with it, not left running past the run.
+#[tokio::test]
+async fn test_a_procedure_that_exits_takes_its_background_child_with_it() {
+    let (state, tmp) = state();
+    envelope::pretend_sandbox_for_test(Some(false));
+    let work = tmp.path().join("work");
+    let commit = repo(
+        &work,
+        "sleep 60 >/dev/null 2>&1 &\necho $! > \"$HEARTHLOOM_WORKDIR/child.pid\"\necho started",
+    );
+    let keeper = new_agent(&state, "Keeper", json!({"workdir": work}));
+    set_envelope(
+        &state,
+        &keeper,
+        json!({"network": "none", "sandbox": false}),
+    );
+    let keeper = state.store.agent(&keeper.id).unwrap().unwrap();
+    auto(&state, &keeper, &["files", "web", "other"]);
+    let order = procedure_order(&state, &keeper, &commit);
+    let done = run_at(&state, &keeper, &order, "2026-11-15T10:00:00Z").await;
+    envelope::pretend_sandbox_for_test(None);
+    assert_eq!(done.status, "done", "{:?}", done.error);
+    let pid: i32 = std::fs::read_to_string(work.join("child.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: signal 0 only asks whether the process exists
+    let alive = || unsafe { libc::kill(pid, 0) } == 0;
+    let mut gone = false;
+    for _ in 0..30 {
+        if !alive() {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if !gone {
+        // SAFETY: the test's own leftover child
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(gone, "its background child outlived the run");
+}
+
+/// A PROCEDURE'S RUN IS EXPIRED BY ITS OWN LIMIT, NEVER ITS AGENT'S: a
+/// procedure may run an hour, past its agent's time limit; the runner's
+/// backstop leaves it running there — while an agent run that long is
+/// failed — and fails it only past the longest a procedure's run can last.
+#[tokio::test]
+async fn test_a_procedure_run_expires_by_its_own_limit_never_its_agents() {
+    let (state, _tmp) = state();
+    let keeper = new_agent(&state, "Keeper", json!({"timeout_secs": 1800}));
+    let mut input = order_in(&state, &keeper, daily(), None);
+    input.procedure = Some(json!({"path": "run.sh", "commit": "a".repeat(40),
+                                  "approved_at": "2026-11-15T00:00:00Z", "timeout_secs": 3600}));
+    let order = state.store.order_create(&owner(), &input).unwrap();
+    let run = orders::fire(&state, &order, &keeper, "now", "2026-11-15T10:00:00Z", None)
+        .unwrap()
+        .expect("a run was made");
+    assert_eq!(run.preset.as_deref(), Some("procedure"));
+    let run = state
+        .store
+        .set_agent_task_status(&owner(), &run.id, "running", None, None, None)
+        .unwrap();
+    let agent_run = started_task(&state, &keeper);
+    let from = t(&run.updated_at);
+    let status = |id: &str| state.store.agent_task(id).unwrap().unwrap().status;
+    // 40 minutes in: past the agent's limit (and its grace), within the
+    // procedure's
+    let agents = std::slice::from_ref(&keeper);
+    expire_overdue(&state, agents, from + Duration::minutes(40));
+    assert_eq!(status(&agent_run.id), "failed", "an agent run that long");
+    assert_eq!(
+        status(&run.id),
+        "running",
+        "the procedure is within its limit"
+    );
+    // past the longest a procedure's run can last: failed
+    expire_overdue(
+        &state,
+        agents,
+        from + Duration::seconds(procedure::LONGEST_RUN_SECS as i64 + 301),
+    );
+    assert_eq!(status(&run.id), "failed");
+}
+
+/// WHAT EVERY RUN RAISES ITSELF NEVER STARTS ONE: a trigger on the
+/// notifications agent runs raise, or on the topics every run publishes,
+/// is refused; and one saved before — whose own run's outcome would start
+/// it again for ever — never fires, and its order says why.
+#[tokio::test]
+async fn test_a_trigger_never_names_what_every_run_raises() {
+    let (state, _tmp) = state();
+    for raw in [
+        json!({"kind": "notification", "origin": "system:governance"}),
+        json!({"kind": "notification", "origin": orders::ORIGIN}),
+        json!({"kind": "topic", "topic": "operational.changed"}),
+        json!({"kind": "topic", "topic": "notification.created"}),
+    ] {
+        assert!(orders::Trigger::check(&raw).is_err(), "{raw}");
+    }
+    assert!(orders::Trigger::check(&json!({"kind": "topic", "topic": "privacy.changed"})).is_ok());
+    // saved before they were refused
+    let hand = new_agent(&state, "Hand", json!({}));
+    let by_outcome = state
+        .store
+        .order_create(
+            &owner(),
+            &order_in(
+                &state,
+                &hand,
+                None,
+                Some(
+                    json!({"kind": "notification", "origin": "system:governance",
+                             "key_prefix": "", "every_minutes": 5}),
+                ),
+            ),
+        )
+        .unwrap();
+    let listener = new_agent(&state, "Listener", json!({}));
+    let by_topic = state
+        .store
+        .order_create(
+            &owner(),
+            &order_in(
+                &state,
+                &listener,
+                None,
+                Some(json!({"kind": "topic", "topic": "operational.changed", "every_minutes": 5})),
+            ),
+        )
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    // an agent run ends: its outcome is notified and the topics published
+    let other = new_agent(&state, "Other", json!({}));
+    let task = started_task(&state, &other);
+    record_outcome(&state, &other, &task, true, "done");
+    let now = Utc::now();
+    orders::saw_topic("operational.changed", now);
+    orders::tick(&state, now + Duration::seconds(1));
+    orders::tick(&state, now + Duration::minutes(6));
+    for order in [&by_outcome, &by_topic] {
+        assert!(
+            state.store.order_runs(&order.id, 10).unwrap().is_empty(),
+            "{} fired on what a run raised",
+            order.name
+        );
+        let view = orders::view(&state, order, now);
+        assert_eq!(view["state"], "waiting", "{view}");
+        assert!(view["why"].as_str().unwrap().contains("never starts it"));
+    }
+}
+
+/// AN ORDER WITH A TRIGGER NOW REFUSED CAN ALWAYS BE PAUSED: one saved
+/// before triggers on what every run raises were refused, with a schedule
+/// that still runs it, is paused through the route — its trigger kept as
+/// it is, never firing — and is never switched on again with it.
+#[tokio::test]
+async fn test_an_order_with_a_trigger_now_refused_can_be_paused() {
+    let (state, _tmp) = state();
+    let hand = new_agent(&state, "Hand", json!({}));
+    let order = state
+        .store
+        .order_create(
+            &owner(),
+            &order_in(
+                &state,
+                &hand,
+                daily(),
+                Some(json!({"kind": "topic", "topic": "operational.changed", "every_minutes": 5})),
+            ),
+        )
+        .unwrap();
+    let (admin_row, admin) = state
+        .store
+        .create_api_key_scoped(&owner(), "cli", &["admin".to_string()], None, None)
+        .unwrap();
+    {
+        let _me = hearthloom_core::store::enter_viewer(&format!("key:{}", admin_row.id));
+        state.store.vault_unlock(5);
+    }
+    let app = crate::http::router(state.clone());
+    let call = |uri: String| {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {admin}"))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from("{}"))
+            .unwrap();
+        let app = app.clone();
+        async move { app.oneshot(request).await.unwrap().status() }
+    };
+    let id = &order.id;
+    assert_eq!(call(format!("/v1/orders/{id}/pause")).await, StatusCode::OK);
+    let held = state.store.order(id).unwrap().unwrap();
+    assert!(!held.enabled, "paused");
+    assert_eq!(held.trigger, order.trigger, "its trigger kept as it was");
+    // never switched on again with it
+    assert_eq!(
+        call(format!("/v1/orders/{id}/resume")).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!state.store.order(id).unwrap().unwrap().enabled);
+}
+
+/// AN EDIT NEVER WRITES OVER A CHANGE THAT LANDED WHILE IT WAS MADE: the
+/// owner's edit is made from the order as read; another change (an edit
+/// elsewhere, a move's pause) lands before it is written. The edit is
+/// refused — the change stays — and one made from a fresh look goes through.
+#[tokio::test]
+async fn test_an_edit_made_from_a_stale_look_never_writes_over_a_change() {
+    let (state, _tmp) = state();
+    let hand = new_agent(&state, "Hand", json!({}));
+    let order = state
+        .store
+        .order_create(&owner(), &order_in(&state, &hand, daily(), None))
+        .unwrap();
+    let edit = |raw: Value, held: &OrderRow| {
+        let body = serde_json::from_value::<orders::OrderBody>(raw).unwrap();
+        orders::checked_input(&state, &body, Some(held)).unwrap()
+    };
+    // the report is edited from this look…
+    let looked = state.store.order(&order.id).unwrap().unwrap();
+    let stale = edit(json!({"report": "Five lines."}), &looked);
+    // …while the objective is changed elsewhere
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let changed = state
+        .store
+        .order_update(
+            &owner(),
+            &order.id,
+            &edit(json!({"objective": "Summarise the week."}), &looked),
+        )
+        .unwrap();
+    assert!(state
+        .store
+        .order_update(&owner(), &order.id, &stale)
+        .is_err());
+    let held = state.store.order(&order.id).unwrap().unwrap();
+    assert_eq!(held.objective, "Summarise the week.", "never written over");
+    assert_eq!(held.report, order.report);
+    // a move's pause lands between a look and its edit: still paused
+    let stale = edit(json!({"report": "Five lines."}), &changed);
+    state
+        .store
+        .pause_agent_orders(&owner(), &hand.id, false, "its agent is moving")
+        .unwrap();
+    assert!(state
+        .store
+        .order_update(&owner(), &order.id, &stale)
+        .is_err());
+    let held = state.store.order(&order.id).unwrap().unwrap();
+    assert!(!held.enabled, "the pause stays");
+    // from a fresh look it goes through, still paused
+    let fresh = edit(json!({"report": "Five lines."}), &held);
+    let saved = state
+        .store
+        .order_update(&owner(), &order.id, &fresh)
+        .unwrap();
+    assert_eq!(saved.report, "Five lines.");
+    assert!(!saved.enabled);
+}
+
+/// "INPUTS CHANGED" NEVER STACKS A RUN BEHIND AN OPEN ONE: while a run of
+/// the order hasn't finished, it is refused and makes no run; once it has,
+/// it makes one.
+#[tokio::test]
+async fn test_inputs_changed_never_stacks_a_run_behind_an_open_one() {
+    let (state, _tmp) = state();
+    let keeper = new_agent(&state, "Keeper", json!({}));
+    let mut input = order_in(&state, &keeper, daily(), None);
+    input.procedure = Some(json!({"path": "run.sh", "commit": "a".repeat(40),
+                                  "approved_at": "2026-11-15T00:00:00Z", "timeout_secs": 60}));
+    let order = state.store.order_create(&owner(), &input).unwrap();
+    let open = orders::fire(&state, &order, &keeper, "now", "2026-11-15T10:00:00Z", None)
+        .unwrap()
+        .expect("a run was made");
+    assert!(orders::inputs_changed(&state, &order).is_err());
+    assert_eq!(state.store.order_runs(&order.id, 10).unwrap().len(), 1);
+    finish(&state, &open);
+    let made = orders::inputs_changed(&state, &order).unwrap();
+    assert_eq!(orders::slot_of(&made).unwrap().0, "inputs");
+    assert_eq!(state.store.order_runs(&order.id, 10).unwrap().len(), 2);
+}
+
+/// NO TASK OF A MOVING AGENT STARTS HERE: once a move began, an ordinary
+/// task queued for the agent doesn't start on the node it leaves (it stays
+/// queued and follows the agent); and a move refused because a task of it
+/// runs leaves the agent hosted here, its orders on.
+#[tokio::test]
+async fn test_no_task_of_a_moving_agent_starts_where_it_leaves() {
+    let (state, tmp) = state();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let claude = script(
+        tmp.path(),
+        "claude.sh",
+        concat!(
+            "cat <<EOF\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ran"}"#,
+            "\nEOF"
+        ),
+    );
+    let hand = new_agent(
+        &state,
+        "Hand",
+        json!({"workdir": work, "claude_path": claude}),
+    );
+    let order = state
+        .store
+        .order_create(&owner(), &order_in(&state, &hand, daily(), None))
+        .unwrap();
+    // a task of it runs: the move is refused, and nothing changed
+    let running = started_task(&state, &hand);
+    assert!(packed(&state, &hand).is_err());
+    assert!(hosted_here(&state, &hand.id), "it stays here");
+    assert!(state.store.order(&order.id).unwrap().unwrap().enabled);
+    finish(&state, &running);
+    // a task queued for it when the move begins never starts here
+    let queued = state
+        .store
+        .create_agent_task(&owner(), None, Some(&hand.id), "r", "b", &[], None, false)
+        .unwrap();
+    let queued = state
+        .store
+        .set_agent_task_status(&owner(), &queued.id, "queued", None, None, None)
+        .unwrap();
+    packed(&state, &hand).unwrap();
+    run_one_for_test(state.clone(), hand.clone(), queued.clone()).await;
+    let held = state.store.agent_task(&queued.id).unwrap().unwrap();
+    assert_eq!(held.status, "queued", "{:?}", held.result);
+}
+
+/// A LIVE COPY SYNCED BACK NEVER OPENS A MOVE'S BARRIER: once the move
+/// checked that nothing of the agent runs, a peer sends back a live copy of
+/// this node's entry under the leaving entry's stamp (written live in the
+/// same second), which the directory's tie takes. A task queued for the
+/// agent still doesn't start here.
+#[tokio::test]
+async fn test_a_live_entry_synced_back_never_lets_a_moving_agents_task_start() {
+    let (state, tmp) = state();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let claude = script(
+        tmp.path(),
+        "claude.sh",
+        concat!(
+            "cat <<EOF\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ran"}"#,
+            "\nEOF"
+        ),
+    );
+    let hand = new_agent(
+        &state,
+        "Hand",
+        json!({"workdir": work, "claude_path": claude}),
+    );
+    let queued = state
+        .store
+        .create_agent_task(&owner(), None, Some(&hand.id), "r", "b", &[], None, false)
+        .unwrap();
+    let queued = state
+        .store
+        .set_agent_task_status(&owner(), &queued.id, "queued", None, None, None)
+        .unwrap();
+    packed(&state, &hand).unwrap();
+    // the live copy, under the leaving entry's stamp, comes back
+    let mut live = state.store.agents_sync_export("").unwrap()["directory"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["agent_id"] == json!(hand.id))
+        .unwrap()
+        .clone();
+    assert_eq!(live["removed"], json!(1), "leaving: {live}");
+    live["removed"] = json!(0);
+    state
+        .store
+        .agents_sync_apply(&json!({ "directory": [live] }))
+        .unwrap();
+    assert!(hosted_here(&state, &hand.id), "the tie took the live copy");
+    run_one_for_test(state.clone(), hand.clone(), queued.clone()).await;
+    let held = state.store.agent_task(&queued.id).unwrap().unwrap();
+    assert_eq!(held.status, "queued", "{:?}", held.result);
+}
+
+/// A MOVE THAT LANDED KEEPS THE BARRIER WHERE IT LEFT: a runner read a task
+/// of the agent before the move; a live copy of this node's entry comes back
+/// under the leaving entry's stamp; the other node takes the agent and this
+/// one forgets it before the new host's entry arrives. The task still
+/// doesn't start here. Once the agent is taken back, it does.
+#[tokio::test]
+async fn test_a_forgotten_agents_task_never_starts_where_it_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        state_at(&tmp.path().join("a")),
+        state_at(&tmp.path().join("b")),
+    );
+    publish_self(&a);
+    publish_self(&b);
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let claude = script(
+        tmp.path(),
+        "claude.sh",
+        concat!(
+            "cat <<EOF\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"ran"}"#,
+            "\nEOF"
+        ),
+    );
+    let hand = new_agent(&a, "Hand", json!({"workdir": work, "claude_path": claude}));
+    let queued = a
+        .store
+        .create_agent_task(&owner(), None, Some(&hand.id), "r", "b", &[], None, false)
+        .unwrap();
+    let queued = a
+        .store
+        .set_agent_task_status(&owner(), &queued.id, "queued", None, None, None)
+        .unwrap();
+    let bundle = packed(&a, &hand).unwrap();
+    let mut live = a.store.agents_sync_export("").unwrap()["directory"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["agent_id"] == json!(hand.id))
+        .unwrap()
+        .clone();
+    live["removed"] = json!(0);
+    a.store
+        .agents_sync_apply(&json!({ "directory": [live] }))
+        .unwrap();
+    unpack(&b, &bundle).unwrap();
+    forget(&a, &hand).unwrap();
+    assert!(hosted_here(&a, &hand.id), "b's entry hasn't arrived");
+    let start = a
+        .store
+        .start_agent_task(
+            &owner(),
+            &queued.id,
+            &node_id(&a),
+            "a",
+            false,
+            "claude_code",
+        )
+        .unwrap();
+    assert!(
+        matches!(start, hearthloom_core::store::TaskStart::NotHere),
+        "{start:?}"
+    );
+    run_one_for_test(a.clone(), hand.clone(), queued.clone()).await;
+    let held = a.store.agent_task(&queued.id).unwrap().unwrap();
+    assert_eq!(held.status, "queued", "{:?}", held.result);
+    // taken back: it starts here again
+    let back = packed(&b, &find(&b, &hand.id)).unwrap();
+    unpack(&a, &back).unwrap();
+    forget(&b, &hand).unwrap();
+    let returned = find(&a, &hand.id);
+    run_one_for_test(a.clone(), returned, queued.clone()).await;
+    let held = a.store.agent_task(&queued.id).unwrap().unwrap();
+    assert_eq!(held.status, "done", "{:?} {:?}", held.result, held.error);
+}
+
+/// ONE LOOK AT WHERE AGENTS LIVE PER PASS: a tick or a list of views reads
+/// the agent directory once for all its orders (`Hosts`), so what it decides
+/// for every order comes from that one look; a new pass looks again.
+#[tokio::test]
+async fn test_one_pass_reads_where_agents_live_once() {
+    let (state, _tmp) = state();
+    let remote = AgentRow {
+        id: "ag_elsewhere".into(),
+        name: "Elsewhere".into(),
+        harness: "claude_code".into(),
+        config: json!({}),
+        secret_name: None,
+        key_id: None,
+        enabled: true,
+        created_at: hearthloom_core::time::now_utc(),
+        updated_at: hearthloom_core::time::now_utc(),
+    };
+    state
+        .store
+        .publish_agent(&remote, "nd_other", "other", false)
+        .unwrap();
+    let hosts = orders::Hosts::default();
+    assert!(matches!(
+        hosts.of(&state, &remote.id),
+        orders::Host::Elsewhere { .. }
+    ));
+    // the directory changes during the pass…
+    state
+        .store
+        .publish_agent(&remote, "nd_other", "other", true)
+        .unwrap();
+    // …which answers every later order from its one look
+    assert!(matches!(
+        hosts.of(&state, &remote.id),
+        orders::Host::Elsewhere { .. }
+    ));
+    assert!(matches!(
+        orders::Hosts::default().of(&state, &remote.id),
+        orders::Host::Gone
+    ));
 }

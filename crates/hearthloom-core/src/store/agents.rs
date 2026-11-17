@@ -304,6 +304,14 @@ pub struct AgentTaskRow {
 /// from the task that acts on it.
 pub const PRESET_FETCH: &str = "fetch";
 
+/// THE BUNDLES OF AN AGENT THIS NODE HANDED OUT that may still land on the
+/// other node: `consolidation_state` key prefix (+ the agent id), a JSON
+/// list of move ids, `[]` when none is out. Node-local (the daemon's
+/// `MovesOut`, written by `pack` before it marks the agent leaving), so
+/// nothing a peer sends undoes it: while one is out, no task of the agent
+/// starts here (`start_agent_task`).
+pub const MOVES_OUT_KEY: &str = "agents.move.out.";
+
 /// Task lifecycle. `proposed` waits for the user's go (ask-first);
 /// `queued` is cleared to run and waits for the node that hosts its agent.
 pub const TASK_STATUSES: &[&str] = &[
@@ -1033,8 +1041,16 @@ impl Store {
     /// whose order runs on another node is left alone (`NotHere`); one whose
     /// order was paused, deleted or given to another agent, or that was made
     /// in another generation of it (on another host, or before it was last
-    /// switched on), is cancelled, saying why — a run never continues on
-    /// another node, nor across a pause.
+    /// switched on), or whose order has another run open (made here while
+    /// this one came from another node), is cancelled, saying why — a run
+    /// never continues on another node, nor across a pause, nor beside
+    /// another. Any other task starts only where the directory doesn't say
+    /// its agent lives elsewhere or is leaving (`NotHere`, left queued: a
+    /// move marks the agent leaving first, then checks nothing of it runs).
+    /// No task of an agent starts while a bundle of it this node handed out
+    /// is still out (`MOVES_OUT_KEY`, node-local: no copy a peer sends back
+    /// undoes it; kept after the agent is forgotten here, until it is taken
+    /// back) — `NotHere`, left queued.
     /// `node_id` this node's id (the order's host), `node` its name (shown
     /// on the task). `clear_waiting` clears a waiting note. `harness` is
     /// what this run starts on, kept as `start_agent_task_run` keeps it
@@ -1071,6 +1087,27 @@ impl Store {
         };
         if status != "queued" {
             return Ok(TaskStart::NotQueued);
+        }
+        // A MOVE OF ITS AGENT IS OUT FROM HERE: nothing of it starts, a
+        // standing order's run or any other — left queued, it follows the
+        // agent. Read from this node's own record of the bundles it handed
+        // out (`MOVES_OUT_KEY`, written before the entry says leaving),
+        // never from the directory alone: a peer can send back a live copy
+        // of this node's entry under the leaving entry's stamp, and the
+        // directory's tie goes to the live one. A list that can't be read
+        // counts as one out.
+        if let Some(agent) = &agent {
+            let moving = conn
+                .query_row(
+                    "SELECT 1 FROM consolidation_state WHERE key = ?1 AND value != '[]'",
+                    [format!("{MOVES_OUT_KEY}{agent}")],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if moving {
+                return Ok(TaskStart::NotHere);
+            }
         }
         if let Some(order) = &order {
             let held: Option<(String, bool, Option<String>, Option<String>)> = conn
@@ -1120,6 +1157,21 @@ impl Store {
                 }
                 Some(_) => None,
             };
+            // NEVER A SECOND RUN BEHIND AN OPEN ONE: another run of the order
+            // that is open (`orders::open_runs_sql`) — one made here while
+            // this one came from another node, say — keeps this one from
+            // starting, for good
+            let why = match why {
+                Some(why) => Some(why),
+                None => conn
+                    .query_row(
+                        &super::orders::open_runs_sql(" AND t.id != ?2 LIMIT 1"),
+                        rusqlite::params![order, id],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .map(|_| "another run of its standing order hasn't finished"),
+            };
             if let Some(why) = why {
                 conn.execute(
                     "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?3,
@@ -1129,6 +1181,23 @@ impl Store {
                 )?;
                 super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
                 return Ok(TaskStart::Cancelled(why));
+            }
+        } else if let Some(agent) = &agent {
+            // ANY OTHER TASK starts only where the directory doesn't say its
+            // agent lives elsewhere or is leaving (a move marks the agent
+            // leaving before it checks that nothing of it runs — `pack`):
+            // left queued, it follows the agent
+            let elsewhere = conn
+                .query_row(
+                    "SELECT 1 FROM agent_directory
+                     WHERE agent_id = ?1 AND (node_id != ?2 OR removed != 0)",
+                    rusqlite::params![agent, node_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if elsewhere {
+                return Ok(TaskStart::NotHere);
             }
         }
         let under = clearance_under(&conn, agent.as_deref())?;
@@ -1911,7 +1980,8 @@ pub enum TaskStart {
     /// It wasn't queued (started already, ended, or gone): nothing done.
     NotQueued,
     /// A run of a standing order that runs on another node (its host, or
-    /// the node the directory names): nothing done here.
+    /// the node the directory names), or a task whose agent the directory
+    /// says lives elsewhere or is leaving: nothing done here.
     NotHere,
     /// A run of a standing order that may not start: cancelled, and why.
     Cancelled(&'static str),
