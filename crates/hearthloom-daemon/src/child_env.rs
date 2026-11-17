@@ -47,6 +47,44 @@ pub fn inherited() -> Vec<(String, String)> {
     )
 }
 
+/// A RUN IS A SESSION OF ITS OWN: the process an agent's run starts (a
+/// procedure's sandbox or script, Claude Code) begins a new session
+/// (`setsid`), which makes it the leader of a new process group whose id is
+/// its pid — the group `kill_group` signals, and everything the run starts
+/// stays in it unless it leaves — and leaves it without a controlling
+/// terminal, so nothing the run starts can push input into the terminal the
+/// daemon was started from.
+pub fn own_session(command: &mut tokio::process::Command) {
+    #[cfg(unix)]
+    // SAFETY: runs in the child between fork and exec; `setsid` is
+    // async-signal-safe and touches nothing of the parent's
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+/// Stop a run and everything it started (the process group it leads, from
+/// `own_session`). Only ever for a process started with `own_session`: any
+/// other shares the daemon's group.
+pub fn kill_group(pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 0) {
+        // SAFETY: a plain signal to the group this run leads
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 /// Why `run_within` gave no output.
 #[derive(Debug, PartialEq)]
 pub enum Unfinished {

@@ -8,6 +8,12 @@
 //!
 //! Hearthloom decides only whether the task is SENT. What OpenClaw does
 //! with its own skills is governed by OpenClaw's approval settings.
+//!
+//! A STOP CAN'T END A TURN ALREADY SENT: OpenClaw runs it on its own, and
+//! its gateway offers Hearthloom no way to end one. A stop cancels the task
+//! and takes back its report token (the report is refused), and the
+//! Agents page and the stop's answer say that the turn may still run there
+//! until OpenClaw ends it (`supervision::beyond_reach`).
 
 use anyhow::{anyhow, Result};
 use hearthloom_core::store::{AgentRow, AgentTaskRow};
@@ -40,7 +46,7 @@ pub fn hook_body(agent: &AgentRow, task: &AgentTaskRow, report_url: &str, token:
 }
 
 pub async fn run(
-    _state: &AppState,
+    state: &AppState,
     agent: &AgentRow,
     task: &AgentTaskRow,
     token: &str,
@@ -70,14 +76,18 @@ pub async fn run(
         me.trim_end_matches('/'),
         task.id
     );
-    let response = reqwest::Client::new()
+    // a task stopped while its turn is being sent: the request is dropped
+    // (it may have arrived already — what a stop can't end, it says)
+    let send = reqwest::Client::new()
         .post(format!("{url}/hooks/agent"))
         .timeout(std::time::Duration::from_secs(30))
         .bearer_auth(hook_token)
         .json(&hook_body(agent, task, &report_url, token))
-        .send()
-        .await
-        .map_err(|e| anyhow!("couldn't reach OpenClaw at {url}: {e}"))?;
+        .send();
+    let Some(sent) = super::while_running(state, &task.id, send).await else {
+        return Err(anyhow!("stopped"));
+    };
+    let response = sent.map_err(|e| anyhow!("couldn't reach OpenClaw at {url}: {e}"))?;
     if !response.status().is_success() {
         return Err(anyhow!("OpenClaw answered {}", response.status()));
     }

@@ -2101,6 +2101,14 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .agent-status-tag[data-status="waiting"], .agent-status-tag[data-status="failing"] { color: var(--accent); font-weight: 700; }
 .agent-status-tag[data-status="paused"] { opacity: 0.7; }
 .order-row { padding: var(--s2) 0; border-top: 1px solid var(--line); }
+/* supervision (v80): the roster's cards and the Desk's digest */
+.roster-card .task-row .btn { margin-left: auto; }
+.roster-stopped { border-left: 3px solid var(--accent); }
+.roster-stop-why { margin: var(--s1) 0; }
+.digest-counts { display: flex; gap: var(--s3); flex-wrap: wrap; margin: var(--s1) 0 var(--s2); }
+.digest-count b { font: 600 var(--step-1)/1 var(--font-mono); color: var(--accent); }
+.digest-group { margin-top: var(--s2); }
+.digest-item { padding: 2px 0; }
 .order-attention { border-left: 3px solid var(--accent); padding: var(--s2) var(--s3); margin: var(--s2) 0; background: var(--bg-raise); border-radius: 4px; }
 .order-diff { font: 400 var(--step--1)/1.4 var(--font-mono); margin: var(--s1) 0; }
 .agent-approval { border-left: 3px solid var(--accent); padding: var(--s2) var(--s3); margin: var(--s2) 0; background: var(--bg-raise); border-radius: 4px; }

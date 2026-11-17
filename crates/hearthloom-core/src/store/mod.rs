@@ -59,6 +59,7 @@ mod retire;
 mod search;
 mod self_model;
 mod sharing;
+mod supervision;
 mod sync;
 mod tasks;
 mod telemetry;
@@ -158,6 +159,10 @@ pub use retire::{
 pub use search::SearchHit;
 pub use self_model::{Proposition, PROPOSITION_KINDS, SPHERES};
 pub use sharing::{EffectiveGrant, DEFAULT_FRIEND, SHAREABLE_KINDS, SHARE_CLASSES};
+pub use supervision::{
+    AgentOpenTasks, AgentStop, Enforced, EntriesCursor, ReportRef, SettledThread, StopOutcome,
+    WaitingEntries, STOPPED_WHY, STOP_WHY_CHARS,
+};
 pub use sync::SyncPage;
 pub use tasks::{CompletionOutcome, TaskRow, TaskTemplate, TASK_FREQUENCIES, TASK_KINDS};
 pub use telemetry::{HealthBucket, LogRow};
@@ -278,6 +283,15 @@ fn current_viewer() -> String {
     VIEWER.with(|v| v.borrow().clone()).unwrap_or_default()
 }
 
+/// The viewer reads on this thread run as — the per-viewer vault's name for
+/// it (`key:<id>`, `session:<digest>`, `local`; "" when none is set). For
+/// what is kept per viewer beside the unlock: the supervisor digest's "since
+/// you last looked" (daemon agents/supervision.rs). Never a secret: a
+/// session is named by a digest of its cookie.
+pub fn viewer_name() -> String {
+    current_viewer()
+}
+
 /// Everything that narrows reads on a thread — the vault viewer and the
 /// compartment filter (`compartments.rs`; an area-limited key's areas, an
 /// agent's clearance) — so work moved to another thread or task reads
@@ -360,7 +374,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 79;
+const SCHEMA_VERSION: i64 = 80;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -2908,6 +2922,73 @@ impl Store {
                     "",
                 ))?;
             }
+        }
+        if version < 80 {
+            // v80: THE STOP SWITCH and the supervision views
+            // (store/supervision.rs, daemon agents/supervision.rs).
+            // `governance.stop` — whether the owner stopped the agent (JSON
+            // `{"stopped", "why", "by"}`; NULL = never stopped), beside its
+            // policy, clearance and charter on the same row: synced and
+            // journaled with them, under a stamp of its own,
+            // `governance.stop_at` (`supervision::stop_lww` — a policy
+            // edit's `updated_at` never moves it, and a stop never touches
+            // `updated_at`, so an older node's policy edit can't undo it).
+            // `idx_agent_tasks_agent` — an agent's tasks by when they
+            // finished: the roster's last report and an agent's spend
+            // search it instead of reading every task, per agent.
+            // `idx_agent_messages_status` — the messages held for the owner,
+            // and an agent's unread ones. The threads settled and the board
+            // entries waiting for the owner have theirs below.
+            //
+            // Each made only where missing: a file whose `user_version` was
+            // put back already has them.
+            add_missing_columns(
+                &conn,
+                &[
+                    ("governance", "stop", "TEXT"),
+                    ("governance", "stop_at", "TEXT"),
+                ],
+            )?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_agent_tasks_agent
+                     ON agent_tasks(agent_id, finished_at);
+                 CREATE INDEX IF NOT EXISTS idx_agent_messages_status
+                     ON agent_messages(status, recipient, read_at);",
+            )?;
+        }
+        if version <= 80 {
+            // v80, the digest's pages (store/supervision.rs, whose queries
+            // name these indexes and repeat their conditions word for word),
+            // each a seek from where the last page stopped:
+            // `idx_agent_messages_settled` — the threads settled since the
+            // owner last looked, by thread within a second, so a second
+            // holding more than a page is read a page at a time;
+            // `idx_board_entries_waiting` — the entries held and the posts
+            // proposed and not yet marked, in the order the digest pages
+            // them, never every waiting entry again for each page. An
+            // earlier build of v80 made the first on `sent_at` alone (made
+            // again here when it lacks `thread`) and, in place of the
+            // second, `idx_board_entries_status` on (status, kind).
+            let by_thread: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_index_info('idx_agent_messages_settled')
+                 WHERE name = 'thread'",
+                [],
+                |r| r.get(0),
+            )?;
+            if !by_thread {
+                conn.execute_batch(
+                    "DROP INDEX IF EXISTS idx_agent_messages_settled;
+                     CREATE INDEX idx_agent_messages_settled
+                         ON agent_messages(sent_at, thread) WHERE settles = 1 AND status = 'sent';",
+                )?;
+            }
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_board_entries_status;
+                 CREATE INDEX IF NOT EXISTS idx_board_entries_waiting
+                     ON board_entries(created_at, id)
+                     WHERE status = 'held'
+                        OR (status = 'live' AND kind = 'proposal' AND outcome IS NULL);",
+            )?;
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

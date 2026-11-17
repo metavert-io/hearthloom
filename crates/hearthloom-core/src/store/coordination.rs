@@ -240,11 +240,12 @@ impl MessageRow {
     }
 }
 
-const MESSAGE_COLS: &str = "id, thread, sender, sender_name, recipient, recipient_name, body, \
+pub(super) const MESSAGE_COLS: &str =
+    "id, thread, sender, sender_name, recipient, recipient_name, body, \
      labels, status, reason, task_id, settles, summary_episode, sent_at, read_at, acked_at, \
      updated_at";
 
-fn row_to_message(row: &rusqlite::Row) -> rusqlite::Result<MessageRow> {
+pub(super) fn row_to_message(row: &rusqlite::Row) -> rusqlite::Result<MessageRow> {
     Ok(MessageRow {
         id: row.get(0)?,
         thread: row.get(1)?,

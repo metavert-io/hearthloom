@@ -129,6 +129,13 @@ pub fn propose(
         ));
     }
     for agent in [&fetcher, &actor_agent] {
+        // a stopped agent takes nothing (v80, supervision.rs)
+        if state.store.agent_stopped(&agent.id) {
+            return Err(anyhow!(
+                "{} is stopped — start it again on the Agents page first",
+                agent.name
+            ));
+        }
         if !knows_presets(state, &agent.id) {
             return Err(anyhow!(
                 "{} lives on a node whose Hearthloom is too old for fetch tasks — update it first",

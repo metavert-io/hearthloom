@@ -1836,11 +1836,25 @@ async fn test_an_agent_moves_only_to_a_node_that_keeps_its_envelope_and_charter(
     state
         .store
         .publish_node(
-            "nd_new",
-            "New",
+            "nd_opt_in",
+            "OptIn",
             "laptop",
             &json!({"agent_charters": true, "agent_memory_opt_in": true}),
             "0.5.102",
+        )
+        .unwrap();
+    // one that doesn't keep the stop switch (v80) would run a stopped agent
+    assert!(move_refusal(&state, &hand, Some("nd_opt_in"), "OptIn")
+        .unwrap()
+        .contains("stop switch"));
+    state
+        .store
+        .publish_node(
+            "nd_new",
+            "New",
+            "laptop",
+            &json!({"agent_charters": true, "agent_memory_opt_in": true, "agent_stop": true}),
+            "0.5.103",
         )
         .unwrap();
     assert!(move_refusal(&state, &hand, Some("nd_new"), "New").is_none());

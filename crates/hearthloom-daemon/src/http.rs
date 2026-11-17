@@ -512,6 +512,15 @@ pub fn router(state: AppState) -> Router {
             get(messages_get).post(messages_act),
         )
         .route("/v1/agents/talk", post(agents_talk_set))
+        // supervision (v80, agents/supervision.rs): owner-only — the roster
+        // and the digest show private items only with the viewer's vault
+        // open; a stop needs only the owner, a start the vault open too. On
+        // the ember deny list (/v1/agents) and in no key table.
+        .route("/v1/agents/roster", get(agents_roster))
+        .route("/v1/agents/stop", post(agents_stop))
+        .route("/v1/agents/start", post(agents_start))
+        .route("/v1/agents/digest", get(agents_digest))
+        .route("/v1/agents/digest/seen", post(agents_digest_seen))
         .route("/v1/boards", get(boards_list).post(boards_create))
         .route("/v1/boards/{name}", get(boards_get))
         .route("/v1/boards/{name}/entries", post(boards_entry_add))
@@ -914,7 +923,7 @@ const KEY_ROUTES: &[(&str, &str, &[&str])] = &[
 
 /// The scopes that reach a route (by method and router template); empty
 /// when only the owner may call it.
-fn key_route_scopes(method: &str, template: &str) -> &'static [&'static str] {
+pub(crate) fn key_route_scopes(method: &str, template: &str) -> &'static [&'static str] {
     let method = if method == "HEAD" { "GET" } else { method };
     KEY_ROUTES
         .iter()
@@ -14433,16 +14442,27 @@ fn propose_from_ask(
 }
 
 /// Every machine this person runs Hearthloom on, with roles and when
-/// each was last seen (the Peering page). Owner only.
+/// each was last seen (the Peering page). Owner only. What a node says of
+/// how it holds its agents' envelopes (`roles.agent_envelopes`) is part of
+/// how agents are set up, which shows only with the viewer's vault open (as
+/// on the Agents page and the roster): left out while it's locked.
 async fn nodes_view(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
 ) -> Result<Json<Value>, ApiError> {
     require_owner(&auth, "see your nodes")?;
     crate::agents::publish_self(&state);
+    let mut nodes = state.store.nodes()?;
+    if state.store.vault_status().0 {
+        for node in &mut nodes {
+            if let Some(roles) = node.get_mut("roles").and_then(Value::as_object_mut) {
+                roles.remove("agent_envelopes");
+            }
+        }
+    }
     Ok(Json(json!({
         "this": crate::agents::node_id(&state),
-        "nodes": state.store.nodes()?,
+        "nodes": nodes,
         "thinking_here": crate::agents::thinking_here(&state),
         "thinking_holder": crate::agents::thinking_holder(&state),
     })))
@@ -14618,7 +14638,7 @@ async fn agents_view(
 
 /// One agent's clearance for the owner: what is stored (or the default),
 /// whether it was ever set, and one sentence saying what it lets through.
-fn clearance_json(state: &AppState, agent_id: &str) -> Value {
+pub(crate) fn clearance_json(state: &AppState, agent_id: &str) -> Value {
     let clearance = state
         .store
         .agent_clearance(agent_id)
@@ -14759,7 +14779,7 @@ fn agent_by_id_or_name(
 /// told of it, and this month's spend against its budget — with the part
 /// that is subscription runs counted at their API-equivalent cost, an
 /// estimate (`budget::agent_spend`).
-fn charter_json(state: &AppState, agent_id: &str) -> Value {
+pub(crate) fn charter_json(state: &AppState, agent_id: &str) -> Value {
     let charter = state.store.agent_charter(agent_id).unwrap_or_default();
     let spent = charter.budget_usd.and_then(|_| {
         crate::budget::agent_spend(state, agent_id, chrono::Utc::now().date_naive()).ok()
@@ -15106,7 +15126,12 @@ async fn messages_send(
         body.settles,
     )
     .map_err(|e| bad_request(format!("{e:#}")))?;
-    Ok(Json(json!({"message": message_view(&row)})))
+    // to a stopped agent (v80): it waits in its inbox until the owner
+    // starts it — the agent's key reads nothing while it is stopped
+    let waits = state.store.agent_stopped(&row.recipient);
+    Ok(Json(
+        json!({"message": message_view(&row), "waits_for_start": waits}),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -15196,6 +15221,132 @@ async fn agents_talk_set(
         "agent": {"id": agent.id, "name": agent.name},
         "clearance": clearance_json(&state, &agent.id),
     })))
+}
+
+/// THE ROSTER (☰ → Agents; `hearthloom agents roster`): one card per agent,
+/// wherever it lives. The owner's; how each is set up, private reports and
+/// the tasks of a vault-open ask only with the viewer's vault open. Built
+/// off the runtime, in the request's read scope.
+async fn agents_roster(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your agents")?;
+    let roster = crate::scoped::spawn_blocking(move || crate::agents::supervision::roster(&state))
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(Json(roster))
+}
+
+#[derive(Deserialize)]
+struct StopBody {
+    /// the agent's id, or a name only one agent has
+    id: String,
+    /// why, in the owner's words (optional)
+    #[serde(default)]
+    why: String,
+}
+
+/// THE STOP SWITCH. Only the owner — and never more: the vault may stay
+/// shut. Everything of the agent that hasn't ended ends, its orders pause,
+/// nothing of it starts until the owner starts it again (agents/
+/// supervision.rs). Never an agent's key, an ember, a friend or a peer.
+async fn agents_stop(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<StopBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "stop your agents")?;
+    let outcome = crate::scoped::spawn_blocking(move || -> anyhow::Result<Value> {
+        let agent = crate::agents::supervision::find(&state, &body.id)?;
+        let outcome = crate::agents::supervision::stop(
+            &state,
+            &agent,
+            &body.why,
+            &Actor::new("human:dashboard"),
+        )?;
+        Ok(json!({
+            "agent": {"id": agent.id, "name": agent.name},
+            "stopped": true,
+            "why": outcome.stop.why,
+            "cancelled": outcome.cancelled.len(),
+            "running_stopped": outcome.running.len(),
+            // a turn a harness Hearthloom can't see inside already had
+            // (Hermes, OpenClaw): what the stop couldn't end itself
+            "not_ended": crate::agents::supervision::beyond_reach(&state, &agent, &outcome),
+            "orders_paused": outcome.orders_paused,
+            "approvals_denied": outcome.approvals_denied,
+            // its host doesn't know the stop (an older build): what runs
+            // there ends only when it upgrades
+            "host_knows_stop": crate::agents::host_announces(
+                &state, &agent.id, crate::agents::supervision::STOP_ROLE),
+        }))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(outcome))
+}
+
+/// Start a stopped agent again: the owner with the vault open, like the
+/// rest of how agents are set up. Its standing orders stay paused until
+/// the owner resumes them.
+async fn agents_start(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<StopBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "start your agents")?;
+    agents_vault_open(&state)?;
+    let outcome = crate::scoped::spawn_blocking(move || -> anyhow::Result<Value> {
+        let agent = crate::agents::supervision::find(&state, &body.id)?;
+        crate::agents::supervision::start(&state, &agent, &Actor::new("human:dashboard"))?;
+        Ok(json!({"agent": {"id": agent.id, "name": agent.name}, "stopped": false}))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(outcome))
+}
+
+/// THE SUPERVISOR DIGEST (the Desk card): what moved since the owner last
+/// looked, what's stuck, what needs the owner. Every line through the vault
+/// rules of the viewer.
+async fn agents_digest(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see what your agents did")?;
+    let digest = crate::scoped::spawn_blocking(move || crate::agents::supervision::digest(&state))
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(Json(digest))
+}
+
+#[derive(Deserialize, Default)]
+struct SeenBody {
+    /// the digest's own `as_of` (what arrived while it was read stays news)
+    #[serde(default)]
+    as_of: Option<String>,
+}
+
+/// The owner has looked: the digest counts from here next time — for this
+/// viewer, on this node.
+async fn agents_digest_seen(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    body: Option<Json<SeenBody>>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "mark your agents' news seen")?;
+    let as_of = body.and_then(|Json(b)| b.as_of);
+    // off the runtime, in the request's read scope: with no mark given, it
+    // reads the page a digest would show
+    let at = crate::scoped::spawn_blocking(move || {
+        crate::agents::supervision::mark_seen(&state, as_of.as_deref())
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(json!({"seen": at})))
 }
 
 /// A board the owner may see now: a vaulted one only with their vault open.

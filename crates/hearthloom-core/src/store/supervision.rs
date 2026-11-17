@@ -1,0 +1,1400 @@
+//! SUPERVISION (v80; daemon `agents/supervision.rs`): the owner's view over
+//! every agent, and the STOP SWITCH.
+//!
+//! The stop is part of an agent's governance row (`governance.stop`, JSON
+//! `{"stopped", "why", "by"}`), beside its policy, clearance and charter:
+//! synced on the agents leg and journaled with them, last-writer-wins by
+//! ITS OWN stamp (`governance.stop_at`, `stop_lww` — the charter's stamp
+//! rules: a stamp a node doesn't take changes nothing, one held that doesn't
+//! count loses to any taken, a tie goes to the stop). A policy edit's
+//! `updated_at` never moves it, and a stop never touches `updated_at`, so an
+//! older node's row — which carries no stop — never starts a stopped agent
+//! again. It FAILS CLOSED: a stop that can't be read reads as stopped
+//! (`AgentStop::from_stored`, and its SQL twin `stopped_sql`).
+//!
+//! Stopping (`Store::agent_stop_set`, one transaction): the stop is stored,
+//! every task of the agent that hasn't ended — proposed, queued, running —
+//! is cancelled (a running one's bridge sees it and kills its process,
+//! procedures' whole process groups included), the approvals waiting on
+//! them are denied, and its standing orders are paused (journaled, their
+//! unstarted runs cancelled). From then nothing of it starts anywhere:
+//! `start_agent_task` cancels a task of a stopped agent in the same store
+//! operation as the start, and `ORDER_STANDS` makes no run of its orders.
+//! The node that hosts it, hearing the stop by sync, ends whatever is still
+//! open there on its next tick and pauses its orders still on — those the
+//! stopping node never held too (`agent_stop_enforce`). Starting it again
+//! stores `{"stopped": false}` under a later stamp; its orders stay paused
+//! until the owner resumes them.
+//!
+//! The roster and the digest read through the guards (`episode_guard`,
+//! `scope_guard`, `sensitive`), each statement narrowed by an index — never
+//! a scan of the tasks, messages, entries or memories per agent
+//! (`test_the_supervision_reads_search_indexes`).
+
+use anyhow::{anyhow, Result};
+use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::agents::{row_to_task, AgentTaskRow, TASK_COLS};
+use super::charters::{takes_stamp, valid_stamp};
+use super::clearance::{agent_id_shaped, governance_row_for};
+use super::coordination::{row_to_message, MESSAGE_COLS};
+use super::{record_mutation, Actor, Store};
+use crate::time::now_utc;
+
+/// Why a task of a stopped agent was cancelled (its card says so).
+pub const STOPPED_WHY: &str = "its agent is stopped";
+
+/// The longest reason the owner can give a stop.
+pub const STOP_WHY_CHARS: usize = 200;
+
+/// An agent's stop as stored, with its own stamp.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct AgentStop {
+    pub stopped: bool,
+    /// Why, in the owner's words (or the default sentence).
+    #[serde(default)]
+    pub why: String,
+    /// Who: the server-named actor of the stop or the start.
+    #[serde(default)]
+    pub by: String,
+    /// Its own stamp (`governance.stop_at`) — not part of the stored JSON.
+    #[serde(skip)]
+    pub at: String,
+}
+
+impl AgentStop {
+    /// Read a stored stop. FAILS CLOSED: anything but an object whose
+    /// `stopped` is `false` reads as stopped (`stopped_sql` says the same).
+    pub fn from_stored(raw: &str, at: &str) -> Self {
+        let value: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
+        let stopped = value.get("stopped") != Some(&serde_json::Value::Bool(false));
+        let text = |k: &str| {
+            value
+                .get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .chars()
+                .take(STOP_WHY_CHARS)
+                .collect::<String>()
+        };
+        AgentStop {
+            stopped,
+            why: if stopped && !value.is_object() {
+                "its stop couldn't be read".into()
+            } else {
+                text("why")
+            },
+            by: text("by"),
+            at: at.to_string(),
+        }
+    }
+
+    fn stored(&self) -> Result<String> {
+        Ok(serde_json::to_string(self)?)
+    }
+}
+
+/// SQL: does governance row `alias` hold a stop — anything but
+/// `{"stopped": false}` (fails closed, as `AgentStop::from_stored`).
+pub(crate) fn stopped_sql(alias: &str) -> String {
+    format!(
+        "{alias}.stop IS NOT NULL
+                   AND (json_valid({alias}.stop) = 0 OR json_type({alias}.stop, '$.stopped') IS NOT 'false')"
+    )
+}
+
+/// Is this agent stopped? Read inside the caller's store operation.
+pub(crate) fn stopped_in(conn: &rusqlite::Connection, agent_id: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            &format!(
+                "SELECT 1 FROM governance g WHERE g.id = ?1 AND {}",
+                stopped_sql("g")
+            ),
+            [agent_id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Of two stops stamped alike, does `incoming` win over `held`? The stop
+/// does (a tie never starts an agent another node stopped in the same
+/// second), then the greater stored form — every node keeps the same one.
+fn tie_wins(incoming: &str, held: &str) -> bool {
+    let (i, h) = (
+        AgentStop::from_stored(incoming, "").stopped,
+        AgentStop::from_stored(held, "").stopped,
+    );
+    match (i, h) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => incoming > held,
+    }
+}
+
+/// THE STOP'S OWN LAST-WRITER-WINS — the charter's rule (`charter_lww`) for
+/// the stop: store `raw`, stamped `at`, when it is newer than the stop held
+/// (none held, a later stamp, or on an equal stamp the stop over the start,
+/// then the greater stored form). The policy, clearance and charter beside
+/// it, and `updated_at`, are never read or touched. A stamp this node
+/// doesn't take (`takes_stamp`) changes nothing; one held that doesn't
+/// count (`valid_stamp`) loses to any it takes. The row must exist. The
+/// number of rows changed.
+pub(crate) fn stop_lww(
+    conn: &rusqlite::Connection,
+    agent_id: &str,
+    raw: &str,
+    at: &str,
+) -> Result<usize> {
+    let held: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT stop, stop_at FROM governance WHERE id = ?1",
+            [agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((stop, held_at)) = held else {
+        return Ok(0);
+    };
+    if !takes_stamp(at) {
+        return Ok(0);
+    }
+    let held_at = held_at.filter(|h| valid_stamp(h));
+    let newer = match (stop.as_deref(), held_at.as_deref()) {
+        (Some(stop), Some(held_at)) => at > held_at || (at == held_at && tie_wins(raw, stop)),
+        _ => true,
+    };
+    if !newer {
+        return Ok(0);
+    }
+    Ok(conn.execute(
+        "UPDATE governance SET stop = ?2, stop_at = ?3 WHERE id = ?1",
+        rusqlite::params![agent_id, raw, at],
+    )?)
+}
+
+/// What stopping an agent did here.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct StopOutcome {
+    pub stop: AgentStop,
+    /// The tasks it cancelled (every one that hadn't ended).
+    pub cancelled: Vec<String>,
+    /// Of those, the ones that were running (their bridges stop them; the
+    /// daemon also takes back their callback tokens).
+    pub running: Vec<String>,
+    /// The standing orders it paused.
+    pub orders_paused: usize,
+    /// The approvals it denied (waiting on the tasks it cancelled).
+    pub approvals_denied: usize,
+}
+
+/// What the host's side of a stop ended (`agent_stop_enforce`).
+#[derive(Debug, Clone, Default)]
+pub struct Enforced {
+    /// The tasks it cancelled.
+    pub cancelled: Vec<String>,
+    /// Of those, the ones that were running.
+    pub running: Vec<String>,
+    /// The standing orders it paused.
+    pub orders_paused: usize,
+}
+
+/// End every task of a stopped agent that hasn't ended — cancelled, saying
+/// why, journaled — and deny the approvals waiting on them. Inside the
+/// caller's transaction. The ids cancelled, and those that were running.
+fn end_open_tasks(
+    conn: &rusqlite::Connection,
+    actor: &Actor,
+    agent_id: &str,
+    why: &str,
+) -> Result<(Vec<String>, Vec<String>, usize)> {
+    let open: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(OPEN_TASKS_OF_AGENT)?;
+        let rows = stmt.query_map([agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    let now = now_utc();
+    let mut cancelled = Vec::new();
+    let mut running = Vec::new();
+    let mut denied = 0;
+    for (id, status) in open {
+        let changed = conn.execute(
+            "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?3,
+                 finished_at = ?3
+             WHERE id = ?1 AND status IN ('proposed', 'queued', 'running')",
+            rusqlite::params![id, why, now],
+        )?;
+        if changed == 0 {
+            continue;
+        }
+        super::journal_row(conn, actor, "agent_task", "agent_tasks", &id, "update")?;
+        let waiting: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM agent_approvals WHERE task_id = ?1 AND status = 'pending'",
+            )?;
+            let rows = stmt.query_map([&id], |r| r.get(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        for approval in waiting {
+            conn.execute(
+                "UPDATE agent_approvals SET status = 'denied', decided_by = ?2, decided_at = ?3,
+                     updated_at = ?3
+                 WHERE id = ?1 AND status = 'pending'",
+                rusqlite::params![approval, actor.actor, now],
+            )?;
+            super::journal_row(
+                conn,
+                actor,
+                "agent_approval",
+                "agent_approvals",
+                &approval,
+                "update",
+            )?;
+            denied += 1;
+        }
+        if status == "running" {
+            running.push(id.clone());
+        }
+        cancelled.push(id);
+    }
+    Ok((cancelled, running, denied))
+}
+
+/// An agent's tasks that haven't ended — `idx_agent_tasks_agent`, then the
+/// rows whose status says so. `?1` agent.
+const OPEN_TASKS_OF_AGENT: &str = "SELECT id, status FROM agent_tasks
+     WHERE agent_id = ?1 AND finished_at IS NULL
+       AND status IN ('proposed', 'queued', 'running')";
+
+/// One agent's running tasks, all of them (`idx_agent_tasks_agent`), after
+/// the caller's `SELECT …`. `?1` agent, `?2` include the tasks born of a
+/// vault-open ask.
+const RUNNING_OF_AGENT: &str = "FROM agent_tasks
+     WHERE agent_id = ?1 AND finished_at IS NULL AND status = 'running'
+       AND (?2 OR sensitive = 0)
+     ORDER BY created_at";
+
+/// One agent's tasks waiting to run or for the owner's OK
+/// (`idx_agent_tasks_agent`), after the caller's `SELECT …`; the caller adds
+/// the order and the limit, or counts. `?1` agent, `?2` as above.
+const WAITING_OF_AGENT: &str = "FROM agent_tasks
+     WHERE agent_id = ?1 AND finished_at IS NULL AND status IN ('proposed', 'queued')
+       AND (?2 OR sensitive = 0)";
+
+/// Every running task (`idx_agent_tasks_status`). `?1` as above.
+const RUNNING_ALL: &str = "FROM agent_tasks
+     WHERE status = 'running' AND (?1 OR sensitive = 0)
+     ORDER BY created_at";
+
+/// Queued tasks that look stuck: waiting for a stated reason, or untouched
+/// since `?2` (`idx_agent_tasks_status`). `?1` as above.
+const STUCK_QUEUED: &str = "FROM agent_tasks
+     WHERE status = 'queued' AND (?1 OR sensitive = 0)
+       AND (substr(error, 1, 7) = 'waiting' OR updated_at < ?2)";
+
+/// Runs that finished after `?1`, done or failed
+/// (`idx_agent_tasks_finished`). `?2` as above.
+const RUNS_FINISHED: &str = "FROM agent_tasks
+     WHERE finished_at > ?1 AND status IN ('done', 'failed')
+       AND (?2 OR sensitive = 0)";
+
+/// Runs that finished in the second `?1` past this node's row `?2`, done or
+/// failed: a second holding more than a page is read a page at a time, in
+/// row order — `idx_agent_tasks_finished` keeps a stamp's entries in that
+/// order, so a page seeks from its row. `?3` as above.
+const RUNS_IN_SECOND: &str = "FROM agent_tasks INDEXED BY idx_agent_tasks_finished
+     WHERE finished_at = ?1 AND rowid > ?2 AND status IN ('done', 'failed')
+       AND (?3 OR sensitive = 0)";
+
+impl Store {
+    /// An agent's stop as stored; None = never stopped.
+    pub fn agent_stop(&self, agent_id: &str) -> Result<Option<AgentStop>> {
+        let conn = self.lock();
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT stop, stop_at FROM governance WHERE id = ?1",
+                [agent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(raw), at)) => Some(AgentStop::from_stored(&raw, &at.unwrap_or_default())),
+            _ => None,
+        })
+    }
+
+    /// Is this agent stopped? Fails closed: a stop that can't be read, or a
+    /// read that fails, is a stop.
+    pub fn agent_stopped(&self, agent_id: &str) -> bool {
+        let conn = self.lock();
+        stopped_in(&conn, agent_id).unwrap_or(true)
+    }
+
+    /// The agents stopped now, among every governance row (a handful of
+    /// rows, one per agent).
+    pub fn agents_stopped(&self) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT g.id FROM governance g WHERE {}",
+            stopped_sql("g")
+        ))?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// STOP OR START AN AGENT — the owner's switch (the HTTP layer checks
+    /// the owner, and the vault for a start). Stored beside its policy,
+    /// clearance and charter under a stamp of its own, later than the one
+    /// it replaces (`stop_at`; `updated_at` is left as it is). A stop, in
+    /// the same transaction: every task of it that hasn't ended is
+    /// cancelled and the approvals waiting on them denied, and its standing
+    /// orders are paused — nothing of it starts past it. A start lifts the
+    /// hold; its orders stay paused until the owner resumes them. The agent
+    /// must be known here (configured on this node, or in the synced
+    /// directory).
+    pub fn agent_stop_set(
+        &self,
+        actor: &Actor,
+        agent_id: &str,
+        stopped: bool,
+        why: &str,
+    ) -> Result<StopOutcome> {
+        if agent_id == "global" || !agent_id_shaped(agent_id) {
+            return Err(anyhow!("a stop belongs to one agent"));
+        }
+        let known = self.agent(agent_id)?.is_some()
+            || self
+                .agent_directory()?
+                .iter()
+                .any(|(a, _, _)| a.id == agent_id);
+        if !known {
+            return Err(anyhow!("no such agent"));
+        }
+        let why: String = crate::one_line(why.trim())
+            .chars()
+            .take(STOP_WHY_CHARS)
+            .collect();
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let previous: Option<String> = tx
+            .query_row(
+                "SELECT stop_at FROM governance WHERE id = ?1",
+                [agent_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .filter(|p| valid_stamp(p));
+        let at = super::repair::stamp_after(previous.as_deref().unwrap_or(""));
+        let stop = AgentStop {
+            stopped,
+            why: if stopped { why } else { String::new() },
+            by: actor.actor.clone(),
+            at: at.clone(),
+        };
+        governance_row_for(&tx, agent_id)?;
+        tx.execute(
+            "UPDATE governance SET stop = ?2, stop_at = ?3 WHERE id = ?1",
+            rusqlite::params![agent_id, stop.stored()?, at],
+        )?;
+        super::journal_row(&tx, actor, "governance", "governance", agent_id, "update")?;
+        record_mutation(
+            &tx,
+            actor,
+            if stopped {
+                "agent_stopped"
+            } else {
+                "agent_started"
+            },
+            &format!(
+                "agent_{}:{agent_id}:{at}",
+                if stopped { "stopped" } else { "started" }
+            ),
+            &json!({"id": agent_id, "why": stop.why}),
+        )?;
+        let mut outcome = StopOutcome {
+            stop,
+            ..Default::default()
+        };
+        if stopped {
+            let (cancelled, running, denied) = end_open_tasks(&tx, actor, agent_id, STOPPED_WHY)?;
+            outcome.cancelled = cancelled;
+            outcome.running = running;
+            outcome.approvals_denied = denied;
+            outcome.orders_paused =
+                super::orders::pause_orders_in(&tx, actor, agent_id, "its agent was stopped")?;
+        }
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    /// THE HOST'S SIDE OF A STOP (the runner's tick, and after the agents
+    /// leg applied): for a stopped agent among `agent_ids` (those this node
+    /// hosts), every task that hasn't ended is cancelled — one that arrived
+    /// from a node that doesn't know the stop, or that ran on before the
+    /// stop reached here — and every standing order still on is paused: an
+    /// order made here that the stopping node never held, or one an older
+    /// node switched on since, so that starting the agent again never
+    /// resumes one by itself. What it ended.
+    pub fn agent_stop_enforce(&self, actor: &Actor, agent_ids: &[String]) -> Result<Enforced> {
+        let stopped = self.agents_stopped()?;
+        let mut out = Enforced::default();
+        for agent_id in agent_ids.iter().filter(|a| stopped.contains(a)) {
+            let mut conn = self.lock();
+            let tx = conn.transaction()?;
+            if !stopped_in(&tx, agent_id)? {
+                continue;
+            }
+            let (c, r, _) = end_open_tasks(&tx, actor, agent_id, STOPPED_WHY)?;
+            // cheap when nothing is on: one look at its orders
+            let on = tx
+                .query_row(
+                    "SELECT 1 FROM orders WHERE agent_id = ?1 AND enabled = 1 LIMIT 1",
+                    [agent_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if on {
+                out.orders_paused +=
+                    super::orders::pause_orders_in(&tx, actor, agent_id, "its agent was stopped")?;
+            }
+            tx.commit()?;
+            out.cancelled.extend(c);
+            out.running.extend(r);
+        }
+        Ok(out)
+    }
+
+    /* ————— the roster and the digest: reads through the guards ————— */
+
+    /// One agent's tasks that haven't ended, as its roster card shows them:
+    /// EVERY running one (a backlog never hides what runs), the newest
+    /// `waiting_limit` proposed or queued ones, and how many of those there
+    /// are in all. The ones born of a vault-open ask only with
+    /// `include_sensitive` (the caller passes the viewer's vault state).
+    /// Index searches on `idx_agent_tasks_agent` only.
+    pub fn agent_open_tasks(
+        &self,
+        agent_id: &str,
+        include_sensitive: bool,
+        waiting_limit: usize,
+    ) -> Result<AgentOpenTasks> {
+        let conn = self.lock();
+        let read = |sql: &str, limit: Option<usize>| -> Result<Vec<AgentTaskRow>> {
+            let mut stmt = conn.prepare(sql)?;
+            let rows = match limit {
+                Some(n) => stmt.query_map(
+                    rusqlite::params![agent_id, include_sensitive, n as i64],
+                    row_to_task,
+                )?,
+                None => {
+                    stmt.query_map(rusqlite::params![agent_id, include_sensitive], row_to_task)?
+                }
+            };
+            rows.collect::<std::result::Result<_, _>>()
+                .map_err(Into::into)
+        };
+        let running = read(&format!("SELECT {TASK_COLS} {RUNNING_OF_AGENT}"), None)?;
+        let waiting = read(
+            &format!("SELECT {TASK_COLS} {WAITING_OF_AGENT} ORDER BY created_at DESC LIMIT ?3"),
+            Some(waiting_limit),
+        )?;
+        let waiting_total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) {WAITING_OF_AGENT}"),
+            rusqlite::params![agent_id, include_sensitive],
+            |r| r.get(0),
+        )?;
+        Ok(AgentOpenTasks {
+            running,
+            waiting,
+            waiting_total: waiting_total.max(0) as usize,
+        })
+    }
+
+    /// Every running task, of every agent (`idx_agent_tasks_status`): the
+    /// digest's look for runs past their time. Running tasks are few — one
+    /// per agent at a time, as the runner starts them — so none is left out.
+    pub fn running_agent_tasks_all(&self, include_sensitive: bool) -> Result<Vec<AgentTaskRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!("SELECT {TASK_COLS} {RUNNING_ALL}"))?;
+        let rows = stmt.query_map([include_sensitive], row_to_task)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Queued tasks that look stuck — waiting for a stated reason, or
+    /// untouched since `quiet_since` — oldest first, at most `limit`, and how
+    /// many there are in all (`idx_agent_tasks_status`).
+    pub fn stuck_queued_tasks(
+        &self,
+        include_sensitive: bool,
+        quiet_since: &str,
+        limit: usize,
+    ) -> Result<(Vec<AgentTaskRow>, usize)> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS} {STUCK_QUEUED} ORDER BY updated_at ASC LIMIT ?3"
+        ))?;
+        let rows: Vec<AgentTaskRow> = stmt
+            .query_map(
+                rusqlite::params![include_sensitive, quiet_since, limit as i64],
+                row_to_task,
+            )?
+            .collect::<std::result::Result<_, _>>()?;
+        let total: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) {STUCK_QUEUED}"),
+            rusqlite::params![include_sensitive, quiet_since],
+            |r| r.get(0),
+        )?;
+        Ok((rows, total.max(0) as usize))
+    }
+
+    /// An agent's latest report the viewer may see: the memory a finished
+    /// run of it left (source `agent`, ref `task:<id>`), not replaced or
+    /// retired, through the guards (a private one only with the viewer's
+    /// vault open; a run born of a vault-open ask likewise). (memory id,
+    /// title, when, the run's status).
+    pub fn agent_last_report(
+        &self,
+        agent_id: &str,
+        include_sensitive: bool,
+    ) -> Result<Option<ReportRef>> {
+        let guard = self.episode_guard("e");
+        let conn = self.lock();
+        conn.query_row(
+            &format!("{LAST_REPORT}{guard} ORDER BY t.finished_at DESC LIMIT 1"),
+            rusqlite::params![agent_id, include_sensitive],
+            row_to_report,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// How many messages sent to this agent it hasn't read (its inbox).
+    pub fn agent_unread_count(&self, agent_id: &str) -> Result<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row(UNREAD_OF, [agent_id], |r| r.get(0))?)
+    }
+
+    /// The runs that finished after `after`, done or failed, OLDEST first —
+    /// the digest pages forward from the owner's last look, so a page never
+    /// skips what came before it — each with its finish time and its report
+    /// as the viewer may see it (None: not here yet, or private while the
+    /// viewer's vault is locked). Runs born of a vault-open ask only with
+    /// `include_sensitive`.
+    pub fn agent_runs_finished(
+        &self,
+        after: &str,
+        include_sensitive: bool,
+        limit: usize,
+    ) -> Result<Vec<(AgentTaskRow, String, Option<ReportRef>)>> {
+        let guard = self.episode_guard("e");
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS}, finished_at {RUNS_FINISHED} ORDER BY finished_at ASC LIMIT ?3"
+        ))?;
+        let tasks: Vec<(AgentTaskRow, String)> = stmt
+            .query_map(
+                rusqlite::params![after, include_sensitive, limit as i64],
+                |r| Ok((row_to_task(r)?, r.get("finished_at")?)),
+            )?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut out = Vec::new();
+        for (task, finished_at) in tasks {
+            let report = report_of_task(&conn, &guard, &task.id)?;
+            out.push((task, finished_at, report));
+        }
+        Ok(out)
+    }
+
+    /// How many runs finished after `after` (done or failed) — every one the
+    /// viewer may see, not just a page (`idx_agent_tasks_finished`).
+    pub fn agent_runs_finished_count(&self, after: &str, include_sensitive: bool) -> Result<usize> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) {RUNS_FINISHED}"),
+            rusqlite::params![after, include_sensitive],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// The runs that finished in the second `at` past this node's row
+    /// `after_row` (0: from the first), done or failed, in row order, at
+    /// most `limit` — a second holding more than a page of the digest is
+    /// read a page at a time, never whole — each with its row and its
+    /// report as the viewer may see it (`agent_runs_finished`'s rules).
+    pub fn agent_runs_finished_in_second(
+        &self,
+        at: &str,
+        after_row: i64,
+        include_sensitive: bool,
+        limit: usize,
+    ) -> Result<Vec<(i64, AgentTaskRow, Option<ReportRef>)>> {
+        let guard = self.episode_guard("e");
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS}, rowid AS row_seq {RUNS_IN_SECOND} ORDER BY rowid LIMIT ?4"
+        ))?;
+        let tasks: Vec<(i64, AgentTaskRow)> = stmt
+            .query_map(
+                rusqlite::params![at, after_row, include_sensitive, limit as i64],
+                |r| Ok((r.get("row_seq")?, row_to_task(r)?)),
+            )?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut out = Vec::new();
+        for (row, task) in tasks {
+            let report = report_of_task(&conn, &guard, &task.id)?;
+            out.push((row, task, report));
+        }
+        Ok(out)
+    }
+
+    /// How many runs finished in the second `at` past the row `after_row`
+    /// (done or failed) — every one the viewer may see.
+    pub fn agent_runs_finished_in_second_count(
+        &self,
+        at: &str,
+        after_row: i64,
+        include_sensitive: bool,
+    ) -> Result<usize> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) {RUNS_IN_SECOND}"),
+            rusqlite::params![at, after_row, include_sensitive],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// The threads settled after `after`, OLDEST first, as
+    /// `agent_runs_finished` pages: (thread, when, its parties' names, its
+    /// summary memory as the viewer may see it) — each at its latest
+    /// settling message (`SETTLED_LATEST`). A thread whose summary is
+    /// private is left out while the viewer's vault is locked — the whole
+    /// line, never "one hidden" — by the statement itself, before its
+    /// limit: the `limit` read are all in view, so a run of hidden ones
+    /// never stands in for a page. With them, when `limit` threads were
+    /// read, the time of the last one: past it, not every thread was read.
+    pub fn threads_settled(
+        &self,
+        after: &str,
+        limit: usize,
+    ) -> Result<(Vec<SettledThread>, Option<String>)> {
+        let guard = self.episode_guard("e");
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&settled_between_sql(&guard))?;
+        let rows: Vec<SettledThread> = stmt
+            .query_map(rusqlite::params![after, limit as i64], row_to_settled)?
+            .collect::<std::result::Result<_, _>>()?;
+        let read_to = (rows.len() >= limit)
+            .then(|| rows.last().map(|t| t.at.clone()))
+            .flatten();
+        Ok((summaries_in_view(&conn, &guard, rows)?, read_to))
+    }
+
+    /// How many threads settled after `after` that the viewer may see — the
+    /// rule `threads_settled` shows them by (a thread whose summary isn't
+    /// in view is left out, and not counted).
+    pub fn threads_settled_count(&self, after: &str) -> Result<usize> {
+        let guard = self.episode_guard("e");
+        let conn = self.lock();
+        let n: i64 = conn.query_row(&settled_count_sql(&guard), [after], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// The threads settled in the second `at` whose name sorts past
+    /// `after_thread` ("": from the first), by name, at most `limit` — a
+    /// second holding more than a page of the digest is read a page at a
+    /// time, never whole — only those the viewer may see
+    /// (`threads_settled`'s rules: a thread settled again after `at` stands
+    /// after it, not in it).
+    pub fn threads_settled_in_second(
+        &self,
+        at: &str,
+        after_thread: &str,
+        limit: usize,
+    ) -> Result<Vec<SettledThread>> {
+        let guard = self.episode_guard("e");
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&settled_in_second_sql(&guard))?;
+        let rows: Vec<SettledThread> = stmt
+            .query_map(
+                rusqlite::params![at, after_thread, limit as i64],
+                row_to_settled,
+            )?
+            .collect::<std::result::Result<_, _>>()?;
+        summaries_in_view(&conn, &guard, rows)
+    }
+
+    /// How many threads settled in the second `at` past `after_thread`
+    /// that the viewer may see.
+    pub fn threads_settled_in_second_count(&self, at: &str, after_thread: &str) -> Result<usize> {
+        let guard = self.episode_guard("e");
+        let conn = self.lock();
+        let n: i64 = conn.query_row(
+            &format!("SELECT COUNT(*) FROM ({})", settled_in_second_sql(&guard)),
+            rusqlite::params![at, after_thread, -1i64],
+            |r| r.get(0),
+        )?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// Messages held for the owner's OK, newest first.
+    pub fn messages_held(&self, limit: usize) -> Result<Vec<super::MessageRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MESSAGE_COLS} FROM agent_messages {HELD_MESSAGES}"
+        ))?;
+        let rows = stmt.query_map([limit as i64], row_to_message)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// How many messages are held for the owner's OK, in all.
+    pub fn messages_held_count(&self) -> Result<usize> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(HELD_COUNT, [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
+    }
+
+    /// What waits for the owner on the boards the viewer may see (a vaulted
+    /// board only with the viewer's vault open): entries held for the
+    /// owner's OK, and posts proposed and not yet marked — a page of at most
+    /// `limit`, oldest first, after the cursor `after` (None: from the
+    /// first). (board, entry) pairs, and the cursor of the next page when
+    /// this one was full (None: nothing follows), so a caller that leaves
+    /// some out as it reads can go on past them.
+    pub fn board_entries_waiting(
+        &self,
+        after: Option<&EntriesCursor>,
+        limit: usize,
+    ) -> Result<WaitingEntries> {
+        let guard = self.scope_guard("n.scope");
+        let (from_at, from_id) = after.map_or(("", ""), |c| (c.0.as_str(), c.1.as_str()));
+        let rows: Vec<(String, String, String)> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(&entries_waiting_sql(&guard))?;
+            let rows = stmt.query_map(rusqlite::params![limit as i64, from_at, from_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let next = (rows.len() >= limit)
+            .then(|| {
+                rows.last()
+                    .map(|(_, id, at)| EntriesCursor(at.clone(), id.clone()))
+            })
+            .flatten();
+        let mut entries = Vec::new();
+        for (board_id, entry_id, _) in rows {
+            if let (Some(board), Some(entry)) =
+                (self.board_by_id(&board_id)?, self.board_entry(&entry_id)?)
+            {
+                entries.push((board, entry));
+            }
+        }
+        Ok(WaitingEntries { entries, next })
+    }
+}
+
+/// A memory a run or a thread left, as the viewer may see it.
+#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+pub struct ReportRef {
+    pub episode_id: String,
+    pub title: String,
+    pub at: Option<String>,
+    /// The run's status (done | failed); `done` for a thread's summary.
+    pub status: String,
+}
+
+fn row_to_report(r: &rusqlite::Row) -> rusqlite::Result<ReportRef> {
+    Ok(ReportRef {
+        episode_id: r.get(0)?,
+        title: r.get(1)?,
+        at: r.get(2)?,
+        status: r.get(3)?,
+    })
+}
+
+/// One run's report as the viewer may see it (`guard`: the episode guard on
+/// `e`), on the episodes' unique index.
+fn report_of_task(
+    conn: &rusqlite::Connection,
+    guard: &str,
+    task_id: &str,
+) -> Result<Option<ReportRef>> {
+    conn.query_row(
+        &format!("{REPORT_OF_TASK}{guard}"),
+        [task_id],
+        row_to_report,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// A settled thread as `settled_sql` reads it.
+fn row_to_settled(r: &rusqlite::Row) -> rusqlite::Result<SettledThread> {
+    Ok(SettledThread {
+        thread: r.get(0)?,
+        at: r.get(1)?,
+        between: vec![r.get(2)?, r.get(3)?],
+        summary: r.get::<_, Option<String>>(4)?.map(|id| ReportRef {
+            episode_id: id,
+            ..Default::default()
+        }),
+    })
+}
+
+/// The threads read, each with its summary as the viewer may see it — one
+/// whose summary went into the vault since the statement read it, with
+/// this viewer's shut, left out.
+fn summaries_in_view(
+    conn: &rusqlite::Connection,
+    guard: &str,
+    rows: Vec<SettledThread>,
+) -> Result<Vec<SettledThread>> {
+    let mut out = Vec::new();
+    for mut thread in rows {
+        if let Some(summary) = &thread.summary {
+            let seen = conn
+                .query_row(
+                    &format!(
+                        "SELECT e.id, e.title, e.event_time, 'done' FROM episodes e
+                         WHERE e.id = ?1 AND e.superseded_by IS NULL{guard}"
+                    ),
+                    [&summary.episode_id],
+                    row_to_report,
+                )
+                .optional()?;
+            match seen {
+                Some(seen) => thread.summary = Some(seen),
+                None => continue,
+            }
+        }
+        out.push(thread);
+    }
+    Ok(out)
+}
+
+/// One agent's tasks that haven't ended, as its card shows them.
+#[derive(Debug, Clone, Default)]
+pub struct AgentOpenTasks {
+    /// Every running task.
+    pub running: Vec<AgentTaskRow>,
+    /// The newest proposed or queued ones (a page).
+    pub waiting: Vec<AgentTaskRow>,
+    /// How many proposed or queued ones there are in all.
+    pub waiting_total: usize,
+}
+
+/// Where a page of waiting board entries ends: (created_at, entry id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntriesCursor(pub String, pub String);
+
+/// A page of the board entries waiting for the owner.
+#[derive(Debug, Clone, Default)]
+pub struct WaitingEntries {
+    pub entries: Vec<(super::BoardRow, super::BoardEntryRow)>,
+    /// Where the next page starts; None when this one wasn't full.
+    pub next: Option<EntriesCursor>,
+}
+
+/// A thread an agent's message settled.
+#[derive(Debug, Clone, Serialize)]
+pub struct SettledThread {
+    pub thread: String,
+    pub at: String,
+    pub between: Vec<String>,
+    pub summary: Option<ReportRef>,
+}
+
+/// An agent's finished runs, newest first (`idx_agent_tasks_agent`), with
+/// the report each left (by its ref, on the episodes' unique index). The
+/// caller adds the episode guard and the order. `?1` agent, `?2` include
+/// runs born of a vault-open ask.
+const LAST_REPORT: &str = "SELECT e.id, e.title, e.event_time, t.status
+     FROM agent_tasks t
+     JOIN episodes e ON e.source = 'agent' AND e.source_ref = 'task:' || t.id
+     WHERE t.agent_id = ?1 AND t.finished_at IS NOT NULL AND (?2 OR t.sensitive = 0)
+       AND e.superseded_by IS NULL";
+
+/// One run's report (the caller adds the guard). `?1` task.
+const REPORT_OF_TASK: &str = "SELECT e.id, e.title, e.event_time, t.status
+     FROM agent_tasks t
+     JOIN episodes e ON e.source = 'agent' AND e.source_ref = 'task:' || t.id
+     WHERE t.id = ?1 AND e.superseded_by IS NULL";
+
+/// Messages held for the owner's OK, newest first (`idx_agent_messages_status`),
+/// after the caller's `SELECT … FROM agent_messages`. `?1` the limit.
+const HELD_MESSAGES: &str = "WHERE status = 'held' ORDER BY sent_at DESC, id DESC LIMIT ?1";
+
+/// How many messages are held (`idx_agent_messages_status`).
+const HELD_COUNT: &str = "SELECT COUNT(*) FROM agent_messages WHERE status = 'held'";
+
+/// An agent's unread messages (`idx_agent_messages_status`). `?1` agent.
+const UNREAD_OF: &str = "SELECT COUNT(*) FROM agent_messages
+     WHERE status = 'sent' AND recipient = ?1 AND read_at IS NULL";
+
+/// A SETTLED THREAD STANDS AT ITS LATEST SETTLING MESSAGE: each settling
+/// message `m` (`idx_agent_messages_settled`, whose condition this repeats
+/// word for word) that no settling message of its thread follows (by
+/// time, then id — `idx_agent_messages_thread`), with its two parties and
+/// the summary filed for the thread (on any of its settling messages). So
+/// a thread settled more than once is one thread, in one second, whichever
+/// span a read or a count takes: never in a second and after it too. The
+/// caller adds the span on `m` (`AND …`).
+const SETTLED_LATEST: &str =
+    "SELECT m.thread, m.sent_at AS at, m.sender_name AS a, m.recipient_name AS b,
+            (SELECT MAX(s.summary_episode) FROM agent_messages s INDEXED BY idx_agent_messages_thread
+             WHERE s.thread = m.thread AND s.settles = 1 AND s.status = 'sent') AS summary
+     FROM agent_messages m INDEXED BY idx_agent_messages_settled
+     WHERE m.settles = 1 AND m.status = 'sent'
+       AND NOT EXISTS (SELECT 1 FROM agent_messages l INDEXED BY idx_agent_messages_thread
+                       WHERE l.thread = m.thread AND l.settles = 1 AND l.status = 'sent'
+                         AND (l.sent_at, l.id) > (m.sent_at, m.id))";
+
+/// The threads of `SETTLED_LATEST` in `span` that the viewer may see (a
+/// summary filed must be in view — `guard`: the episode guard on `e`),
+/// then `tail` (order and limit). Read in the index's order, a page stops
+/// once it holds its limit in view: it walks the page, the threads out of
+/// view and the earlier settlements of threads settled again later —
+/// never the rest of the backlog.
+fn settled_sql(span: &str, guard: &str, tail: &str) -> String {
+    format!(
+        "SELECT settled.thread, settled.at, settled.a, settled.b, settled.summary
+         FROM ({SETTLED_LATEST} AND {span}) settled
+         WHERE settled.summary IS NULL
+            OR EXISTS (SELECT 1 FROM episodes e
+                       WHERE e.id = settled.summary AND e.superseded_by IS NULL{guard})
+         {tail}"
+    )
+}
+
+/// The threads settled after `?1`, oldest first, at most `?2`
+/// (`settled_sql`'s rules).
+fn settled_between_sql(guard: &str) -> String {
+    settled_sql(
+        "m.sent_at > ?1",
+        guard,
+        "ORDER BY settled.at, settled.thread LIMIT ?2",
+    )
+}
+
+/// The threads settled in the second `?1` whose name sorts past `?2`, by
+/// name, at most `?3` (-1: all) (`settled_sql`'s rules).
+fn settled_in_second_sql(guard: &str) -> String {
+    settled_sql(
+        "m.sent_at = ?1 AND m.thread > ?2",
+        guard,
+        "ORDER BY settled.thread LIMIT ?3",
+    )
+}
+
+/// How many threads settled after `?1` show to the viewer —
+/// `settled_between_sql`'s threads, every one.
+fn settled_count_sql(guard: &str) -> String {
+    format!(
+        "SELECT COUNT(*) FROM ({})",
+        settled_sql("m.sent_at > ?1", guard, "")
+    )
+}
+
+/// Board entries waiting for the owner: held ones, and proposed posts not
+/// yet marked, on boards that aren't deleted — read by
+/// `idx_board_entries_waiting`, whose condition the first term repeats
+/// word for word, in its (created_at, id) order. The caller adds the guard
+/// on the board's note, then `entries_waiting_sql` the cursor and the limit.
+const ENTRIES_WAITING: &str = "SELECT b.board_id, b.id, b.created_at
+     FROM board_entries b INDEXED BY idx_board_entries_waiting
+     JOIN notes_index n ON n.id = b.board_id
+     WHERE (b.status = 'held'
+            OR (b.status = 'live' AND b.kind = 'proposal' AND b.outcome IS NULL))
+       AND n.kind = 'board' AND n.status != 'deleted'";
+
+/// A page of `ENTRIES_WAITING` (`guard`: the scope guard on `n.scope`): at
+/// most `?1`, past the cursor (`?2` created_at, `?3` id) — a seek on the
+/// index from the cursor, never a read of every waiting entry again.
+fn entries_waiting_sql(guard: &str) -> String {
+    format!(
+        "{ENTRIES_WAITING}{guard} AND (b.created_at, b.id) > (?2, ?3)
+         ORDER BY b.created_at, b.id LIMIT ?1"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_a_stop_reads_stopped_unless_it_says_otherwise() {
+        assert!(!AgentStop::from_stored(r#"{"stopped":false}"#, "").stopped);
+        for raw in [
+            r#"{"stopped":true}"#,
+            r#"{"stopped":"no"}"#,
+            r#"{"stopped":0}"#,
+            r#"{}"#,
+            "[]",
+            "not json",
+            "",
+        ] {
+            assert!(AgentStop::from_stored(raw, "").stopped, "{raw:?}");
+        }
+        // the SQL twin agrees, row by row
+        let s = Store::open_in_memory().unwrap();
+        let conn = s.lock();
+        for (raw, stopped) in [
+            (r#"{"stopped":false}"#, false),
+            (r#"{"stopped":true}"#, true),
+            (r#"{"stopped":"no"}"#, true),
+            (r#"{"stopped":0}"#, true),
+            (r#"{}"#, true),
+            ("[]", true),
+            ("not json", true),
+        ] {
+            conn.execute(
+                "INSERT OR REPLACE INTO governance (id, policy, updated_at, stop, stop_at)
+                 VALUES ('ag_x', '{}', '2026-01-01T00:00:00Z', ?1, '2026-01-01T00:00:00Z')",
+                [raw],
+            )
+            .unwrap();
+            assert_eq!(stopped_in(&conn, "ag_x").unwrap(), stopped, "{raw:?}");
+            assert_eq!(AgentStop::from_stored(raw, "").stopped, stopped, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn test_order_stands_carries_the_stop_condition() {
+        let stands: String = super::super::orders::ORDER_STANDS
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let stopped: String = stopped_sql("g")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(stands.contains(&stopped), "{stands}");
+    }
+
+    #[test]
+    fn test_a_tie_goes_to_the_stop() {
+        let stop = r#"{"stopped":true,"why":"","by":"human:a"}"#;
+        let start = r#"{"stopped":false,"why":"","by":"human:z"}"#;
+        assert!(tie_wins(stop, start));
+        assert!(!tie_wins(start, stop));
+        let s = Store::open_in_memory().unwrap();
+        let conn = s.lock();
+        conn.execute(
+            "INSERT INTO governance (id, policy, updated_at, stop, stop_at)
+             VALUES ('ag_x', '{}', '2026-01-01T00:00:00Z', ?1, '2026-01-02T00:00:00Z')",
+            [stop],
+        )
+        .unwrap();
+        // the start in the same second loses; a later one wins; an older
+        // one, or one a node doesn't take, changes nothing
+        assert_eq!(
+            stop_lww(&conn, "ag_x", start, "2026-01-02T00:00:00Z").unwrap(),
+            0
+        );
+        assert_eq!(
+            stop_lww(&conn, "ag_x", start, "2026-01-01T00:00:00Z").unwrap(),
+            0
+        );
+        assert_eq!(
+            stop_lww(&conn, "ag_x", start, "9999-12-31T23:59:59Z").unwrap(),
+            0
+        );
+        assert_eq!(stop_lww(&conn, "ag_x", start, "zzzz").unwrap(), 0);
+        assert_eq!(
+            stop_lww(&conn, "ag_x", start, "2026-01-03T00:00:00Z").unwrap(),
+            1
+        );
+        assert!(!stopped_in(&conn, "ag_x").unwrap());
+        // and a stop in the same second as that start wins
+        assert_eq!(
+            stop_lww(&conn, "ag_x", stop, "2026-01-03T00:00:00Z").unwrap(),
+            1
+        );
+        assert!(stopped_in(&conn, "ag_x").unwrap());
+    }
+
+    /// Every supervision read is narrowed by an index — never a scan of the
+    /// tasks, messages, board entries or memories, for each agent or once.
+    #[test]
+    fn test_the_supervision_reads_search_indexes() {
+        let s = Store::open_in_memory().unwrap();
+        let conn = s.lock();
+        let guard = " AND e.scope != 'private'";
+        let board_guard = " AND n.scope != 'private'";
+        let cases: Vec<(String, &[&str])> = vec![
+            (
+                format!("{LAST_REPORT}{guard} ORDER BY t.finished_at DESC LIMIT 1"),
+                &["agent_tasks", "episodes"],
+            ),
+            (
+                format!("{REPORT_OF_TASK}{guard}"),
+                &["agent_tasks", "episodes"],
+            ),
+            (UNREAD_OF.to_string(), &["agent_messages"]),
+            (
+                format!("SELECT {MESSAGE_COLS} FROM agent_messages {HELD_MESSAGES}"),
+                &["agent_messages"],
+            ),
+            (HELD_COUNT.to_string(), &["agent_messages"]),
+            (settled_between_sql(guard), &["agent_messages", "episodes"]),
+            (settled_count_sql(guard), &["agent_messages", "episodes"]),
+            (
+                entries_waiting_sql(board_guard),
+                &["board_entries", "notes_index"],
+            ),
+            (settled_in_second_sql(guard), &["agent_messages", "episodes"]),
+            (
+                format!("SELECT COUNT(*) FROM ({})", settled_in_second_sql(guard)),
+                &["agent_messages", "episodes"],
+            ),
+            (
+                format!("SELECT {TASK_COLS}, rowid AS row_seq {RUNS_IN_SECOND} ORDER BY rowid LIMIT ?4"),
+                &["agent_tasks"],
+            ),
+            (format!("SELECT COUNT(*) {RUNS_IN_SECOND}"), &["agent_tasks"]),
+            (OPEN_TASKS_OF_AGENT.to_string(), &["agent_tasks"]),
+            (
+                format!("SELECT {TASK_COLS} {RUNNING_OF_AGENT}"),
+                &["agent_tasks"],
+            ),
+            (
+                format!(
+                    "SELECT {TASK_COLS} {WAITING_OF_AGENT} ORDER BY created_at DESC LIMIT ?3"
+                ),
+                &["agent_tasks"],
+            ),
+            (
+                format!("SELECT COUNT(*) {WAITING_OF_AGENT}"),
+                &["agent_tasks"],
+            ),
+            (format!("SELECT {TASK_COLS} {RUNNING_ALL}"), &["agent_tasks"]),
+            (
+                format!("SELECT {TASK_COLS} {STUCK_QUEUED} ORDER BY updated_at ASC LIMIT ?3"),
+                &["agent_tasks"],
+            ),
+            (format!("SELECT COUNT(*) {STUCK_QUEUED}"), &["agent_tasks"]),
+            (
+                format!(
+                    "SELECT {TASK_COLS}, finished_at {RUNS_FINISHED} ORDER BY finished_at ASC LIMIT ?3"
+                ),
+                &["agent_tasks"],
+            ),
+            (format!("SELECT COUNT(*) {RUNS_FINISHED}"), &["agent_tasks"]),
+            (
+                super::super::charters::AGENT_USAGE_SQL.to_string(),
+                &["agent_tasks", "llm_usage"],
+            ),
+        ];
+        let plan_of = |sql: &str| -> Vec<String> {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let args = vec!["x"; stmt.parameter_count()];
+            stmt.query_map(rusqlite::params_from_iter(args), |r| r.get(3))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        for (sql, tables) in cases {
+            let plan = plan_of(&sql);
+            // every table read is a SEARCH on an index — never a SCAN of
+            // any of them (aliases name them in the plan: `SCAN t`); only
+            // the threads grouped from the index (`settled`, or a count's
+            // subquery — rows made by the statement itself) are read in turn
+            assert!(
+                plan.iter().all(|step| !step.starts_with("SCAN")
+                    || step == "SCAN settled"
+                    || step.starts_with("SCAN (subquery-")),
+                "a table of {tables:?} is scanned:\n{sql}\n{plan:?}"
+            );
+            let searched = plan.iter().filter(|s| s.starts_with("SEARCH")).count();
+            assert!(searched >= tables.len(), "{sql}\n{plan:?}");
+        }
+        // the pages the digest reads on — waiting entries past a cursor, the
+        // threads settled after a mark, a crowded second's runs and threads
+        // past a row or a name — come in their index's order: nothing is
+        // gathered and sorted first, so a page stops once it is full
+        for sql in [
+            entries_waiting_sql(board_guard),
+            settled_between_sql(guard),
+            settled_in_second_sql(guard),
+            format!(
+                "SELECT {TASK_COLS}, rowid AS row_seq {RUNS_IN_SECOND} ORDER BY rowid LIMIT ?4"
+            ),
+        ] {
+            let plan = plan_of(&sql);
+            assert!(
+                plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+                "a page is sorted before its limit:\n{sql}\n{plan:?}"
+            );
+        }
+    }
+
+    /// A stamp `i` seconds past a fixed start.
+    fn second(i: usize) -> String {
+        (chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap()
+            + chrono::Duration::seconds(i as i64))
+        .with_timezone(&chrono::Utc)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    }
+
+    /// The SQLite steps one page statement took, and the ids it returned.
+    fn page_work(
+        conn: &rusqlite::Connection,
+        sql: &str,
+        params: &[&dyn rusqlite::ToSql],
+        id_col: usize,
+    ) -> (i64, Vec<String>) {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let ids: Vec<String> = stmt
+            .query_map(params, |r| r.get(id_col))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        (
+            i64::from(stmt.get_status(rusqlite::StatementStatus::VmStep)),
+            ids,
+        )
+    }
+
+    /// A PAGE OF WAITING BOARD ENTRIES SEEKS FROM ITS CURSOR: what one page
+    /// costs doesn't grow with how many entries wait (or how many live
+    /// entries the boards hold), so the digest's reading to the end grows
+    /// with the entries, never with their square.
+    #[test]
+    fn test_a_page_of_waiting_entries_costs_the_same_however_many_wait() {
+        let work = |n: usize| -> i64 {
+            let s = Store::open_in_memory().unwrap();
+            let conn = s.lock();
+            conn.execute(
+                "INSERT INTO notes_index (id, title, slug, path, kind, created_at, updated_at)
+                 VALUES ('nt_board', 'launch', 'launch', 'launch.md', 'board',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("BEGIN").unwrap();
+            for i in 0..n {
+                for (id, kind, status) in [
+                    (format!("be_{i:05}"), "entry", "held"),
+                    (format!("bl_{i:05}"), "entry", "live"),
+                ] {
+                    conn.execute(
+                        "INSERT INTO board_entries
+                             (id, board_id, writer, kind, body, status, created_at, updated_at)
+                         VALUES (?1, 'nt_board', 'owner', ?2, 'words', ?3, ?4, ?4)",
+                        rusqlite::params![id, kind, status, second(i)],
+                    )
+                    .unwrap();
+                }
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            let from = n / 2;
+            let (steps, ids) = page_work(
+                &conn,
+                &entries_waiting_sql(" AND n.scope != 'private'"),
+                &[&10i64, &second(from), &format!("be_{from:05}")],
+                1,
+            );
+            assert_eq!(ids.len(), 10);
+            assert_eq!(ids[0], format!("be_{:05}", from + 1));
+            steps
+        };
+        let (few, many) = (work(400), work(4000));
+        assert!(
+            many <= few + few / 2,
+            "a page cost {few} steps with 400 waiting, {many} with 4000"
+        );
+    }
+
+    /// A CROWDED SECOND IS READ A PAGE AT A TIME: the first page of threads
+    /// after a mark, and a page of the runs or the threads of one second
+    /// past its row or thread name, each stop once full, so what they cost
+    /// doesn't grow with how many share that second.
+    #[test]
+    fn test_a_page_of_a_crowded_second_costs_the_same_however_many_share_it() {
+        let guard = " AND e.scope != 'private'";
+        let work = |n: usize| -> (i64, i64, i64) {
+            let s = Store::open_in_memory().unwrap();
+            let conn = s.lock();
+            let at = second(0);
+            conn.execute_batch("BEGIN").unwrap();
+            for i in 0..n {
+                conn.execute(
+                    "INSERT INTO agent_tasks
+                         (id, agent_id, request, brief, status, created_at, updated_at,
+                          finished_at)
+                     VALUES (?1, 'ag_x', 'r', 'b', 'done', ?2, ?2, ?2)",
+                    rusqlite::params![format!("at_{i:05}"), at],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO agent_messages
+                         (id, thread, sender, recipient, body, status, settles, sent_at,
+                          updated_at)
+                     VALUES (?1, ?2, 'agent:ag_x', 'owner', 'done', 'sent', 1, ?3, ?3)",
+                    rusqlite::params![format!("am_{i:05}"), format!("th_{i:05}"), at],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            let from = n / 2;
+            let row: i64 = conn
+                .query_row(
+                    "SELECT rowid FROM agent_tasks WHERE id = ?1",
+                    [format!("at_{from:05}")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let (runs, ids) = page_work(
+                &conn,
+                &format!("SELECT id {RUNS_IN_SECOND} ORDER BY rowid LIMIT ?4"),
+                &[&at, &row, &false, &13i64],
+                0,
+            );
+            assert_eq!(ids.len(), 13);
+            assert_eq!(ids[0], format!("at_{:05}", from + 1));
+            let (threads, ids) = page_work(
+                &conn,
+                &settled_in_second_sql(guard),
+                &[&at, &format!("th_{from:05}"), &13i64],
+                0,
+            );
+            assert_eq!(ids.len(), 13);
+            assert_eq!(ids[0], format!("th_{:05}", from + 1));
+            let (first, ids) = page_work(
+                &conn,
+                &settled_between_sql(guard),
+                &[&"2025-12-31T23:59:59Z", &13i64],
+                0,
+            );
+            assert_eq!(ids.len(), 13);
+            assert_eq!(ids[0], "th_00000");
+            (runs, threads, first)
+        };
+        let ((runs_few, threads_few, first_few), (runs_many, threads_many, first_many)) =
+            (work(400), work(4000));
+        assert!(
+            runs_many <= runs_few + runs_few / 2,
+            "a page of runs cost {runs_few} steps with 400 in the second, {runs_many} with 4000"
+        );
+        assert!(
+            first_many <= first_few + first_few / 2,
+            "the first page of threads cost {first_few} steps with 400 in the second, \
+             {first_many} with 4000"
+        );
+        assert!(
+            threads_many <= threads_few + threads_few / 2,
+            "a page of threads cost {threads_few} steps with 400 in the second, \
+             {threads_many} with 4000"
+        );
+    }
+}

@@ -340,11 +340,12 @@ fn row_to_agent(row: &rusqlite::Row) -> rusqlite::Result<AgentRow> {
 
 const AGENT_COLS: &str =
     "id, name, harness, config, secret_name, key_id, enabled, created_at, updated_at";
-const TASK_COLS: &str = "id, ask_id, agent_id, request, brief, classes, tainted, sensitive, status,
+pub(super) const TASK_COLS: &str =
+    "id, ask_id, agent_id, request, brief, classes, tainted, sensitive, status,
      result, error, node, actions, created_at, updated_at, inputs, outputs, taint_labels,
      brief_limited, brief_labels, preset, chain_from, output_labels, order_id, order_slot";
 
-fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow> {
+pub(super) fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow> {
     Ok(AgentTaskRow {
         id: row.get(0)?,
         ask_id: row.get(1)?,
@@ -1108,6 +1109,21 @@ impl Store {
             if moving {
                 return Ok(TaskStart::NotHere);
             }
+            // ITS AGENT IS STOPPED (v80, store/supervision.rs): nothing of it
+            // starts, here or anywhere — cancelled, saying why, in this same
+            // store operation, so no start passes a stop. One that arrived
+            // queued from a node that doesn't know the stop lands here.
+            if super::supervision::stopped_in(&conn, agent)? {
+                let why = super::supervision::STOPPED_WHY;
+                conn.execute(
+                    "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?3,
+                         finished_at = ?3
+                     WHERE id = ?1 AND status = 'queued'",
+                    rusqlite::params![id, why, now],
+                )?;
+                super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+                return Ok(TaskStart::Cancelled(why));
+            }
         }
         if let Some(order) = &order {
             let held: Option<(String, bool, Option<String>, Option<String>)> = conn
@@ -1793,13 +1809,25 @@ impl Store {
         let id_of = |row: &Value| row.get("id").and_then(|v| v.as_str()).map(String::from);
         let mut sent: std::collections::HashSet<String> =
             governance.iter().filter_map(id_of).collect();
+        // So does a STOP (v80, store/supervision.rs), by the same rule on its
+        // own stamp: a node that couldn't take it yet must not keep running
+        // the agent once its cursor is past the page that carried it.
         for row in rows_of(
-            "SELECT * FROM governance WHERE charter IS NOT NULL AND charter_at > ?1
+            "SELECT * FROM governance
+             WHERE (charter IS NOT NULL AND charter_at > ?1)
+                OR (stop IS NOT NULL AND stop_at > ?1)
              ORDER BY id",
             &super::charters::sends_again_after(),
         )? {
-            let at = row.get("charter_at").and_then(|v| v.as_str()).unwrap_or("");
-            if super::charters::sends_again(at) && id_of(&row).is_some_and(|id| sent.insert(id)) {
+            let stamp = |c: &str| {
+                row.get(c)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let again = super::charters::sends_again(&stamp("charter_at"))
+                || super::charters::sends_again(&stamp("stop_at"));
+            if again && id_of(&row).is_some_and(|id| sent.insert(id)) {
                 governance.push(row);
             }
         }
@@ -1810,8 +1838,8 @@ impl Store {
     }
 
     /// Last-writer-wins by `updated_at`, per row — except an agent's
-    /// clearance and charter, each by its own stamp (`clearance_at`,
-    /// `charter_at`). A decided approval is never reopened by a stale
+    /// clearance, charter and stop, each by its own stamp (`clearance_at`,
+    /// `charter_at`, `stop_at`). A decided approval is never reopened by a stale
     /// pending copy (its stamp is newer).
     pub fn agents_sync_apply(&self, batch: &Value) -> Result<usize> {
         const TABLES: &[(&str, &str, &[&str])] = &[
@@ -1997,6 +2025,12 @@ impl Store {
                         (id, text("charter"), text("charter_at"))
                     {
                         applied += super::charters::charter_lww(&tx, id, raw, at)?;
+                    }
+                    // the stop (v80): by its own stamp too. A sender that
+                    // sends none — a node from before the stop — leaves it
+                    // as it is: its row never starts a stopped agent again.
+                    if let (Some(id), Some(raw), Some(at)) = (id, text("stop"), text("stop_at")) {
+                        applied += super::supervision::stop_lww(&tx, id, raw, at)?;
                     }
                 }
             }

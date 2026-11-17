@@ -33,6 +33,9 @@ pub mod openclaw;
 mod order_tests;
 pub mod orders;
 pub mod procedure;
+pub mod supervision;
+#[cfg(test)]
+mod supervision_tests;
 
 pub use clearance::{may_read_memory, AskReads};
 
@@ -322,6 +325,15 @@ pub fn publish_self(state: &AppState) {
         // kept the clearance only of agents it hosted then (v77,
         // `MEMORY_OPT_IN_ROLE`)
         "agent_memory_opt_in": true,
+        // keeps the owner's stop switch: refuses a stopped agent's key and
+        // starts nothing of it (v80, supervision.rs `STOP_ROLE`)
+        "agent_stop": true,
+        // the envelopes of the Claude Code agents it hosts, as it holds
+        // them — network, set, held here, when read — for the roster on the
+        // owner's other nodes (supervision.rs `refresh_envelopes`; read off
+        // the runtime by the runner, never here). Out of the fingerprint:
+        // what this machine can hold can change by itself.
+        "agent_envelopes": supervision::published_envelopes(state),
     });
     // where archives should live: always on, room, the owner's choice (0.5.90)
     let mut roles = roles;
@@ -538,7 +550,9 @@ pub fn host_announces(state: &AppState, agent_id: &str, role: &str) -> bool {
 /// (`CHARTERS_ROLE`) takes one, and only one that reads a missing clearance
 /// as no memory (`MEMORY_OPT_IN_ROLE`): an older build would let it read the
 /// whole record, and keep that on its later upgrade. A node the list
-/// doesn't hold, or that sent no id (an older build), doesn't.
+/// doesn't hold, or that sent no id (an older build), doesn't. Nor one
+/// that doesn't keep the owner's stop switch (`supervision::STOP_ROLE`,
+/// v80): it would run the agent while it is stopped.
 pub fn move_refusal(
     state: &AppState,
     agent: &AgentRow,
@@ -548,9 +562,21 @@ pub fn move_refusal(
     match to_node {
         Some(node)
             if node_announces(state, node, CHARTERS_ROLE)
-                && node_announces(state, node, MEMORY_OPT_IN_ROLE) =>
+                && node_announces(state, node, MEMORY_OPT_IN_ROLE)
+                && node_announces(state, node, supervision::STOP_ROLE) =>
         {
             None
+        }
+        Some(node)
+            if node_announces(state, node, CHARTERS_ROLE)
+                && node_announces(state, node, MEMORY_OPT_IN_ROLE) =>
+        {
+            Some(format!(
+                "{to_name} runs a Hearthloom too old to keep your stop switch (it would run {} \
+                 even while you have it stopped) — update it, let the nodes sync, then move the \
+                 agent",
+                agent.name
+            ))
         }
         Some(node) if node_announces(state, node, CHARTERS_ROLE) => Some(format!(
             "{to_name} runs a Hearthloom too old to know that an agent's memory is yours to give \
@@ -703,6 +729,45 @@ pub fn kick() {
     KICK.notify_one();
 }
 
+/// Is this task still running here — not cancelled from the UI, its agent
+/// not stopped (a stop cancels every task of it)? A read that fails counts
+/// as stopped.
+pub(crate) fn still_running(state: &AppState, task_id: &str) -> bool {
+    matches!(state.store.agent_task(task_id), Ok(Some(t)) if t.status == "running")
+}
+
+/// How often a harness's request looks whether its task still runs.
+const STILL_RUNNING_EVERY: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// A HARNESS'S REQUEST ENDS WITH ITS TASK: `work` (a request to Hermes or
+/// OpenClaw) runs only while the task runs; once it is cancelled — stopped
+/// from the UI, or its agent stopped — the request is dropped, which closes
+/// its connection, and None comes back. What the harness does after its
+/// caller left is the harness's: Hearthloom refuses anything it routes back
+/// for the task (its tokens are taken back, and a stopped agent's calls are
+/// refused).
+pub(crate) async fn while_running<T>(
+    state: &AppState,
+    task_id: &str,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            out = &mut work => return Some(out),
+            _ = tokio::time::sleep(STILL_RUNNING_EVERY) => {
+                let (state, id) = (state.clone(), task_id.to_string());
+                let running = tokio::task::spawn_blocking(move || still_running(&state, &id))
+                    .await
+                    .unwrap_or(false);
+                if !running {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 /// Per-task callback tokens (governance MCP, reports), node-local and in
 /// memory: valid only while the task runs on this node.
 static TOKENS: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
@@ -721,7 +786,7 @@ fn issue_token(task_id: &str) -> String {
     token
 }
 
-fn revoke_tokens(task_id: &str) {
+pub(crate) fn revoke_tokens(task_id: &str) {
     if let Some(map) = TOKENS.lock().unwrap().as_mut() {
         map.retain(|_, task| task != task_id);
     }
@@ -1071,14 +1136,27 @@ pub fn propose_with(
     // ASK MAY USE ONLY THE AGENTS THE OWNER LET IT (the charter's switch,
     // synced with the governance; fails closed): enforced here, where the
     // task is made — never in Ask's prompt.
+    // A STOPPED AGENT TAKES NOTHING (v80, supervision.rs): never chosen,
+    // and a request that names it is refused, saying so
     let usable: Vec<AgentRow> = agents
         .iter()
-        .filter(|a| state.store.ask_may_use(&a.id))
+        .filter(|a| state.store.ask_may_use(&a.id) && !state.store.agent_stopped(&a.id))
         .cloned()
         .collect();
     if let Some(off) = named_but_not_usable(&agents, &usable, wanted_agent) {
+        let reason = if state.store.agent_stopped(&off.id) {
+            format!(
+                "{} is stopped; start it again on the Agents page to hand it work",
+                off.name
+            )
+        } else {
+            format!(
+                "Ask isn't allowed to use {}; change it on the Agents page",
+                off.name
+            )
+        };
         return refuse_for_ask(
-            state, &actor, ask_id, sensitive, request, classes, tainted, reads, &off,
+            state, &actor, ask_id, sensitive, request, classes, tainted, reads, &off, &reason,
         );
     }
     let agent = pick_agent(&usable, wanted_agent, classes);
@@ -1149,8 +1227,9 @@ fn named_but_not_usable(
     agents.iter().find(named).cloned()
 }
 
-/// What an ask that named an agent Ask may not use leaves behind: a task
-/// for that agent, refused before anything is sent, with the reason on its
+/// What an ask that named an agent Ask may not use — or one the owner
+/// stopped (v80) — leaves behind: a task for that agent, refused before
+/// anything is sent, with the reason (`reason`) on its
 /// card and a denied dispatch approval (recorded and journaled like any
 /// other). Its brief is the owner's own words — it goes nowhere.
 #[allow(clippy::too_many_arguments)]
@@ -1164,11 +1243,9 @@ fn refuse_for_ask(
     tainted: Option<&str>,
     reads: &AskReads,
     agent: &AgentRow,
+    reason: &str,
 ) -> Result<Value> {
-    let reason = format!(
-        "Ask isn't allowed to use {}; change it on the Agents page",
-        agent.name
-    );
+    let ask_may_use = state.store.ask_may_use(&agent.id);
     let task = state.store.create_agent_task_labelled(
         actor,
         ask_id,
@@ -1196,14 +1273,15 @@ fn refuse_for_ask(
         "dispatch",
         None,
         &summary,
-        &json!({"reason": reason, "agent": agent.name, "ask_may_use": false}),
+        &json!({"reason": reason, "agent": agent.name, "ask_may_use": ask_may_use,
+                "stopped": state.store.agent_stopped(&agent.id)}),
         "denied",
         Some("system:governance"),
     )?;
     let task =
         state
             .store
-            .set_agent_task_status(actor, &task.id, "refused", None, Some(&reason), None)?;
+            .set_agent_task_status(actor, &task.id, "refused", None, Some(reason), None)?;
     crate::bus::touch(state, "operational.changed");
     task_card(state, &task)
 }
@@ -1222,6 +1300,31 @@ pub(crate) fn dispatch(
 ) -> Result<()> {
     let request = task.request.as_str();
     let tainted = task.tainted.as_deref();
+    // A STOPPED AGENT IS HANDED NOTHING (v80, supervision.rs) — before any
+    // policy: refused, saying so, never queued for the owner's OK
+    if state.store.agent_stopped(&agent.id) {
+        let reason = format!(
+            "{} is stopped; start it again on the Agents page to hand it work",
+            agent.name
+        );
+        state.store.add_approval(
+            &task.id,
+            "dispatch",
+            None,
+            &format!(
+                "{} → {}",
+                agent.name,
+                hearthloom_core::unseen::reveal(&request.chars().take(160).collect::<String>())
+            ),
+            &json!({"reason": reason, "agent": agent.name, "stopped": true}),
+            "denied",
+            Some("system:governance"),
+        )?;
+        state
+            .store
+            .set_agent_task_status(actor, &task.id, "refused", None, Some(&reason), None)?;
+        return Ok(());
+    }
     let policy = state.store.effective_policy(Some(&agent.id))?;
     let judged = dispatch_classes(agent, &task.classes);
     let mut decision = decide_all(&policy, &judged, tainted);
@@ -1319,6 +1422,23 @@ pub fn decide_approval(
     approve: bool,
     by: &str,
 ) -> Result<Value> {
+    // a stopped agent's task is never cleared to run (v80): its approvals
+    // were denied when it stopped; one that arrived since waits for a start
+    if approve {
+        let agent = state
+            .store
+            .approval(approval_id)?
+            .and_then(|a| a["agent_id"].as_str().map(String::from));
+        if let Some(agent) = agent.filter(|a| state.store.agent_stopped(a)) {
+            let name = all_agents(state)
+                .into_iter()
+                .find(|(a, _)| a.id == agent)
+                .map_or(agent, |(a, _)| a.name);
+            return Err(anyhow!(
+                "{name} is stopped — start it again before you approve its work"
+            ));
+        }
+    }
     let approval = state.store.decide_approval(approval_id, approve, by)?;
     let task_id = approval["task_id"].as_str().unwrap_or("").to_string();
     if approval["kind"] == "dispatch" {
@@ -1369,6 +1489,18 @@ pub async fn tool_permission(
     tool: &str,
     input: &Value,
 ) -> (bool, String) {
+    // a stopped agent does nothing more (v80): every call it still makes
+    // is refused, before any policy, while its bridge stops it
+    let stopped = state
+        .store
+        .agent_task(task_id)
+        .ok()
+        .flatten()
+        .and_then(|t| t.agent_id)
+        .is_some_and(|a| state.store.agent_stopped(&a));
+    if stopped {
+        return (false, "its agent is stopped".into());
+    }
     let (allowed, reason) = decide_tool(state, task_id, tool, input).await;
     if allowed {
         if let Some(why) = outside_content(tool, input) {
@@ -2240,6 +2372,13 @@ pub fn report(state: &AppState, task_id: &str, ok: bool, text: &str) -> Result<A
 /// the longest one can last — `procedure::LONGEST_RUN_SECS`).
 pub async fn run_loop(state: AppState) {
     publish_all(&state);
+    // what this node says of its agents' envelopes is read off the runtime
+    // (a folder's settings are read in a child process), then published
+    let refresh_envelopes = |state: &AppState| {
+        let state = state.clone();
+        tokio::task::spawn_blocking(move || supervision::refresh_envelopes(&state))
+    };
+    let _ = refresh_envelopes(&state).await;
     publish_self(&state);
     // standing orders' topic triggers hear this node's bus
     tokio::spawn(orders::listen(state.clone()));
@@ -2250,9 +2389,13 @@ pub async fn run_loop(state: AppState) {
             _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {}
         }
         if announced.elapsed() >= HEARTBEAT {
+            let _ = refresh_envelopes(&state).await;
             publish_self(&state);
             announced = std::time::Instant::now();
         }
+        // a stop that arrived by sync ends what is still open of the agent
+        // here (v80): its running tasks' bridges see it and stop them
+        supervision::enforce(&state);
         // a clearance of none that arrived by sync takes the key away here
         clearance::enforce(&state);
         // a fetch that finished (here, or elsewhere and synced) hands its

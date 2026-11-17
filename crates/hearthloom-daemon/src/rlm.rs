@@ -1457,9 +1457,13 @@ impl Flow {
 /// Agents Ask may not use are left out — and refused if named anyway
 /// (agents::propose_with): the prompt is guidance, never the guard.
 pub(crate) fn agents_prompt_section(state: &AppState) -> String {
+    // a stopped agent (v80) takes nothing: never offered (and refused at the
+    // hand-off if named — `propose_with`)
     let agents: Vec<_> = crate::agents::all_agents(state)
         .into_iter()
-        .filter(|(a, _)| a.enabled && state.store.ask_may_use(&a.id))
+        .filter(|(a, _)| {
+            a.enabled && state.store.ask_may_use(&a.id) && !state.store.agent_stopped(&a.id)
+        })
         .collect();
     if agents.is_empty() {
         return "\n\nAgents: none you may use. You may still reply with `delegate` when the user \

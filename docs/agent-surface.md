@@ -523,6 +523,90 @@ board holds reaches the record only in the vault — its snapshots and its
 trimmed log — because no memory's area, source or Project can say which
 agents a board names.
 
+## Supervision: the roster, the digest and the stop switch (schema v80)
+
+**The stop switch.** The owner can stop any agent — from the Agents page
+("stop…"), `hearthloom agents stop <agent> [--why …]`, or `POST
+/v1/agents/stop {"id", "why"}`. Stopping needs only the owner, never the
+vault. At once, in one store operation: every task of the agent that
+hasn't ended — proposed, queued, running — is cancelled (a running one's
+bridge stops it: a procedure's or Claude Code's run ends with every process
+it started, since each run leads a process session of its own; a request
+to Hermes or OpenClaw is dropped and its connection closed; nothing it
+already changed is undone), the approvals waiting on them are declined,
+and its standing orders are paused. Hermes and OpenClaw run a turn they
+were handed on their own: Hearthloom refuses whatever they route back or
+report for it afterwards, but only they can end a turn already under way —
+the stop's answer (`not_ended`) and the agent's card (`stopped.reach`) say
+so. Until the owner starts it again
+(`hearthloom agents start`, `POST /v1/agents/start` — the vault open):
+
+- **its key reads and writes nothing** — every request it makes, the four
+  memory tools and the coordination set alike, is refused with 403 (the key
+  isn't revoked; a start brings it back), and a permission call its
+  harness still makes is denied;
+- **nothing of it starts**: a task of it that reaches the runner queued
+  (another node made it) is cancelled as it would start, its orders make no
+  run and can't be switched on or run now, Ask never picks it and a request
+  that names it is refused with the reason, a task handed to it is refused
+  before any policy, and approving its work is refused;
+- **messages to it wait** in its inbox; its next run after a start gets
+  references to them as usual.
+
+The stop is part of the agent's governance row and syncs on the agents
+leg by its own stamp (a tie goes to the stop; a row from a node that
+doesn't know the field leaves it as it is), so every node holds it after
+one sync, and the node that hosts the agent ends whatever is still open
+there on its next tick and pauses every standing order of it still on (one
+made there that the stopping node never held included). A stop that can't
+be read counts as a stop. Every
+node publishes `roles.agent_stop`; an agent is never moved to a node that
+doesn't, and the roster says when one hosts an agent (until it upgrades,
+what runs there ends only when it takes the cancelled task rows). Starting
+an agent again leaves its standing orders paused until the owner resumes
+them.
+
+**The roster** (`GET /v1/agents/roster`, `hearthloom agents roster
+[--json]`, the Agents page's "at a glance"): one card per agent wherever it
+lives — harness, host and whether it is live, the stop and why, its
+standing orders with state and next run, its last report (title and time,
+linking to the memory), every running task and the newest waiting ones
+(`queued`) with how many wait in all (`queued_total`), its pending
+approvals, its unread messages; with the vault open also its charter and
+this month's spend (subscription runs estimated), clearance (memory,
+compartments, talk list, boards), its boards and its envelope (network,
+and whether the machine it lives on holds it). For an agent on another
+machine the envelope is what that machine last said, with when
+(`from_host`, `as_of`, `host_live`): each node reads the envelopes of the
+Claude Code agents it hosts and publishes a summary — network, set, held
+there, when; never hosts, paths or secrets — in its entry of the synced
+node list (`roles.agent_envelopes`, which the node list at `GET /v1/nodes`
+shows only with the vault open); until it has said, the card says so
+(`unknown`, `why`). Private reports and the tasks and approvals of a
+vault-open ask show only with the vault open.
+
+**The digest** (`GET /v1/agents/digest`, the Desk's "your agents" card):
+counts first — every item, listed or not — then items: what moved since
+you last looked (finished runs with their reports, settled threads), what's
+stuck (failing or waiting orders, runs waiting or past their time, budgets
+near their limit — spend only with the vault open), what needs you
+(approvals, proposed posts and held entries on boards, held sends; with
+the vault locked, an entry whose labels, read again, hold anything the
+vault now holds is left out — every waiting entry is checked, however many
+wait). What moved comes a page at a time, oldest first (a second holding
+more than a page comes a page at a time too — its runs, then its threads
+— and the mark says how far into it; what the viewer can't see never
+takes a place on a page); `as_of` is that page's mark, and
+`POST /v1/agents/digest/seen
+{"as_of"}` moves "last looked" there — past what was shown, never past
+what wasn't (with no `as_of`, the mark of the page a digest would show
+now). The mark is kept on that node, per viewer (a key, a signed-in
+browser session).
+
+All of these are the owner's (`require_owner`), on the ember deny list,
+and in no key's table: no agent, ember, friend, peer or scoped key reaches
+them.
+
 ## What's watchable today
 
 The Integrations page's **agent access** card aggregates the existing

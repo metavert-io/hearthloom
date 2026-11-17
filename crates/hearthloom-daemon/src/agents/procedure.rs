@@ -44,6 +44,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::envelope::{Envelope, Network};
+// A RUN IS A SESSION OF ITS OWN, and its group is what `kill_group` stops
+// (shared with Claude Code's bridge)
+use crate::child_env::{kill_group, own_session};
 use crate::AppState;
 
 /// The most of a procedure's stdout kept (its report).
@@ -1446,41 +1449,6 @@ pub async fn run(
     }
     let scrubbed = scrub(&String::from_utf8_lossy(&stdout), &plan.secrets);
     read_report(scrubbed.as_bytes(), cut).map_err(|kind| Failure { kind, stderr_tail })
-}
-
-/// A RUN IS A SESSION OF ITS OWN: the process a run starts (the sandbox, or
-/// the script) begins a new session (`setsid`), which makes it the leader of
-/// a new process group whose id is its pid — the group `kill_group` signals,
-/// and everything the run starts stays in it unless it leaves — and leaves
-/// it without a controlling terminal, so nothing the run starts can push
-/// input into the terminal the daemon was started from.
-fn own_session(command: &mut tokio::process::Command) {
-    #[cfg(unix)]
-    // SAFETY: runs in the child between fork and exec; `setsid` is
-    // async-signal-safe and touches nothing of the parent's
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    #[cfg(not(unix))]
-    let _ = command;
-}
-
-/// Stop a run and everything it started (its process group).
-fn kill_group(pid: Option<u32>) {
-    #[cfg(unix)]
-    if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 0) {
-        // SAFETY: a plain signal to the group this run leads
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
 }
 
 /// How long the output may still be read after a run's deadline (or after

@@ -650,6 +650,13 @@ pub fn checked_input(
 /// agent lives here and the directory names this node as its host. Else
 /// where to do it.
 fn switch_on_here(state: &AppState, agent: &AgentRow) -> Result<String> {
+    // a stopped agent's orders stay off until the owner starts it (v80)
+    if state.store.agent_stopped(&agent.id) {
+        return Err(anyhow!(
+            "{} is stopped — start it again on the Agents page, then switch the order on",
+            agent.name
+        ));
+    }
     match host(state, &agent.id) {
         Host::Here(_) | Host::Disabled(_) => Ok(super::node_id(state)),
         Host::Leaving(a) => Err(anyhow!(
@@ -1317,6 +1324,12 @@ pub fn run_now(state: &AppState, order: &OrderRow) -> Result<AgentTaskRow> {
     }
     let agent = find_agent(state, &order.agent_id)
         .map_err(|_| anyhow!("its agent is gone — give the order another"))?;
+    if state.store.agent_stopped(&agent.id) {
+        return Err(anyhow!(
+            "{} is stopped — start it again on the Agents page first",
+            agent.name
+        ));
+    }
     if let Some(open) = state.store.order_open_run(&order.id)? {
         return Err(anyhow!(
             "it already has a run that hasn't finished ({}, {})",
@@ -1779,6 +1792,14 @@ pub fn state_of(
         Host::Gone => "its agent no longer exists — give it another".to_string(),
         _ => "resume it to run it".to_string(),
     };
+    // its agent is stopped (v80): nothing of it runs until the owner starts
+    // it; its orders were paused with it
+    if state.store.agent_stopped(&order.agent_id) {
+        return (
+            "paused",
+            "its agent is stopped — start it again, then resume this order".into(),
+        );
+    }
     if !order.enabled {
         return ("paused", format!("paused — {resume_where}"));
     }
