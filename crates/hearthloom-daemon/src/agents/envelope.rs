@@ -1340,7 +1340,7 @@ const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
 /// How a task's tool call is judged. Only Claude Code agents have
 /// envelopes; any other harness's calls keep `classify_tool`'s class.
 pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -> Judgement {
-    let base = super::classify_tool(tool);
+    let base = super::classify_call(tool, input);
     let Some(agent) = task
         .agent_id
         .as_deref()

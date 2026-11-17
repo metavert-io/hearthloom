@@ -15128,10 +15128,12 @@ async fn messages_act(
                 .map_err(|e| bad_request(format!("{e:#}")))?
         }
         "read" | "ack" => {
-            if !state
-                .store
-                .message_mark(&id, "owner", body.action == "ack")?
-            {
+            if !state.store.message_mark(
+                &Actor::new("human:dashboard"),
+                &id,
+                "owner",
+                body.action == "ack",
+            )? {
                 return Err(bad_request("no such message to you"));
             }
             crate::bus::touch(&state, "operational.changed");
@@ -15216,15 +15218,13 @@ async fn boards_list(
     require_owner(&auth, "see your boards")?;
     let mut out = Vec::new();
     for board in state.store.boards()? {
-        let entries = state.store.board_entries(&board.id, false)?;
+        // counted over every entry, never a page of them
+        let (live, held, proposals) = state.store.board_counts(&board.id)?;
         out.push(json!({
             "board": board,
-            "entries": entries.iter().filter(|e| e.status == "live").count(),
-            "held": entries.iter().filter(|e| e.status == "held").count(),
-            "proposals": entries
-                .iter()
-                .filter(|e| e.kind == "proposal" && e.status == "live" && e.outcome.is_none())
-                .count(),
+            "entries": live,
+            "held": held,
+            "proposals": proposals,
         }));
     }
     Ok(Json(json!({
@@ -15268,16 +15268,37 @@ async fn boards_create(
     Ok(Json(json!({"board": board})))
 }
 
-/// One board: its text (the owner's), its entries with their writers, and
-/// which agents may see it.
+#[derive(Deserialize)]
+struct BoardPageQuery {
+    /// show the entries written before this one (its id)
+    before: Option<String>,
+}
+
+/// One board: its text (the owner's), its newest entries not trimmed (held
+/// and refused ones too) with their writers — `?before=<entry id>` for the
+/// page before; `earlier` names the entry to ask it from — how many are
+/// live, held for the owner's OK and proposals waiting (over every entry, so
+/// a client can say when some wait on an earlier page), and which agents
+/// may see it.
 async fn boards_get(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
     Path(name): Path<String>,
+    Query(q): Query<BoardPageQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require_owner(&auth, "see your boards")?;
     let board = owners_board(&state, &name)?;
-    let entries = state.store.board_entries(&board.id, false)?;
+    let page = state
+        .store
+        .board_entries_page(
+            &board.id,
+            hearthloom_core::store::EntryView::Untrimmed,
+            q.before.as_deref().filter(|b| !b.trim().is_empty()),
+            hearthloom_core::store::BOARD_PAGE,
+        )
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let entries = page.entries;
+    let (live, held, proposals) = state.store.board_counts(&board.id)?;
     let readers: Vec<Value> = crate::agents::all_agents(&state)
         .into_iter()
         .filter(|(a, _)| {
@@ -15297,6 +15318,8 @@ async fn boards_get(
         "board": board,
         "text": state.store.board_text(&state.home, &board),
         "entries": entries.iter().map(entry_view).collect::<Vec<_>>(),
+        "earlier": page.earlier,
+        "counts": {"live": live, "held": held, "proposals": proposals},
         "readers": readers,
     })))
 }
@@ -15365,7 +15388,9 @@ async fn boards_entry_act(
 
 #[derive(Deserialize)]
 struct BoardTrim {
-    /// trim what was written before this RFC 3339 time (all when absent)
+    /// trim what was written before this RFC 3339 time, any offset (all
+    /// when absent; the store reads it as the instant it names —
+    /// `trim_cutoff` — and refuses one that isn't a time)
     before: Option<String>,
 }
 

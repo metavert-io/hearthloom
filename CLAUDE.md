@@ -114,9 +114,11 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   recipient (an agent id or `owner`), a thread, the body (bounded), the
   labels it carries, sent | held | refused (+ why) | trimmed, read and
   acknowledged stamps, `settles`; its own leg /v1/sync/messages, LWW by
-  `updated_at`, paged by the relay stamp `synced_at` (made by the
+  `updated_at` with read/acknowledged/filed/trimmed merged from both copies
+  (`merge_for_good`), paged by the relay stamp `synced_at` (made by the
   migration, the mail_matches precedent — not in RELAY_STAMPED), not
-  journaled — a log; `board_entries` — a board's entries, each with its
+  journaled — a log, its reads, acknowledgements and trims in the
+  mutations log; `board_entries` — a board's entries, each with its
   writer (`owner` | `agent:<id>`), kind entry | section | proposal,
   live | held | refused | trimmed, a proposal's outcome; mirrored and
   journaled (`board_entry`) like the notes they belong to;
@@ -651,7 +653,7 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   vault open; `approve-procedure` shows the new commit's files and line
   counts unless `--yes`, `rm` asks for `--yes`), `inbox [read|ack|approve|
   refuse <id>] [--agent …] [--held]`, `send <agent> <text…> [--thread]
-  [--settles]`, `board [list|show|new --compartment|add [--section]|decide
+  [--settles]`, `board [list|show [--before]|new --compartment|add [--section]|decide
   <entry> approve|refuse|posted|dismissed|trim [--before]]` (v79, cli
   coordinate.rs — the owner's side of coordination through the HTTP API;
   `--json` everywhere), `repair mail|calendar
@@ -1346,10 +1348,17 @@ the design log 2026-07-14.
   `CompartmentFilter::with_own_reports`, both twins, never a nameable
   compartment and never alone: a clearance that admits nothing here still
   admits nothing; only reports of runs STARTED UNDER the clearance it
-  holds now — each run records WHICH clearance when it starts, its stamp
-  and a hash of its VALUE (`clearance_identity`: the clearance as this
-  build reads it, lists sorted, in canonical form — two texts of one value
-  are one clearance, a text that isn't one names none; in
+  holds now — each run records WHICH clearance when it starts, the stamp
+  its MEMORY last changed under and a hash of that memory's VALUE
+  (`clearance_identity`: its level and compartments as this build reads
+  them, sorted, in canonical form — two texts of one value are one
+  clearance, a text that isn't one names none; the TALK LIST AND BOARDS
+  ARE NOT PART OF IT, so the owner changing either never makes running
+  tasks count as started under another clearance — what a task read of a
+  board travels as `BOARD_WORDS` instead; the memory stamp is `memory_at`
+  inside the stored clearance's text, kept by `agent_clearance_set` while
+  only talk/boards change, believed only when no later than
+  `clearance_at`, else `clearance_at`; in
   `agent_tasks.clearance_at` / `ContentLabel::report_clearance_at`),
   admitted when equal to the one held now or stamped later; never by when
   the run started (a host that hadn't heard of a narrowing starts runs
@@ -1896,25 +1905,56 @@ the design log 2026-07-14.
   default; owner + vault to change, `/v1/agents/talk` or the clearance
   route); a send off it is REFUSED AND RECORDED (a `refused` row with why).
   Every agent write is decided (`decide`): a message `communicate`, a board
-  write `write_record`, under the writer's policy, its charter (budget
-  pause → held) and its taint — an agent running no task Hearthloom
-  started counts as tainted (`writer_taint`, the `taint_if_unseen` rule) —
-  sent/live, HELD for the owner (☰ → Agents, the board; `decide_held`
-  re-checks the recipient's clearance before sending one on) or refused. A
-  Claude Code permission prompt lets `send` and board writes through
-  (`decided_on_arrival`, recorded `auto`) so the owner is asked once, where
-  they land; reads (`inbox`, board `read`) are decided at the prompt.
+  write `write_record` HOWEVER IT ARRIVES (the `board` tool, or `send` to
+  `board:<name>` — `BOARD_WRITE_CLASS`), under the writer's policy, its
+  charter (budget pause → held) and its taint — an agent running no task
+  Hearthloom started counts as tainted (`writer_taint`, the
+  `taint_if_unseen` rule) — sent/live, HELD for the owner (☰ → Agents, the
+  board) or refused. `decide_held` checks an approved message AGAIN AS A
+  MESSAGE (`may_still_send`: the sender's talk list as it is now must still
+  name the recipient, owner included, and `Channel::Message` on its labels
+  read again) — never as a plain read. A Claude Code permission prompt lets
+  `send` and board writes through (`decided_on_arrival`, recorded `auto`)
+  so the owner is asked once, where they land; reads (`inbox`, board
+  `read`) are decided at the prompt, BY WHAT THE CALL DOES
+  (`agents::classify_call` → `coordination::class_of_call`, what
+  `envelope::judge` uses: a `board` call in mode `read`, or none, is
+  `read`; any other mode, or a `send` to a board, `write_record`) — never
+  by the tool's name alone.
   LABELS TRAVEL WITH THE WORDS: an agent's words carry the clearance it
   wrote under (`ContentLabel::agent_wrote`, kind `AGENT_WORDS`,
   `written_under` — its own clearance, never a key's narrower limit; NOT
   KNOWN, `None`, while a task it runs started under another clearance,
   `words_label` + `Store::agent_runs_under_its_clearance`: that task can
-  hold what the old one let it read) plus its running tasks' taint
+  hold what the old one let it read) plus EVERY running task's taint
   labels; `flow_check`
   admits them for a `compartments` reader only from a writer cleared for
   no more (`written_within`: none, or compartments it holds too — an
   unknown clearance, `all`, or one more compartment is wider), for `all`
-  (written with the vault shut), never for `none`. Stored rows always read
+  (written with the vault shut), never for `none`. WHAT A BOARD HOLDS
+  NEVER LEAVES THE BOARD'S READERS: reading a board — and reading a message
+  or entry that carries one — records the board on the reader's running
+  tasks (`carry_boards` → `Store::label_agent_task`: a `BOARD_WORDS` label,
+  `ContentLabel::board_read` — name, ONE compartment, area — kept with
+  `taint_labels` WITHOUT tainting, the board's text being the owner's;
+  recorded before anything is handed over, and a label that can't be
+  recorded hands nothing over), so everything the agent writes next
+  carries it — and so does a board its accepted brief carries
+  (`brief_labels`: an ask that read a board's index delegated it;
+  `boards_carried`, read by `writer_taint` and `report_place`, which reads
+  the task as stored when the report is filed, never the runner's copy
+  from its start) — and `flow_check` admits a `BOARD_WORDS` label, at ANY
+  level and by any channel, only for a reader cleared for that board
+  (`board_cleared`: its `boards` names it and it is cleared for the
+  compartment, as `board_check`); one naming no board reaches no one. So
+  a talk-list peer the board doesn't name is refused, `summary_area` (no
+  boards) files the thread in the vault, and `report_place` files the
+  run's report in the vault. An agent running no task Hearthloom started
+  carries every board it may use (`boards_it_may_use`: nothing records what
+  it read of them); a running task whose record can't be read adds a board
+  label no one is cleared for (`unknown_board`). `note_labels` labels a
+  board note `BOARD_WORDS` too (Ask reading a board's index), and
+  `labels_read_again` reads board labels again by note id. Stored rows always read
   as carrying their writer's words (`carried`: a row that lost its labels
   never reads as carrying nothing). A message the recipient can't hold is
   REFUSED, never trimmed (`Channel::Message`, at send); every message and
@@ -1934,12 +1974,39 @@ the design log 2026-07-14.
   defused fences (`fence::outside`), unseen characters dropped (MCP's
   `for_model_text`). Messages sync on /v1/sync/messages (peer scope; a
   page holds every row of its last relay stamp — one statement, a trim,
-  stamps many rows alike — `messages_since`); a
+  stamps many rows alike — `messages_since`); LWW by `updated_at`, BUT
+  WHAT ONLY EVER MOVES ONE WAY IS MERGED FROM BOTH COPIES whichever wins
+  (`merge_for_good`: read and acknowledged — the earlier time —, filed,
+  trimmed): stamps have whole seconds, and a read in the second of the last
+  change would otherwise lose the tie to the unread copy; never rely on
+  the stamp for them. A read, an acknowledgement and a trim are recorded
+  in the mutations log under who made them (`message_mark`,
+  `messages_trim` take an actor — law #4). A
   settled thread is filed as the agents' words (source `coordination`,
   trust `agent`, `summary_area` on its labels READ AGAIN when filed: in
   the area only when a reader cleared for that area alone could hold
-  everything in it, else the vault) and
-  messages are trimmed after `MESSAGE_KEEP_DAYS` (`tend`). BOARDS are notes
+  everything in it, else the vault); A THREAD THAT SETTLES AGAIN is filed
+  in full under `thread:<id>#r<n>` (`thread_summary_ref`: `n` the
+  settling messages it has had, sent or trimmed — a count that only grows;
+  `coordination` is in `REVISIONED_SOURCES` and `OWNER_ONLY_SOURCES`),
+  putting the earlier summary behind it — never dropped as a duplicate —
+  and only the settling messages it read are marked filed: the messages
+  and the ref are read in ONE hold of the store (`thread_snapshot`), so the
+  revision counts exactly what was read. A thread is due while a settling
+  message is unfiled OR the summary its settling messages would get isn't
+  stored (`threads_to_summarise`, `SUMMARY_REF_SQL` — never by the filed
+  marks alone: two nodes apart can each file a different settling under
+  one revision, and once they meet every mark is set while no summary holds
+  them all) — unless a mark already NAMES that summary (`summary_marked`),
+  even while another settling message here is unmarked (its mark can come
+  on a later page), and read again in the snapshot the filing reads (a mark
+  can arrive after the listing): another node filed it and its memory
+  comes on the episode leg, and rebuilt here from
+  messages whose context was trimmed since it would take that memory's id
+  with less text and the fuller copy would be dropped. `tend` files
+  each thread on its own (`file_thread`: one that fails is logged and tried
+  next pass, in no fixed order, `threads_to_summarise`) and trims
+  messages after `MESSAGE_KEEP_DAYS` whatever a thread did. BOARDS are notes
   of kind `board` (`BOARD_KIND`) with a name and ONE compartment, made only
   by the owner (`create_board`; `create_note_kind` refuses the kind); an
   agent sees one only when its `boards` names it AND it is cleared for that
@@ -1965,8 +2032,17 @@ the design log 2026-07-14.
   last wrote is never replaced by an agent (`section_writer`); which row
   is a section's current text is decided alike on every node
   (`SECTION_NEWEST`: time, then the owner's before an agent's, then id —
-  never rowid; entry ids are time-ordered, `entry_id`); a board's
-  search index holds its file and its live entries one a line, each
+  never rowid; entry ids are time-ordered, `entry_id`); A BOARD'S ENTRIES
+  ARE READ NEWEST FIRST, A PAGE AT A TIME (`board_entries_page`: the view's
+  filter — `EntryView::Live` for an agent, `Untrimmed` for the owner —
+  BEFORE the limit, `BOARD_PAGE`, `before` an entry id, `earlier` the next
+  cursor; counts by `board_counts`) — never the oldest N, nor filtered
+  after the limit; the owner's clients page back too (Notes' "earlier
+  entries…", `hearthloom board show --before`), and the owner's route
+  counts what waits over the whole board (`counts`) so both say when a held
+  entry sits on an earlier page; a board's
+  search index holds its file and its NEWEST live entries
+  (`INDEX_ENTRIES`, the earlier ones counted) one a line, each
   naming its writer (`board_index_body`, written again on every entry
   change, owner edit, restore and mirror apply, and for every board when
   the daemon starts, `reindex_boards`, so an index an earlier build wrote
@@ -1985,7 +2061,17 @@ the design log 2026-07-14.
   its state would get isn't stored (`settle_notes` — never by stamps: a
   peer's entry can be stamped before this node's last snapshot); trimming (owner, or archiving the board) files the log as
   the agents' words (`board_trim`) and empties it, keeping
-  each section's current text; `propose_post` is a marked entry the owner
+  each section's current text — NEVER A HELD ENTRY (it waits for the
+  owner), and NOTHING EMPTIED THAT ISN'T FILED: rounds (`trim_plan`, as
+  much as one memory holds; `trim_round`) file what they read, then empty
+  each entry in one transaction ONLY WHILE IT IS AS READ (status, text,
+  labels, outcome, stamp) — one approved, marked posted or replaced in
+  between stays for the next trim, whose memory is named by WHAT it files
+  (the entries and each one's line, never their ids alone, or the next
+  round would find the earlier memory under its name and keep that); the
+  cutoff is read as the instant it
+  names (`trim_cutoff`: any RFC 3339 time to whole-second UTC, rounded up)
+  — never compared as the text given; `propose_post` is a marked entry the owner
   marks posted/dismissed — Hearthloom posts nothing. Routes
   (`/v1/agents/messages*`, `/v1/agents/talk`, `/v1/boards*`,
   `/v1/board-entries/*`) are the owner's (`require_owner`; talk + vault),
@@ -2550,9 +2636,11 @@ the design log 2026-07-14.
   modal can open the exact entity past a case-collision.
 - Raw episode content is never discarded after extraction.
 - **`#r<n>` SUPERSEDES ONLY FOR `REVISIONED_SOURCES`** (ingest_apply.rs:
-  photos, visits, contacts, trips — 0.5.66). A source whose `source_ref` a
-  third party can choose (mail Message-ID, calendar UID, a URL) must
-  never be added: it lets a sender hide a known record. **The one other
+  photos, visits, contacts, trips — 0.5.66; coordination — v79, a thread
+  settled again, refs `thread:<th_… server id>`, and in
+  `OWNER_ONLY_SOURCES` so no ingest key writes under it). A source whose
+  `source_ref` a third party can choose (mail Message-ID, calendar UID, a
+  URL) must never be added: it lets a sender hide a known record. **The one other
   path (0.5.82): an ember revises only what IT wrote** —
   `provenance::plugin_revision` + `same_writer_sql`: a `#r<n>` whose writer
   is `plugin:<name>` (the batch actor here; the sent origin's writer on a

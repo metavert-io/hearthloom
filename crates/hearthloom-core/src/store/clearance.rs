@@ -329,6 +329,18 @@ pub enum Channel<'a> {
 /// what the agent could read when it wrote them (`written_under`).
 pub const AGENT_WORDS: &str = "agent_words";
 
+/// The kind of label WHAT A BOARD HOLDS carries (v79): its text and its
+/// entries, read by an agent through the board (`ContentLabel::board_read`)
+/// or by Ask as the board's note (`note_labels`). A board belongs to ONE
+/// compartment and is seen only by the agents whose clearance names it
+/// (`board_check`), which no memory's area, source or Project can say — so
+/// whatever carries this label reaches only a reader cleared for that board
+/// (`flow_check`), and never a summary filed where agents read (no area
+/// clears for a board: `summary_area` files it in the vault). Recorded on
+/// the reading task beside its taint labels, without tainting it, so what
+/// the agent writes next carries it.
+pub const BOARD_WORDS: &str = "board";
+
 /// What an agent was cleared for when it wrote something: its memory level
 /// and, for `compartments`, the compartments (canonical labels). What it
 /// wrote can carry no more of the record than that.
@@ -398,6 +410,14 @@ pub struct ContentLabel {
     /// on such a label = not known: no compartment-limited reader takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub written_under: Option<WrittenUnder>,
+    /// For what a board holds (`BOARD_WORDS`): the board's name — what a
+    /// clearance's `boards` names. None on such a label: no reader takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub board: Option<String>,
+    /// For what a board holds (`BOARD_WORDS`): the board's ONE compartment
+    /// (a canonical label), which its reader must be cleared for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compartment: Option<String>,
 }
 
 impl ContentLabel {
@@ -419,6 +439,25 @@ impl ContentLabel {
                     Vec::new()
                 },
             }),
+            ..Default::default()
+        }
+    }
+
+    /// What a board holds (`BOARD_WORDS`): the board note `id`, named `name`,
+    /// of compartment `compartment` and life area `area` — read by an agent
+    /// with the vault shut (no board in the vault reaches one). Not outside
+    /// text by itself (the board's own text is the owner's; an agent's entry
+    /// carries its writer's label beside it): reading it taints nothing, but
+    /// whatever carries it reaches only a reader cleared for the board.
+    pub fn board_read(id: &str, name: &str, compartment: &str, area: &str) -> Self {
+        ContentLabel {
+            kind: BOARD_WORDS.into(),
+            id: Some(id.into()),
+            area: Some(area.into()),
+            locked: true,
+            what: Some(clip(&format!("what the board {name} holds"))),
+            board: Some(name.into()),
+            compartment: Some(compartment.into()),
             ..Default::default()
         }
     }
@@ -503,6 +542,10 @@ impl ContentLabel {
             "entity" => "a person, place or thing in your record".to_string(),
             "note" => "a note".to_string(),
             "ask" => "a brief Ask wrote from what it read".to_string(),
+            BOARD_WORDS => self
+                .what
+                .clone()
+                .unwrap_or_else(|| "what a board holds".into()),
             AGENT_WORDS => match &self.written_under {
                 Some(w) if w.memory == MemoryLevel::Compartments => format!(
                     "{}, cleared for {}",
@@ -656,42 +699,67 @@ pub(super) fn keep_hosted_agents_clearance(conn: &rusqlite::Connection) -> Resul
 }
 
 /// WHICH CLEARANCE a run started under (`agent_tasks.clearance_at`) and
-/// which one an agent holds now (`with_own_reports`): its stamp and a hash
-/// of its VALUE, `<stamp>#<16 hex>` — the clearance as this build reads it
+/// which one an agent holds now (`with_own_reports`): the stamp its MEMORY
+/// was last changed under and a hash of that memory's VALUE,
+/// `<stamp>#<16 hex>` — its level and compartments as this build reads them
 /// (`Clearance::read_stored`), in canonical form (`canonical_clearance`).
 /// Stamps have whole seconds, and two nodes can store different clearances
 /// under one stamp (`clearance_lww` keeps the greater text on a tie), so
 /// the stamp alone can't tell them apart; two texts of one value (keys in
-/// another order, a list in another order) are one clearance. Empty when
-/// there is no stamp, or the text doesn't read as a clearance (it names
-/// none, so it admits no report).
+/// another order, a list in another order) are one clearance. The talk
+/// list and the boards are NOT part of it: they say whom the agent may
+/// message and which boards it may use, not what of the record a run could
+/// read (what it read from a board travels as a label of its own,
+/// `BOARD_WORDS`) — so the owner changing either never makes the agent's
+/// running tasks count as started under another clearance. The stamp is
+/// the one its memory was last changed under (`MEMORY_AT`, kept in the
+/// stored clearance by `agent_clearance_set`; the clearance's own stamp
+/// when it holds none). Empty when there is no stamp, or the text doesn't
+/// read as a clearance (it names none, so it admits no report).
 pub fn clearance_identity(raw: &str, at: &str) -> String {
     if at.is_empty() {
         return String::new();
     }
     match Clearance::read_stored(raw) {
         Some(c) => format!(
-            "{at}#{}",
+            "{}#{}",
+            memory_stamp(raw, at),
             &crate::ids::content_hash(canonical_clearance(&c).as_bytes())[..16]
         ),
         None => String::new(),
     }
 }
 
-/// A clearance's value as one text: its lists sorted and each name once,
-/// its fields in their fixed order.
+/// The key, in a stored clearance, of the stamp its memory (level and
+/// compartments) was last changed under. It travels inside the clearance's
+/// text — on the agents leg, in a move, in the journal — so every node
+/// names the same identity. An older build ignores it.
+const MEMORY_AT: &str = "memory_at";
+
+/// The stamp a stored clearance's memory was last changed under: its
+/// `MEMORY_AT`, when that is a whole-second UTC stamp no later than the
+/// clearance's own stamp `at` (it is the stamp of a change at or before
+/// the last one) — else `at`.
+fn memory_stamp(raw: &str, at: &str) -> String {
+    serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get(MEMORY_AT)?.as_str().map(String::from))
+        .filter(|m| super::charters::stamp_shaped(m) && m.as_str() <= at)
+        .unwrap_or_else(|| at.to_string())
+}
+
+/// A clearance's MEMORY as one text: its level and its compartments sorted,
+/// each once, in the fixed form an earlier build hashed for a clearance with
+/// no talk list and no boards (so the identities of runs it started still
+/// match).
 fn canonical_clearance(c: &Clearance) -> String {
-    let set = |items: &[String]| {
-        let mut items = items.to_vec();
-        items.sort();
-        items.dedup();
-        items
-    };
+    let mut compartments = c.compartments.clone();
+    compartments.sort();
+    compartments.dedup();
     let canonical = Clearance {
         memory: c.memory,
-        compartments: set(&c.compartments),
-        talk: set(&c.talk),
-        boards: set(&c.boards),
+        compartments,
+        ..Default::default()
     };
     serde_json::to_string(&canonical).unwrap_or_default()
 }
@@ -738,7 +806,11 @@ pub(crate) fn clearance_lww(
 ///   archived mail, the `gmail` source, mounts), whatever the clearance —
 ///   `all` included: it is read in place and its privacy judged only as it
 ///   is read, so a privacy rule added before dispatch couldn't reach a
-///   brief quoting it.
+///   brief quoting it;
+/// - what a board holds (`BOARD_WORDS`) reaches, at any level and by any
+///   channel, only a reader cleared for that board (`board_cleared`: its
+///   `boards` names it and it is cleared for the board's one compartment);
+///   one that names no board reaches no one.
 pub fn flow_check(
     labels: &[ContentLabel],
     to: &ResolvedClearance,
@@ -781,6 +853,24 @@ pub fn flow_check(
                  checked again before the task runs",
                 label.describe()
             ));
+        }
+        // what a board holds reaches only a reader cleared for that board —
+        // its clearance names it and covers its one compartment, at any
+        // level (`board_cleared`, as `board_check`)
+        if label.kind == BOARD_WORDS {
+            match (&label.board, &label.compartment) {
+                (Some(board), Some(compartment)) => {
+                    board_cleared(to, board, compartment)
+                        .map_err(|why| format!("{} — {why}", label.describe()))?;
+                }
+                _ => {
+                    return Err(format!(
+                        "{} names no board it can be checked against",
+                        label.describe()
+                    ))
+                }
+            }
+            continue;
         }
         match to.clearance.memory {
             MemoryLevel::None => {
@@ -859,6 +949,17 @@ pub fn board_check(
             "the board {board} is in your vault, and the vault never reaches an agent"
         ));
     }
+    board_cleared(to, board, compartment)
+}
+
+/// Is this reader cleared for this board — its `boards` names it and it is
+/// cleared for the board's one compartment? (`board_check` without the
+/// vault test, which `flow_check` makes on every label.)
+fn board_cleared(
+    to: &ResolvedClearance,
+    board: &str,
+    compartment: &str,
+) -> std::result::Result<(), String> {
     if !to.clearance.boards.iter().any(|b| b == board) {
         return Err(format!(
             "{} isn't cleared for the board {board}",
@@ -1029,19 +1130,33 @@ impl Store {
         let mut stored = clearance.clone();
         stored.talk.retain(|a| a != agent_id);
         let conn = self.lock();
-        let previous: Option<String> = conn
+        let (previous, previous_at): (Option<String>, Option<String>) = conn
             .query_row(
-                "SELECT clearance_at FROM governance WHERE id = ?1",
+                "SELECT clearance, clearance_at FROM governance WHERE id = ?1",
                 [agent_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
-            .flatten();
-        let at = super::repair::stamp_after(previous.as_deref().unwrap_or(""));
+            .unwrap_or((None, None));
+        let at = super::repair::stamp_after(previous_at.as_deref().unwrap_or(""));
+        // the stamp its memory was last changed under: kept while only the
+        // talk list or the boards change, so its running tasks still count
+        // as started under the clearance it holds (`clearance_identity`)
+        let memory_at = match (&previous, &previous_at) {
+            (Some(raw), Some(was))
+                if Clearance::read_stored(raw)
+                    .is_some_and(|c| canonical_clearance(&c) == canonical_clearance(&stored)) =>
+            {
+                memory_stamp(raw, was)
+            }
+            _ => at.clone(),
+        };
+        let mut text = serde_json::to_value(&stored)?;
+        text[MEMORY_AT] = json!(memory_at);
         governance_row_for(&conn, agent_id)?;
         conn.execute(
             "UPDATE governance SET clearance = ?2, clearance_at = ?3 WHERE id = ?1",
-            rusqlite::params![agent_id, serde_json::to_string(&stored)?, at],
+            rusqlite::params![agent_id, text.to_string(), at],
         )?;
         super::journal_row(&conn, actor, "governance", "governance", agent_id, "update")?;
         record_mutation(
@@ -1200,6 +1315,8 @@ impl Store {
                     report_of: None,
                     report_clearance_at: None,
                     written_under: None,
+                    board: None,
+                    compartment: None,
                 });
             }
             out
@@ -1254,26 +1371,26 @@ impl Store {
         Ok(labels)
     }
 
-    /// These labels read again from the record: each memory's and note's
-    /// as the record has it NOW (moved into the vault, given another area,
-    /// linked to another Project), the rest as they were. One the record no
-    /// longer holds keeps its old label.
+    /// These labels read again from the record: each memory's, note's and
+    /// board's as the record has it NOW (moved into the vault, given another
+    /// area, linked to another Project, a board's compartment), the rest as
+    /// they were. One the record no longer holds keeps its old label.
     pub fn labels_read_again(&self, labels: &[ContentLabel]) -> Result<Vec<ContentLabel>> {
-        let ids_of = |kind: &str| -> Vec<String> {
+        let ids_of = |kinds: &[&str]| -> Vec<String> {
             labels
                 .iter()
-                .filter(|l| l.kind == kind)
+                .filter(|l| kinds.contains(&l.kind.as_str()))
                 .filter_map(|l| l.id.clone())
                 .collect()
         };
-        let episodes = self.episode_labels(&ids_of("episode"))?;
-        let notes = self.note_labels(&ids_of("note"))?;
+        let episodes = self.episode_labels(&ids_of(&["episode"]))?;
+        let notes = self.note_labels(&ids_of(&["note", BOARD_WORDS]))?;
         Ok(labels
             .iter()
             .map(|label| {
                 let fresh = match label.kind.as_str() {
                     "episode" => &episodes,
-                    "note" => &notes,
+                    "note" | BOARD_WORDS => &notes,
                     _ => return label.clone(),
                 };
                 fresh
@@ -1339,18 +1456,45 @@ impl Store {
         let marks = vec!["?"; ids.len()].join(",");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, scope, origin FROM notes_index WHERE id IN ({marks})"
+            "SELECT id, scope, origin, kind, board, compartment FROM notes_index
+             WHERE id IN ({marks})"
         ))?;
+        type Row = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        );
         let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, scope, origin) = row?;
+            let (id, scope, origin, kind, board, compartment): Row = row?;
+            // a board (v79): what it holds reaches only a reader cleared
+            // for it, whatever its area (`BOARD_WORDS`); one that names no
+            // board or compartment reaches no one
+            if kind == super::coordination::BOARD_KIND {
+                let mut label = ContentLabel::board_read(
+                    &id,
+                    board.as_deref().unwrap_or_default(),
+                    compartment.as_deref().unwrap_or_default(),
+                    &scope,
+                );
+                label.board = board.filter(|b| !b.is_empty());
+                label.compartment = compartment.filter(|c| !c.is_empty());
+                out.push(label);
+                continue;
+            }
             let writer = super::notes::NoteWriter::of(&origin);
             out.push(ContentLabel {
                 kind: "note".into(),
@@ -2193,6 +2337,86 @@ mod tests {
         // the owner takes it out after the merges: out
         store.detach_from_project(&owner, &next, &dock).unwrap();
         assert!(!sees_harbor("Launch Next"));
+    }
+
+    /// CHANGING WHOM AN AGENT MAY MESSAGE, OR ITS BOARDS, keeps the identity
+    /// of its clearance (`clearance_identity`) on every node: its running
+    /// tasks still count as started under the clearance it holds. A change
+    /// to what it may read gives it another.
+    #[test]
+    fn test_a_talk_or_boards_change_keeps_the_clearance_identity() {
+        let store = Store::open_in_memory().unwrap();
+        let owner = Actor::new("human:dashboard");
+        let agent = store
+            .save_agent(
+                &owner,
+                None,
+                &super::super::agents::AgentIn {
+                    name: "Researcher".into(),
+                    harness: "claude_code".into(),
+                    config: json!({}),
+                    enabled: None,
+                },
+            )
+            .unwrap();
+        let set = |raw: Value| {
+            store
+                .agent_clearance_set(&owner, &agent.id, &Clearance::check(&raw).unwrap())
+                .unwrap()
+        };
+        set(json!({"memory": "compartments", "compartments": ["area:work"]}));
+        let task = store
+            .create_agent_task(
+                &owner,
+                None,
+                Some(&agent.id),
+                "coordinate",
+                "brief",
+                &[],
+                None,
+                false,
+            )
+            .unwrap();
+        store
+            .start_agent_task_run(&owner, &task.id, "claude_code", None, None)
+            .unwrap();
+        let identity = |store: &Store| {
+            let (raw, at) = store.agent_clearance_stored(&agent.id).unwrap().unwrap();
+            clearance_identity(&raw, &at)
+        };
+        let started = identity(&store);
+        assert!(store.agent_runs_under_its_clearance(&agent.id).unwrap());
+        set(
+            json!({"memory": "compartments", "compartments": ["area:work"],
+                   "talk": ["owner", "ag_peer1"], "boards": ["launch"]}),
+        );
+        set(
+            json!({"memory": "compartments", "compartments": ["area:work"],
+                   "talk": ["owner"]}),
+        );
+        assert_eq!(identity(&store), started);
+        assert!(store.agent_runs_under_its_clearance(&agent.id).unwrap());
+        assert!(store
+            .agent_task_clearance_unchanged(&task.id)
+            .unwrap()
+            .is_some());
+        // a peer that takes the clearance names the same one
+        let peer = Store::open_in_memory().unwrap();
+        peer.agents_sync_apply(&store.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(identity(&peer), started);
+        // what it may read changes: another clearance
+        set(
+            json!({"memory": "compartments", "compartments": ["area:health"],
+                   "talk": ["owner"]}),
+        );
+        assert_ne!(identity(&store), started);
+        assert!(!store.agent_runs_under_its_clearance(&agent.id).unwrap());
+        // a stored memory stamp past the clearance's own is never believed
+        let (raw, at) = store.agent_clearance_stored(&agent.id).unwrap().unwrap();
+        let mut forged: Value = serde_json::from_str(&raw).unwrap();
+        forged["memory_at"] = json!("9999-01-01T00:00:00Z");
+        assert!(clearance_identity(&forged.to_string(), &at).starts_with(&format!("{at}#")));
     }
 
     #[test]

@@ -88,7 +88,7 @@ pub use charters::{check_read_command, plain_command_words, read_command_match, 
 pub use clearance::{
     agent_id_shaped, board_check, board_shaped, flow_check, talk_shaped, Channel, Clearance,
     ContentLabel, MemoryLevel, ReadAccess, ResolvedClearance, WrittenUnder, AGENT_WORDS,
-    OWNER_WORDS, READ_IN_PLACE, TALK_OWNER,
+    BOARD_WORDS, OWNER_WORDS, READ_IN_PLACE, TALK_OWNER,
 };
 pub use compartments::{
     check_compartments, enter_area_filter, enter_compartments, Compartment, CompartmentFilter,
@@ -97,8 +97,9 @@ pub use compartments::{
 pub use connections::ConnectionUpsert;
 pub use contacts::{ContactCardIn, PendingContact};
 pub use coordination::{
-    BoardEntryRow, BoardRow, MessageRow, NewBoardEntry, NewMessage, BOARD_KIND, ENTRY_CHARS,
-    MESSAGE_CHARS, MESSAGE_KEEP_DAYS, OWNER_WRITER,
+    trim_cutoff, BoardEntryRow, BoardRow, EntryPage, EntryView, MessageRow, NewBoardEntry,
+    NewMessage, BOARD_KIND, BOARD_PAGE, ENTRY_CHARS, MESSAGE_CHARS, MESSAGE_KEEP_DAYS,
+    OWNER_WRITER,
 };
 pub use device_state::DeviceStateIn;
 pub use episodes::{printable_name, source_lines, EpisodeRow, PendingExtraction, SourceShare};

@@ -29,7 +29,11 @@ pub enum Op {
         settles: bool,
     },
     Boards,
-    BoardShow(String),
+    BoardShow {
+        name: String,
+        /// the page of entries written before this one (its id)
+        before: Option<String>,
+    },
     BoardNew {
         name: String,
         compartment: String,
@@ -59,6 +63,13 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
 fn when(v: &Value, key: &str) -> String {
     let t = s(v, key);
     t.get(..16).unwrap_or(t).replace('T', " ")
+}
+
+/// Does reading this message mark it read? Only one sent to you that you
+/// haven't read: the node marks nothing else (a held message waits for your
+/// OK, a refused one was never sent), and asking it to fails.
+fn marks_read(m: &Value) -> bool {
+    m["recipient"] == json!("owner") && m["status"] == json!("sent") && m["read_at"].is_null()
 }
 
 fn message_line(m: &Value) -> String {
@@ -109,6 +120,33 @@ fn entry_line(e: &Value) -> String {
     )
 }
 
+/// What `board show` says after a page of entries (the node sends the
+/// newest page first): how many entries wait for your OK when not all are
+/// on this page, and how to ask for the page before — nothing when there is
+/// none.
+fn earlier_lines(name: &str, res: &Value) -> Vec<String> {
+    let Some(earlier) = res["earlier"].as_str() else {
+        return Vec::new();
+    };
+    let held_here = res["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["status"] == json!("held"))
+        .count() as u64;
+    let held = res["counts"]["held"].as_u64().unwrap_or(0);
+    let mut out = vec![String::new()];
+    if held > held_here {
+        out.push(format!(
+            "{held} waiting for your OK on this board, not all on this page"
+        ));
+    }
+    out.push(format!(
+        "earlier entries: hearthloom board show {name} --before {earlier}"
+    ));
+    out
+}
+
 pub async fn run(client: &Client, op: Op, as_json: bool) -> Result<()> {
     match op {
         Op::Inbox { agent, held } => {
@@ -143,14 +181,19 @@ pub async fn run(client: &Client, op: Op, as_json: bool) -> Result<()> {
             let res = client
                 .get(&format!("/v1/agents/messages/{id}"), &[])
                 .await?;
-            if res["message"]["recipient"] == json!("owner") && res["message"]["read_at"].is_null()
-            {
-                client
+            // only a message SENT to you is marked read — a held one waits
+            // for your OK and a refused one never went; either is shown all
+            // the same, and a mark that fails never keeps it from you
+            if marks_read(&res["message"]) {
+                if let Err(e) = client
                     .post(
                         &format!("/v1/agents/messages/{id}"),
                         &json!({"action": "read"}),
                     )
-                    .await?;
+                    .await
+                {
+                    eprintln!("(couldn't mark it read: {e:#})");
+                }
             }
             if as_json {
                 println!("{res}");
@@ -266,8 +309,9 @@ pub async fn run(client: &Client, op: Op, as_json: bool) -> Result<()> {
                 );
             }
         }
-        Op::BoardShow(name) => {
-            let res = client.get(&format!("/v1/boards/{name}"), &[]).await?;
+        Op::BoardShow { name, before } => {
+            let query: Vec<(&str, String)> = before.into_iter().map(|b| ("before", b)).collect();
+            let res = client.get(&format!("/v1/boards/{name}"), &query).await?;
             if as_json {
                 println!("{res}");
                 return Ok(());
@@ -285,6 +329,9 @@ pub async fn run(client: &Client, op: Op, as_json: bool) -> Result<()> {
             }
             for e in res["entries"].as_array().into_iter().flatten() {
                 println!("{}", entry_line(e));
+            }
+            for line in earlier_lines(&name, &res) {
+                println!("{line}");
             }
             let readers: Vec<&str> = res["readers"]
                 .as_array()
@@ -393,4 +440,44 @@ pub async fn run(client: &Client, op: Op, as_json: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reading a message marks it read only when it was sent to you and
+    /// is unread: a held or refused one is shown without asking the node to
+    /// mark it (which it refuses, and the message was never printed).
+    #[test]
+    fn test_only_a_sent_message_is_marked_read() {
+        let message = |status: &str, read_at: Value| json!({"id": "am_1", "recipient": "owner", "status": status, "read_at": read_at});
+        assert!(marks_read(&message("sent", Value::Null)));
+        assert!(!marks_read(&message("held", Value::Null)));
+        assert!(!marks_read(&message("refused", Value::Null)));
+        assert!(!marks_read(&message("sent", json!("2026-11-01T10:00:00Z"))));
+        let mut to_agent = message("sent", Value::Null);
+        to_agent["recipient"] = json!("ag_one");
+        assert!(!marks_read(&to_agent));
+    }
+
+    /// A board shown a page at a time says how to ask for the page before,
+    /// and when entries waiting for your OK aren't all on this page.
+    #[test]
+    fn test_a_board_page_says_how_to_reach_earlier_entries() {
+        let page = json!({
+            "entries": [{"id": "be_2", "status": "live"}],
+            "earlier": "be_2",
+            "counts": {"held": 1},
+        });
+        let lines = earlier_lines("launch", &page).join("\n");
+        assert!(
+            lines.contains("hearthloom board show launch --before be_2"),
+            "{lines}"
+        );
+        assert!(lines.contains("1 waiting for your OK"), "{lines}");
+        let last = json!({"entries": [{"id": "be_1", "status": "held"}], "earlier": null,
+            "counts": {"held": 1}});
+        assert!(earlier_lines("launch", &last).is_empty());
+    }
 }

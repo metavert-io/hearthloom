@@ -572,16 +572,25 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
   // rewrite the board. Held entries wait for your OK; trimming files the
   // log in your record as the agents' words.
   const boardEl = overlay.querySelector("#ne-board");
+  const boardUrl = (name, before) =>
+    `/v1/boards/${encodeURIComponent(name)}` + (before ? `?before=${encodeURIComponent(before)}` : "");
+  // the node sends a board's NEWEST entries a page at a time; `earlier`
+  // names where the page before starts, and "earlier entries…" brings it in
+  // above the ones shown (a held entry or a waiting proposal can be there)
   const paintBoard = async (note) => {
     if (!note || note.kind !== "board" || !note.board) {
       boardEl.hidden = true;
       boardEl.innerHTML = "";
       return;
     }
-    const data = await api(`/v1/boards/${encodeURIComponent(note.board)}`).catch(() => null);
+    const data = await api(boardUrl(note.board)).catch(() => null);
     if (!data) { boardEl.hidden = true; return; }
+    renderBoard(note, data, data.entries || [], data.earlier);
+  };
+  const renderBoard = (note, data, all, earlier) => {
     const marked = (t) => esc(t).replace(/⟦U\+[0-9A-F]{4,6}⟧/g, (m) => `<mark class="unseen">${m}</mark>`);
-    const entries = (data.entries || []).filter((e) => e.status !== "refused");
+    const entries = all.filter((e) => e.status !== "refused");
+    const heldElsewhere = (data.counts?.held || 0) - entries.filter((e) => e.status === "held").length;
     const who = (e) => e.owners ? "you" : e.writer_name || e.writer;
     const act = (e, action, label) =>
       `<button class="btn btn-quiet board-act" data-entry="${esc(e.id)}" data-action="${action}">${label}</button>`;
@@ -601,7 +610,9 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
         ${(data.readers || []).map((r) => esc(r.name)).join(", ") || "no agent yet (name it in an agent's boards, on ☰ → Agents)"}</div>
       <p class="meta">The text above is yours. Below, each entry says who wrote it: yours stay your words, an agent's
         are its words. Agents never rewrite the board; Hearthloom posts nothing anywhere.</p>
-      ${entries.map(row).join("") || `<p class="meta">No entries yet.</p>`}
+      ${heldElsewhere > 0 && earlier ? `<p class="meta">${heldElsewhere} more waiting for your OK among earlier entries.</p>` : ""}
+      ${earlier ? `<button class="btn btn-quiet" id="board-earlier">earlier entries…</button>` : ""}
+      ${entries.map(row).join("") || `<p class="meta">${all.length ? "Nothing here but entries you refused." : "No entries yet."}</p>`}
       <div class="searchbar" style="flex-wrap:wrap">
         <input id="board-entry-text" placeholder="add an entry (your words)…" style="flex:1" maxlength="8000">
         <input id="board-entry-section" placeholder="…or a section's name" style="max-width:12em" maxlength="80">
@@ -612,6 +623,14 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
     boardEl.hidden = false;
     const noteEl = boardEl.querySelector("#board-note");
     const say = (t) => { noteEl.hidden = false; noteEl.textContent = t; };
+    const earlierBtn = boardEl.querySelector("#board-earlier");
+    if (earlierBtn) earlierBtn.onclick = async () => {
+      let page;
+      try {
+        page = await api(boardUrl(note.board, earlier));
+      } catch (err) { say(`✗ ${err.message}`); return; }
+      renderBoard(note, data, [...(page.entries || []), ...all], page.earlier);
+    };
     boardEl.querySelectorAll(".board-act").forEach((btn) => {
       btn.onclick = async () => {
         try {

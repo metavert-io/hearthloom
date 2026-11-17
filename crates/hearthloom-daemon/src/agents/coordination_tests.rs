@@ -679,7 +679,7 @@ async fn test_board_visibility_follows_compartments() {
     assert_eq!(row.origin, hearthloom_core::store::NATIVE_ORIGIN);
     let owners: Vec<_> = state
         .store
-        .board_entries(&board.id, false)
+        .board_entries(&board.id)
         .unwrap()
         .into_iter()
         .filter(|e| e.by_owner())
@@ -1278,12 +1278,7 @@ async fn test_words_written_while_two_ran_taint_the_task_left() {
     )
     .await
     .unwrap();
-    let written = state
-        .store
-        .board_entries(&board.id, false)
-        .unwrap()
-        .pop()
-        .unwrap();
+    let written = state.store.board_entries(&board.id).unwrap().pop().unwrap();
     assert_eq!(written.task_id, None, "neither task is named");
     // the task the write was put down to (if any) is the one left running
     let (ended, left) = if written.task_id.as_deref() == Some(second.as_str()) {
@@ -1519,4 +1514,579 @@ async fn test_the_note_routes_leave_boards_out_for_every_key_but_the_owners() {
     assert!(listing.contains(&board.id));
     let (status, _) = get(format!("/v1/notes/{}", board.id), admin).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+/// A second connection to the test's own store file — for setting up what
+/// no route writes (a long history, a row this build can't read).
+fn raw_db(state: &AppState) -> rusqlite::Connection {
+    rusqlite::Connection::open(state.home.db_path()).unwrap()
+}
+
+/// WHAT AN AGENT READ ON A BOARD STAYS WITH THE BOARD'S READERS: once its
+/// task has read the board, what it writes reaches only agents cleared for
+/// that board — a talk-list peer that isn't is refused — and a thread it
+/// settles, or its report, is filed in the vault, never in its area. The
+/// board's own text taints nothing (it is the owner's words).
+#[tokio::test]
+async fn test_what_an_agent_read_on_a_board_reaches_only_readers_cleared_for_it() {
+    let (state, _tmp) = state();
+    auto(&state);
+    state
+        .store
+        .create_board(
+            &owner(),
+            &state.home,
+            "launch",
+            "Launch",
+            "The unannounced plan.",
+            "area:work",
+            "",
+        )
+        .unwrap();
+    let a = new_agent(&state, "research-agent");
+    let b = new_agent(&state, "writer-agent");
+    let c = new_agent(&state, "board-agent");
+    let d = new_agent(&state, "wide-agent");
+    clear(
+        &state,
+        &a,
+        json!({"memory": "compartments", "compartments": ["area:work"],
+               "boards": ["launch"], "talk": ["owner", b.id, c.id, d.id]}),
+    );
+    clear(&state, &d, json!({"memory": "all"}));
+    clear(
+        &state,
+        &b,
+        json!({"memory": "compartments", "compartments": ["area:work"]}),
+    );
+    clear(
+        &state,
+        &c,
+        json!({"memory": "compartments", "compartments": ["area:work"], "boards": ["launch"]}),
+    );
+    let task = running_task(&state, &a);
+    let secret = key(&state, &a);
+    let send =
+        |to: &str, text: &str, settles: bool| json!({"to": to, "text": text, "settles": settles});
+    // before it reads the board, its words reach the work-cleared peer
+    let out = tool(&state, Some(&secret), "send", send(&b.id, "hello", false))
+        .await
+        .unwrap();
+    assert_eq!(out["status"], "sent", "{out}");
+    // the runner's copy of the task, taken when it started the run
+    let started = state.store.agent_task(&task).unwrap().unwrap();
+    let read = tool(&state, Some(&secret), "board", json!({"board": "launch"}))
+        .await
+        .unwrap();
+    assert!(read["text"]
+        .as_str()
+        .unwrap()
+        .contains("The unannounced plan."));
+    let row = state.store.agent_task(&task).unwrap().unwrap();
+    assert!(
+        row.tainted.is_none(),
+        "the board's text is the owner's words"
+    );
+    assert!(row
+        .taint_labels
+        .iter()
+        .any(|l| l.kind == hearthloom_core::store::BOARD_WORDS
+            && l.board.as_deref() == Some("launch")));
+    // now: refused to the peers the board doesn't name — however wide their
+    // clearance — and sent to the one it does
+    for peer in [&b.id, &d.id] {
+        let out = tool(
+            &state,
+            Some(&secret),
+            "send",
+            send(peer, "the plan says ship Friday", false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["status"], "refused", "{out}");
+        assert!(out["reason"].as_str().unwrap().contains("launch"), "{out}");
+    }
+    let out = tool(
+        &state,
+        Some(&secret),
+        "send",
+        send(&c.id, "the plan says ship Friday", false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], "sent", "{out}");
+    // a thread it settles with the owner is filed in the vault
+    let settled = tool(
+        &state,
+        Some(&secret),
+        "send",
+        send("owner", "the plan says ship Friday", true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled["status"], "sent", "{settled}");
+    tend(&state).unwrap();
+    let filed = state
+        .store
+        .message(settled["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap()
+        .summary_episode
+        .unwrap();
+    let labels = state.store.episode_labels(&[filed]).unwrap();
+    assert_eq!(labels[0].area.as_deref(), Some("private"));
+    // and so is its report — filed from the runner's copy of the task, taken
+    // before the run read the board (`run_one` files it so)
+    let report = crate::agents::record_outcome(&state, &a, &started, true, "ship Friday");
+    let labels = state.store.episode_labels(&[report]).unwrap();
+    assert_eq!(labels[0].area.as_deref(), Some("private"));
+    // an agent running no task carries every board it may use: nothing
+    // records what it read of them
+    end_task(&state, &task);
+    let out = tool(
+        &state,
+        Some(&secret),
+        "send",
+        send(&d.id, "from no task", false),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], "refused", "{out}");
+    assert!(out["reason"].as_str().unwrap().contains("launch"), "{out}");
+}
+
+/// A BOARD HANDED OVER IN A BRIEF BINDS LIKE ONE READ: an ask that read a
+/// board's index delegates to an agent cleared for the board — its brief
+/// carries the board's label, which taints nothing — and what that agent
+/// writes then reaches only readers cleared for the board, however wide
+/// their clearance; its report is filed in the vault.
+#[tokio::test]
+async fn test_a_board_in_a_brief_reaches_only_readers_cleared_for_it() {
+    let (state, _tmp) = state();
+    auto(&state);
+    let board = state
+        .store
+        .create_board(
+            &owner(),
+            &state.home,
+            "launch",
+            "Launch",
+            "The unannounced plan.",
+            "area:work",
+            "",
+        )
+        .unwrap();
+    let a = new_agent(&state, "research-agent");
+    let wide = new_agent(&state, "wide-agent");
+    let cleared = new_agent(&state, "board-agent");
+    clear(
+        &state,
+        &a,
+        json!({"memory": "all", "boards": ["launch"], "talk": ["owner", wide.id, cleared.id]}),
+    );
+    clear(&state, &wide, json!({"memory": "all"}));
+    clear(
+        &state,
+        &cleared,
+        json!({"memory": "all", "boards": ["launch"]}),
+    );
+    // the brief's labels, as Ask's delegate records them for a board it read
+    let brief_labels = state
+        .store
+        .note_labels(std::slice::from_ref(&board.id))
+        .unwrap();
+    assert!(brief_labels
+        .iter()
+        .any(|l| l.kind == hearthloom_core::store::BOARD_WORDS));
+    let task = state
+        .store
+        .create_agent_task_labelled(
+            &owner(),
+            None,
+            Some(&a.id),
+            "write up the launch",
+            "The unannounced plan.",
+            &[],
+            None,
+            false,
+            &[],
+            None,
+            &brief_labels,
+        )
+        .unwrap();
+    state
+        .store
+        .start_agent_task_run(&owner(), &task.id, "claude_code", None, None)
+        .unwrap();
+    let secret = key(&state, &a);
+    let send = |to: &str| json!({"to": to, "text": "the plan says ship Friday"});
+    let out = tool(&state, Some(&secret), "send", send(&wide.id))
+        .await
+        .unwrap();
+    assert_eq!(out["status"], "refused", "{out}");
+    assert!(out["reason"].as_str().unwrap().contains("launch"), "{out}");
+    let out = tool(&state, Some(&secret), "send", send(&cleared.id))
+        .await
+        .unwrap();
+    assert_eq!(out["status"], "sent", "{out}");
+    let report = crate::agents::record_outcome(&state, &a, &task, true, "ship Friday");
+    let labels = state.store.episode_labels(&[report]).unwrap();
+    assert_eq!(labels[0].area.as_deref(), Some("private"));
+}
+
+/// A BOARD'S NEWEST ENTRIES ARE READ, however many held ones came before
+/// them (the live filter comes before the limit), and older ones page in
+/// with `before`.
+#[tokio::test]
+async fn test_a_board_read_shows_the_newest_live_entries_and_pages_back() {
+    let (state, _tmp) = state();
+    auto(&state);
+    let board = state
+        .store
+        .create_board(&owner(), &state.home, "launch", "", "", "area:work", "")
+        .unwrap();
+    {
+        let mut db = raw_db(&state);
+        let tx = db.transaction().unwrap();
+        for i in 0..2100 {
+            tx.execute(
+                "INSERT INTO board_entries (id, board_id, writer, writer_name, kind, body,
+                     labels, status, created_at, updated_at)
+                 VALUES (?1, ?2, 'agent:ag_other', 'other-agent', 'entry', 'waiting', '[]',
+                     'held', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                rusqlite::params![format!("be_held{i:06}"), board.id],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let a = new_agent(&state, "research-agent");
+    clear(
+        &state,
+        &a,
+        json!({"memory": "compartments", "compartments": ["area:work"], "boards": ["launch"]}),
+    );
+    running_task(&state, &a);
+    let secret = key(&state, &a);
+    for i in 0..(hearthloom_core::store::BOARD_PAGE + 5) {
+        owner_board_write(&state, &board, None, &format!("note {i}")).unwrap();
+    }
+    let texts = |page: &Value| -> Vec<String> {
+        page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["text"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let read = tool(&state, Some(&secret), "board", json!({"board": "launch"}))
+        .await
+        .unwrap();
+    let newest = texts(&read);
+    assert_eq!(newest.len(), hearthloom_core::store::BOARD_PAGE);
+    let last = hearthloom_core::store::BOARD_PAGE + 4;
+    assert!(
+        newest.iter().any(|t| t.contains(&format!("note {last}\n"))),
+        "the newest entry is shown"
+    );
+    let earlier = read["earlier"].as_str().unwrap().to_string();
+    let older = tool(
+        &state,
+        Some(&secret),
+        "board",
+        json!({"board": "launch", "before": earlier}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        older.get("earlier").is_none(),
+        "no older live entry is left"
+    );
+    let mut all = texts(&older);
+    assert_eq!(all.len(), 5);
+    all.extend(newest);
+    for i in 0..=last {
+        assert!(
+            all.iter().any(|t| t.contains(&format!("note {i}\n"))),
+            "note {i}"
+        );
+    }
+}
+
+/// THE OWNER PAGES BACK TO A HELD ENTRY: the board's route shows the
+/// newest entries, counts what waits for the owner's OK over the whole
+/// board, and reaches an entry held behind a full page of newer ones with
+/// `before`.
+#[tokio::test]
+async fn test_the_owner_pages_back_to_a_held_entry() {
+    let (state, _tmp) = state();
+    let board = state
+        .store
+        .create_board(&owner(), &state.home, "launch", "", "", "area:work", "")
+        .unwrap();
+    raw_db(&state)
+        .execute(
+            "INSERT INTO board_entries (id, board_id, writer, writer_name, kind, target, body,
+                 labels, status, created_at, updated_at)
+             VALUES ('be_held', ?1, 'agent:ag_other', 'other-agent', 'proposal', 'the team chat',
+                 'We ship Friday.', '[]', 'held', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [&board.id],
+        )
+        .unwrap();
+    for i in 0..hearthloom_core::store::BOARD_PAGE {
+        owner_board_write(&state, &board, None, &format!("note {i}")).unwrap();
+    }
+    let (_, admin) = state
+        .store
+        .create_api_key_scoped(&owner(), "cli", &["admin".into()], None, None)
+        .unwrap();
+    let app = crate::http::router(state.clone());
+    let get = |uri: String| {
+        let app = app.clone();
+        let admin = admin.clone();
+        async move {
+            let request = axum::http::Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("authorization", format!("Bearer {admin}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let res = app.oneshot(request).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 22)
+                .await
+                .unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let ids = |page: &Value| -> Vec<String> {
+        page["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let newest = get("/v1/boards/launch".into()).await;
+    assert!(!ids(&newest).contains(&"be_held".to_string()));
+    assert_eq!(newest["counts"]["held"], 1, "{}", newest["counts"]);
+    let earlier = newest["earlier"].as_str().unwrap().to_string();
+    let older = get(format!("/v1/boards/launch?before={earlier}")).await;
+    assert_eq!(ids(&older), vec!["be_held".to_string()]);
+    assert!(older["earlier"].is_null());
+}
+
+/// A BOARD READ IS A READ, A BOARD WRITE A RECORD WRITE — however it is
+/// asked: the permission prompt judges the `board` tool by its mode, and a
+/// `send` to a board is decided as `write_record` when it arrives.
+#[tokio::test]
+async fn test_board_calls_are_judged_by_what_they_do() {
+    let (state, _tmp) = state();
+    state
+        .store
+        .create_board(&owner(), &state.home, "launch", "", "", "area:work", "")
+        .unwrap();
+    let a = new_agent(&state, "research-agent");
+    clear(
+        &state,
+        &a,
+        json!({"memory": "all", "boards": ["launch"], "talk": ["owner"]}),
+    );
+    let task = running_task(&state, &a);
+    let secret = key(&state, &a);
+    let policy = |modes: Value| {
+        state
+            .store
+            .set_policy(&owner(), "global", &json!({ "modes": modes }))
+            .unwrap();
+    };
+    let board = "mcp__hearthloom__board";
+    let send = "mcp__hearthloom__send";
+    assert_eq!(
+        crate::agents::classify_call(board, &json!({"mode": "read"})),
+        "read"
+    );
+    assert_eq!(crate::agents::classify_call(board, &json!({})), "read");
+    assert_eq!(
+        crate::agents::classify_call(board, &json!({"mode": "add"})),
+        "write_record"
+    );
+    assert_eq!(
+        crate::agents::classify_call(send, &json!({"to": " board:launch"})),
+        "write_record"
+    );
+    assert_eq!(
+        crate::agents::classify_call(send, &json!({"to": "owner"})),
+        "communicate"
+    );
+    // reads allowed, record writes never: a board read passes the prompt
+    policy(json!({"read": "auto", "communicate": "auto", "write_record": "never"}));
+    for input in [
+        json!({"board": "launch", "mode": "read"}),
+        json!({"board": "launch"}),
+    ] {
+        let (allowed, why) = crate::agents::decide_tool(&state, &task, board, &input).await;
+        assert!(allowed, "{input}: {why}");
+    }
+    // a send to a board is a record write, whatever communicate allows
+    let out = tool(
+        &state,
+        Some(&secret),
+        "send",
+        json!({"to": "board:launch", "text": "tests pass"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], "refused", "{out}");
+    policy(json!({"read": "auto", "communicate": "never", "write_record": "auto"}));
+    let out = tool(
+        &state,
+        Some(&secret),
+        "send",
+        json!({"to": "board:launch", "text": "tests pass"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], "live", "{out}");
+}
+
+/// A HELD MESSAGE THE OWNER APPROVES is checked again as a message: once
+/// the sender's talk list no longer names the recipient, it is refused,
+/// never delivered.
+#[tokio::test]
+async fn test_an_approved_message_is_refused_once_the_talk_list_drops_its_recipient() {
+    let (state, _tmp) = state();
+    let a = new_agent(&state, "research-agent");
+    let b = new_agent(&state, "writer-agent");
+    clear(
+        &state,
+        &a,
+        json!({"memory": "all", "talk": [b.id, "owner"]}),
+    );
+    clear(&state, &b, json!({"memory": "all"}));
+    running_task(&state, &a);
+    let secret = key(&state, &a);
+    // the default policy holds both for the owner's OK
+    let to_b = tool(
+        &state,
+        Some(&secret),
+        "send",
+        json!({"to": b.id, "text": "take this"}),
+    )
+    .await
+    .unwrap();
+    let to_owner = tool(
+        &state,
+        Some(&secret),
+        "send",
+        json!({"to": "owner", "text": "done"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (to_b["status"].clone(), to_owner["status"].clone()),
+        (json!("held"), json!("held"))
+    );
+    clear(&state, &a, json!({"memory": "all"}));
+    for held in [&to_b, &to_owner] {
+        let decided = decide_held(&state, held["id"].as_str().unwrap(), true).unwrap();
+        assert_eq!(decided.status, "refused", "{decided:?}");
+        assert!(
+            decided
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("talk list")
+                || decided
+                    .reason
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("cleared to message"),
+            "{decided:?}"
+        );
+    }
+    assert!(state.store.inbox(&b.id, false, 10).unwrap().is_empty());
+    assert!(state.store.inbox("owner", false, 10).unwrap().is_empty());
+}
+
+/// ONE THREAD THAT FAILS TO FILE holds up no other, nor the trim: the
+/// pass goes on, and the failing thread waits for the next one.
+#[tokio::test]
+async fn test_a_thread_that_fails_to_file_holds_up_nothing_else() {
+    let (state, _tmp) = state();
+    auto(&state);
+    let a = new_agent(&state, "research-agent");
+    clear(&state, &a, json!({"memory": "all", "talk": ["owner"]}));
+    running_task(&state, &a);
+    let broken = send_from_agent(&state, &a, "owner", "first", None, true).unwrap();
+    let fine = send_from_agent(&state, &a, "owner", "second", None, true).unwrap();
+    let old = send_from_agent(&state, &a, "owner", "long ago", None, false).unwrap();
+    {
+        let db = raw_db(&state);
+        // a row this build can't read as text: its thread can't be filed
+        db.execute(
+            "UPDATE agent_messages SET body = CAST(body AS BLOB) WHERE id = ?1",
+            [broken["id"].as_str().unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE agent_messages SET sent_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            [old["id"].as_str().unwrap()],
+        )
+        .unwrap();
+    }
+    let (filed, trimmed) = tend(&state).unwrap();
+    assert_eq!((filed, trimmed), (1, 1));
+    assert!(state
+        .store
+        .message(fine["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap()
+        .summary_episode
+        .is_some());
+    assert_eq!(
+        state.store.threads_to_summarise(10).unwrap().len(),
+        1,
+        "the failing thread waits for the next pass"
+    );
+}
+
+/// CHANGING WHOM AN AGENT MAY MESSAGE while its task runs changes nothing
+/// about what its words carry: they still reach a compartment-limited
+/// reader (the talk list isn't what it was cleared to read).
+#[tokio::test]
+async fn test_a_talk_list_change_keeps_a_running_tasks_words_deliverable() {
+    let (state, _tmp) = state();
+    auto(&state);
+    let a = new_agent(&state, "research-agent");
+    let b = new_agent(&state, "writer-agent");
+    let c = new_agent(&state, "review-agent");
+    clear(
+        &state,
+        &a,
+        json!({"memory": "compartments", "compartments": ["area:work"], "talk": [b.id]}),
+    );
+    clear(
+        &state,
+        &b,
+        json!({"memory": "compartments", "compartments": ["area:work"]}),
+    );
+    running_task(&state, &a);
+    let secret = key(&state, &a);
+    // the owner adds an agent to its talk list, and a board, mid-run
+    clear(
+        &state,
+        &a,
+        json!({"memory": "compartments", "compartments": ["area:work"],
+               "talk": [b.id, c.id], "boards": ["launch"]}),
+    );
+    let out = tool(
+        &state,
+        Some(&secret),
+        "send",
+        json!({"to": b.id, "text": "the work summary"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["status"], "sent", "{out}");
 }

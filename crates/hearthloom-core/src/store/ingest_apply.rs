@@ -22,16 +22,21 @@ use crate::time::now_utc;
 /// URLs, anything a third party can choose).
 /// `trips` (v60): refs are minted by the daemon's own reconciliation
 /// pass (`trip:<day>:<idx>#r<fingerprint>`), never chosen by a sender.
-pub const REVISIONED_SOURCES: &[&str] = &["photos", "visits", "contacts", "trips"];
+/// `coordination` (v79): a settled thread's summary (`thread:<thread>`,
+/// then `#r<n>` as it settles again — store/coordination.rs
+/// `thread_summary_ref`) and a board's trimmed log; thread ids are the
+/// server's (`th_…`), and only the owner and peers write the source.
+pub const REVISIONED_SOURCES: &[&str] = &["photos", "visits", "contacts", "trips", "coordination"];
 
 pub use super::growing::GROWING_SOURCES;
 
 /// The record's own sources: the revisioned and growing ones (a `#r<n>`
 /// ref hides the real record), the consolidation passes (the digest,
 /// chapters), the owner's own writing (Desk, notes and the old Codi
-/// harvest — derivation `declared`), accepted proposals, and Facebook
-/// (its posts feed the location index). Only the owner's keys and peers
-/// may ingest under these names (http.rs `ingest`).
+/// harvest — derivation `declared`), accepted proposals, Facebook (its
+/// posts feed the location index), and the agents' coordination summaries
+/// (revisioned, v79). Only the owner's keys and peers may ingest under these
+/// names (http.rs `ingest`).
 pub const OWNER_ONLY_SOURCES: &[&str] = &[
     "photos",
     "visits",
@@ -45,6 +50,7 @@ pub const OWNER_ONLY_SOURCES: &[&str] = &[
     "codi",
     "memory",
     "facebook",
+    "coordination",
 ];
 
 /// Sources that keep the same conversation under the same id: a ChatGPT

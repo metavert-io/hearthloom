@@ -1263,6 +1263,40 @@ impl Store {
         Ok(tainted)
     }
 
+    /// Record what a task read that BINDS what it writes next without
+    /// tainting it — what a board holds (`BOARD_WORDS`, v79): kept with its
+    /// taint labels (each once), which every message and entry it writes
+    /// carries (daemon `coordination::writer_taint`) and which file its
+    /// report in the vault (`report_place`). `tainted` is left as it is.
+    /// Past `MAX_TAINT_LABELS` plus a clearance's most boards it fails, and
+    /// the caller hands nothing over: what a task read is never left
+    /// unrecorded. True when the label was added (false: it was there).
+    pub fn label_agent_task(&self, id: &str, label: &ContentLabel) -> Result<bool> {
+        let conn = self.lock();
+        let current: String = conn
+            .query_row(
+                "SELECT taint_labels FROM agent_tasks WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("no such task"))?;
+        let mut labels: Vec<ContentLabel> = serde_json::from_str(&current)
+            .map_err(|_| anyhow!("the task's labels can't be read"))?;
+        if labels.contains(label) {
+            return Ok(false);
+        }
+        if labels.len() >= MAX_TAINT_LABELS + 64 {
+            return Err(anyhow!("the task has read more than it can record"));
+        }
+        labels.push(label.clone());
+        conn.execute(
+            "UPDATE agent_tasks SET taint_labels = ?2, updated_at = ?3 WHERE id = ?1",
+            rusqlite::params![id, serde_json::to_string(&labels)?, now_utc()],
+        )?;
+        Ok(true)
+    }
+
     /// Note one more outside thing a task read (`inputs`, capped at 200).
     pub fn add_agent_task_input(&self, id: &str, what: &str, tool: &str) -> Result<()> {
         self.append_task_log(

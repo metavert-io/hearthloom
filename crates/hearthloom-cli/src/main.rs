@@ -655,8 +655,15 @@ enum InboxCmd {
 enum BoardCmd {
     /// Every board (the default).
     List,
-    /// A board: its text, its entries with their writers, which agents see it.
-    Show { name: String },
+    /// A board: its text, its newest entries with their writers, which
+    /// agents see it.
+    Show {
+        name: String,
+        /// The page of entries written before this one (the id it names
+        /// under "earlier entries").
+        #[arg(long)]
+        before: Option<String>,
+    },
     /// Make a board belonging to one compartment (area:<area>,
     /// source:<name> or project:<Project name>).
     New {
@@ -2300,7 +2307,7 @@ async fn main() -> Result<()> {
         Cmd::Board { command } => {
             let op = match command.unwrap_or(BoardCmd::List) {
                 BoardCmd::List => coordinate::Op::Boards,
-                BoardCmd::Show { name } => coordinate::Op::BoardShow(name),
+                BoardCmd::Show { name, before } => coordinate::Op::BoardShow { name, before },
                 BoardCmd::New {
                     name,
                     compartment,

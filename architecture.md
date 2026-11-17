@@ -1153,8 +1153,10 @@ clearance also holds the agent's OWN reports (`CompartmentFilter::
 with_own_reports`, both twins: source `agent`, the recorded origin naming
 one of its tasks — `ContentLabel::report_of` — whose run started under
 the clearance the agent holds now: each run records which clearance when
-it starts — its stamp and a hash of its value in canonical form
-(`clearance_identity`),
+it starts — the stamp its memory last changed under and a hash of its
+memory level and compartments in canonical form (`clearance_identity`; the
+talk list and boards aren't part of it, so changing them leaves running
+tasks under the clearance they started with),
 `agent_tasks.clearance_at`, read as `report_clearance_at` — admitted when
 it is the one held now or one stamped later), so an agent
 cleared for sources alone reads its reports back, another agent never
@@ -1283,21 +1285,33 @@ agent key ──/mcp──▶ coordination::call
                       ├─ flow_check(labels, recipient,    ─▶ refused, recorded
                       │             Channel::Message)
                       └─ decide(policy, communicate | write_record, taint)
-                             ├─ auto  ─▶ sent / live
-                             ├─ ask   ─▶ held for the owner (☰ → Agents, the board)
-                             └─ never ─▶ refused
+                             ├─ auto  ─▶ sent / live        (a board write is
+                             ├─ ask   ─▶ held for the owner   write_record however
+                             └─ never ─▶ refused              it arrives)
 reader ──inbox / board──▶ labels read again ─▶ flow_check ─▶ shown (fenced) + taint
-                                                          └▶ withheld, saying why
+                                   │                      └▶ withheld, saying why
+                                   └─ boards read ─▶ recorded on its running tasks
+                                                     (BOARD_WORDS: what it writes next
+                                                      reaches only the board's readers)
 ```
 
 - **Messages** (`agent_messages`): a server-named sender (`agent:<id>`,
   `owner`, `system:<what>`), one recipient (an agent or `owner`), a thread,
   a bounded body, the labels it carries, sent/held/refused (with why), read
   and acknowledged stamps. They sync on `/v1/sync/messages` (LWW by
-  `updated_at`, paged by the relay stamp); a refusal is recorded like a
-  send. An agent's words carry the clearance it wrote under
-  (`ContentLabel::agent_wrote`; not known while a task it runs started
-  under another one) and its tasks' outside labels; a
+  `updated_at`, paged by the relay stamp — but read, acknowledged, filed
+  and trimmed only ever move one way and are merged from both copies,
+  `merge_for_good`, so a tie of whole-second stamps never undoes one); a
+  refusal is recorded like a send, and reads, acknowledgements and trims
+  land in the mutations log under who made them. A held message the owner
+  approves is checked again as a message (the sender's talk list and the
+  recipient's clearance as they are now). An agent's words carry the
+  clearance it wrote under (`ContentLabel::agent_wrote`; not known while a
+  task it runs started under another one) and its tasks' labels — the
+  outside text that tainted them and every board they read or their
+  briefs carry (`BOARD_WORDS`, which reach only readers cleared for that
+  board, and file a summary or a report in the vault — the report by the
+  task as stored when it is filed); a
   compartment-limited reader takes them only from a writer cleared for no
   more than it. Reading one taints the reader's running tasks (unless that
   task wrote it while it was its agent's only task — the tasks share one
@@ -1308,8 +1322,16 @@ reader ──inbox / board──▶ labels read again ─▶ flow_check ─▶ s
   pull-mode agent reads its inbox when it checks in. A message can settle
   its thread; a pass files settled threads in the record as the agents'
   words (source `coordination`, trust `agent`) — in the vault unless every
-  reader of the target area could have read all of it — and trims messages
-  after 30 days.
+  reader of the target area could have read all of it; a thread that
+  settles again is filed in full under `#r<n>` (`coordination` is a
+  revisioned source; the messages and the revision are read together),
+  putting the earlier summary behind it, and a thread is due again
+  whenever the summary its settling messages would get isn't stored (two
+  nodes apart can file different settlings under one revision) and no
+  message names it as filed (then another node filed it, and it is awaited
+  on the episode leg, never rebuilt from messages trimmed since — checked
+  again when the thread is read for filing); one thread
+  that fails holds up no other — and trims messages after 30 days.
 - **Talk lists** are the clearance's `talk` (agents, and `owner`), owner +
   vault to change, synced and journaled with the clearance on the agents
   leg.
@@ -1319,8 +1341,12 @@ reader ──inbox / board──▶ labels read again ─▶ flow_check ─▶ s
   (`board_check`). The file is the owner's text — agents never rewrite it,
   so the "an agent's edit makes the note agent-written" rule never reaches
   a board. Entries (`board_entries`: entry, section, proposal) each keep
-  their writer and ride the notes mirror and the journal; a board's
-  search index (`notes_fts`) holds its live entries one a line, each
+  their writer and ride the notes mirror and the journal; readers page a
+  board's entries newest first, filtered before the limit
+  (`board_entries_page`) — the owner's Notes view and `board show
+  --before` page back, and say when a held entry is on an earlier page;
+  a board's search index (`notes_fts`) holds its
+  newest live entries one a line, each
   naming its writer (an entry drawn from a memory, note or entity only by
   its writer: that memory can move into the vault after the index is
   written; every board's index is written again when the daemon starts,
@@ -1328,7 +1354,10 @@ reader ──inbox / board──▶ labels read again ─▶ flow_check ─▶ s
   a board's snapshot holds only the owner's words (filed once
   per state — its version and all the owner's entries — so a new owner entry,
   however stamped, makes it due again); trimming (by the owner, or when
-  the board is archived) files the log in the record as the agents' words.
+  the board is archived) files the log in the record as the agents' words
+  — never a held entry, and never one changed since the trim read it
+  (`trim_round` empties only rows as they were read, each round's memory
+  named by what it files; the cutoff is read as an instant, `trim_cutoff`).
   Both land in the vault, and the note routes and raw SQL show boards to
   the owner alone (`note_guard`, `BOARDS_HIDDEN_SHADOW_VIEWS`): a board
   reaches others only through the board.

@@ -775,7 +775,9 @@ pub fn classify_tool(tool: &str) -> &'static str {
         "mcp__hearthloom__propose_memory" => "write_record",
         // the coordination tools (v79): a message is sent to someone; a
         // board write changes what Hearthloom holds. (Both are decided again
-        // when they arrive — coordination.rs `decided_on_arrival`.)
+        // when they arrive — coordination.rs `decided_on_arrival`.) By name
+        // alone; a call is judged by its arguments too (`classify_call`: a
+        // board READ is a read, a send to a board a record write).
         "mcp__hearthloom__send" => "communicate",
         "mcp__hearthloom__board" => "write_record",
         t if t.starts_with("mcp__hearthloom__") => "read",
@@ -812,6 +814,15 @@ pub fn classify_tool(tool: &str) -> &'static str {
             }
         }
     }
+}
+
+/// Which kind of action ONE tool call is: `classify_tool`'s class, except
+/// where the call's arguments say what it does — a coordination tool (v79):
+/// a board read is a `read`, a board write (or a `send` to a board) is
+/// `write_record` (`coordination::class_of_call`). What the envelope judges
+/// a call by (`envelope::judge`).
+pub fn classify_call(tool: &str, input: &Value) -> &'static str {
+    coordination::class_of_call(tool, input).unwrap_or_else(|| classify_tool(tool))
 }
 
 /// Pick the agent for a task: the one Ask named, else the only one, else
@@ -1752,12 +1763,26 @@ pub fn preamble(agent: &AgentRow) -> String {
 /// agent still holds it (`agent_task_clearance_unchanged`); a run whose
 /// clearance changed while it ran, or whose start clearance can't be told,
 /// files its report in the vault, which no agent reaches at any level — the
-/// owner reads it with the vault open. The vault here is a place no agent
-/// reads, not a label on what the text holds: the vault never reaches an
+/// owner reads it with the vault open. So is the report of a run that read
+/// a board, or whose brief carried one (`coordination::boards_carried`, on
+/// the task as stored when the report is filed). The vault here is a place
+/// no agent reads, not a label on what the text holds: the vault never reaches an
 /// agent, so a run not born of a vault-open ask quotes nothing private, and
 /// its task card shows its output to the owner as every such card does.
 pub fn report_place(state: &AppState, task: &AgentTaskRow) -> (String, Vec<String>) {
     if task.sensitive {
+        return ("private".into(), Vec::new());
+    }
+    // the task as the store holds it NOW: what the run read is recorded on
+    // it while it runs (`coordination::carry_boards`), after the caller's
+    // copy was taken; one that can't be read lands in the vault
+    let Ok(Some(task)) = state.store.agent_task(&task.id) else {
+        return ("private".into(), Vec::new());
+    };
+    // a run that read a board, or was handed one in its brief (v79,
+    // `BOARD_WORDS`): what a board holds reaches the record only in the
+    // vault — no area, source or Project can say which agents the board names
+    if task.sensitive || coordination::boards_carried(&task).next().is_some() {
         return ("private".into(), Vec::new());
     }
     let Ok(Some(clearance)) = state.store.agent_task_clearance_unchanged(&task.id) else {

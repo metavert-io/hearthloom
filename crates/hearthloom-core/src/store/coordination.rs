@@ -10,11 +10,15 @@
 //!   was sent, held for the owner's OK or refused (with why: a refusal is
 //!   recorded like a send), and when it was read and acknowledged. Synced
 //!   on its own leg (/v1/sync/messages: LWW by `updated_at`, paged by the
-//!   relay stamp `synced_at`); not journaled — a log, like `mail_matches`.
-//!   Threads are short-lived: a message can SETTLE its thread (a flag), and
-//!   the daemon's pass files a settled thread in the record as the agents'
-//!   words (`summarise_thread`, trust `agent`); every message is trimmed
-//!   `MESSAGE_KEEP_DAYS` after it was sent (`messages_trim`).
+//!   relay stamp `synced_at`; what only moves one way — read, acknowledged,
+//!   filed, trimmed — merged from both copies, `merge_for_good`); not
+//!   journaled — a log, like `mail_matches` — but reads, acknowledgements
+//!   and trims are in the mutations log under who made them. Threads are
+//!   short-lived: a message can SETTLE its thread (a flag), and the daemon's
+//!   pass files a settled thread in the record as the agents' words
+//!   (`summarise_thread`, trust `agent`; settled again, filed again under a
+//!   higher revision); every message is trimmed `MESSAGE_KEEP_DAYS` after
+//!   it was sent (`messages_trim`).
 //! - A BOARD is a note of kind `board` (`BOARD_KIND`) that belongs to ONE
 //!   compartment (`notes_index.compartment`) and has a name
 //!   (`notes_index.board`, what a clearance's `boards` names). Its file
@@ -26,9 +30,11 @@
 //!   replaces one the owner wrote), or a PROPOSED POST (text an agent
 //!   offers for the owner to post elsewhere — Hearthloom posts nothing;
 //!   the owner marks it posted or dismissed). Entries ride the operational
-//!   mirror and the journal. The owner (or the board being archived — its
+//!   mirror and the journal, and are read newest first a page at a time
+//!   (`board_entries_page`). The owner (or the board being archived — its
 //!   workstream closing) TRIMS the log: the trimmed entries are filed in
-//!   the record as the agents' words (`board_trim`) and emptied.
+//!   the record as the agents' words (`board_trim`) and emptied — never a
+//!   held one, and never one that changed since the trim read it.
 //!
 //! Who may see what is decided in the daemon by THE FLOW CHECK
 //! (`clearance.rs`: `Channel::Message`, `Channel::Board`, `board_check`);
@@ -157,6 +163,45 @@ fn carried(writer: &str, stored: &[ContentLabel]) -> Vec<ContentLabel> {
 
 fn labels_of(raw: &str) -> Vec<ContentLabel> {
     serde_json::from_str(raw).unwrap_or_default()
+}
+
+/// A message row's column (as `messages_apply` holds it, a JSON value in
+/// `MESSAGE_COLS` order) as SQLite takes it.
+fn sql_value(v: &Value) -> rusqlite::types::Value {
+    match v {
+        Value::Null => rusqlite::types::Value::Null,
+        Value::Number(n) => rusqlite::types::Value::Integer(n.as_i64().unwrap_or(0)),
+        Value::String(t) => rusqlite::types::Value::Text(t.clone()),
+        other => rusqlite::types::Value::Text(other.to_string()),
+    }
+}
+
+/// WHAT ONLY EVER MOVES ONE WAY on a message, merged into `base` from
+/// `other` (two copies of one row, in `MESSAGE_COLS` order): read and
+/// acknowledged stay so (the earlier time of the two), a thread filed stays
+/// filed, a trimmed message stays trimmed (its body and labels gone). The
+/// messages leg settles everything else by the stamp, but never these: a
+/// read in the same second as the last change leaves the stamp as it was,
+/// and the tie would go to the unread copy.
+fn merge_for_good(base: &Value, other: &Value) -> Value {
+    let mut out = base.clone();
+    let text = |row: &Value, i: usize| row[i].as_str().map(String::from);
+    for i in [14, 15] {
+        let earliest = match (text(base, i), text(other, i)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        out[i] = json!(earliest);
+    }
+    if out[12].is_null() {
+        out[12] = other[12].clone();
+    }
+    if base[8] == json!("trimmed") || other[8] == json!("trimmed") {
+        out[8] = json!("trimmed");
+        out[6] = json!("");
+        out[7] = json!("[]");
+    }
+    out
 }
 
 /* ————— messages ————— */
@@ -363,6 +408,79 @@ fn name_shaped(name: &str) -> bool {
     !name.is_empty() && name.chars().count() <= NAME_CHARS && !name.chars().any(char::is_control)
 }
 
+/// A thread's messages, oldest first; `sent_only` = only those sent.
+fn thread_messages_in(
+    conn: &rusqlite::Connection,
+    thread: &str,
+    sent_only: bool,
+) -> Result<Vec<MessageRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MESSAGE_COLS} FROM agent_messages WHERE thread = ?1 {}
+         ORDER BY sent_at, id LIMIT 500",
+        if sent_only {
+            "AND status = 'sent'"
+        } else {
+            "AND status != 'trimmed'"
+        }
+    ))?;
+    let rows = stmt.query_map([thread], row_to_message)?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(Into::into)
+}
+
+/// THE REF A SETTLED THREAD IS FILED UNDER, as SQL over `t.thread` and
+/// `t.settled` (the settling messages it has had — sent ones, and those
+/// trimmed since: a count that only grows): `thread:<thread>` while it has
+/// settled once, then `thread:<thread>#r<n>` — so a later settling always
+/// files a higher revision, which supersedes the earlier summary on every
+/// node (`REVISIONED_SOURCES`). The same on every node that holds the same
+/// messages. `thread_summary_ref` and `threads_to_summarise` both use it.
+const SUMMARY_REF_SQL: &str =
+    "'thread:' || t.thread || CASE WHEN t.settled <= 1 THEN '' ELSE '#r' || t.settled END";
+
+/// The settling messages of each thread, as `SUMMARY_REF_SQL` counts them.
+const SETTLED_SQL: &str = "SUM(status IN ('sent', 'trimmed'))";
+
+/// The ref this thread's summary is filed under now (`SUMMARY_REF_SQL`).
+fn thread_summary_ref(conn: &rusqlite::Connection, thread: &str) -> Result<String> {
+    conn.query_row(
+        &format!(
+            "SELECT {SUMMARY_REF_SQL} FROM (
+                 SELECT ?1 AS thread, COALESCE({SETTLED_SQL}, 0) AS settled
+                 FROM agent_messages WHERE thread = ?1 AND settles = 1) t"
+        ),
+        [thread],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// Whether a settling message of `thread` is marked filed under the summary
+/// `source_ref` names: then another node filed that revision, and its
+/// memory comes on the episode leg (`threads_to_summarise`).
+fn summary_marked(conn: &rusqlite::Connection, thread: &str, source_ref: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM agent_messages
+                       WHERE thread = ?1 AND settles = 1 AND summary_episode = ?2)",
+        rusqlite::params![thread, crate::ids::episode_id("coordination", source_ref)],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// What a pass files of a settled thread: its sent messages, the ref they
+/// are filed under (`thread_summary_ref`) and whether a mark already names
+/// that summary (`summary_marked`), READ IN ONE HOLD OF THE STORE — so the
+/// ref counts exactly the settling messages read (one sent between two
+/// reads would put a summary that lacks it under its revision, and the next
+/// pass, finding that revision stored, would mark it filed unread), and a
+/// mark that arrived since the thread was listed still stops the filing.
+struct ThreadSnapshot {
+    messages: Vec<MessageRow>,
+    source_ref: String,
+    marked: bool,
+}
+
 /// WHERE A SUMMARY LANDS: in `area` only when every reader cleared for
 /// exactly that area could have read everything it holds (the flow check,
 /// for a reader cleared for `area:<area>` alone); otherwise in the vault,
@@ -494,19 +612,7 @@ impl Store {
 
     /// A thread's messages, oldest first; `sent_only` = only those sent.
     pub fn thread_messages(&self, thread: &str, sent_only: bool) -> Result<Vec<MessageRow>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {MESSAGE_COLS} FROM agent_messages WHERE thread = ?1 {}
-             ORDER BY sent_at, id LIMIT 500",
-            if sent_only {
-                "AND status = 'sent'"
-            } else {
-                "AND status != 'trimmed'"
-            }
-        ))?;
-        let rows = stmt.query_map([thread], row_to_message)?;
-        rows.collect::<std::result::Result<_, _>>()
-            .map_err(Into::into)
+        thread_messages_in(&self.lock(), thread, sent_only)
     }
 
     /// The owner's view: every message not yet trimmed, newest first —
@@ -531,9 +637,18 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// The recipient read (and, with `ack`, acknowledged) its message.
-    /// False when no such message was sent to it.
-    pub fn message_mark(&self, id: &str, recipient: &str, ack: bool) -> Result<bool> {
+    /// The recipient read (and, with `ack`, acknowledged) its message —
+    /// recorded under `actor` in the mutations log when it changes the
+    /// message (law #4). A read or an acknowledgement is for good: the
+    /// messages leg never undoes one (`messages_apply`). False when no such
+    /// message was sent to it.
+    pub fn message_mark(
+        &self,
+        actor: &Actor,
+        id: &str,
+        recipient: &str,
+        ack: bool,
+    ) -> Result<bool> {
         let conn = self.lock();
         let exists = conn
             .prepare(
@@ -544,7 +659,7 @@ impl Store {
             return Ok(false);
         }
         let now = now_utc();
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE agent_messages SET read_at = COALESCE(read_at, ?3),
                  acked_at = CASE WHEN ?4 THEN COALESCE(acked_at, ?3) ELSE acked_at END,
                  updated_at = ?3
@@ -552,6 +667,16 @@ impl Store {
                AND (read_at IS NULL OR (?4 AND acked_at IS NULL))",
             rusqlite::params![id, recipient, now, ack],
         )?;
+        if changed > 0 {
+            let what = if ack { "acknowledged" } else { "read" };
+            record_mutation(
+                &conn,
+                actor,
+                &format!("message_{what}"),
+                &format!("message_{what}:{id}"),
+                &json!({"id": id, "recipient": recipient, "at": now}),
+            )?;
+        }
         Ok(true)
     }
 
@@ -655,7 +780,7 @@ impl Store {
                 .cloned()
                 .and_then(|l| serde_json::from_value(l).ok())
                 .unwrap_or_default();
-            let row = json!([
+            let mut row = json!([
                 id,
                 thread,
                 sender,
@@ -674,7 +799,7 @@ impl Store {
                 s("acked_at"),
                 updated_at,
             ]);
-            let local: Option<(String, String)> = tx
+            let local: Option<(String, Value)> = tx
                 .query_row(
                     &format!("SELECT updated_at, {MESSAGE_COLS} FROM agent_messages WHERE id = ?1"),
                     [id],
@@ -689,31 +814,39 @@ impl Store {
                                 other => json!(format!("{other:?}")),
                             });
                         }
-                        Ok((stamp, Value::Array(cols).to_string()))
+                        Ok((stamp, Value::Array(cols)))
                     },
                 )
                 .optional()?;
             if let Some((stamp, mine)) = &local {
-                if stamp.as_str() > updated_at
-                    || (stamp.as_str() == updated_at && mine.as_str() >= row.to_string().as_str())
-                {
+                let incoming_wins = stamp.as_str() < updated_at
+                    || (stamp.as_str() == updated_at
+                        && mine.to_string().as_str() < row.to_string().as_str());
+                // what only ever moves one way — read, acknowledged, filed,
+                // trimmed — is merged from both copies, whichever wins: a
+                // tie of stamps (whole seconds) never undoes one
+                if !incoming_wins {
+                    let merged = merge_for_good(mine, &row);
+                    if merged != *mine {
+                        let v = |i: usize| sql_value(&merged[i]);
+                        tx.execute(
+                            "UPDATE agent_messages SET status = ?2, body = ?3, labels = ?4,
+                                 summary_episode = ?5, read_at = ?6, acked_at = ?7
+                             WHERE id = ?1",
+                            rusqlite::params![id, v(8), v(6), v(7), v(12), v(14), v(15)],
+                        )?;
+                        applied += 1;
+                    }
                     continue;
                 }
+                row = merge_for_good(&row, mine);
             }
-            let v = |i: usize| -> rusqlite::types::Value {
-                match &row[i] {
-                    Value::Null => rusqlite::types::Value::Null,
-                    Value::Number(n) => rusqlite::types::Value::Integer(n.as_i64().unwrap_or(0)),
-                    Value::String(t) => rusqlite::types::Value::Text(t.clone()),
-                    other => rusqlite::types::Value::Text(other.to_string()),
-                }
-            };
             tx.execute(
                 &format!(
                     "INSERT OR REPLACE INTO agent_messages ({MESSAGE_COLS})
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
                 ),
-                rusqlite::params_from_iter((0..17).map(v)),
+                rusqlite::params_from_iter((0..17).map(|i| sql_value(&row[i]))),
             )?;
             applied += 1;
         }
@@ -723,29 +856,69 @@ impl Store {
 
     /// TRIM BY AGE: every message sent before `before` keeps its row (who
     /// wrote to whom, when) but loses its body and labels. Both nodes trim
-    /// by the same rule; the leg carries the trimmed rows. The number
-    /// trimmed.
-    pub fn messages_trim(&self, before: &str) -> Result<usize> {
+    /// by the same rule; the leg carries the trimmed rows. Recorded under
+    /// `actor` in the mutations log (law #4). The number trimmed.
+    pub fn messages_trim(&self, actor: &Actor, before: &str) -> Result<usize> {
         let conn = self.lock();
-        Ok(conn.execute(
+        let now = now_utc();
+        let trimmed = conn.execute(
             "UPDATE agent_messages SET status = 'trimmed', body = '', labels = '[]',
                  updated_at = ?2
              WHERE sent_at < ?1 AND status != 'trimmed'",
-            rusqlite::params![before, now_utc()],
-        )?)
+            rusqlite::params![before, now],
+        )?;
+        if trimmed > 0 {
+            record_mutation(
+                &conn,
+                actor,
+                "messages_trimmed",
+                &new_id(&format!("messages_trimmed:{now}")),
+                &json!({"before": before, "trimmed": trimmed}),
+            )?;
+        }
+        Ok(trimmed)
     }
 
-    /// Threads a sent message settles that aren't filed in the record yet.
+    /// Threads due to be filed — `limit` of them, in no fixed order, so a
+    /// thread that keeps failing to file (it stays here) never keeps the
+    /// others waiting pass after pass. A thread with a sent settling message
+    /// is due while one isn't marked filed, OR while the summary its
+    /// settling messages would get (`SUMMARY_REF_SQL`) isn't stored — never
+    /// by the marks alone: two nodes apart can each file a different second
+    /// settling under the same revision and mark it filed, and once their
+    /// messages meet every one is marked while no summary holds them all.
+    /// But a summary a mark already NAMES is not filed again here
+    /// (`summary_marked`), even while another settling message here is still
+    /// unmarked — its mark can come on a later page: another node filed that
+    /// revision from the messages it held, and its memory arrives on the
+    /// episode leg — rebuilt here from messages whose context may be trimmed
+    /// since, it would take that memory's id with less text, and the fuller
+    /// copy arriving later would be dropped.
     pub fn threads_to_summarise(&self, limit: usize) -> Result<Vec<String>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT thread FROM agent_messages
-             WHERE settles = 1 AND status = 'sent' AND summary_episode IS NULL
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map([limit as i64], |r| r.get(0))?;
-        rows.collect::<std::result::Result<_, _>>()
-            .map_err(Into::into)
+        let mut stmt = conn.prepare(&format!(
+            "SELECT t.thread, {SUMMARY_REF_SQL} FROM (
+                 SELECT thread, {SETTLED_SQL} AS settled,
+                        MAX(status = 'sent' AND summary_episode IS NULL) AS unfiled
+                 FROM agent_messages WHERE settles = 1
+                 GROUP BY thread HAVING MAX(status = 'sent')) t
+             WHERE t.unfiled OR NOT EXISTS (
+                 /* all-episodes: whether the summary is stored at all — a retired one stays retired */
+                 SELECT 1 FROM episodes
+                 WHERE source = 'coordination' AND source_ref = {SUMMARY_REF_SQL})
+             ORDER BY random()"
+        ))?;
+        let mut rows = stmt.query([])?;
+        let mut due = Vec::new();
+        while due.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            let thread: String = row.get(0)?;
+            let source_ref: String = row.get(1)?;
+            if !summary_marked(&conn, &thread, &source_ref)? {
+                due.push(thread);
+            }
+        }
+        Ok(due)
     }
 
     /// FILE A SETTLED THREAD IN THE RECORD AS THE AGENTS' WORDS: one
@@ -755,16 +928,55 @@ impl Store {
     /// only when everything in it could reach a reader cleared for that
     /// area alone (`summary_area`, on its labels read again from the record
     /// now — `labels_read_again`), else in the vault. Every node files it
-    /// under the same ref, so the copies converge. The memory's id (None:
-    /// nothing sent in it).
+    /// under the same ref, so the copies converge: `thread:<thread>` for its
+    /// first settling, and — A THREAD THAT SETTLES AGAIN — a fuller summary
+    /// under `thread:<thread>#r<n>`, `n` the settling messages it has had
+    /// (`thread_summary_ref`; THE SUPERSESSION PATTERN — `coordination` is a
+    /// revisioned source, its refs minted here), which puts the earlier one
+    /// behind it. The messages and the ref are read together
+    /// (`ThreadSnapshot`), and only the settling messages read are marked
+    /// filed: one sent meanwhile is filed by the next pass, under the next
+    /// revision. The memory's id (None: nothing sent in it settles it, or a
+    /// mark names that revision's summary — `threads_to_summarise` — read
+    /// again with the messages, since one can arrive after the listing).
     pub fn summarise_thread(
         &self,
         home: &Home,
         thread: &str,
         area: &str,
     ) -> Result<Option<String>> {
-        let messages = self.thread_messages(thread, true)?;
-        if messages.is_empty() {
+        let snapshot = self.thread_snapshot(thread)?;
+        self.file_thread_snapshot(home, &snapshot, area)
+    }
+
+    /// A thread's sent messages, the ref they are filed under and whether a
+    /// mark names its summary, read in one hold of the store
+    /// (`ThreadSnapshot`).
+    fn thread_snapshot(&self, thread: &str) -> Result<ThreadSnapshot> {
+        let conn = self.lock();
+        let source_ref = thread_summary_ref(&conn, thread)?;
+        Ok(ThreadSnapshot {
+            messages: thread_messages_in(&conn, thread, true)?,
+            marked: summary_marked(&conn, thread, &source_ref)?,
+            source_ref,
+        })
+    }
+
+    /// File what `thread_snapshot` read (`summarise_thread`).
+    fn file_thread_snapshot(
+        &self,
+        home: &Home,
+        snapshot: &ThreadSnapshot,
+        area: &str,
+    ) -> Result<Option<String>> {
+        let messages = &snapshot.messages;
+        let source_ref = &snapshot.source_ref;
+        let settling: Vec<String> = messages
+            .iter()
+            .filter(|m| m.settles)
+            .map(|m| m.id.clone())
+            .collect();
+        if settling.is_empty() || snapshot.marked {
             return Ok(None);
         }
         // the labels as the record has them NOW: a memory a message drew on
@@ -773,7 +985,7 @@ impl Store {
         let labels = self.labels_read_again(&carried)?;
         let scope = summary_area(&labels, area);
         let mut body = String::new();
-        for m in &messages {
+        for m in messages {
             let line = format!(
                 "[{}] {} → {}: {}\n",
                 m.sent_at,
@@ -791,23 +1003,25 @@ impl Store {
             "A settled thread: {}",
             crate::one_line(&clip(&messages[0].body, 80))
         );
-        let source_ref = format!("thread:{thread}");
         self.file_summary(
             home,
-            &source_ref,
+            source_ref,
             "thread_summary",
             &title,
             &body,
             &scope,
             &[],
         )?;
-        let episode = crate::ids::episode_id("coordination", &source_ref);
+        let episode = crate::ids::episode_id("coordination", source_ref);
         let conn = self.lock();
-        conn.execute(
-            "UPDATE agent_messages SET summary_episode = ?2, updated_at = ?3
-             WHERE thread = ?1 AND settles = 1 AND summary_episode IS NULL",
-            rusqlite::params![thread, episode, now_utc()],
-        )?;
+        let now = now_utc();
+        for id in &settling {
+            conn.execute(
+                "UPDATE agent_messages SET summary_episode = ?2, updated_at = ?3
+                 WHERE id = ?1 AND summary_episode IS NULL",
+                rusqlite::params![id, episode, now],
+            )?;
+        }
         Ok(Some(episode))
     }
 
@@ -1086,22 +1300,77 @@ impl Store {
         .map_err(Into::into)
     }
 
-    /// A board's entries, oldest first (trimmed ones only with
-    /// `with_trimmed`), in `ENTRY_ORDER` — the same on every node.
-    pub fn board_entries(&self, board_id: &str, with_trimmed: bool) -> Result<Vec<BoardEntryRow>> {
+    /// A board's NEWEST entries not trimmed (`BOARD_PAGE` of them, held and
+    /// refused ones included — the owner's view), in `ENTRY_ORDER`. Readers
+    /// page with `board_entries_page`.
+    pub fn board_entries(&self, board_id: &str) -> Result<Vec<BoardEntryRow>> {
+        Ok(self
+            .board_entries_page(board_id, EntryView::Untrimmed, None, BOARD_PAGE)?
+            .entries)
+    }
+
+    /// ONE PAGE OF A BOARD'S ENTRIES: those `view` shows — filtered BEFORE
+    /// the limit, so held and refused entries never crowd live ones out of
+    /// an agent's view — the newest `limit` of them (written before the
+    /// entry `before` names, when given), shown oldest first in
+    /// `ENTRY_ORDER`, with the entry to ask the page before from (`earlier`,
+    /// None when there is none older). An entry `before` that isn't the
+    /// board's is an error.
+    pub fn board_entries_page(
+        &self,
+        board_id: &str,
+        view: EntryView,
+        before: Option<&str>,
+        limit: usize,
+    ) -> Result<EntryPage> {
         let conn = self.lock();
+        let cursor: Option<(String, String)> = match before {
+            Some(id) => Some(
+                conn.query_row(
+                    "SELECT created_at, id FROM board_entries WHERE id = ?1 AND board_id = ?2",
+                    [id, board_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+                .ok_or_else(|| anyhow!("no entry {id} on this board"))?,
+            ),
+            None => None,
+        };
+        let (at, id) = cursor.unzip();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {ENTRY_COLS} FROM board_entries WHERE board_id = ?1 {}
-             ORDER BY {ENTRY_ORDER} LIMIT 2000",
-            if with_trimmed {
-                ""
-            } else {
-                "AND status != 'trimmed'"
-            }
+            "SELECT {ENTRY_COLS} FROM board_entries
+             WHERE board_id = ?1 {}
+               AND (?2 IS NULL OR created_at < ?2 OR (created_at = ?2 AND id < ?3))
+             ORDER BY {ENTRY_NEWEST} LIMIT ?4",
+            view.filter()
         ))?;
-        let rows = stmt.query_map([board_id], row_to_entry)?;
-        rows.collect::<std::result::Result<_, _>>()
-            .map_err(Into::into)
+        let mut entries: Vec<BoardEntryRow> = stmt
+            .query_map(
+                rusqlite::params![board_id, at, id, limit as i64 + 1],
+                row_to_entry,
+            )?
+            .collect::<std::result::Result<_, _>>()?;
+        let more = entries.len() > limit;
+        entries.truncate(limit);
+        entries.reverse();
+        let earlier = more
+            .then(|| entries.first().map(|e| e.id.clone()))
+            .flatten();
+        Ok(EntryPage { entries, earlier })
+    }
+
+    /// How many of a board's entries are live, held for the owner's OK, and
+    /// proposals waiting for the owner — counted over all of them.
+    pub fn board_counts(&self, board_id: &str) -> Result<(usize, usize, usize)> {
+        let conn = self.lock();
+        let (live, held, waiting): (i64, i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(status = 'live'), 0), COALESCE(SUM(status = 'held'), 0),
+                    COALESCE(SUM(kind = 'proposal' AND status = 'live' AND outcome IS NULL), 0)
+             FROM board_entries WHERE board_id = ?1",
+            [board_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok((live as usize, held as usize, waiting as usize))
     }
 
     /// The owner decides an entry: `approve` / `refuse` one that is HELD;
@@ -1187,17 +1456,25 @@ impl Store {
         .map_err(Into::into)
     }
 
-    /// TRIM A BOARD'S LOG: every entry made before `before` (all when None)
-    /// is filed in the record as the AGENTS' WORDS — one memory (source
+    /// TRIM A BOARD'S LOG: every entry made before `before` (all when None;
+    /// any RFC 3339 time, read as the instant it names — `trim_cutoff`) is
+    /// filed in the record as the AGENTS' WORDS — memories (source
     /// `coordination`, kind `board_summary`, trust `agent`, each entry with
     /// its writer), IN THE VAULT (as the board's snapshot is, notes.rs: an
     /// agent sees a board only when its clearance names the board and covers
     /// its one compartment, which no memory's area can say — and a board in
     /// the vault stays there), linked to the board's Project — and then
-    /// emptied. The
-    /// newest live text of each section stays (it is the board's current
-    /// state, not its log). The owner trims; so does archiving the board
-    /// (its workstream closed). The number trimmed and the memory's id.
+    /// emptied. The newest live text of each section stays (it is the
+    /// board's current state, not its log). An entry HELD for the owner's OK
+    /// is never trimmed: it waits for the owner's word. A refused one is
+    /// emptied without being filed (it never was on the board). NOTHING IS
+    /// EMPTIED THAT ISN'T FILED: a round files as many entries as one memory
+    /// holds (`SUMMARY_CHARS`) and empties only those, and only while each is
+    /// as it was read (`trim_round`) — one changed meanwhile (approved,
+    /// marked posted, replaced from another node) is left for the next trim;
+    /// rounds follow until none is left. The owner trims; so does archiving
+    /// the board (its workstream closed). The number trimmed and the id of
+    /// the last memory filed.
     pub fn board_trim(
         &self,
         actor: &Actor,
@@ -1208,67 +1485,102 @@ impl Store {
         let board = self
             .board_by_id(board_id)?
             .ok_or_else(|| anyhow!("no such board"))?;
-        let entries = self.board_entries(board_id, false)?;
-        // the newest live row of each section is the section's text
-        // (`SECTION_NEWEST`, as `section_writer` decides it)
-        let mut sections: Vec<&BoardEntryRow> = entries
-            .iter()
-            .filter(|e| e.kind == "section" && e.status == "live")
-            .collect();
-        sections.sort_by(|a, b| section_rank(a).cmp(&section_rank(b)));
-        let mut current: std::collections::HashMap<String, String> = Default::default();
-        for e in sections {
-            if let Some(name) = &e.section {
-                current.insert(name.clone(), e.id.clone());
+        let before = before.map(trim_cutoff).transpose()?;
+        let mut trimmed = 0;
+        let mut last = None;
+        for round in 0..TRIM_ROUNDS {
+            if round > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+            }
+            let plan = self.trim_plan(&board, before.as_deref())?;
+            if plan.is_empty() {
+                break;
+            }
+            let (n, episode) = self.trim_round(actor, home, &board, &plan)?;
+            trimmed += n;
+            if episode.is_some() {
+                last = episode;
+            }
+            if n == 0 {
+                break;
             }
         }
-        let trimmed: Vec<&BoardEntryRow> = entries
-            .iter()
-            .filter(|e| before.is_none_or(|b| e.created_at.as_str() < b))
-            .filter(|e| {
-                !(e.kind == "section"
-                    && e.section.as_ref().and_then(|n| current.get(n)) == Some(&e.id))
+        Ok((trimmed, last))
+    }
+
+    /// What one round of `board_trim` takes: the board's oldest entries
+    /// before the cutoff that may be trimmed (live and refused — never held;
+    /// never a section's current text, `SECTION_NEWEST` over ALL its live
+    /// rows), as many live ones as one memory holds, each with its stored
+    /// labels as they were read.
+    fn trim_plan(&self, board: &BoardRow, before: Option<&str>) -> Result<Vec<TrimItem>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ENTRY_COLS}, labels FROM board_entries e
+             WHERE board_id = ?1 AND status IN ('live', 'refused')
+               AND (?2 IS NULL OR created_at < ?2)
+               AND NOT (kind = 'section' AND status = 'live' AND id = (
+                   SELECT id FROM board_entries
+                   WHERE board_id = e.board_id AND kind = 'section'
+                     AND section = e.section AND status = 'live'
+                   ORDER BY {SECTION_NEWEST} LIMIT 1))
+             ORDER BY {ENTRY_ORDER} LIMIT 500"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params![board.id, before], |r| {
+            Ok(TrimItem {
+                entry: row_to_entry(r)?,
+                raw_labels: r.get(15)?,
             })
-            .collect();
-        if trimmed.is_empty() {
-            return Ok((0, None));
-        }
-        let filed: Vec<&&BoardEntryRow> = trimmed.iter().filter(|e| e.status == "live").collect();
-        let mut episode = None;
-        if !filed.is_empty() {
-            let scope = "private";
-            let mut body = String::new();
-            for e in &filed {
-                let what = match (e.kind.as_str(), &e.section, &e.target) {
-                    ("section", Some(name), _) => format!(" (section {})", crate::one_line(name)),
-                    ("proposal", _, Some(t)) => format!(
-                        " (proposed post for {}, {})",
-                        crate::one_line(t),
-                        e.outcome.as_deref().unwrap_or("not acted on")
-                    ),
-                    _ => String::new(),
-                };
-                let line = format!(
-                    "[{}] {}{what}: {}\n",
-                    e.created_at,
-                    crate::one_line(if e.by_owner() {
-                        "the owner"
-                    } else {
-                        &e.writer_name
-                    }),
-                    e.body.trim()
-                );
-                if body.chars().count() + line.chars().count() > SUMMARY_CHARS {
-                    body.push_str("[…]\n");
+        })?;
+        let mut plan = Vec::new();
+        let mut size = 0;
+        for row in rows {
+            let item = row?;
+            if item.entry.status == "live" {
+                let line = trim_line(&item.entry).chars().count();
+                if size + line > SUMMARY_CHARS {
                     break;
                 }
-                body.push_str(&line);
+                size += line;
             }
-            let ids: Vec<&str> = filed.iter().map(|e| e.id.as_str()).collect();
+            plan.push(item);
+        }
+        Ok(plan)
+    }
+
+    /// One round of `board_trim`: file the plan's live entries as one memory
+    /// in the vault, then — in one transaction — empty each entry of the plan
+    /// ONLY WHILE IT IS AS IT WAS READ (its status, text, labels, outcome and
+    /// stamp): one changed since was filed as it was and stays, for the next
+    /// trim. The number emptied and the memory filed.
+    fn trim_round(
+        &self,
+        actor: &Actor,
+        home: &Home,
+        board: &BoardRow,
+        plan: &[TrimItem],
+    ) -> Result<(usize, Option<String>)> {
+        let filed: Vec<&BoardEntryRow> = plan
+            .iter()
+            .map(|i| &i.entry)
+            .filter(|e| e.status == "live")
+            .collect();
+        let ids: Vec<&str> = plan.iter().map(|i| i.entry.id.as_str()).collect();
+        let batch = crate::ids::content_hash(ids.join(",").as_bytes());
+        let mut episode = None;
+        if !filed.is_empty() {
+            let body: String = filed.iter().map(|e| trim_line(e)).collect();
+            let filed_ids: Vec<&str> = filed.iter().map(|e| e.id.as_str()).collect();
+            // named by WHAT it files — the entries and each one's line as
+            // read (its text, outcome…) — never by the ids alone: an entry
+            // that changed between a round's read and its write is left
+            // whole and filed again by the next round, which must not find
+            // this round's memory under its name and keep that instead
             let source_ref = format!(
                 "board:{}:trim:{}",
                 board.id,
-                &crate::ids::content_hash(ids.join(",").as_bytes())[..16]
+                &crate::ids::content_hash(format!("{}\n{body}", filed_ids.join(",")).as_bytes())
+                    [..16]
             );
             let projects: Vec<String> = match Compartment::parse(&board.compartment) {
                 Some(Compartment::Project(p)) => vec![p],
@@ -1280,38 +1592,47 @@ impl Store {
                 "board_summary",
                 &format!("Board {}: the log until it was trimmed", board.name),
                 &body,
-                scope,
+                "private",
                 &projects,
             )?;
             episode = Some(crate::ids::episode_id("coordination", &source_ref));
         }
         let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
         let now = now_utc();
-        for e in &trimmed {
-            conn.execute(
+        let mut trimmed = 0;
+        for item in plan {
+            let e = &item.entry;
+            let changed = tx.execute(
                 "UPDATE board_entries SET status = 'trimmed', body = '', labels = '[]',
                      updated_at = ?2
-                 WHERE id = ?1",
-                rusqlite::params![e.id, now],
+                 WHERE id = ?1 AND status = ?3 AND body = ?4 AND labels = ?5
+                   AND outcome IS ?6 AND updated_at = ?7",
+                rusqlite::params![
+                    e.id,
+                    now,
+                    e.status,
+                    e.body,
+                    item.raw_labels,
+                    e.outcome,
+                    e.updated_at
+                ],
             )?;
-            journal_row(
-                &conn,
-                actor,
-                "board_entry",
-                "board_entries",
-                &e.id,
-                "update",
-            )?;
+            if changed > 0 {
+                journal_row(&tx, actor, "board_entry", "board_entries", &e.id, "update")?;
+                trimmed += 1;
+            }
         }
-        reindex_board(&conn, home, &board.id)?;
+        reindex_board(&tx, home, &board.id)?;
         record_mutation(
-            &conn,
+            &tx,
             actor,
             "board_trimmed",
-            &format!("board_trimmed:{}:{now}", board.id),
-            &json!({"board": board.id, "trimmed": trimmed.len(), "summary": episode}),
+            &format!("board_trimmed:{}:{}", board.id, &batch[..16]),
+            &json!({"board": board.id, "trimmed": trimmed, "summary": episode}),
         )?;
-        Ok((trimmed.len(), episode))
+        tx.commit()?;
+        Ok((trimmed, episode))
     }
 
     /// The owner's own entries of a board, live, oldest first (what a
@@ -1369,16 +1690,94 @@ impl Store {
 /// when each was made, then by id (`entry_id`: the order they were written
 /// on a node). Never by rowid: it is the order rows arrived on THIS node.
 const ENTRY_ORDER: &str = "created_at, id";
+/// `ENTRY_ORDER` newest first: a page takes the newest that fit.
+const ENTRY_NEWEST: &str = "created_at DESC, id DESC";
+
+/// The most entries one page of a board shows (`board_entries_page`).
+pub const BOARD_PAGE: usize = 200;
+/// The most entries a board's search index holds (the newest).
+const INDEX_ENTRIES: usize = 2000;
+
+/// Which of a board's entries a page shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryView {
+    /// The live ones — what an agent reads on the board.
+    Live,
+    /// Every one not trimmed — the owner's view, held and refused ones too.
+    Untrimmed,
+}
+
+impl EntryView {
+    fn filter(self) -> &'static str {
+        match self {
+            EntryView::Live => "AND status = 'live'",
+            EntryView::Untrimmed => "AND status != 'trimmed'",
+        }
+    }
+}
+
+/// One page of a board's entries (`board_entries_page`).
+#[derive(Debug, Clone, Default)]
+pub struct EntryPage {
+    /// Oldest first.
+    pub entries: Vec<BoardEntryRow>,
+    /// The entry to ask the page before this one from (`before`); None
+    /// when no older entry is left.
+    pub earlier: Option<String>,
+}
 /// WHICH ROW IS A SECTION'S CURRENT TEXT, newest first, on every node
 /// alike: the newest by when it was made, then — rows of one second — the
 /// owner's before an agent's (so a section the owner and an agent wrote in
 /// the same second, on two nodes, is the owner's everywhere), then by id.
-/// `section_writer` and `board_trim` (`section_rank`) both decide by it.
+/// `section_writer` and `board_trim` (`trim_plan`) both decide by it.
 const SECTION_NEWEST: &str = "created_at DESC, (writer = 'owner') DESC, id DESC";
 
-/// `SECTION_NEWEST` in Rust: the greater is the newer.
-fn section_rank(e: &BoardEntryRow) -> (&str, bool, &str) {
-    (e.created_at.as_str(), e.by_owner(), e.id.as_str())
+/// The most rounds one `board_trim` runs (each files up to one memory).
+const TRIM_ROUNDS: usize = 1000;
+
+/// An entry `trim_plan` read, with its labels as stored (`trim_round`
+/// empties it only while they are still the same).
+struct TrimItem {
+    entry: BoardEntryRow,
+    raw_labels: String,
+}
+
+/// An entry's line in a trimmed log's memory: when, who, what, its text.
+fn trim_line(e: &BoardEntryRow) -> String {
+    let what = match (e.kind.as_str(), &e.section, &e.target) {
+        ("section", Some(name), _) => format!(" (section {})", crate::one_line(name)),
+        ("proposal", _, Some(t)) => format!(
+            " (proposed post for {}, {})",
+            crate::one_line(t),
+            e.outcome.as_deref().unwrap_or("not acted on")
+        ),
+        _ => String::new(),
+    };
+    format!(
+        "[{}] {}{what}: {}\n",
+        e.created_at,
+        crate::one_line(if e.by_owner() {
+            "the owner"
+        } else {
+            &e.writer_name
+        }),
+        e.body.trim()
+    )
+}
+
+/// A trim's cutoff as entries' stamps are written (`now_utc`: whole seconds,
+/// UTC, `Z`), from any RFC 3339 time: the instant it names, rounded UP to a
+/// whole second — an entry stamped in the second before a fractional cutoff
+/// was made before it. Stamps compare as text only in that one form; an
+/// offset or a fraction compared as written would pick the wrong entries.
+pub fn trim_cutoff(before: &str) -> Result<String> {
+    let at = chrono::DateTime::parse_from_rfc3339(before.trim())
+        .map_err(|_| anyhow!("say the cutoff as an RFC 3339 time (2026-11-01T12:00:00Z)"))?
+        .with_timezone(&chrono::Utc);
+    let whole = at.timestamp() + i64::from(at.timestamp_subsec_nanos() > 0);
+    let at = chrono::DateTime::<chrono::Utc>::from_timestamp(whole, 0)
+        .ok_or_else(|| anyhow!("that cutoff is out of range"))?;
+    Ok(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
 }
 
 /// May an entry's text sit in its board's search index? Only when what it
@@ -1409,9 +1808,17 @@ pub(super) fn board_index_body(
     board_id: &str,
     text: &str,
 ) -> Result<String> {
+    // the newest that fit, in order; those before them are counted
+    let live: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM board_entries WHERE board_id = ?1 AND status = 'live'",
+        [board_id],
+        |r| r.get(0),
+    )?;
     let mut stmt = conn.prepare(&format!(
-        "SELECT writer, writer_name, kind, section, target, body, labels FROM board_entries
-         WHERE board_id = ?1 AND status = 'live' ORDER BY {ENTRY_ORDER} LIMIT 2000"
+        "SELECT writer, writer_name, kind, section, target, body, labels FROM (
+             SELECT * FROM board_entries WHERE board_id = ?1 AND status = 'live'
+             ORDER BY {ENTRY_NEWEST} LIMIT {INDEX_ENTRIES})
+         ORDER BY {ENTRY_ORDER}"
     ))?;
     type Row = (
         String,
@@ -1443,6 +1850,12 @@ pub(super) fn board_index_body(
         "\n\n## Entries (each with its writer — an agent's entry is the agent's words, \
          never the owner's)\n\n",
     );
+    let earlier = (live as usize).saturating_sub(rows.len());
+    if earlier > 0 {
+        out.push_str(&format!(
+            "- [{earlier} earlier entries — read them on the board]\n"
+        ));
+    }
     for (writer, name, kind, section, target, body, labels) in rows {
         let who = if writer == OWNER_WRITER {
             "the owner".to_string()
@@ -1571,8 +1984,12 @@ mod tests {
         let held = store.message_record(&owner(), &held).unwrap();
         let inbox = store.inbox("ag_two", true, 10).unwrap();
         assert_eq!(inbox.len(), 1);
-        assert!(store.message_mark(&first.id, "ag_two", true).unwrap());
-        assert!(!store.message_mark(&first.id, "ag_one", false).unwrap());
+        assert!(store
+            .message_mark(&owner(), &first.id, "ag_two", true)
+            .unwrap());
+        assert!(!store
+            .message_mark(&owner(), &first.id, "ag_one", false)
+            .unwrap());
         assert!(store.inbox("ag_two", true, 10).unwrap().is_empty());
         let read = store.message(&first.id).unwrap().unwrap();
         assert!(read.read_at.is_some() && read.acked_at.is_some());
@@ -1612,7 +2029,7 @@ mod tests {
         assert_eq!(there.sender, "agent:ag_one");
         // read there, the read comes back
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert!(b.message_mark(&sent.id, "ag_two", false).unwrap());
+        assert!(b.message_mark(&owner(), &sent.id, "ag_two", false).unwrap());
         let back = b.messages_since("", 100).unwrap();
         assert_eq!(a.messages_apply(&back).unwrap(), 1);
         assert!(a.message(&sent.id).unwrap().unwrap().read_at.is_some());
@@ -1623,7 +2040,10 @@ mod tests {
         assert_eq!(b.messages_apply(&forged).unwrap(), 0);
         // trimmed by age
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert_eq!(a.messages_trim("9999-01-01T00:00:00Z").unwrap(), 1);
+        assert_eq!(
+            a.messages_trim(&owner(), "9999-01-01T00:00:00Z").unwrap(),
+            1
+        );
         let trimmed = a.messages_since("", 100).unwrap();
         b.messages_apply(&trimmed).unwrap();
         let there = b.message(&sent.id).unwrap().unwrap();
@@ -1660,7 +2080,10 @@ mod tests {
         pull(&mut cursor);
         assert_eq!(b.messages_list(None, false, 1000).unwrap().len(), 501);
         std::thread::sleep(std::time::Duration::from_millis(1100));
-        assert_eq!(a.messages_trim("9999-01-01T00:00:00Z").unwrap(), 501);
+        assert_eq!(
+            a.messages_trim(&owner(), "9999-01-01T00:00:00Z").unwrap(),
+            501
+        );
         let page = a.messages_since(&cursor, 500).unwrap();
         assert_eq!(
             page["items"].as_array().unwrap().len(),
@@ -1743,7 +2166,7 @@ mod tests {
         assert!(add("agent:ag_one", "section", Some("status"), "late").is_err());
         add("agent:ag_one", "section", Some("risks"), "none known").unwrap();
         add("agent:ag_two", "section", Some("risks"), "one flaky test").unwrap();
-        let entries = store.board_entries(&board.id, false).unwrap();
+        let entries = store.board_entries(&board.id).unwrap();
         assert_eq!(entries.len(), 4);
         assert_eq!(entries.iter().filter(|e| e.by_owner()).count(), 1);
         // the owner's entries, and only theirs, are the owner's words
@@ -1765,7 +2188,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!((trust.as_str(), scope.as_str()), ("agent", "private"));
-        let left = store.board_entries(&board.id, false).unwrap();
+        let left = store.board_entries(&board.id).unwrap();
         assert_eq!(left.len(), 2);
         assert!(left.iter().all(|e| e.kind == "section"));
     }
@@ -1808,7 +2231,7 @@ mod tests {
             }
             let writer = section_writer(&store.lock(), &board.id, "status").unwrap();
             let listed: Vec<String> = store
-                .board_entries(&board.id, false)
+                .board_entries(&board.id)
                 .unwrap()
                 .into_iter()
                 .map(|e| e.id)
@@ -1829,7 +2252,7 @@ mod tests {
             );
             store.board_trim(&owner(), &home, &board.id, None).unwrap();
             let kept: Vec<String> = store
-                .board_entries(&board.id, false)
+                .board_entries(&board.id)
                 .unwrap()
                 .into_iter()
                 .map(|e| e.id)
@@ -2669,7 +3092,7 @@ mod tests {
         let there = b.board_by_name("release-board").unwrap().unwrap();
         assert_eq!(there.compartment, "project:Launch");
         assert_eq!(b.board_text(&home_b, &there), "Plan.");
-        let entries = b.board_entries(&there.id, false).unwrap();
+        let entries = b.board_entries(&there.id).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, added.id);
         assert_eq!(entries[0].writer, "agent:ag_one");
@@ -2800,5 +3223,777 @@ mod tests {
         assert_eq!(summary_area(&[narrow, everything], "work"), "private");
         assert_eq!(summary_area(&[owner_label("x")], "health"), "health");
         assert_eq!(summary_area(&[], "private"), "private");
+        // what a board holds is filed where no area reaches: the vault
+        let board = ContentLabel::board_read("nt_1", "launch", "area:work", "work");
+        assert_eq!(summary_area(&[board], "work"), "private");
+    }
+
+    /// Insert `n` entries straight into a board (a peer's mirror, or a long
+    /// history), each its own second from `from`, all of one status.
+    fn bulk_entries(store: &Store, board: &BoardRow, n: usize, status: &str, prefix: &str) {
+        let mut conn = store.lock();
+        let tx = conn.transaction().unwrap();
+        let start = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+        for i in 0..n {
+            let at = (start + chrono::Duration::seconds(i as i64))
+                .with_timezone(&chrono::Utc)
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            tx.execute(
+                "INSERT INTO board_entries (id, board_id, writer, writer_name, kind, body,
+                     labels, status, created_at, updated_at)
+                 VALUES (?1, ?2, 'agent:ag_one', 'research-agent', 'entry', ?3, '[]', ?4, ?5, ?5)",
+                rusqlite::params![
+                    format!("be_{prefix}{i:06}"),
+                    board.id,
+                    format!("{prefix} {i}"),
+                    status,
+                    at
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    /// A board's search index holds its NEWEST live entries (a count of the
+    /// earlier ones before them), never only the oldest.
+    #[test]
+    fn test_a_boards_index_holds_its_newest_entries() {
+        let (_tmp, home) = home();
+        let store = Store::open_in_memory().unwrap();
+        let board = store
+            .create_board(
+                &owner(),
+                &home,
+                "launch",
+                "Launch",
+                "Plan.",
+                "area:work",
+                "",
+            )
+            .unwrap();
+        bulk_entries(&store, &board, 2001, "live", "old");
+        store
+            .board_entry_add(&owner(), &home, &entry(&board, OWNER_WRITER, "newest word"))
+            .unwrap();
+        let body: String = store
+            .lock()
+            .query_row(
+                "SELECT body FROM notes_fts WHERE note_id = ?1",
+                [&board.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(body.contains("newest word"), "the newest entry is indexed");
+        assert!(body.contains("[2 earlier entries"), "and the rest counted");
+        assert!(!body.contains("old 0\n") && body.contains("old 2000"));
+        assert_eq!(store.board_counts(&board.id).unwrap(), (2002, 0, 0));
+    }
+
+    /// A page of a board's entries filters what it shows BEFORE its limit
+    /// and shows the newest; the page before is asked from `earlier`.
+    #[test]
+    fn test_a_board_page_shows_the_newest_entries_and_pages_back() {
+        let (_tmp, home) = home();
+        let store = Store::open_in_memory().unwrap();
+        let board = store
+            .create_board(&owner(), &home, "launch", "", "", "area:work", "")
+            .unwrap();
+        bulk_entries(&store, &board, 450, "live", "live");
+        // newer than every live one: held entries crowd no live one out
+        bulk_entries(&store, &board, 300, "held", "zheld");
+        store
+            .lock()
+            .execute(
+                "UPDATE board_entries SET created_at = '2027-01-01T00:00:00Z',
+                     updated_at = '2027-01-01T00:00:00Z' WHERE status = 'held'",
+                [],
+            )
+            .unwrap();
+        let mut seen = Vec::new();
+        let mut before: Option<String> = None;
+        loop {
+            let page = store
+                .board_entries_page(&board.id, EntryView::Live, before.as_deref(), BOARD_PAGE)
+                .unwrap();
+            assert!(page.entries.iter().all(|e| e.status == "live"));
+            let mut ids: Vec<String> = page.entries.iter().map(|e| e.id.clone()).collect();
+            ids.extend(seen);
+            seen = ids;
+            match page.earlier {
+                Some(earlier) => before = Some(earlier),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 450);
+        assert_eq!(seen.first().unwrap(), "be_live000000");
+        assert_eq!(seen.last().unwrap(), "be_live000449");
+        let mut sorted = seen.clone();
+        sorted.sort();
+        assert_eq!(seen, sorted, "pages join in order, none twice");
+        // the owner's view: the newest not trimmed, held ones too
+        let owners = store.board_entries(&board.id).unwrap();
+        assert_eq!(owners.len(), BOARD_PAGE);
+        assert!(owners.iter().all(|e| e.status == "held"));
+        assert!(store
+            .board_entries_page(&board.id, EntryView::Live, Some("be_nothere"), 10)
+            .is_err());
+    }
+
+    /// A THREAD THAT SETTLES AGAIN is filed again, fuller, under a higher
+    /// revision that puts the earlier summary behind it — never dropped.
+    #[test]
+    fn test_a_thread_settled_again_files_a_fuller_summary() {
+        let (_tmp, home) = home();
+        let store = Store::open_in_memory().unwrap();
+        let mut first = message("agent:ag_one", "ag_two", "the first answer");
+        first.settles = true;
+        let first = store.message_record(&owner(), &first).unwrap();
+        let earlier = store
+            .summarise_thread(&home, &first.thread, "work")
+            .unwrap()
+            .unwrap();
+        let mut again = message("agent:ag_two", "ag_one", "a later answer");
+        again.thread = Some(first.thread.clone());
+        again.settles = true;
+        let again = store.message_record(&owner(), &again).unwrap();
+        assert_eq!(
+            store.threads_to_summarise(10).unwrap(),
+            vec![first.thread.clone()]
+        );
+        let later = store
+            .summarise_thread(&home, &first.thread, "work")
+            .unwrap()
+            .unwrap();
+        assert_ne!(later, earlier, "a new memory, not the old one again");
+        let row = |id: &str| -> (String, Option<String>, String) {
+            store
+                .lock()
+                .query_row(
+                    "SELECT source_ref, superseded_by, content_ref FROM episodes WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
+        };
+        let (later_ref, later_behind, later_body) = row(&later);
+        assert_eq!(later_ref, format!("thread:{}#r2", first.thread));
+        assert!(later_behind.is_none());
+        let text = home.read_raw(&later_body).unwrap();
+        assert!(
+            text.contains("the first answer") && text.contains("a later answer"),
+            "{text}"
+        );
+        assert_eq!(
+            row(&earlier).1.as_deref(),
+            Some(later.as_str()),
+            "the earlier summary stands behind it"
+        );
+        assert_eq!(
+            store.message(&again.id).unwrap().unwrap().summary_episode,
+            Some(later)
+        );
+        assert!(store.threads_to_summarise(10).unwrap().is_empty());
+    }
+
+    /// The ref, the body and whether a filed thread summary is in view.
+    fn summary(store: &Store, home: &Home, id: &str) -> (String, String, bool) {
+        let (source_ref, content_ref, behind): (String, String, Option<String>) = store
+            .lock()
+            .query_row(
+                "SELECT source_ref, content_ref, superseded_by FROM episodes WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        (
+            source_ref,
+            home.read_raw(&content_ref).unwrap(),
+            behind.is_none(),
+        )
+    }
+
+    /// A SUMMARY IS FILED UNDER THE REVISION OF THE MESSAGES IT READ: a
+    /// settling message sent between a pass's read and its filing is neither
+    /// counted in the revision nor marked filed, and the next pass files it
+    /// under the next revision — never marked filed under a summary that
+    /// lacks it.
+    #[test]
+    fn test_a_summary_is_filed_under_the_revision_of_what_it_read() {
+        let (_tmp, home) = home();
+        let store = Store::open_in_memory().unwrap();
+        let mut first = message("agent:ag_one", "ag_two", "the first answer");
+        first.settles = true;
+        let first = store.message_record(&owner(), &first).unwrap();
+        let snapshot = store.thread_snapshot(&first.thread).unwrap();
+        // a second settling message arrives while the pass is filing
+        let mut again = message("agent:ag_two", "ag_one", "a later answer");
+        again.thread = Some(first.thread.clone());
+        again.settles = true;
+        let again = store.message_record(&owner(), &again).unwrap();
+        let earlier = store
+            .file_thread_snapshot(&home, &snapshot, "work")
+            .unwrap()
+            .unwrap();
+        let (earlier_ref, earlier_text, _) = summary(&store, &home, &earlier);
+        assert_eq!(earlier_ref, format!("thread:{}", first.thread));
+        assert!(!earlier_text.contains("a later answer"));
+        assert!(store
+            .message(&again.id)
+            .unwrap()
+            .unwrap()
+            .summary_episode
+            .is_none());
+        assert_eq!(
+            store.threads_to_summarise(10).unwrap(),
+            vec![first.thread.clone()]
+        );
+        let later = store
+            .summarise_thread(&home, &first.thread, "work")
+            .unwrap()
+            .unwrap();
+        let (later_ref, later_text, in_view) = summary(&store, &home, &later);
+        assert_eq!(later_ref, format!("thread:{}#r2", first.thread));
+        assert!(
+            in_view && later_text.contains("a later answer"),
+            "{later_text}"
+        );
+        assert_eq!(
+            store.message(&again.id).unwrap().unwrap().summary_episode,
+            Some(later)
+        );
+    }
+
+    /// TWO NODES APART THAT EACH FILE A DIFFERENT SECOND SETTLING — under
+    /// the same revision, each marking its own filed — file the thread again
+    /// once their messages meet: one summary holding every settling message,
+    /// under the revision that counts them all.
+    #[test]
+    fn test_settlings_filed_apart_are_filed_together_once_they_meet() {
+        let (_tmp_a, home_a) = home();
+        let (_tmp_b, home_b) = home();
+        let a = Store::open_in_memory().unwrap();
+        let b = Store::open_in_memory().unwrap();
+        let mut first = message("agent:ag_one", "ag_two", "the first answer");
+        first.settles = true;
+        let first = a.message_record(&owner(), &first).unwrap();
+        let thread = first.thread.clone();
+        a.summarise_thread(&home_a, &thread, "work").unwrap();
+        b.messages_apply(&a.messages_since("", 100).unwrap())
+            .unwrap();
+        // apart: each node settles the thread again, differently
+        let settle = |store: &Store, sender: &str, to: &str, body: &str| {
+            let mut m = message(sender, to, body);
+            m.thread = Some(thread.clone());
+            m.settles = true;
+            store.message_record(&owner(), &m).unwrap()
+        };
+        settle(&a, "agent:ag_two", "ag_one", "ship Friday");
+        settle(&b, "agent:ag_one", "ag_two", "ship Monday");
+        let on_a = a.summarise_thread(&home_a, &thread, "work").unwrap();
+        let on_b = b.summarise_thread(&home_b, &thread, "work").unwrap();
+        assert_eq!(on_a, on_b, "one revision, two different summaries");
+        // they meet
+        let from_a = a.messages_since("", 100).unwrap();
+        let from_b = b.messages_since("", 100).unwrap();
+        a.messages_apply(&from_b).unwrap();
+        b.messages_apply(&from_a).unwrap();
+        for (store, home) in [(&a, &home_a), (&b, &home_b)] {
+            assert_eq!(
+                store.threads_to_summarise(10).unwrap(),
+                vec![thread.clone()]
+            );
+            let filed = store
+                .summarise_thread(home, &thread, "work")
+                .unwrap()
+                .unwrap();
+            let (source_ref, text, in_view) = summary(store, home, &filed);
+            assert_eq!(source_ref, format!("thread:{thread}#r3"));
+            assert!(
+                in_view && text.contains("ship Friday") && text.contains("ship Monday"),
+                "{text}"
+            );
+            assert!(store.threads_to_summarise(10).unwrap().is_empty());
+        }
+    }
+
+    /// A SUMMARY ANOTHER NODE FILED IS NOT REBUILT HERE: its messages, marked
+    /// filed under it, can arrive before the memory does, with the context
+    /// it holds trimmed since — the pass waits for that memory, so the copy
+    /// kept here holds the whole thread.
+    #[test]
+    fn test_a_summary_filed_elsewhere_is_awaited_not_rebuilt() {
+        let (_tmp_a, home_a) = home();
+        let (_tmp_b, home_b) = home();
+        let a = Store::open_in_memory().unwrap();
+        let b = Store::open_in_memory().unwrap();
+        let context = a
+            .message_record(
+                &owner(),
+                &message("agent:ag_one", "ag_two", "the context it needs"),
+            )
+            .unwrap();
+        a.lock()
+            .execute(
+                "UPDATE agent_messages SET sent_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                [&context.id],
+            )
+            .unwrap();
+        let mut answer = message("agent:ag_two", "ag_one", "the answer");
+        answer.thread = Some(context.thread.clone());
+        answer.settles = true;
+        a.message_record(&owner(), &answer).unwrap();
+        let thread = context.thread.clone();
+        let filed = a
+            .summarise_thread(&home_a, &thread, "work")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            a.messages_trim(&owner(), "2026-02-01T00:00:00Z").unwrap(),
+            1
+        );
+        // the messages reach B first, the context trimmed, the answer
+        // filed; B's pass runs before the memory arrives
+        b.messages_apply(&a.messages_since("", 100).unwrap())
+            .unwrap();
+        for due in b.threads_to_summarise(10).unwrap() {
+            b.summarise_thread(&home_b, &due, "work").unwrap();
+        }
+        // then the memory A filed
+        let page = a.sync_export(&home_a, 0, 100).unwrap();
+        b.apply_batch_from(
+            &home_b,
+            &crate::ingest::IngestBatch {
+                actor: "peer:a".into(),
+                session_id: None,
+                episodes: page.episodes,
+            },
+            &page.origins,
+        )
+        .unwrap();
+        let (source_ref, text, in_view) = summary(&b, &home_b, &filed);
+        assert_eq!(source_ref, format!("thread:{thread}"));
+        assert!(
+            in_view && text.contains("the context it needs") && text.contains("the answer"),
+            "{text}"
+        );
+        assert!(b.threads_to_summarise(10).unwrap().is_empty());
+    }
+
+    /// The memories `from` holds reach `to` (the episode leg).
+    fn episodes_reach(from: &Store, from_home: &Home, to: &Store, to_home: &Home) {
+        let page = from.sync_export(from_home, 0, 100).unwrap();
+        to.apply_batch_from(
+            to_home,
+            &crate::ingest::IngestBatch {
+                actor: "peer:a".into(),
+                session_id: None,
+                episodes: page.episodes,
+            },
+            &page.origins,
+        )
+        .unwrap();
+    }
+
+    /// A thread on A with old context, settled twice before A's pass; B
+    /// holds the context and the first settling, unfiled. A then files the
+    /// thread (`#r2`, both settlings marked) and trims the context. The
+    /// thread, the summary A filed and the first settling's id.
+    fn settled_twice_apart(a: &Store, home_a: &Home, b: &Store) -> (String, String, String) {
+        let context = a
+            .message_record(
+                &owner(),
+                &message("agent:ag_one", "ag_two", "the context it needs"),
+            )
+            .unwrap();
+        a.lock()
+            .execute(
+                "UPDATE agent_messages SET sent_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                [&context.id],
+            )
+            .unwrap();
+        let thread = context.thread.clone();
+        let settle = |body: &str| {
+            let mut m = message("agent:ag_two", "ag_one", body);
+            m.thread = Some(thread.clone());
+            m.settles = true;
+            a.message_record(&owner(), &m).unwrap()
+        };
+        let first = settle("the first answer");
+        b.messages_apply(&a.messages_since("", 100).unwrap())
+            .unwrap();
+        settle("the second answer");
+        let filed = a
+            .summarise_thread(home_a, &thread, "work")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            a.messages_trim(&owner(), "2026-02-01T00:00:00Z").unwrap(),
+            1
+        );
+        (thread, filed, first.id)
+    }
+
+    /// A MARK NAMING THE SUMMARY IS ENOUGH TO WAIT FOR IT, even while
+    /// another settling message here is still unmarked: its mark can come on
+    /// a later page (a later change on A — a read — moves it there), and a
+    /// rebuild here from the trimmed context would take the memory's id.
+    #[test]
+    fn test_a_named_summary_is_awaited_while_another_mark_is_on_its_way() {
+        let (_tmp_a, home_a) = home();
+        let (_tmp_b, home_b) = home();
+        let a = Store::open_in_memory().unwrap();
+        let b = Store::open_in_memory().unwrap();
+        let (thread, filed, first) = settled_twice_apart(&a, &home_a, &b);
+        // a page that holds the trimmed context and the second settling,
+        // marked filed, but not the first settling's mark
+        let mut page = a.messages_since("", 100).unwrap();
+        page["items"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|m| m["id"] != json!(first));
+        b.messages_apply(&page).unwrap();
+        assert!(b
+            .message(&first)
+            .unwrap()
+            .unwrap()
+            .summary_episode
+            .is_none());
+        assert!(
+            b.threads_to_summarise(10).unwrap().is_empty(),
+            "the summary a mark names is awaited"
+        );
+        assert!(b
+            .summarise_thread(&home_b, &thread, "work")
+            .unwrap()
+            .is_none());
+        episodes_reach(&a, &home_a, &b, &home_b);
+        let (source_ref, text, in_view) = summary(&b, &home_b, &filed);
+        assert_eq!(source_ref, format!("thread:{thread}#r2"));
+        assert!(
+            in_view && text.contains("the context it needs") && text.contains("the second answer"),
+            "{text}"
+        );
+        b.messages_apply(&a.messages_since("", 100).unwrap())
+            .unwrap();
+        assert!(b.threads_to_summarise(10).unwrap().is_empty());
+    }
+
+    /// A MARK THAT ARRIVES AFTER THE THREAD WAS LISTED is still honoured:
+    /// the filing reads the marks with the messages and the revision, and
+    /// files nothing when one names the summary.
+    #[test]
+    fn test_a_mark_arriving_after_the_listing_stops_the_filing() {
+        let (_tmp_a, home_a) = home();
+        let (_tmp_b, home_b) = home();
+        let a = Store::open_in_memory().unwrap();
+        let b = Store::open_in_memory().unwrap();
+        let (thread, filed, _) = settled_twice_apart(&a, &home_a, &b);
+        // B's pass lists the thread while it holds the first settling unfiled
+        let due = b.threads_to_summarise(10).unwrap();
+        assert_eq!(due, vec![thread.clone()]);
+        // A's rows — the marks, the trimmed context — land before the filing
+        b.messages_apply(&a.messages_since("", 100).unwrap())
+            .unwrap();
+        for t in &due {
+            assert!(b.summarise_thread(&home_b, t, "work").unwrap().is_none());
+        }
+        episodes_reach(&a, &home_a, &b, &home_b);
+        let (source_ref, text, in_view) = summary(&b, &home_b, &filed);
+        assert_eq!(source_ref, format!("thread:{thread}#r2"));
+        assert!(
+            in_view && text.contains("the context it needs") && text.contains("the first answer"),
+            "{text}"
+        );
+        assert!(b.threads_to_summarise(10).unwrap().is_empty());
+    }
+
+    /// TRIMMING NEVER EMPTIES WHAT IT DOESN'T FILE: an entry held for the
+    /// owner's OK stays held and whole, and the owner can still approve it.
+    #[test]
+    fn test_a_trim_leaves_held_entries_waiting() {
+        let (_tmp, home) = home();
+        let store = Store::open_in_memory().unwrap();
+        let board = store
+            .create_board(&owner(), &home, "launch", "", "", "area:work", "")
+            .unwrap();
+        store
+            .board_entry_add(
+                &owner(),
+                &home,
+                &entry(&board, "agent:ag_one", "tests pass"),
+            )
+            .unwrap();
+        let mut waiting = entry(&board, "agent:ag_one", "waiting for the owner");
+        waiting.status = "held".into();
+        let held = store.board_entry_add(&owner(), &home, &waiting).unwrap();
+        let (n, filed) = store.board_trim(&owner(), &home, &board.id, None).unwrap();
+        assert_eq!(n, 1, "the live entry alone");
+        let filed_text: String = store
+            .lock()
+            .query_row(
+                "SELECT content_ref FROM episodes WHERE id = ?1",
+                [filed.unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!home
+            .read_raw(&filed_text)
+            .unwrap()
+            .contains("waiting for the owner"));
+        let still = store.board_entry(&held.id).unwrap().unwrap();
+        assert_eq!(
+            (still.status.as_str(), still.body.as_str()),
+            ("held", "waiting for the owner")
+        );
+        let approved = store
+            .board_entry_decide(&owner(), &home, &held.id, "approve")
+            .unwrap();
+        assert_eq!(approved.body, "waiting for the owner");
+    }
+
+    /// AN ENTRY THAT CHANGED BETWEEN A TRIM'S READ AND ITS WRITE is left as
+    /// it is (the trim filed what it read; the change is kept for the next
+    /// trim) — never emptied unfiled.
+    #[test]
+    fn test_a_trim_empties_only_entries_as_it_read_them() {
+        let (_tmp, home) = home();
+        let store = Store::open_in_memory().unwrap();
+        let board = store
+            .create_board(&owner(), &home, "launch", "", "", "area:work", "")
+            .unwrap();
+        store
+            .board_entry_add(
+                &owner(),
+                &home,
+                &entry(&board, "agent:ag_one", "tests pass"),
+            )
+            .unwrap();
+        let mut post = entry(&board, "agent:ag_one", "We ship Friday.");
+        post.kind = "proposal".into();
+        post.target = Some("the team chat".into());
+        let post = store.board_entry_add(&owner(), &home, &post).unwrap();
+        let plan = store.trim_plan(&board, None).unwrap();
+        assert_eq!(plan.len(), 2);
+        // the owner marks the post posted in between (in the same second)
+        store
+            .board_entry_decide(&owner(), &home, &post.id, "posted")
+            .unwrap();
+        let (n, _) = store.trim_round(&owner(), &home, &board, &plan).unwrap();
+        assert_eq!(n, 1);
+        let kept = store.board_entry(&post.id).unwrap().unwrap();
+        assert_eq!(
+            (
+                kept.status.as_str(),
+                kept.body.as_str(),
+                kept.outcome.as_deref()
+            ),
+            ("live", "We ship Friday.", Some("posted"))
+        );
+        // the next trim files it as it is now
+        assert_eq!(
+            store
+                .board_trim(&owner(), &home, &board.id, None)
+                .unwrap()
+                .0,
+            1
+        );
+    }
+
+    /// THE NEXT TRIM FILES A CHANGED ENTRY AS IT IS NOW, under a memory of
+    /// its own — even when it is the same entry alone, so a memory named by
+    /// its id alone would be found already filed and kept as it was.
+    #[test]
+    fn test_a_trim_round_after_a_change_files_the_entry_as_it_is_now() {
+        let (_tmp, home) = home();
+        let store = Store::open_in_memory().unwrap();
+        let board = store
+            .create_board(&owner(), &home, "launch", "", "", "area:work", "")
+            .unwrap();
+        let mut post = entry(&board, "agent:ag_one", "We ship Friday.");
+        post.kind = "proposal".into();
+        post.target = Some("the team chat".into());
+        let post = store.board_entry_add(&owner(), &home, &post).unwrap();
+        let plan = store.trim_plan(&board, None).unwrap();
+        assert_eq!(plan.len(), 1);
+        store
+            .board_entry_decide(&owner(), &home, &post.id, "posted")
+            .unwrap();
+        let (n, first) = store.trim_round(&owner(), &home, &board, &plan).unwrap();
+        assert_eq!(n, 0, "changed since it was read: left whole");
+        let (n, second) = store.board_trim(&owner(), &home, &board.id, None).unwrap();
+        assert_eq!(n, 1);
+        assert_ne!(second, first, "a memory of its own");
+        let text = |id: &str| -> String {
+            let content: String = store
+                .lock()
+                .query_row(
+                    "SELECT content_ref FROM episodes WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            home.read_raw(&content).unwrap()
+        };
+        let filed = text(&second.unwrap());
+        assert!(
+            filed.contains("We ship Friday.") && filed.contains("posted"),
+            "{filed}"
+        );
+        assert!(text(&first.unwrap()).contains("not acted on"));
+        let emptied = store.board_entry(&post.id).unwrap().unwrap();
+        assert_eq!(emptied.status, "trimmed");
+    }
+
+    /// A TRIM'S CUTOFF IS THE INSTANT IT NAMES, whatever offset or fraction
+    /// it is written with — never compared as text with the entries' stamps.
+    #[test]
+    fn test_a_trim_cutoff_is_read_as_an_instant() {
+        let (_tmp, home) = home();
+        let store = Store::open_in_memory().unwrap();
+        let board = store
+            .create_board(&owner(), &home, "launch", "", "", "area:work", "")
+            .unwrap();
+        let at = |id: &str, when: &str| {
+            store
+                .lock()
+                .execute(
+                    "UPDATE board_entries SET created_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    [id, when],
+                )
+                .unwrap();
+        };
+        let early = store
+            .board_entry_add(&owner(), &home, &entry(&board, "agent:ag_one", "early"))
+            .unwrap();
+        let late = store
+            .board_entry_add(&owner(), &home, &entry(&board, "agent:ag_one", "late"))
+            .unwrap();
+        at(&early.id, "2026-11-01T09:30:00Z");
+        at(&late.id, "2026-11-01T10:30:00Z");
+        // 12:00 at +02:00 is 10:00 UTC: only the 09:30 entry was before it
+        let (n, _) = store
+            .board_trim(
+                &owner(),
+                &home,
+                &board.id,
+                Some("2026-11-01T12:00:00+02:00"),
+            )
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(store.board_entry(&late.id).unwrap().unwrap().status, "live");
+        assert_eq!(
+            store.board_entry(&early.id).unwrap().unwrap().status,
+            "trimmed"
+        );
+        assert!(store
+            .board_trim(&owner(), &home, &board.id, Some("yesterday"))
+            .is_err());
+        assert_eq!(
+            trim_cutoff("2026-11-01T10:30:00.250Z").unwrap(),
+            "2026-11-01T10:30:01Z",
+            "a fraction rounds up: an entry of that second was before it"
+        );
+    }
+
+    /// Reads, acknowledgements and trims are recorded in the mutations log
+    /// under who made them (law #4) — once each.
+    #[test]
+    fn test_reads_acknowledgements_and_trims_are_recorded_with_their_actor() {
+        let store = Store::open_in_memory().unwrap();
+        let sent = store
+            .message_record(&owner(), &message("agent:ag_one", "ag_two", "status"))
+            .unwrap();
+        let reader = Actor::new("agent:writer-agent");
+        assert!(store
+            .message_mark(&reader, &sent.id, "ag_two", false)
+            .unwrap());
+        assert!(store
+            .message_mark(&reader, &sent.id, "ag_two", true)
+            .unwrap());
+        assert!(store
+            .message_mark(&reader, &sent.id, "ag_two", true)
+            .unwrap());
+        let tender = Actor::new("system:coordination");
+        assert_eq!(
+            store
+                .messages_trim(&tender, "9999-01-01T00:00:00Z")
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .messages_trim(&tender, "9999-01-01T00:00:00Z")
+                .unwrap(),
+            0
+        );
+        let logged: Vec<(String, String)> = store
+            .mutations_since(0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.kind, m.actor))
+            .filter(|(kind, _)| kind != "message_sent")
+            .collect();
+        assert_eq!(
+            logged,
+            vec![
+                ("message_read".to_string(), "agent:writer-agent".to_string()),
+                (
+                    "message_acknowledged".to_string(),
+                    "agent:writer-agent".to_string()
+                ),
+                (
+                    "messages_trimmed".to_string(),
+                    "system:coordination".to_string()
+                ),
+            ]
+        );
+    }
+
+    /// A READ OR AN ACKNOWLEDGEMENT IS NEVER UNDONE BY A TIE: one made in
+    /// the very second the message last changed leaves its stamp as it
+    /// was, and the unread copy another node still holds must not win.
+    #[test]
+    fn test_a_read_is_never_undone_by_a_tie_of_stamps() {
+        let a = Store::open_in_memory().unwrap();
+        let b = Store::open_in_memory().unwrap();
+        let sent = a
+            .message_record(&owner(), &message("agent:ag_one", "ag_two", "status"))
+            .unwrap();
+        b.messages_apply(&a.messages_since("", 100).unwrap())
+            .unwrap();
+        // what a holds before the read reaches it
+        let stale = a.messages_since("", 100).unwrap();
+        // read and acknowledged on b within the second it was sent
+        assert!(b.message_mark(&owner(), &sent.id, "ag_two", true).unwrap());
+        b.lock()
+            .execute(
+                "UPDATE agent_messages SET updated_at = ?2 WHERE id = ?1",
+                [&sent.id, &sent.updated_at],
+            )
+            .unwrap();
+        let read = b.message(&sent.id).unwrap().unwrap();
+        assert_eq!(read.updated_at, sent.updated_at);
+        // the read reaches a
+        assert_eq!(
+            a.messages_apply(&b.messages_since("", 100).unwrap())
+                .unwrap(),
+            1
+        );
+        let there = a.message(&sent.id).unwrap().unwrap();
+        assert!(there.read_at.is_some() && there.acked_at.is_some());
+        // a's stale unread copy goes back to b: b stays read
+        b.messages_apply(&stale).unwrap();
+        let kept = b.message(&sent.id).unwrap().unwrap();
+        assert_eq!(
+            (kept.read_at, kept.acked_at),
+            (read.read_at.clone(), read.acked_at.clone())
+        );
+        // and nothing changes when both hold the same
+        assert_eq!(
+            b.messages_apply(&a.messages_since("", 100).unwrap())
+                .unwrap(),
+            0
+        );
     }
 }
