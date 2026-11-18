@@ -311,18 +311,31 @@ fn tool_search(state: &AppState, args: &Value) -> anyhow::Result<Value> {
                     .and_then(|episode| episode.content_ref)
                     .and_then(|content_ref| state.home.read_raw(&content_ref));
                 json!({
-                    "id": hit.episode_id, "title": hit.title, "snippet": hit.snippet,
+                    "id": hit.episode_id, "title": hit.title,
+                    "snippet": record_text(&hit.snippet),
                     "source": hit.source, "kind": hit.kind, "event_time": hit.event_time,
-                    "scope": hit.scope, "trust": hit.trust, "content": body,
+                    "scope": hit.scope, "trust": hit.trust,
+                    "content": body.as_deref().map(record_text),
                 })
             }
             _ => json!({
-                "id": hit.episode_id, "title": hit.title, "snippet": hit.snippet,
+                "id": hit.episode_id, "title": hit.title, "snippet": record_text(&hit.snippet),
                 "source": hit.source, "kind": hit.kind, "event_time": hit.event_time,
             }),
         })
         .collect();
     Ok(json!({"query": query, "detail": detail, "results": results}))
+}
+
+/// A memory's text as the caller's model reads it — a report, a thread's
+/// summary, mail, a page: inside a defused `<record>` fence
+/// (`fence::outside`), so words someone else wrote can't close it or pass
+/// for Hearthloom's own lines (the injection suite, `agents/injection_tests.rs`).
+fn record_text(text: &str) -> String {
+    format!(
+        "<record>\n{}\n</record>",
+        crate::fence::outside(text, &["record"])
+    )
 }
 
 fn tool_traverse(state: &AppState, args: &Value) -> anyhow::Result<Value> {

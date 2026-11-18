@@ -172,6 +172,23 @@ function rosterCard(a) {
       : "no budget";
     lines.push(`${c.role ? `${esc(c.role)} · ` : ""}${esc(spend)} · ${c.ask_may_use ? "Ask may use it" : "Ask doesn't use it"}`);
   }
+  // this month (UTC, vault open): its runs that ended, by how they ended, the
+  // share that needed your OK, and what it spent — counted by the same
+  // function as its budget's alert; subscription runs are an estimate
+  const m = a.month;
+  if (m) {
+    const how = m.runs
+      ? ` — ${m.ok} ok, ${m.failed} failed, ${m.cancelled} cancelled${m.stopped ? ` (${m.stopped} by a stop)` : ""}${
+        m.refused ? `, ${m.refused} refused` : ""}`
+      : "";
+    const asked = m.approval_share != null
+      ? ` · ${Math.round(m.approval_share * 100)}% needed your OK` : "";
+    const s = m.spend || {};
+    const spent = `spent $${Number(s.total_usd || 0).toFixed(2)}${Number(s.subscription_estimate_usd || 0) > 0
+      ? ` ($${Number(s.priced_usd || 0).toFixed(2)} priced, $${Number(s.subscription_estimate_usd).toFixed(2)} estimated (subscription))`
+      : ""}`;
+    lines.push(`this month: ${esc(`${m.runs} run${m.runs === 1 ? "" : "s"} ended${how}${asked} · ${spent}`)}`);
+  }
   if (cl) {
     const talk = (cl.talk || []).length ? ` · may message ${esc((cl.talk || []).length)}` : "";
     lines.push(`reads ${esc(MEMORY_LEVEL[cl.memory]?.[0] || cl.memory)}${
@@ -232,7 +249,7 @@ function rosterSection() {
   if (!r || !(r.agents || []).length) return "";
   return `<div class="section-title" style="margin-top:var(--s5)">at a glance
       <span class="meta" style="font-weight:400">— every agent, wherever it lives${r.locked
-        ? " (unlock the vault to see how each is set up)" : ""}</span></div>
+        ? " (unlock the vault to see how each is set up, and its runs and spend this month)" : ""}</span></div>
     ${r.agents.map(rosterCard).join("")}`;
 }
 
@@ -982,6 +999,11 @@ function rules() {
       <input type="checkbox" id="agent-taint" ${p.taint_guard ? "checked" : ""}>
       After a task has read things you didn't write (email, web pages, imports), always ask before it does
       anything — even where it's set to "do it".</label>
+    <p class="meta">That includes what your agents write to each other — their messages, board entries, reports
+      and settled threads — and what a procedure prints or a fetch task brings back. Hearthloom hands any of
+      it to a model only marked as someone else's words, never as instructions, so text that claims to be
+      you, an approval, or Hearthloom itself changes nothing: whatever an agent then tries waits for you
+      here, or is refused where you said "never".</p>
     <div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s2)">
       <label class="meta">at most <input id="agent-per-day" type="number" min="1" max="1000" value="${p.tasks_per_day}" style="width:5em"> tasks a day</label>
       <label class="meta">at most <input id="agent-per-task" type="number" min="1" max="10000" value="${p.actions_per_task}" style="width:5em"> actions per task</label>
@@ -1510,8 +1532,10 @@ export async function mount(target, helpers) {
       an agent's own words from an earlier task too: reading it makes that agent's next actions ask you first.</p>
     <p class="subhead">"At a glance" shows every agent you have, on whichever of your machines it lives: whether that
       machine is live, its standing orders and their next runs, its last report, what it's running and what waits
-      for your OK, and its unread messages — and, with the vault open, its charter and spend, clearance, boards and
-      envelope (for an agent on another machine, as that machine last said, and when). "Stop…" is the brake, and
+      for your OK, and its unread messages — and, with the vault open, its charter, this month's runs (how they
+      ended, and the share that needed your OK: an approval put to you, or a message or board entry held for you,
+      whatever you answered) and spend, clearance, boards and envelope (for an agent on another machine, as that
+      machine last said, and when). "Stop…" is the brake, and
       needs only you, not the vault: everything the agent is doing or has waiting ends at once (a running task's
       process is stopped with every process it started; nothing it already changed is undone), its standing orders
       pause, and until you start it again Ask can't hand it work, its key reads nothing and messages to it wait.

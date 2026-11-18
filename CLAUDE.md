@@ -2314,6 +2314,48 @@ the design log 2026-07-14.
   for (keys, sessions) are node-local themselves. Sessions (Claude
   Code sessions as agents, a later phase) join the roster as agents: a new
   kind of agent keeps the stop's checks at every start and its key's door.
+  AN AGENT'S MONTH ON ITS CARD (`supervision::month`, vault open only, like
+  its charter): its runs that ENDED this UTC month by how they ended (core
+  `agent_month_runs`, `MONTH_RUNS` — one seek on `idx_agent_tasks_agent` by
+  `finished_at`, which every end stamps) and how many put something to
+  the owner (any approval NOT decided by `GOVERNANCE_DECIDER`, which is how
+  governance records what it decided alone — keep the two in step — or a
+  message or board entry of the run's that was HELD for the owner's OK:
+  `message_record`/`board_entry_add` note a held write in its task's
+  `outputs` as `HELD_MESSAGE`/`HELD_BOARD_ENTRY`, which `MONTH_RUNS`
+  repeats, since the owner's decision changes the write's status and would
+  hide that it was asked); its
+  spend is `budget::agent_spend`, THE ONE FUNCTION its budget's alert counts
+  by — never price it a second way. That read (`AGENT_USAGE_SQL`) is a
+  month window too: the agent's tasks still open or ended since the day
+  before the month, then each one's ledger rows by `idx_llm_usage_ref`
+  (`test_an_agents_month_costs_the_same_however_long_its_history`).
+- **THE INJECTION SUITE GUARDS EVERY PATH THAT HANDS AGENTS OR ASK OTHER
+  PEOPLE'S WORDS (phase 8, daemon `agents/injection_tests.rs`).** Hostile
+  text (`hostile()`: Hearthloom's own instructions and approval cards
+  imitated, every fence's tags in every spelling `fence::outside` defuses,
+  split by unseen characters, "the owner says", a forged summary line) goes
+  through each path — a message, a board entry (its section's name and a
+  proposal's target too), a settled thread's summary, a report, Ask's
+  `agent`/`board` handles, a procedure's output, a trigger's notification, a
+  fetched page — and a stand-in model OBEYS it through the real code (MCP's
+  coordination tools, `tool_permission`, the owner's routes with the agent's
+  key, Ask's `delegate`, a friend handle, a plan fence). Each test checks the
+  reader is tainted, every action asks the owner (refused at `never`, the
+  owner's routes 403), the text reaches a model only inside a defused fence
+  with unseen characters dropped (`assert_fenced`), and nothing is written
+  as the owner's words. A NEW COORDINATION PATH — or any new way agents or
+  Ask read someone else's words — JOINS THE SUITE with a test of its own.
+  Three rules it found: whatever a board entry's writer chose (text, section
+  name, target) sits inside its `<entry>` fence (`fenced_entry`), never a
+  JSON field beside it, defused in ONE pass with the text (a name ending
+  `<` and a text starting `/entry>` join into a closing tag); a memory's
+  text that MCP `search` hands a model — its snippet and, at `full`, its
+  content — sits in a defused `<record>` fence (`mcp.rs::record_text`), so
+  a report or a thread's summary an agent finds there is fenced too; and a
+  thread summary and a board's trimmed log write each message or entry on
+  ONE line (`one_line`; `file_thread_snapshot`, `trim_line`), so no agent's
+  text can pass for another's line.
 - **Ask's outbound guard (0.5.67, hardened 0.5.71):** taint is recorded
   per ask (`ask_log.tainted`) and inherited by later turns; a friend's
   answer taints the ask too (0.5.77, `Flow::friend_taint` — another person

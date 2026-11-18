@@ -160,8 +160,9 @@ pub use search::SearchHit;
 pub use self_model::{Proposition, PROPOSITION_KINDS, SPHERES};
 pub use sharing::{EffectiveGrant, DEFAULT_FRIEND, SHAREABLE_KINDS, SHARE_CLASSES};
 pub use supervision::{
-    AgentOpenTasks, AgentStop, Enforced, EntriesCursor, FinishedRun, ReportRef, SettledThread,
-    StopOutcome, WaitingEntries, STOPPED_WHY, STOP_WHY_CHARS,
+    AgentOpenTasks, AgentStop, Enforced, EntriesCursor, FinishedRun, MonthRuns, ReportRef,
+    SettledThread, StopOutcome, WaitingEntries, GOVERNANCE_DECIDER, HELD_BOARD_ENTRY, HELD_MESSAGE,
+    STOPPED_WHY, STOP_WHY_CHARS,
 };
 pub use sync::SyncPage;
 pub use tasks::{CompletionOutcome, TaskRow, TaskTemplate, TASK_FREQUENCIES, TASK_KINDS};

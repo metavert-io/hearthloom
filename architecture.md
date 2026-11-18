@@ -1455,7 +1455,10 @@ a move ─▶ the bundle carries the stop with its stamp ─▶ installed stoppe
   standing orders' states and next runs, its last report, every running
   task and a page of the waiting ones with their full count, a page of its
   pending approvals with theirs, its unread messages; with the viewer's vault open also its
-  charter and spend, clearance, boards and envelope. An agent's envelope
+  charter and spend, its month (the runs that ended this month by how they
+  ended, the share that needed the owner's OK, and its spend — priced and
+  subscription-estimated — from the same function as its budget's alert),
+  clearance, boards and envelope. An agent's envelope
   is read where it lives: each node reads those of the Claude Code agents
   it hosts off the runtime and publishes a summary (network, set, held
   there, when) in its node-list entry, which other nodes' rosters show as

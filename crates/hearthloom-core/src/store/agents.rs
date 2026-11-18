@@ -1332,19 +1332,31 @@ impl Store {
     }
 
     fn append_task_log(&self, id: &str, column: &str, entry: &Value) -> Result<()> {
-        debug_assert!(column == "inputs" || column == "outputs");
-        let conn = self.lock();
-        conn.execute(
-            &format!(
-                "UPDATE agent_tasks SET {column} = json_insert({column}, '$[#]', json(?2)),
-                     updated_at = ?3
-                 WHERE id = ?1 AND json_array_length({column}) < 200"
-            ),
-            rusqlite::params![id, entry.to_string(), now_utc()],
-        )?;
-        Ok(())
+        append_task_log_in(&self.lock(), id, column, entry)
     }
+}
 
+/// Append one entry to a task's `inputs` or `outputs` (capped at 200), on a
+/// connection the caller holds.
+pub(super) fn append_task_log_in(
+    conn: &rusqlite::Connection,
+    id: &str,
+    column: &str,
+    entry: &Value,
+) -> Result<()> {
+    debug_assert!(column == "inputs" || column == "outputs");
+    conn.execute(
+        &format!(
+            "UPDATE agent_tasks SET {column} = json_insert({column}, '$[#]', json(?2)),
+                 updated_at = ?3
+             WHERE id = ?1 AND json_array_length({column}) < 200"
+        ),
+        rusqlite::params![id, entry.to_string(), now_utc()],
+    )?;
+    Ok(())
+}
+
+impl Store {
     /// The task whose outputs include this id (a proposal, a note), if any.
     pub fn agent_task_that_wrote(&self, written: &str) -> Result<Option<String>> {
         let conn = self.lock();

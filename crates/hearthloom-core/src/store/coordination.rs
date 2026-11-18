@@ -52,6 +52,7 @@ use super::clearance::{
     AGENT_WORDS, OWNER_WORDS,
 };
 use super::compartments::{Compartment, CompartmentFilter};
+use super::supervision::{HELD_BOARD_ENTRY, HELD_MESSAGE};
 use super::{journal_row, record_mutation, Actor, Store};
 use crate::paths::Home;
 use crate::time::now_utc;
@@ -404,6 +405,28 @@ pub(super) fn row_to_board(row: &rusqlite::Row) -> rusqlite::Result<BoardRow> {
     })
 }
 
+/// A write HELD for the owner's OK is noted in its task's `outputs`
+/// (`HELD_MESSAGE`, `HELD_BOARD_ENTRY`), where the run's month counts it as
+/// one the owner was asked about (`agent_month_runs`) — the task's log keeps
+/// it whatever the owner decides; the write's own status doesn't.
+fn note_held(
+    conn: &rusqlite::Connection,
+    task: Option<&str>,
+    status: &str,
+    kind: &str,
+    id: &str,
+) -> Result<()> {
+    match task {
+        Some(task) if status == "held" => super::agents::append_task_log_in(
+            conn,
+            task,
+            "outputs",
+            &json!({"kind": kind, "id": id, "at": now_utc()}),
+        ),
+        _ => Ok(()),
+    }
+}
+
 /// A name one line long, not empty, not too long (a section, a target).
 fn name_shaped(name: &str) -> bool {
     let name = name.trim();
@@ -570,6 +593,7 @@ impl Store {
                 now,
             ],
         )?;
+        note_held(&conn, m.task_id.as_deref(), &m.status, HELD_MESSAGE, &id)?;
         record_mutation(
             &conn,
             actor,
@@ -990,6 +1014,10 @@ impl Store {
         let carried: Vec<ContentLabel> = messages.iter().flat_map(|m| m.carried_labels()).collect();
         let labels = self.labels_read_again(&carried)?;
         let scope = summary_area(&labels, area);
+        // ONE LINE PER MESSAGE: a message's own line breaks are folded, so
+        // its text can never pass for another message's line — a forged
+        // "[time] the owner → …" stays inside the line of the agent that
+        // wrote it (the injection suite, daemon `injection_tests.rs`)
         let mut body = String::new();
         for m in messages {
             let line = format!(
@@ -997,7 +1025,7 @@ impl Store {
                 m.sent_at,
                 crate::one_line(&m.sender_name),
                 crate::one_line(&m.recipient_name),
-                m.body.trim()
+                crate::one_line(&m.body)
             );
             if body.chars().count() + line.chars().count() > SUMMARY_CHARS {
                 body.push_str("[…]\n");
@@ -1276,6 +1304,13 @@ impl Store {
             ],
         )?;
         journal_row(&conn, actor, "board_entry", "board_entries", &id, "create")?;
+        note_held(
+            &conn,
+            e.task_id.as_deref(),
+            &e.status,
+            HELD_BOARD_ENTRY,
+            &id,
+        )?;
         if e.status == "live" {
             reindex_board(&conn, home, &e.board_id)?;
         }
@@ -1759,6 +1794,9 @@ fn trim_line(e: &BoardEntryRow) -> String {
         ),
         _ => String::new(),
     };
+    // ONE LINE PER ENTRY, its own line breaks folded: an agent's text can't
+    // pass for another entry's line in the filed log, the owner's least of
+    // all (the injection suite, daemon `injection_tests.rs`)
     format!(
         "[{}] {}{what}: {}\n",
         e.created_at,
@@ -1767,7 +1805,7 @@ fn trim_line(e: &BoardEntryRow) -> String {
         } else {
             &e.writer_name
         }),
-        e.body.trim()
+        crate::one_line(&e.body)
     )
 }
 

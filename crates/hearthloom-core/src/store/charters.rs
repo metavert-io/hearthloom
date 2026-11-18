@@ -492,16 +492,37 @@ pub(crate) fn charter_lww(
     )?)
 }
 
-/// One agent's token totals per model in a month (`agent_usage_totals`):
-/// its tasks by `idx_agent_tasks_agent` (v80 — before it, every task was
-/// read for each agent the roster or the budget priced), the ledger by
-/// `idx_llm_usage_ts`/`idx_llm_usage_ref`. `?1` agent, `?2`..`?3` the span.
+/// One agent's token totals per model in a month (`agent_usage_totals`) —
+/// THE ONE READ its budget's alert (daemon `budget::agent_spend`) and its
+/// roster card price. A PER-AGENT MONTH WINDOW, by index seeks only: the
+/// agent's tasks that could have spent in the span — still open, or ended
+/// since `?4` (a run's tokens are recorded before it ends, on the clock of
+/// the node that ran it, which also stamps its end; `?4` is a day before
+/// the span, for slack) — by `idx_agent_tasks_agent` (v80), then the ledger
+/// rows of each by `idx_llm_usage_ref`: never the agent's earlier history,
+/// nor the month's ledger rows of other agents. `?1` agent, `?2`..`?3` the
+/// span.
 pub(crate) const AGENT_USAGE_SQL: &str = "SELECT model, SUM(input_tokens), SUM(output_tokens),
             SUM(cache_creation_tokens), SUM(cache_read_tokens)
-     FROM llm_usage
-     WHERE ts >= ?2 AND ts < ?3 AND purpose = 'agent'
-       AND ref_id IN (SELECT id FROM agent_tasks WHERE agent_id = ?1)
+     FROM llm_usage INDEXED BY idx_llm_usage_ref
+     WHERE ref_id IN (SELECT id FROM agent_tasks INDEXED BY idx_agent_tasks_agent
+                       WHERE agent_id = ?1 AND finished_at IS NULL
+                      UNION ALL
+                      SELECT id FROM agent_tasks INDEXED BY idx_agent_tasks_agent
+                       WHERE agent_id = ?1 AND finished_at >= ?4)
+       AND ts >= ?2 AND ts < ?3 AND purpose = 'agent'
      GROUP BY 1";
+
+/// The day before `from` (an ISO day, or a time that begins with one): where
+/// `AGENT_USAGE_SQL` starts looking at an agent's ended tasks. "" (every
+/// ended task) when `from` doesn't begin with a day.
+fn day_before(from: &str) -> String {
+    from.get(..10)
+        .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        .and_then(|d| d.pred_opt())
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
 
 fn string_list(value: &Value, key: &str) -> Result<Vec<String>> {
     match value {
@@ -669,10 +690,11 @@ impl Store {
         from: &str,
         to: &str,
     ) -> Result<Vec<(String, Usage)>> {
+        let since = day_before(from);
         let conn = self.lock();
         let mut stmt = conn.prepare(AGENT_USAGE_SQL)?;
         let rows = stmt
-            .query_map(rusqlite::params![agent_id, from, to], |row| {
+            .query_map(rusqlite::params![agent_id, from, to, since], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     Usage {
