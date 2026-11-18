@@ -596,8 +596,12 @@ approval put to you — its start or an action — or a message or board entry
 it wrote that was held for your OK, whatever you answered or if you
 didn't; what governance decided on its own (automatic, or refused before
 any policy) doesn't count. The month is read from the agent's tasks (a held
-write is noted in its run's own log as it is held), the ledger and the
-approvals by index seeks to the month — never the agent's earlier history. For an agent on another
+write is counted on its run as it is held — never among what the run
+wrote), the ledger and the approvals by index seeks to the month — never
+the agent's earlier history. A month the node couldn't read says so
+(`{"month", "unavailable"}`, never zeros) on that agent's card alone, and
+its budget line then names no spend (`spent_usd` null); the budget line
+and the month count the same month, from one read. For an agent on another
 machine the envelope is what that machine last said, with when
 (`from_host`, `as_of`, `host_live`): each node reads the envelopes of the
 Claude Code agents it hosts and publishes a summary — network, set, held

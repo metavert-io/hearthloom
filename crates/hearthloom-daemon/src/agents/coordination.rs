@@ -817,13 +817,15 @@ fn taint_reader(state: &AppState, agent: &AgentRow, what: &str, labels: &[Conten
     }
 }
 
-/// A message as its reader's model reads it: the sender's name and the
-/// text inside a defused `<message>` fence.
+/// A message as its reader's model reads it: the sender's name (one line)
+/// and the text inside a defused `<message>` fence. The two are defused in
+/// ONE pass, as `fenced_entry` does: a name ending in `<` and a text starting
+/// `/message>` are a closing tag only once joined.
 fn fenced(tag: &str, from: &str, body: &str) -> String {
+    let inside = format!("from: {}\n{body}", hearthloom_core::one_line(from));
     format!(
-        "<{tag}>\nfrom: {}\n{}\n</{tag}>",
-        crate::fence::outside(from, &[tag]),
-        crate::fence::outside(body, &[tag])
+        "<{tag}>\n{}\n</{tag}>",
+        crate::fence::outside(&inside, &[tag])
     )
 }
 
@@ -835,7 +837,7 @@ fn fenced(tag: &str, from: &str, body: &str) -> String {
 /// are defused in ONE pass: a name ending in `<` and a text starting
 /// `/entry>` are a closing tag only once joined.
 fn fenced_entry(from: &str, e: &BoardEntryRow) -> String {
-    let mut head = format!("from: {from}");
+    let mut head = format!("from: {}", hearthloom_core::one_line(from));
     if let Some(section) = &e.section {
         head.push_str(&format!(
             "\nsection: {}",

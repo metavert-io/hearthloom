@@ -98,9 +98,9 @@ pub use compartments::{
 pub use connections::ConnectionUpsert;
 pub use contacts::{ContactCardIn, PendingContact};
 pub use coordination::{
-    trim_cutoff, BoardEntryRow, BoardRow, EntryPage, EntryView, MessageRow, NewBoardEntry,
-    NewMessage, BOARD_KIND, BOARD_PAGE, ENTRY_CHARS, MESSAGE_CHARS, MESSAGE_KEEP_DAYS,
-    OWNER_WRITER,
+    shown_title, trim_cutoff, BoardEntryRow, BoardRow, EntryPage, EntryView, MessageRow,
+    NewBoardEntry, NewMessage, BOARD_KIND, BOARD_PAGE, ENTRY_CHARS, MESSAGE_CHARS,
+    MESSAGE_KEEP_DAYS, OWNER_WRITER,
 };
 pub use device_state::DeviceStateIn;
 pub use episodes::{printable_name, source_lines, EpisodeRow, PendingExtraction, SourceShare};
@@ -161,8 +161,7 @@ pub use self_model::{Proposition, PROPOSITION_KINDS, SPHERES};
 pub use sharing::{EffectiveGrant, DEFAULT_FRIEND, SHAREABLE_KINDS, SHARE_CLASSES};
 pub use supervision::{
     AgentOpenTasks, AgentStop, Enforced, EntriesCursor, FinishedRun, MonthRuns, ReportRef,
-    SettledThread, StopOutcome, WaitingEntries, GOVERNANCE_DECIDER, HELD_BOARD_ENTRY, HELD_MESSAGE,
-    STOPPED_WHY, STOP_WHY_CHARS,
+    SettledThread, StopOutcome, WaitingEntries, GOVERNANCE_DECIDER, STOPPED_WHY, STOP_WHY_CHARS,
 };
 pub use sync::SyncPage;
 pub use tasks::{CompletionOutcome, TaskRow, TaskTemplate, TASK_FREQUENCIES, TASK_KINDS};
@@ -383,7 +382,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 80;
+const SCHEMA_VERSION: i64 = 81;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3077,6 +3076,30 @@ impl Store {
                      ON board_entries(created_at, id)
                      WHERE status = 'held'
                         OR (status = 'live' AND kind = 'proposal' AND outcome IS NULL);",
+            )?;
+        }
+        if version < 81 {
+            // v81: `agent_tasks.held_writes` — how many of the task's writes
+            // (a message, a board entry) the server held for the owner's OK
+            // (store/coordination.rs `count_held`, in the write's own
+            // transaction): a count that only grows — the owner's decision
+            // changes the write's status, never this — which the roster's
+            // month counts as a run that put something to the owner
+            // (`supervision::MONTH_RUNS`). Synced on the agents leg, merged
+            // from both copies (the greater count). Made only where missing.
+            // An earlier build of these changes noted held writes in the
+            // task's `outputs` — what the run WROTE, as provenance shows it,
+            // capped at 200 entries — so they are counted here and taken out
+            // of it, its relay stamp left as it is (each node moves its own
+            // copy; nothing is sent again for it).
+            add_missing_columns(
+                &conn,
+                &[("agent_tasks", "held_writes", "INTEGER NOT NULL DEFAULT 0")],
+            )?;
+            without_trigger(
+                &conn,
+                "agent_tasks_synced_at_upd",
+                supervision::MOVE_HELD_NOTES,
             )?;
         }
         if version < SCHEMA_VERSION {

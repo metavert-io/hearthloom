@@ -350,40 +350,52 @@ pub(crate) const MOVED_AT_DDL: &str = "
 /// many the owner was asked about: an approval not decided by
 /// `GOVERNANCE_DECIDER` (each task's approvals by `idx_agent_approvals_task`),
 /// or a message or board entry it wrote that was held for the owner's OK
-/// (`HELD_MESSAGE`, `HELD_BOARD_ENTRY` in its own `outputs`) — this repeats
-/// all three values. Every way a task ends sets `finished_at` (done, failed,
-/// cancelled, refused); one still open isn't counted. `?4` include the tasks
-/// born of a vault-open ask, `?5` the reason a stop gives (`STOPPED_WHY`).
+/// (`agent_tasks.held_writes`, v81 — a count kept with the write, that only
+/// grows: the owner's decision changes the write's status, never the count;
+/// never the task's `outputs`, which is what the run WROTE and stops at 200
+/// entries) — this repeats `GOVERNANCE_DECIDER`'s value. Every way a task
+/// ends sets `finished_at` (done, failed, cancelled, refused); one still open
+/// isn't counted. `?4` include the tasks born of a vault-open ask, `?5` the
+/// reason a stop gives (`STOPPED_WHY`).
 const MONTH_RUNS: &str = "SELECT COUNT(*),
             COALESCE(SUM(t.status = 'done'), 0),
             COALESCE(SUM(t.status = 'failed'), 0),
             COALESCE(SUM(t.status = 'cancelled'), 0),
             COALESCE(SUM(t.status = 'cancelled' AND t.error = ?5), 0),
             COALESCE(SUM(t.status = 'refused'), 0),
-            COALESCE(SUM(EXISTS (SELECT 1 FROM agent_approvals a INDEXED BY idx_agent_approvals_task
-                                  WHERE a.task_id = t.id
-                                    AND a.decided_by IS NOT 'system:governance')
-                         OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(t.outputs)
-                                                                 THEN t.outputs ELSE '[]' END) wrote
-                                     WHERE json_extract(wrote.value, '$.kind')
-                                           IN ('message held for the owner',
-                                               'board entry held for the owner'))), 0)
+            COALESCE(SUM(t.held_writes > 0
+                         OR EXISTS (SELECT 1 FROM agent_approvals a INDEXED BY idx_agent_approvals_task
+                                     WHERE a.task_id = t.id
+                                       AND a.decided_by IS NOT 'system:governance')), 0)
      FROM agent_tasks t INDEXED BY idx_agent_tasks_agent
      WHERE t.agent_id = ?1 AND t.finished_at >= ?2 AND t.finished_at < ?3
        AND t.status IN ('done', 'failed', 'cancelled', 'refused')
        AND (?4 OR t.sensitive = 0)";
 
-/// What a task's `outputs` calls a message it wrote that was HELD for the
-/// owner's OK (`message_record`) — `MONTH_RUNS` repeats it: the owner was
-/// asked, whatever they decided since (a decision changes the message's
-/// status, never the task's log).
-pub const HELD_MESSAGE: &str = "message held for the owner";
-
-/// The same for a board entry (`board_entry_add`).
-pub const HELD_BOARD_ENTRY: &str = "board entry held for the owner";
+/// The v81 migration's move: what an earlier build of v80 noted in a task's
+/// `outputs` of its writes held for the owner (entries of kind `message held
+/// for the owner` / `board entry held for the owner`) counted into
+/// `held_writes` and taken out of `outputs`, its other entries kept in order.
+/// Only rows whose `outputs` reads as JSON and holds such an entry change.
+pub(super) const MOVE_HELD_NOTES: &str = "UPDATE agent_tasks SET
+         held_writes = held_writes
+             + (SELECT COUNT(*) FROM json_each(outputs) o
+                 WHERE json_extract(CASE o.type WHEN 'object' THEN o.value END, '$.kind')
+                       IN ('message held for the owner', 'board entry held for the owner')),
+         outputs = (SELECT json_group_array(CASE o.type WHEN 'object' THEN json(o.value)
+                                                        WHEN 'array' THEN json(o.value)
+                                                        ELSE o.value END)
+                      FROM json_each(outputs) o
+                     WHERE COALESCE(json_extract(CASE o.type WHEN 'object' THEN o.value END,
+                                                 '$.kind'), '')
+                           NOT IN ('message held for the owner', 'board entry held for the owner'))
+     WHERE outputs LIKE '%held for the owner%'
+       AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(outputs) THEN outputs ELSE '[]' END) o
+                    WHERE json_extract(CASE o.type WHEN 'object' THEN o.value END, '$.kind')
+                          IN ('message held for the owner', 'board entry held for the owner'));";
 
 /// WHICH APPROVALS PUT SOMETHING TO THE OWNER (`MONTH_RUNS`, beside the
-/// writes held for them — `HELD_MESSAGE`, `HELD_BOARD_ENTRY`): every one but
+/// writes held for them — `agent_tasks.held_writes`): every one but
 /// those governance decided by itself, as it recorded them — `auto`, or a
 /// refusal before any policy — which it writes decided by
 /// `system:governance`. One asked of the owner is written pending, with no
@@ -1617,6 +1629,79 @@ mod tests {
         }
     }
 
+    /// WHAT AN EARLIER BUILD NOTED OF HELD WRITES MOVES INTO THE COUNT (v81):
+    /// a task whose `outputs` holds notes of a message and a board entry held
+    /// for the owner gets them counted in `held_writes` and taken out of what
+    /// it wrote, its other outputs kept in order; one whose `outputs` doesn't
+    /// read is left as it is; no relay stamp moves (nothing is sent again).
+    #[test]
+    fn test_held_notes_an_earlier_build_kept_in_outputs_move_into_the_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("h.db");
+        {
+            let s = Store::open(&path).unwrap();
+            let conn = s.lock();
+            let task = |id: &str, outputs: &str| {
+                conn.execute(
+                    "INSERT INTO agent_tasks (id, agent_id, request, brief, status, outputs,
+                                              created_at, updated_at)
+                     VALUES (?1, 'ag_x', 'r', 'b', 'done', ?2, '2026-11-02T00:00:00Z',
+                             '2026-11-02T00:00:00Z')",
+                    rusqlite::params![id, outputs],
+                )
+                .unwrap();
+            };
+            task(
+                "at_noted",
+                r#"[{"kind":"proposal","id":"pr_1","at":"t1"},
+                    {"kind":"message held for the owner","id":"am_1","at":"t2"},
+                    {"kind":"note","id":"nt_1","at":"t3"},
+                    {"kind":"board entry held for the owner","id":"be_1","at":"t4"}]"#,
+            );
+            task("at_unreadable", "held for the owner, not JSON");
+            task("at_plain", r#"[{"kind":"note","id":"nt_2","at":"t5"}]"#);
+            // a file from before the count
+            conn.execute_batch(
+                "ALTER TABLE agent_tasks DROP COLUMN held_writes;
+                 PRAGMA user_version = 80;",
+            )
+            .unwrap();
+        }
+        let relay = |conn: &rusqlite::Connection| -> Vec<String> {
+            let mut stmt = conn
+                .prepare("SELECT synced_at FROM agent_tasks ORDER BY id")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let before = relay(&rusqlite::Connection::open(&path).unwrap());
+        let s = Store::open(&path).unwrap();
+        let conn = s.lock();
+        let row = |id: &str| -> (i64, String) {
+            conn.query_row(
+                "SELECT held_writes, outputs FROM agent_tasks WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let (held, outputs) = row("at_noted");
+        assert_eq!(held, 2);
+        let outputs: serde_json::Value = serde_json::from_str(&outputs).unwrap();
+        assert_eq!(
+            outputs,
+            json!([{"kind": "proposal", "id": "pr_1", "at": "t1"},
+                   {"kind": "note", "id": "nt_1", "at": "t3"}]),
+            "what it wrote, in order"
+        );
+        assert_eq!(
+            row("at_unreadable"),
+            (0, "held for the owner, not JSON".to_string())
+        );
+        assert_eq!(row("at_plain").0, 0);
+        assert_eq!(relay(&conn), before, "relay stamps left as they were");
+    }
+
     /// WHEN A ROW MOVED IS THIS NODE'S, SET ONCE: a run synced in finished
     /// long ago is stamped with when it arrived, and a peer's later copy of
     /// it — or of a settling message, which replaces the row — leaves that
@@ -2019,12 +2104,6 @@ mod tests {
             MONTH_RUNS.contains(&format!("'{GOVERNANCE_DECIDER}'")),
             "the month's count repeats who decides on governance's own"
         );
-        for held in [HELD_MESSAGE, HELD_BOARD_ENTRY] {
-            assert!(
-                MONTH_RUNS.contains(&format!("'{held}'")),
-                "the month's count repeats what a held write is called"
-            );
-        }
         let (from, to, since) = ("2026-11-01", "2026-12-01", "2026-10-31");
         let work = |history: usize| -> (i64, i64) {
             let s = Store::open_in_memory().unwrap();
@@ -2085,9 +2164,8 @@ mod tests {
             // a run whose only ask was a message held for the owner
             task("at_held", "ag_x", "done", "2026-11-05T12:00:00Z");
             conn.execute(
-                "UPDATE agent_tasks SET outputs = json_array(json_object('kind', ?2, 'id', 'am_1'))
-                 WHERE id = ?1",
-                rusqlite::params!["at_held", HELD_MESSAGE],
+                "UPDATE agent_tasks SET held_writes = 1 WHERE id = ?1",
+                ["at_held"],
             )
             .unwrap();
             task("at_stop", "ag_x", "cancelled", "2026-11-06T00:00:00Z");

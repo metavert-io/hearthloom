@@ -1338,7 +1338,7 @@ impl Store {
 
 /// Append one entry to a task's `inputs` or `outputs` (capped at 200), on a
 /// connection the caller holds.
-pub(super) fn append_task_log_in(
+fn append_task_log_in(
     conn: &rusqlite::Connection,
     id: &str,
     column: &str,
@@ -1953,6 +1953,7 @@ impl Store {
                     "order_slot",
                     "clearance_at",
                     "order_gen",
+                    "held_writes",
                 ],
             ),
             (
@@ -1999,6 +2000,12 @@ impl Store {
                 // (NULL — store/owned.rs then lets the run go on until it is
                 // closed), never the one kept here before.
                 const UNKNOWN_WHEN_UNSENT: &[(&str, &str)] = &[("agent_tasks", "harness")];
+                // A COUNT THAT ONLY GROWS — a task's writes held for the
+                // owner (v81) — is merged from both copies, whichever row
+                // wins: the greater count stays. Taken with the newer row, a
+                // stop or cancel made elsewhere before the count reached it
+                // would put the count back (the `merge_for_good` rule).
+                const GROWS_ONLY: &[(&str, &str)] = &[("agent_tasks", "held_writes")];
                 let cols: Vec<&str> = cols
                     .iter()
                     .copied()
@@ -2021,9 +2028,11 @@ impl Store {
                     .map(|i| format!("?{i}"))
                     .collect::<Vec<_>>()
                     .join(",");
+                // a count that only grows is merged from both copies below,
+                // never taken with the newer row (`GROWS_ONLY`)
                 let updates = cols
                     .iter()
-                    .filter(|c| **c != key_col)
+                    .filter(|c| **c != key_col && !GROWS_ONLY.contains(&(*table, **c)))
                     .map(|c| format!("{c} = excluded.{c}"))
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -2048,6 +2057,19 @@ impl Store {
                     ),
                     rusqlite::params_from_iter(values.iter()),
                 )?;
+                for (_, column) in GROWS_ONLY.iter().filter(|(t, _)| t == table) {
+                    if let (Some(id), Some(count)) = (
+                        row.get(key_col).and_then(|v| v.as_str()),
+                        row.get(*column).and_then(|v| v.as_i64()),
+                    ) {
+                        applied += tx.execute(
+                            &format!(
+                                "UPDATE {table} SET {column} = ?2 WHERE {key_col} = ?1 AND {column} < ?2"
+                            ),
+                            rusqlite::params![id, count],
+                        )?;
+                    }
+                }
                 // an agent's clearance and charter: each last-writer-wins
                 // by ITS stamp, so a policy edit made elsewhere (a newer
                 // `updated_at` over a row that never held the newer one)
@@ -2942,5 +2964,54 @@ mod tests {
             1,
             "a column the sender doesn't know of stays"
         );
+    }
+
+    /// A TASK'S HELD COUNT ONLY GROWS, ON EVERY NODE (v81): it is merged from
+    /// both copies, whichever row wins — the host counts held writes while
+    /// another node cancels the task later in time, and both end cancelled
+    /// with the host's count; a row from a node that doesn't keep the count
+    /// leaves it as it is.
+    #[test]
+    fn test_a_tasks_held_count_is_merged_from_both_copies() {
+        let a = store();
+        let b = store();
+        let task = a
+            .create_agent_task(&actor(), None, None, "r", "b", &[], None, false)
+            .unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        let set = |s: &Store, sql: &str| {
+            s.lock().execute(sql, [&task.id]).unwrap();
+        };
+        set(
+            &a,
+            "UPDATE agent_tasks SET held_writes = 3, updated_at = '2030-01-01T00:00:01Z'
+             WHERE id = ?1",
+        );
+        set(
+            &b,
+            "UPDATE agent_tasks SET status = 'cancelled', updated_at = '2030-01-01T00:00:02Z'
+             WHERE id = ?1",
+        );
+        let seen = |s: &Store| -> (i64, String) {
+            s.lock()
+                .query_row(
+                    "SELECT held_writes, status FROM agent_tasks WHERE id = ?1",
+                    [&task.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        a.agents_sync_apply(&b.agents_sync_export("").unwrap())
+            .unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(seen(&a), (3, "cancelled".to_string()));
+        assert_eq!(seen(&b), (3, "cancelled".to_string()));
+        let mut row = b.agents_sync_export("").unwrap()["tasks"][0].clone();
+        row.as_object_mut().unwrap().remove("held_writes");
+        row["updated_at"] = json!("2030-01-01T00:00:03Z");
+        a.agents_sync_apply(&json!({ "tasks": [row] })).unwrap();
+        assert_eq!(seen(&a).0, 3, "a sender without the count leaves it");
     }
 }

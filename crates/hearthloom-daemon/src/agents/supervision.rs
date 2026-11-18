@@ -377,11 +377,19 @@ fn envelope_from_host(said: Option<&Value>, host: &Host) -> Value {
 /// what it spent: priced runs at their price, subscription runs at what the
 /// same tokens would cost through the API, labelled an estimate. The spend
 /// is `budget::agent_spend` — THE ONE FUNCTION its budget's 80%/100% alert
-/// counts by, so the card and the alert never disagree.
-pub fn month(state: &AppState, agent_id: &str, today: chrono::NaiveDate) -> Result<Value> {
+/// counts by, so the card and the alert never disagree — read by the caller
+/// (`spend`): the roster reads it ONCE per card, for the charter's budget
+/// line and this, so the two never count different months (a roster built
+/// across midnight on the 1st).
+fn month_from(
+    state: &AppState,
+    agent_id: &str,
+    today: chrono::NaiveDate,
+    spend: Result<crate::budget::AgentSpend>,
+) -> Result<Value> {
     let (from, to) = crate::budget::month_bounds(today);
     let runs = state.store.agent_month_runs(agent_id, &from, &to, true)?;
-    let spend = crate::budget::agent_spend(state, agent_id, today)?;
+    let spend = spend?;
     let cents = |usd: f64| (usd * 100.0).round() / 100.0;
     let share = (runs.runs > 0)
         .then(|| (runs.needed_approval as f64 / runs.runs as f64 * 100.0).round() / 100.0);
@@ -403,6 +411,37 @@ pub fn month(state: &AppState, agent_id: &str, today: chrono::NaiveDate) -> Resu
     }))
 }
 
+/// `month_from`, reading the spend itself.
+#[cfg(test)]
+pub(crate) fn month(state: &AppState, agent_id: &str, today: chrono::NaiveDate) -> Result<Value> {
+    month_from(
+        state,
+        agent_id,
+        today,
+        crate::budget::agent_spend(state, agent_id, today),
+    )
+}
+
+/// What a card's month says when it can't be read.
+pub const MONTH_UNAVAILABLE: &str = "this month's numbers couldn't be read";
+
+/// AN AGENT'S MONTH ON ITS CARD: `month_from`, or — when its runs or its
+/// spend can't be read (a busy database, a row that doesn't read) — the month
+/// marked `unavailable` and nothing else, NEVER numbers: a zero would say it
+/// ran and spent nothing. One agent's month that can't be read never fails
+/// the roster, whose every card carries the Stop button.
+fn month_on_card(
+    state: &AppState,
+    agent_id: &str,
+    today: chrono::NaiveDate,
+    spend: Result<crate::budget::AgentSpend>,
+) -> Value {
+    month_from(state, agent_id, today, spend).unwrap_or_else(|e| {
+        tracing::warn!("roster: the month of agent {agent_id} couldn't be read: {e:#}");
+        json!({"month": today.format("%Y-%m").to_string(), "unavailable": MONTH_UNAVAILABLE})
+    })
+}
+
 /// How many waiting tasks a roster card lists (all are counted).
 const CARD_WAITING: usize = 20;
 
@@ -414,8 +453,12 @@ const CARD_APPROVALS: usize = 20;
 /// off the runtime (it reads the store, and a Claude Code agent's envelope
 /// reads its folder's settings in a child process).
 pub fn roster(state: &AppState) -> Result<Value> {
+    roster_on(state, Utc::now().date_naive())
+}
+
+/// `roster`, its month the one `today` falls in (UTC).
+pub(crate) fn roster_on(state: &AppState, today: chrono::NaiveDate) -> Result<Value> {
     let open = !state.store.vault_status().0;
-    let today = Utc::now().date_naive();
     let hosts = Hosts::default();
     // one look at the node list for every card: the nodes that keep the
     // stop, and what each says of the envelopes of the agents it hosts
@@ -503,10 +546,15 @@ pub fn roster(state: &AppState) -> Result<Value> {
                 .flatten()
                 .filter_map(|b| b.as_str())
                 .collect();
-            card["charter"] = crate::http::charter_json(state, &agent.id);
+            // this month's spend, read ONCE for the charter's budget line and
+            // the month's: the two can never count different months
+            let spend = crate::budget::agent_spend(state, &agent.id, today);
+            card["charter"] =
+                crate::http::charter_json_with(state, &agent.id, spend.as_ref().ok().copied());
             // this month's runs and spend — the ledger and how its runs went
-            // are how it is set up to cost: only with the vault open
-            card["month"] = month(state, &agent.id, today)?;
+            // are how it is set up to cost: only with the vault open; one
+            // that can't be read says so on its card alone
+            card["month"] = month_on_card(state, &agent.id, today, spend);
             card["boards"] = json!(boards
                 .iter()
                 .filter(|b| named.contains(&b.name.as_str()))

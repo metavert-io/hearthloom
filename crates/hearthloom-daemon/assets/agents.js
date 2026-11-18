@@ -165,18 +165,23 @@ function rosterCard(a) {
   const env = a.envelope;
   const lines = [];
   if (c) {
-    const spend = c.budget_usd != null
-      ? `budget $${Number(c.spent_usd || 0).toFixed(2)} of $${Number(c.budget_usd).toFixed(2)} this month${
-        Number(c.spent_subscription_usd || 0) > 0
-          ? ` ($${Number(c.spent_subscription_usd).toFixed(2)} estimated (subscription))` : ""}`
-      : "no budget";
+    // a spend the node couldn't read is said so, never $0
+    const spend = c.budget_usd == null ? "no budget"
+      : c.spent_usd == null
+        ? `budget $${Number(c.budget_usd).toFixed(2)} this month (what it spent couldn't be read)`
+        : `budget $${Number(c.spent_usd).toFixed(2)} of $${Number(c.budget_usd).toFixed(2)} this month${
+          Number(c.spent_subscription_usd || 0) > 0
+            ? ` ($${Number(c.spent_subscription_usd).toFixed(2)} estimated (subscription))` : ""}`;
     lines.push(`${c.role ? `${esc(c.role)} · ` : ""}${esc(spend)} · ${c.ask_may_use ? "Ask may use it" : "Ask doesn't use it"}`);
   }
   // this month (UTC, vault open): its runs that ended, by how they ended, the
   // share that needed your OK, and what it spent — counted by the same
   // function as its budget's alert; subscription runs are an estimate
   const m = a.month;
-  if (m) {
+  if (m && m.unavailable) {
+    // a month the node couldn't read says so, never as zeros
+    lines.push(`this month: ${esc(m.unavailable)}`);
+  } else if (m) {
     const how = m.runs
       ? ` — ${m.ok} ok, ${m.failed} failed, ${m.cancelled} cancelled${m.stopped ? ` (${m.stopped} by a stop)` : ""}${
         m.refused ? `, ${m.refused} refused` : ""}`

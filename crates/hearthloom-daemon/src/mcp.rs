@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::{json, Value};
 
-use hearthloom_core::store::Actor;
+use hearthloom_core::store::{shown_title, Actor, EpisodeRow};
 
 use crate::AppState;
 
@@ -298,8 +298,9 @@ fn tool_search(state: &AppState, args: &Value) -> anyhow::Result<Value> {
         .search_hybrid(query, embedding.as_deref(), limit.min(50))?;
     let results: Vec<Value> = hits
         .iter()
-        .map(|hit| match detail {
-            "name" => json!({"id": hit.episode_id, "title": hit.title}),
+        .map(|hit| (hit, shown_title(&hit.source, &hit.kind, &hit.title)))
+        .map(|(hit, title)| match detail {
+            "name" => json!({"id": hit.episode_id, "title": title}),
             "full" => {
                 // Full detail pulls the raw content from disk (progressive
                 // disclosure: pay for bytes only when asked).
@@ -311,7 +312,7 @@ fn tool_search(state: &AppState, args: &Value) -> anyhow::Result<Value> {
                     .and_then(|episode| episode.content_ref)
                     .and_then(|content_ref| state.home.read_raw(&content_ref));
                 json!({
-                    "id": hit.episode_id, "title": hit.title,
+                    "id": hit.episode_id, "title": title,
                     "snippet": record_text(&hit.snippet),
                     "source": hit.source, "kind": hit.kind, "event_time": hit.event_time,
                     "scope": hit.scope, "trust": hit.trust,
@@ -319,7 +320,7 @@ fn tool_search(state: &AppState, args: &Value) -> anyhow::Result<Value> {
                 })
             }
             _ => json!({
-                "id": hit.episode_id, "title": hit.title, "snippet": record_text(&hit.snippet),
+                "id": hit.episode_id, "title": title, "snippet": record_text(&hit.snippet),
                 "source": hit.source, "kind": hit.kind, "event_time": hit.event_time,
             }),
         })
@@ -336,6 +337,18 @@ fn record_text(text: &str) -> String {
         "<record>\n{}\n</record>",
         crate::fence::outside(text, &["record"])
     )
+}
+
+/// The titles a recall hands on, which sit in no fence: an earlier build's
+/// settled-thread title quotes an agent's message (core `shown_title`).
+fn shown_titles<'a>(episodes: impl Iterator<Item = &'a mut EpisodeRow>) {
+    for episode in episodes {
+        let shown = shown_title(&episode.source, &episode.kind, &episode.title);
+        if shown != episode.title {
+            let shown = shown.to_owned();
+            episode.title = shown;
+        }
+    }
 }
 
 fn tool_traverse(state: &AppState, args: &Value) -> anyhow::Result<Value> {
@@ -359,21 +372,24 @@ fn tool_recall(state: &AppState, args: &Value) -> anyhow::Result<Value> {
         .and_then(|d| d.as_str())
         .unwrap_or("summary");
     if let Some(date) = args.get("date").and_then(|d| d.as_str()) {
-        let day = state.store.recall_day(date)?;
+        let mut day = state.store.recall_day(date)?;
+        shown_titles(day.episodes.iter_mut().map(|de| &mut de.episode));
         return Ok(crate::views::day_view(&day, detail));
     }
     if let (Some(from), Some(to)) = (
         args.get("from").and_then(|f| f.as_str()),
         args.get("to").and_then(|t| t.as_str()),
     ) {
-        let episodes = state.store.recall_span(from, to, 200)?;
+        let mut episodes = state.store.recall_span(from, to, 200)?;
+        shown_titles(episodes.iter_mut());
         return Ok(json!({
             "from": from, "to": to,
             "episodes": crate::views::episode_list(&episodes, detail),
         }));
     }
     if let Some(entity) = args.get("entity").and_then(|e| e.as_str()) {
-        let episodes = state.store.recall_entity(entity, 50)?;
+        let mut episodes = state.store.recall_entity(entity, 50)?;
+        shown_titles(episodes.iter_mut());
         return Ok(json!({
             "entity": entity,
             "episodes": crate::views::episode_list(&episodes, detail),
