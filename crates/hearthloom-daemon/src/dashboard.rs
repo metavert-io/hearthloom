@@ -222,6 +222,8 @@ pub async fn asset(Path(name): Path<String>) -> Response {
         "rewind.js" => (include_bytes!("../assets/rewind.js"), "text/javascript"),
         "dial.js" => (include_bytes!("../assets/dial.js"), "text/javascript"),
         "chart-svg.js" => (include_bytes!("../assets/chart-svg.js"), "text/javascript"),
+        // the Ask panel's plan form: its text and its post (app.js)
+        "plan.js" => (include_bytes!("../assets/plan.js"), "text/javascript"),
         // The ember handshake: the page's half (loaded inside the sandbox,
         // pre-auth like chart-svg.js) and the dashboard's half.
         "ember.js" => (include_bytes!("../assets/ember.js"), "text/javascript"),
@@ -684,18 +686,34 @@ mod tests {
     /// passes.
     #[test]
     fn test_pulse_asks_again_after_a_failed_request() {
-        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/pulse/cache.mjs");
-        let output = match std::process::Command::new("node").arg(script).output() {
+        node_script("tests/pulse/cache.mjs");
+    }
+
+    /// The Ask panel's plan form makes a new board once: a plan too long
+    /// for one entry makes no board, and a post that fails after the board
+    /// was made is tried again on that board, never by making it again.
+    /// `tests/plan/post.mjs` runs the real plan.js in Node against a stubbed
+    /// server; without Node on the machine the test says so and passes.
+    #[test]
+    fn test_a_plan_makes_its_new_board_once() {
+        node_script("tests/plan/post.mjs");
+    }
+
+    /// Run a script under tests/ in Node; it fails the test by exiting
+    /// non-zero.
+    fn node_script(script: &str) {
+        let path = format!("{}/../../{script}", env!("CARGO_MANIFEST_DIR"));
+        let output = match std::process::Command::new("node").arg(&path).output() {
             Ok(output) => output,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("node isn't installed: tests/pulse/cache.mjs not run");
+                eprintln!("node isn't installed: {script} not run");
                 return;
             }
             Err(err) => panic!("running node: {err}"),
         };
         assert!(
             output.status.success(),
-            "tests/pulse/cache.mjs failed:\n{}{}",
+            "{script} failed:\n{}{}",
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );

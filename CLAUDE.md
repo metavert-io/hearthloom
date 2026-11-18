@@ -616,7 +616,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   **RLM deep-query engine** (`rlm.rs` — `hearthloom query`, POST /v1/query,
   SSE stream at /v1/query/stream; ≤8 rounds over search/recall/traverse/
   read_episode/guarded-sql handles, plus read-only vsearch/vfetch when a
-  virtual source is registered; every ask traced in `ask_log`; since
+  virtual source is registered, and the owner's roster handles
+  agents/agent/board (`agents/coordinator.rs`, Ask invariant (g)); every
+  ask traced in `ask_log`; since
   2026-10-05: `{"calls":[…]}` batches ≤4 lookups per round, a local
   pre-search seeds round 1, `map {sql, instruction}` is the ONE depth-1
   fan-out (Low tier, ≤40 rows, ≤2/ask), citations are checked against
@@ -1295,6 +1297,53 @@ the design log 2026-07-14.
   (`retract()` in `run_query`); a new provider's `complete_streaming`
   must return the same `Completion`, usage included, as `complete` — or
   not override it (why `custom` endpoints are not streamed).
+  (g) ASK AS COORDINATOR (daemon `agents/coordinator.rs`): THREE ROSTER
+  HANDLES, READS ONLY — `agents {query?, state?}` (find), `agent {name}`
+  (describe), `board {name?, before?, entry?, from?}` (read) — in the
+  RLM's handle set, never MCP tools; a later kind of agent (Claude Code sessions) joins
+  `all_agents` and shows through them unchanged. Only the OWNER'S asks
+  reach them: `run_query` refuses them for an asker the server didn't name
+  as a person (`agent:key:…`), and `coordinator::run` for a request whose
+  read scope isn't the owner's (`store::not_the_owners_request`, the mark
+  that hides boards) — never another key's view. They show what the
+  roster shows the asker, under its vault: a report or task of a
+  vault-open ask, a private board, how an agent is set up (charter,
+  clearance dial — never its compartments' contents — boards) only with
+  the asker's vault open; the role and strengths of an agent Ask may use
+  always (its prompt has them); a board entry an agent wrote whose labels,
+  read again, hold anything of the vault is withheld while locked
+  (`supervision::shown_while_locked`); a failing order's run error (the
+  run's words) never. "ASK MAY USE" IS ONE RULE: `agents::ask_may_not_use`
+  (stopped, the charter's switch off, switched off) decides `propose_with`,
+  `agents_prompt_section` and what the handles say — a stopped agent is
+  described as stopped and never offered. WHAT ISN'T THE OWNER'S WORDS
+  TAINTS: a report is shown only with its memory id beside its title (so
+  `Flow` finds it untrusted like any memory), and a `board` result's first
+  line ends with `OWNERS_WORDS_ONLY` only when every entry it shows is the
+  owner's — anything else taints (fail closed), and an agent's entry is
+  written on one line, quoted. A `board` page is BUDGETED BEFORE IT IS
+  WRITTEN to what Ask is shown of a result (`RESULT_BYTES` =
+  `rlm::PREVIEW_CHARS`): the newest entries first, each cut with the way
+  to read it whole, and the cursor to earlier ones (from the oldest shown)
+  always kept — the preview cut used to drop the newest entries and the
+  cursor; a long entry or the board's own text is read whole a stretch at
+  a time (`entry`, `from`), under the page's rules. For briefs, `transcript_reads` labels a
+  board read by its note id (`BOARD_WORDS`: only an agent cleared for the
+  board takes it) and by the carried labels of every agent entry it listed
+  (`coordinator::entry_ids`; never the owner's `OWNER_WORDS` labels, which
+  dispatch would rebuild as the owner's turns). THE PLAN FENCE: an `action`
+  fence of type `plan` (`{title, board, steps: [{agent, do, reports}]}`)
+  the dashboard renders as a form (`app.js` `openPlanForm`; its text and
+  post in `plan.js`, run in Node by `tests/plan/post.mjs`): the owner
+  picks or makes a board, reads and edits the text — built from the
+  spec's fields one line each, unseen characters dropped — and only "post
+  as my entry" writes it, through the owner's own board routes (`POST
+  /v1/boards`, `/v1/boards/{name}/entries`), as the owner's entry. A new
+  board is made ONCE (`postPlan`): the length is checked before anything
+  is written, and the board made is picked at once, so a failed entry
+  write is tried again on it, never by making it again. Ask
+  never writes on a board or messages an agent; the plan's progress is the
+  agents' own entries.
 - **AN ASK CONVERSATION IS PRIVATE AS A WHOLE (Jon 2026-10-06).** One
   turn asked with the vault open seals every turn of its thread:
   `ask_start` stamps `sensitive` across the thread, and EVERY ask_log
@@ -1341,7 +1390,9 @@ the design log 2026-07-14.
   goes through the same `decide`. Never add a path where Ask, an
   agent, or a harness acts without going through `decide`. Default policy
   is ask-for-everything. Ask's `action` fences (Desk prefill) are
-  unchanged. Agent CONFIG routes need owner + vault; approvals need owner
+  unchanged; a `plan` fence is one more of them — the owner's click posts
+  it on a board as the owner's entry, Ask writes nothing (Ask invariant
+  (g)). Agent CONFIG routes need owner + vault; approvals need owner
   only (vault too when the task is `sensitive`). Agent configs are
   node-local (secrets in .env.sealed as HEARTHLOOM_AGENT_<ID>_{KEY,TOKEN,
   HOOK}); policy/tasks/approvals sync (/v1/sync/agents, LWW). Harness
@@ -3180,7 +3231,8 @@ the design log 2026-07-14.
   creation/restatement (decomposition + backlog scan — a deliberate act).
   **Ask is ALWAYS read-only, but it may SUGGEST write operations** via
   ```action fences rendered as buttons that PREFILL the Desk (task or
-  goal); a human must complete every save — two-phase, per Jon 2026-07-09. LLM writes land
+  goal) or a board post (a `plan`, posted only by the owner's click as the
+  owner's entry); a human must complete every save — two-phase, per Jon 2026-07-09. LLM writes land
   as episodes/labels with mutations, never as silent edits (digest = episode
   source `consolidation`; extraction links role `mentioned`; classification
   updates scope with `scope_classified`). Sources `mbox` and

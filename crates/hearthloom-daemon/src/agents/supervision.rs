@@ -838,7 +838,7 @@ fn moved_page(
 /// apart from it (`flow_check`'s rule for `all`). Read again for all of
 /// them at once (`labels_read_again` keeps each label's place), never a
 /// read per entry. Labels that can't be read keep every line out.
-fn shown_while_locked(
+pub(crate) fn shown_while_locked(
     state: &AppState,
     labels: &[Vec<hearthloom_core::store::ContentLabel>],
 ) -> Vec<bool> {
@@ -862,6 +862,18 @@ fn shown_while_locked(
             })
         })
         .collect()
+}
+
+/// One entry's answer (`shown_while_locked` for a single entry), for Ask's
+/// board reads.
+pub(crate) fn shown_while_locked_one(
+    state: &AppState,
+    labels: &[hearthloom_core::store::ContentLabel],
+) -> bool {
+    shown_while_locked(state, &[labels.to_vec()])
+        .into_iter()
+        .next()
+        .unwrap_or(false)
 }
 
 /// THE SUPERVISOR DIGEST: counts first — every item, not only those listed

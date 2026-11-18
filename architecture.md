@@ -660,8 +660,9 @@ either requests evidence or gives a cited answer.
 
 - **Handles**: `search`, `recall`, `traverse`, `read_episode`, `sql`,
   `map`, `llm_usage`, the virtual-source handles (`vsearch`, `vfetch`,
-  `vquery`), and the friend handles (`nsearch`, `nfetch`, `ntasks`,
-  `nrels`, `nnotes`, `nnote`, `noffer`, `sharing`).
+  `vquery`), the friend handles (`nsearch`, `nfetch`, `ntasks`,
+  `nrels`, `nnotes`, `nnote`, `noffer`, `sharing`), and the roster
+  handles (`agents`, `agent`, `board` — see "Ask as coordinator" below).
 - **Budget**: at most 8 rounds on the high tier. A round may batch up to
   4 independent calls.
 - **Seeded start**: the hybrid search on the question is run before
@@ -676,8 +677,8 @@ either requests evidence or gives a cited answer.
   in its evidence is removed and the answer is flagged.
 - **Read-only, with suggestions.** Ask never writes. It may embed an
   action block that the dashboard renders as a button prefilling a task,
-  a goal, a promotion or a "keep this finding"; a human completes every
-  save.
+  a goal, a promotion, a "keep this finding" or a plan for a board; a
+  human completes every save.
 - **Charts**: the answer may carry chart specs that one dependency-free
   renderer draws as inline SVG.
 - **Tracing**: every ask is stored in `ask_log` with its full
@@ -695,6 +696,43 @@ content the user did not write.
 
 The design deliberately stops at one level of sub-calls; the reasoning
 is in the design log 2026-10-05.
+
+**Ask as coordinator** (`daemon/agents/coordinator.rs`). Three read
+handles let Ask find the owner's agents, see what they are doing and read
+the boards they work on — few handles with arguments, never one per
+question:
+
+- `agents {query?, state?}` (find): each agent's harness, host and whether
+  it is live, whether it is stopped, its role and strengths, whether Ask
+  may hand it work, running and waiting counts, and its last report.
+- `agent {name}` (describe): its charter, clearance dial (never its
+  compartments' contents), standing orders and their states, running and
+  waiting tasks, recent reports by memory id, its boards, and what waits
+  for the owner.
+- `board {name?, before?, entry?, from?}` (read): the boards, or one
+  board's text and its newest entries with who wrote each. A page is fitted
+  to what Ask is shown of one result before it is written — the newest
+  entries first, each cut with the way to read it whole, and the way back
+  to earlier entries always kept; `entry` and `from` read a long entry or
+  the board's own text whole, a stretch at a time.
+
+They answer only the owner's own asks (a key that isn't the owner's gets
+an error) and show what the roster shows the asker under its vault. They
+taint nothing unless what they return is someone else's words: a report
+(always shown with its memory id) or an agent's board entry taints the ask
+exactly as mail would, so a hand-off after it asks the owner first. A
+board read is labelled with the board itself and each listed entry's own
+labels, so a brief drawn from it reaches only an agent cleared for that
+board. Which agents Ask may use is one rule (`agents::ask_may_not_use`:
+not stopped, the charter's switch on, switched on), shared by the prompt,
+the hand-off and these handles. Running work stays `delegate`. A plan
+across several agents is an `action` block of type `plan`: the dashboard
+opens a form where the owner picks or makes a board and edits the text,
+and only the owner's "post as my entry" writes it — through the owner's
+board routes, as the owner's entry (`assets/plan.js`). A new board is made
+once: the text's length is checked before anything is written, and a board
+made is picked at once, so a failed entry write is tried again on it. Each
+agent then reports progress as its own entries on that board.
 
 ## 9. Privacy and access
 

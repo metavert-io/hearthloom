@@ -1563,6 +1563,22 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 }
 .ask-chart:empty { display: none; }
 .ask-chart svg { display: block; max-width: 100%; height: auto; }
+/* a plan Ask drafted, on its way to a board (the owner posts it) */
+.ask-plan { display: flex; flex-direction: column; gap: var(--s2); }
+.ask-plan-text {
+  width: 100%;
+  box-sizing: border-box;
+  font: 13px/1.45 var(--font-mono);
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: var(--s2);
+  resize: vertical;
+}
+.ask-plan-new { display: flex; flex-wrap: wrap; gap: var(--s1); }
+.ask-plan-new[hidden] { display: none; }
+.ask-plan-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); }
 .hl-chart .chart-title-text {
   font: 600 13px var(--font-display);
   fill: var(--ink);

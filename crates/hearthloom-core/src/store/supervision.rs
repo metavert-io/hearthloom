@@ -671,15 +671,41 @@ impl Store {
         agent_id: &str,
         include_sensitive: bool,
     ) -> Result<Option<ReportRef>> {
+        Ok(self
+            .agent_reports(agent_id, include_sensitive, 1)?
+            .into_iter()
+            .next())
+    }
+
+    /// An agent's newest `limit` reports the viewer may see, newest first
+    /// (`agent_last_report`'s rules: through the guards, a run born of a
+    /// vault-open ask only with `include_sensitive`) — what Ask's `agent`
+    /// handle lists (v80's roster read, a page of it).
+    pub fn agent_reports(
+        &self,
+        agent_id: &str,
+        include_sensitive: bool,
+        limit: usize,
+    ) -> Result<Vec<ReportRef>> {
         let guard = self.episode_guard("e");
         let conn = self.lock();
-        conn.query_row(
-            &format!("{LAST_REPORT}{guard} ORDER BY t.finished_at DESC LIMIT 1"),
-            rusqlite::params![agent_id, include_sensitive],
+        let mut stmt = conn.prepare(&format!(
+            "{LAST_REPORT}{guard} ORDER BY t.finished_at DESC LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(
+            rusqlite::params![agent_id, include_sensitive, limit as i64],
             row_to_report,
-        )
-        .optional()
-        .map_err(Into::into)
+        )?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// How many messages this sender (`agent:<id>`) has waiting for the
+    /// owner's OK — every one, not a page (`idx_agent_messages_status`).
+    pub fn messages_held_from(&self, sender: &str) -> Result<usize> {
+        let conn = self.lock();
+        let n: i64 = conn.query_row(HELD_FROM, [sender], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
     }
 
     /// How many messages sent to this agent it hasn't read (its inbox).
@@ -1114,6 +1140,10 @@ const HELD_MESSAGES: &str = "WHERE status = 'held' ORDER BY sent_at DESC, id DES
 /// How many messages are held (`idx_agent_messages_status`).
 const HELD_COUNT: &str = "SELECT COUNT(*) FROM agent_messages WHERE status = 'held'";
 
+/// How many messages one sender has held (`idx_agent_messages_status`).
+/// `?1` the sender.
+const HELD_FROM: &str = "SELECT COUNT(*) FROM agent_messages WHERE status = 'held' AND sender = ?1";
+
 /// An agent's unread messages (`idx_agent_messages_status`). `?1` agent.
 const UNREAD_OF: &str = "SELECT COUNT(*) FROM agent_messages
      WHERE status = 'sent' AND recipient = ?1 AND read_at IS NULL";
@@ -1336,9 +1366,10 @@ mod tests {
         let board_guard = " AND n.scope != 'private'";
         let cases: Vec<(String, &[&str])> = vec![
             (
-                format!("{LAST_REPORT}{guard} ORDER BY t.finished_at DESC LIMIT 1"),
+                format!("{LAST_REPORT}{guard} ORDER BY t.finished_at DESC LIMIT ?3"),
                 &["agent_tasks", "episodes"],
             ),
+            (HELD_FROM.to_string(), &["agent_messages"]),
             (
                 format!("{REPORT_OF_TASK}{guard}"),
                 &["agent_tasks", "episodes"],

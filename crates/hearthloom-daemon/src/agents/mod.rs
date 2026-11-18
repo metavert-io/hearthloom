@@ -26,6 +26,7 @@ pub mod claude_code;
 pub mod claude_pool;
 pub mod clearance;
 pub mod coordination;
+pub mod coordinator;
 pub mod envelope;
 pub mod hermes;
 pub mod openclaw;
@@ -1168,24 +1169,20 @@ pub fn propose_with(
     // synced with the governance; fails closed): enforced here, where the
     // task is made — never in Ask's prompt.
     // A STOPPED AGENT TAKES NOTHING (v80, supervision.rs): never chosen,
-    // and a request that names it is refused, saying so
+    // and a request that names it is refused, saying so. ONE RULE
+    // (`ask_may_not_use`) for this, Ask's prompt and its roster handles
     let usable: Vec<AgentRow> = agents
         .iter()
-        .filter(|a| state.store.ask_may_use(&a.id) && !state.store.agent_stopped(&a.id))
+        .filter(|a| ask_may_not_use(state, a).is_none())
         .cloned()
         .collect();
     if let Some(off) = named_but_not_usable(&agents, &usable, wanted_agent) {
-        let reason = if state.store.agent_stopped(&off.id) {
-            format!(
-                "{} is stopped; start it again on the Agents page to hand it work",
-                off.name
-            )
-        } else {
+        let reason = ask_may_not_use(state, &off).unwrap_or_else(|| {
             format!(
                 "Ask isn't allowed to use {}; change it on the Agents page",
                 off.name
             )
-        };
+        });
         return refuse_for_ask(
             state, &actor, ask_id, sensitive, request, classes, tainted, reads, &off, &reason,
         );
@@ -1241,6 +1238,34 @@ pub(crate) fn hand_over(
         .agent_task(&task.id)?
         .ok_or_else(|| anyhow!("task vanished"))?;
     task_card(state, &task)
+}
+
+/// WHY ASK MAY NOT HAND THIS AGENT WORK, if it may not — THE ONE RULE for
+/// `propose_with` (where it is enforced), the agents Ask's prompt lists
+/// (`rlm::agents_prompt_section`) and what its roster handles say ("Ask
+/// may use", `coordinator.rs`), so the three always agree: the owner
+/// stopped it (v80), its charter's "Ask may use" is off (v75; fails
+/// closed), or it is switched off.
+pub fn ask_may_not_use(state: &AppState, agent: &AgentRow) -> Option<String> {
+    if state.store.agent_stopped(&agent.id) {
+        return Some(format!(
+            "{} is stopped; start it again on the Agents page to hand it work",
+            agent.name
+        ));
+    }
+    if !state.store.ask_may_use(&agent.id) {
+        return Some(format!(
+            "Ask isn't allowed to use {}; change it on the Agents page",
+            agent.name
+        ));
+    }
+    if !agent.enabled {
+        return Some(format!(
+            "{} is switched off; switch it on on the Agents page to hand it work",
+            agent.name
+        ));
+    }
+    None
 }
 
 /// The enabled agent the owner's words named that Ask may not use — when
