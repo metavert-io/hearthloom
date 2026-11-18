@@ -712,6 +712,8 @@ pub fn hosted_here(state: &AppState, agent_id: &str) -> bool {
 /// Every agent Ask can hand work to: this node's own, then the ones the
 /// directory says live on other nodes.
 pub fn all_agents(state: &AppState) -> Vec<(AgentRow, String)> {
+    #[cfg(test)]
+    work_for_test("agent list");
     let here = node_name(state);
     let mut out: Vec<(AgentRow, String)> = state
         .store
@@ -726,6 +728,25 @@ pub fn all_agents(state: &AppState) -> Vec<(AgentRow, String)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times each costly read ran on this thread.
+    static WORK: std::cell::RefCell<std::collections::BTreeMap<&'static str, usize>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Tests: count one costly read on this thread (`work_taken_for_test`).
+#[cfg(test)]
+pub(crate) fn work_for_test(what: &'static str) {
+    WORK.with(|w| *w.borrow_mut().entry(what).or_default() += 1);
+}
+
+/// Tests: the costly reads counted on this thread since the last look.
+#[cfg(test)]
+pub(crate) fn work_taken_for_test() -> std::collections::BTreeMap<&'static str, usize> {
+    WORK.with(|w| std::mem::take(&mut *w.borrow_mut()))
 }
 
 /// Wake the runner (e.g. a task cleared to run arrived by peer sync).
@@ -1268,15 +1289,17 @@ pub fn ask_may_not_use(state: &AppState, agent: &AgentRow) -> Option<String> {
     None
 }
 
-/// The enabled agent the owner's words named that Ask may not use — when
-/// no agent Ask may use has that name.
+/// The agent the owner's words named that Ask may not use — stopped, not
+/// allowed, or switched off (`ask_may_not_use`) — when no agent Ask may use
+/// has that name: the hand-off is refused, saying why, never given to
+/// another agent.
 fn named_but_not_usable(
     agents: &[AgentRow],
     usable: &[AgentRow],
     wanted: Option<&str>,
 ) -> Option<AgentRow> {
     let name = wanted.map(str::trim).filter(|n| !n.is_empty())?;
-    let named = |a: &&AgentRow| a.enabled && a.name.eq_ignore_ascii_case(name);
+    let named = |a: &&AgentRow| a.name.eq_ignore_ascii_case(name);
     if usable.iter().any(|a| named(&a)) {
         return None;
     }

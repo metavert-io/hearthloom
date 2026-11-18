@@ -229,14 +229,17 @@ Tools:
   locked (spend patterns can reveal vaulted activity) — tell the user to
   unlock. Costs are computed from current pricing, not stored; unknown
   models price as null, say "no price on file" rather than inventing one.
-- agents {query?, state?}         the user's AGENTS (find): each one's harness, the node
+- agents {query?, state?, after?}  the user's AGENTS (find): each one's harness, the node
   it runs on and whether that node is live, whether it is STOPPED, its role and
   strengths, whether you may hand it work ("Ask may use"), how many tasks it runs and
   has waiting, and its last report. `query` narrows by words in name, role and
-  strengths; `state` by usable | stopped | running | waiting | idle | off.
-- agent {name}                    one agent in detail (describe): its charter, clearance
-  dial, standing orders and their states, running and waiting tasks, recent reports
-  (memory ids — open one with read_episode), its boards, and what waits for the user.
+  strengths; `state` by usable | stopped | running | waiting | idle | off. When more
+  agents match than one result holds, its last line is the call for the rest (`after`).
+- agent {name, section?, from?}   one agent in detail (describe): its state, what waits
+  for the user, its charter and clearance dial, running and waiting tasks, standing
+  orders and their states, recent reports (memory ids — open one with read_episode),
+  whom it may message and its boards. When it is longer than one result, its last
+  line is the call for the rest (`section`, `from`) — make it to see all of it.
 - board {name?, before?, entry?, from?}  the user's BOARDS, shared workspaces their
   agents read and write: with no name, the list; with a name, the board's own text
   (the user's) and its newest entries, each with who wrote it (`before`: an entry id,

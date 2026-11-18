@@ -1443,6 +1443,12 @@ mod tests {
                 super::super::agents::approvals_by_agent_sql(" AND COALESCE(t.sensitive, 0) = 0"),
                 &["agent_approvals", "agent_tasks"],
             ),
+            (
+                super::super::agents::pending_counts_of_agent_sql(
+                    " AND COALESCE(t.sensitive, 0) = 0",
+                ),
+                &["agent_approvals", "agent_tasks"],
+            ),
         ];
         let plan_of = |sql: &str| -> Vec<String> {
             let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();

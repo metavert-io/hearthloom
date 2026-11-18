@@ -800,7 +800,7 @@ async fn test_the_system_prompt_is_unchanged_between_asks_with_the_same_agents()
     assert_eq!(first.len(), 3);
     assert!(first.iter().all(|s| s == &first[0]), "stable within an ask");
     assert!(
-        first[0].contains("- agents {query?, state?}"),
+        first[0].contains("- agents {query?, state?, after?}"),
         "the handles are listed"
     );
     // what the agents do moves; the prompt doesn't
@@ -974,6 +974,588 @@ async fn test_a_board_is_read_whole_page_by_page_and_stretch_by_stretch() {
         }
     }
     assert_eq!(text, state.store.board_text(&state.home, &release).trim());
+}
+
+/// A second connection to the node's database, for a test to change what
+/// the store's own API never would.
+fn raw(state: &AppState) -> rusqlite::Connection {
+    rusqlite::Connection::open(state.home.db_path()).unwrap()
+}
+
+/// A task of the agent with a pending approval of this kind (`dispatch` or
+/// `tool`); the task's id.
+fn waiting_approval(state: &AppState, agent: &AgentRow, kind: &str, sensitive: bool) -> String {
+    let task = state
+        .store
+        .create_agent_task(
+            &owner(),
+            None,
+            Some(&agent.id),
+            "r",
+            "b",
+            &[],
+            None,
+            sensitive,
+        )
+        .unwrap();
+    state
+        .store
+        .add_approval(
+            &task.id,
+            kind,
+            (kind == "tool").then_some("files"),
+            "s",
+            &json!({}),
+            "pending",
+            None,
+        )
+        .unwrap();
+    task.id
+}
+
+/// WHAT WAITS FOR THE OWNER IS COUNTED IN FULL: an agent's approvals are
+/// counted before any limit, however many of other agents' (or of its own
+/// the viewer may not see) are newer — the newest hundred of every agent's
+/// never stand in for its own.
+#[test]
+fn test_what_waits_for_the_owner_is_counted_whatever_else_waits() {
+    let (state, _tmp) = state();
+    let helper = new_agent(&state, "helper-agent", json!({}));
+    let busy = new_agent(&state, "busy-agent", json!({}));
+    let mine = [
+        waiting_approval(&state, &helper, "dispatch", false),
+        waiting_approval(&state, &helper, "tool", false),
+    ];
+    // the helper's are the oldest: every other agent's backlog is newer
+    let db = raw(&state);
+    for task in &mine {
+        db.execute(
+            "UPDATE agent_approvals SET created_at = '2026-01-01T00:00:00Z' WHERE task_id = ?1",
+            [task],
+        )
+        .unwrap();
+    }
+    for _ in 0..120 {
+        waiting_approval(&state, &busy, "dispatch", false);
+    }
+    // and one of its own the locked viewer may not see
+    waiting_approval(&state, &helper, "dispatch", true);
+
+    assert_eq!(
+        state
+            .store
+            .pending_approval_counts(&helper.id, false)
+            .unwrap(),
+        (1, 1)
+    );
+    assert_eq!(
+        state
+            .store
+            .pending_approval_counts(&helper.id, true)
+            .unwrap(),
+        (2, 1)
+    );
+    assert_eq!(
+        state
+            .store
+            .pending_approval_counts(&busy.id, false)
+            .unwrap(),
+        (120, 0)
+    );
+    let locked = tool(&state, "agent", json!({"name": "helper-agent"})).unwrap();
+    assert!(
+        locked.contains("waits for you: 1 task to start, 1 action to allow"),
+        "{locked}"
+    );
+    let (key, _) = admin(&state, "cli");
+    unlock(&state, &key);
+    let _me = hearthloom_core::store::enter_viewer(&format!("key:{key}"));
+    let open = tool(&state, "agent", json!({"name": "helper-agent"})).unwrap();
+    assert!(
+        open.contains("waits for you: 2 tasks to start, 1 action to allow"),
+        "{open}"
+    );
+}
+
+/// What a roster result tells Ask to call next, after `marker`, as the
+/// handle's arguments.
+fn more_call(result: &str, marker: &str) -> Option<Value> {
+    let line = result.lines().last()?;
+    let rest = line.strip_prefix(marker)?;
+    let open = rest.find('{')?;
+    Some(serde_json::from_str(&rest[open..]).unwrap())
+}
+
+/// Every id of an agent (`ag_…`) a result names.
+fn agent_ids(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (at, _) in text.match_indices("(ag_") {
+        let rest = &text[at + 1..];
+        let end = rest.find(')').unwrap();
+        ids.push(rest[..end].to_string());
+    }
+    ids
+}
+
+/// THE AGENTS AND ONE AGENT ARE READ WHOLE THROUGH ASK'S HANDLES: every
+/// result fits what Ask is shown of one (the preview never cuts it), and
+/// following the call each result ends with reaches every agent once, and
+/// every part of one agent's description — what waits for the owner, every
+/// standing order, every report, whom it may message.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_agents_and_an_agent_are_read_whole_result_by_result() {
+    let (state, _tmp) = state();
+    let long = "a careful and thorough worker ".repeat(5);
+    let mut ids = Vec::new();
+    for i in 0..30 {
+        let agent = new_agent(&state, &format!("worker-{i:02}"), json!({}));
+        charter(
+            &state,
+            &agent,
+            &format!("{long}{i}"),
+            &["changelogs and release notes", "issue triage", "summaries"],
+            true,
+        );
+        finished_run(&state, &agent, &format!("{long} run {i}"), false);
+        ids.push(agent.id);
+    }
+
+    // the agents, result by result
+    let mut seen: Vec<String> = Vec::new();
+    let mut args = json!({"query": "worker"});
+    let mut results = 0;
+    loop {
+        let result = tool(&state, "agents", args.clone()).unwrap();
+        results += 1;
+        assert!(
+            result.len() <= crate::rlm::PREVIEW_CHARS && !result.contains("preview truncated"),
+            "a result past what Ask is shown: {result}"
+        );
+        seen.extend(
+            result
+                .lines()
+                .filter(|l| l.starts_with("- "))
+                .flat_map(agent_ids),
+        );
+        match more_call(&result, "more agents: agents ") {
+            Some(next) => {
+                assert_eq!(next["query"], "worker", "the filter goes on: {next}");
+                args = next;
+            }
+            None => break,
+        }
+        assert!(results < 40, "reading on never ends");
+    }
+    assert!(results > 1, "more agents than one result holds");
+    let mut want = ids.clone();
+    want.sort();
+    seen.sort();
+    assert_eq!(seen, want, "every agent, once");
+
+    // one agent with more than one result holds
+    let (key, _) = admin(&state, "cli");
+    unlock(&state, &key);
+    let _me = hearthloom_core::store::enter_viewer(&format!("key:{key}"));
+    let agent = new_agent(&state, "busy-agent", json!({}));
+    let others: Vec<String> = ids[..6].to_vec();
+    let mut talk = vec![json!("owner")];
+    talk.extend(others.iter().map(|id| json!(id)));
+    let cleared = Clearance::check(&json!({"memory": "all", "talk": talk})).unwrap();
+    state
+        .store
+        .agent_clearance_set(&owner(), &agent.id, &cleared)
+        .unwrap();
+    for i in 0..5 {
+        finished_run(&state, &agent, &format!("{long} report {i}"), false);
+    }
+    let reports: Vec<String> = state
+        .store
+        .agent_reports(&agent.id, true, 10)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.episode_id)
+        .collect();
+    assert_eq!(reports.len(), 5);
+    let mut orders = Vec::new();
+    for i in 0..25 {
+        let mut input = super::super::order_tests::order_in(
+            &state,
+            &agent,
+            super::super::order_tests::daily(),
+            None,
+        );
+        input.name = format!("order number {i:02} of the busy agent");
+        orders.push(input.name.clone());
+        state.store.order_create(&owner(), &input).unwrap();
+    }
+    let mut read = String::new();
+    let mut args = json!({"name": "busy-agent"});
+    let mut results = 0;
+    loop {
+        let result = tool(&state, "agent", args.clone()).unwrap();
+        results += 1;
+        assert!(
+            result.len() <= crate::rlm::PREVIEW_CHARS && !result.contains("preview truncated"),
+            "a result past what Ask is shown: {result}"
+        );
+        read.push_str(&result);
+        read.push('\n');
+        match more_call(&result, "more: agent ") {
+            Some(next) => args = next,
+            None => break,
+        }
+        assert!(results < 40, "reading on never ends");
+    }
+    assert!(results > 1, "the agent takes more than one result");
+    assert!(read.contains("waits for you: 0 tasks to start"), "{read}");
+    assert!(read.contains("unread in its inbox"), "{read}");
+    for name in &orders {
+        assert_eq!(read.matches(name.as_str()).count(), 1, "{name}: {read}");
+    }
+    for id in &reports {
+        assert!(read.contains(id.as_str()), "{id}: {read}");
+    }
+    assert!(read.contains("may message (7):"), "{read}");
+    assert!(
+        read.contains("- the user") && read.contains("- worker-05"),
+        "{read}"
+    );
+    // a section by name, from an item: that item on, then the parts after it
+    let last_order = tool(
+        &state,
+        "agent",
+        json!({"name": "busy-agent", "section": "orders", "from": 24}),
+    )
+    .unwrap();
+    assert!(
+        last_order
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with("continued: orders from item 24"),
+        "{last_order}"
+    );
+    assert_eq!(
+        last_order
+            .lines()
+            .filter(|l| l.starts_with("- order number"))
+            .count(),
+        1,
+        "{last_order}"
+    );
+    assert!(last_order.contains("recent reports"), "{last_order}");
+    let unknown = tool(
+        &state,
+        "agent",
+        json!({"name": "busy-agent", "section": "secrets"}),
+    )
+    .unwrap_err();
+    assert!(
+        unknown.to_string().contains("section is one of"),
+        "{unknown}"
+    );
+}
+
+/// A LINE LONGER THAN ONE RESULT LINE IS READ WHOLE: a charter at its limits
+/// (the longest role, twelve of the longest strengths, a budget, read
+/// commands) is shown whole by `agent`, its line going on over the items
+/// after it, and `agents` ends the line it cuts with the call that shows it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_charter_at_its_limits_is_read_whole() {
+    let (state, _tmp) = state();
+    let (key, _) = admin(&state, "cli");
+    unlock(&state, &key);
+    let _me = hearthloom_core::store::enter_viewer(&format!("key:{key}"));
+    let agent = new_agent(&state, "thorough-agent", json!({}));
+    let role = format!("{} end", "a long role ".repeat(13));
+    assert_eq!(role.chars().count(), 160);
+    let strengths: Vec<String> = (0..12)
+        .map(|i| format!("skill {i:02} {}", "x".repeat(71)))
+        .collect();
+    let c = state
+        .store
+        .agent_charter(&agent.id)
+        .unwrap()
+        .merged(&json!({
+            "role": role, "strengths": strengths, "ask_may_use": true,
+            "budget_usd": 40, "pause_at_budget": true,
+            "read_commands": ["git log", "git status"],
+        }))
+        .unwrap();
+    assert_eq!((c.role.as_str(), c.strengths.len()), (role.as_str(), 12));
+    state
+        .store
+        .agent_charter_set(&owner(), &agent.id, &c)
+        .unwrap();
+
+    // `agent`, result by result: each line within a result line, and the
+    // lines that go on joined back to the one they continue
+    let mut lines: Vec<String> = Vec::new();
+    let mut args = json!({"name": "thorough-agent"});
+    for results in 0.. {
+        assert!(results < 10, "reading on never ends");
+        let result = tool(&state, "agent", args.clone()).unwrap();
+        assert!(result.len() <= crate::rlm::PREVIEW_CHARS, "{result}");
+        // a later result's head names where it continues from
+        let skip = usize::from(results > 0);
+        for l in result.lines().skip(skip) {
+            assert!(l.len() <= 600, "a line past what one holds: {l}");
+            if !l.starts_with("more: agent ") {
+                lines.push(l.to_string());
+            }
+        }
+        match more_call(&result, "more: agent ") {
+            Some(next) => args = next,
+            None => break,
+        }
+    }
+    let read = lines.join("\n").replace("\n… ", "");
+    let charter = read
+        .lines()
+        .find(|l| l.starts_with("charter: "))
+        .unwrap_or_else(|| panic!("{read}"));
+    assert!(charter.contains(&format!("role: {role}")), "{charter}");
+    for s in &strengths {
+        assert!(charter.contains(s.as_str()), "{s}: {charter}");
+    }
+    assert!(
+        charter.contains("monthly budget $40.00 (new tasks wait once it is spent)"),
+        "{charter}"
+    );
+    assert!(
+        charter.ends_with("2 commands count as reading"),
+        "{charter}"
+    );
+
+    // `agents`: the role line is cut where it must be, ending with the call
+    // that shows it whole
+    let found = tool(&state, "agents", json!({"query": "thorough"})).unwrap();
+    let role_line = found
+        .lines()
+        .find(|l| l.starts_with("  role: "))
+        .unwrap_or_else(|| panic!("{found}"));
+    assert!(role_line.len() <= 600, "{role_line}");
+    assert!(
+        role_line.ends_with(&format!(
+            "… (all of it: agent {})",
+            json!({"name": agent.id})
+        )),
+        "{role_line}"
+    );
+}
+
+/// A HAND-OFF NAMING A SWITCHED-OFF AGENT IS REFUSED, saying so — never
+/// given to another agent the ask didn't name.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_hand_off_naming_a_switched_off_agent_is_refused() {
+    let (state, script, _tmp) = scripted();
+    let helper = new_agent(&state, "helper-agent", json!({}));
+    charter(&state, &helper, "Errands", &["lookups"], true);
+    auto(&state, &helper, &["read"]);
+    let resting = new_agent(&state, "resting-agent", json!({}));
+    charter(&state, &resting, "Drafts posts", &["writing"], true);
+    auto(&state, &resting, &["read"]);
+    state
+        .store
+        .save_agent(
+            &owner(),
+            Some(&resting.id),
+            &hearthloom_core::store::AgentIn {
+                name: resting.name.clone(),
+                harness: resting.harness.clone(),
+                config: json!({}),
+                enabled: Some(false),
+            },
+        )
+        .unwrap();
+    let (_, admin) = admin(&state, "cli");
+    let response = ask(
+        &state,
+        &script,
+        &admin,
+        "delegate this",
+        &[delegate("resting-agent", &["read"])],
+    )
+    .await;
+    let task = &response["task"]["task"];
+    assert_eq!(task["status"], "refused", "{response}");
+    assert_eq!(task["agent_id"], json!(resting.id), "{task}");
+    assert!(
+        task["error"].as_str().unwrap().contains("switched off"),
+        "{task}"
+    );
+    assert!(
+        state
+            .store
+            .agent_tasks(10, true)
+            .unwrap()
+            .iter()
+            .all(|t| t.agent_id.as_deref() != Some(helper.id.as_str())),
+        "nothing went to the agent the ask didn't name"
+    );
+}
+
+/// AN AGENT WHOSE TASKS CAN'T BE READ IS NEVER CALLED IDLE: the roster
+/// handles fail, saying so, rather than read it as having nothing running
+/// or waiting.
+#[test]
+fn test_an_agent_whose_tasks_cant_be_read_is_never_called_idle() {
+    let (state, _tmp) = state();
+    new_agent(&state, "helper-agent", json!({}));
+    assert!(tool(&state, "agents", json!({"state": "idle"}))
+        .unwrap()
+        .contains("helper-agent"));
+    raw(&state)
+        .execute_batch("ALTER TABLE agent_tasks RENAME TO agent_tasks_away")
+        .unwrap();
+    for (handle, args) in [
+        ("agents", json!({"state": "idle"})),
+        ("agents", json!({})),
+        ("agent", json!({"name": "helper-agent"})),
+    ] {
+        let err = tool(&state, handle, args).unwrap_err().to_string();
+        assert!(err.contains("couldn't be read"), "{handle}: {err}");
+    }
+}
+
+/// An entry an agent wrote on a board, waiting (held) or live, carrying
+/// one of the owner's memories as it was written.
+fn entry_carrying(
+    state: &AppState,
+    agent: &AgentRow,
+    board: &hearthloom_core::store::BoardRow,
+    memory: &str,
+    status: &str,
+) {
+    let mut labels = state.store.episode_labels(&[memory.to_string()]).unwrap();
+    labels.push(hearthloom_core::store::ContentLabel::agent_wrote(
+        &agent.id,
+        &agent.name,
+        &Clearance::all(),
+    ));
+    state
+        .store
+        .board_entry_add(
+            &Actor::new(format!("agent:{}", agent.name)),
+            &state.home,
+            &NewBoardEntry {
+                board_id: board.id.clone(),
+                writer: format!("agent:{}", agent.id),
+                writer_name: agent.name.clone(),
+                kind: "entry".into(),
+                body: "the figures are in".into(),
+                labels,
+                status: status.into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}
+
+/// A PAGE'S LABELS ARE READ AGAIN AT ONCE: with the vault locked, a board
+/// page and what waits for the owner read the labels of their entries
+/// again in one look, however many entries there are — never a read per
+/// entry — and still withhold an entry that carries what the vault holds.
+#[test]
+fn test_a_pages_labels_are_read_again_at_once_however_many_entries() {
+    let looks = |entries: usize| {
+        let (state, _tmp) = state();
+        let scout = new_agent(&state, "scout-agent", json!({}));
+        let release = board(&state, "release-board", "area:work", "work");
+        let figures = remember(&state, "figures", "work", "the figures");
+        let sealed = remember(&state, "sealed", "work", "the sealed plan");
+        for _ in 0..entries {
+            entry_carrying(&state, &scout, &release, &figures, "live");
+            entry_carrying(&state, &scout, &release, &figures, "held");
+        }
+        entry_carrying(&state, &scout, &release, &sealed, "live");
+        state
+            .store
+            .set_episode_scopes(&owner(), std::slice::from_ref(&sealed), "private")
+            .unwrap();
+        super::super::work_taken_for_test();
+        let page = tool(&state, "board", json!({"name": "release-board"})).unwrap();
+        let page_reads = super::super::work_taken_for_test()
+            .get("labels read again")
+            .copied()
+            .unwrap_or(0);
+        assert_eq!(page.matches("withheld").count(), 1, "{page}");
+        let described = tool(&state, "agent", json!({"name": "scout-agent"})).unwrap();
+        let describe_reads = super::super::work_taken_for_test()
+            .get("labels read again")
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            described.contains(&format!(
+                "{entries} board entr{} held or proposed",
+                if entries == 1 { "y" } else { "ies" }
+            )),
+            "{described}"
+        );
+        (page_reads, describe_reads)
+    };
+    let few = looks(1);
+    let many = looks(6);
+    assert_eq!(few, many, "1 entry each: {few:?}; 6 each: {many:?}");
+    assert_eq!(few, (1, 1));
+}
+
+/// DESCRIBING AN AGENT READS ONLY ITS OWN: its standing orders are the only
+/// ones read and viewed, however many other agents' there are, and the
+/// agents are looked at once however long its talk list is.
+#[test]
+fn test_describing_an_agent_reads_only_its_own_orders_and_the_agents_once() {
+    let looks = |others: usize| {
+        let (state, _tmp) = state();
+        let helper = new_agent(&state, "helper-agent", json!({}));
+        let busy = new_agent(&state, "busy-agent", json!({}));
+        let mut input = super::super::order_tests::order_in(
+            &state,
+            &helper,
+            super::super::order_tests::daily(),
+            None,
+        );
+        input.name = "the helper's order".into();
+        state.store.order_create(&owner(), &input).unwrap();
+        let mut talk = vec![json!("owner")];
+        for i in 0..others {
+            let peer = new_agent(&state, &format!("peer-{i}"), json!({}));
+            talk.push(json!(peer.id));
+            let mut input = super::super::order_tests::order_in(
+                &state,
+                &busy,
+                super::super::order_tests::daily(),
+                None,
+            );
+            input.name = format!("busy order {i}");
+            state.store.order_create(&owner(), &input).unwrap();
+        }
+        let cleared = Clearance::check(&json!({"memory": "none", "talk": talk})).unwrap();
+        state
+            .store
+            .agent_clearance_set(&owner(), &helper.id, &cleared)
+            .unwrap();
+        let (key, _) = admin(&state, "cli");
+        unlock(&state, &key);
+        let _me = hearthloom_core::store::enter_viewer(&format!("key:{key}"));
+        super::super::work_taken_for_test();
+        let described = tool(&state, "agent", json!({"name": "helper-agent"})).unwrap();
+        let work = super::super::work_taken_for_test();
+        assert!(described.contains("the helper's order"), "{described}");
+        assert!(!described.contains("busy order"), "{described}");
+        assert!(
+            described.contains(&format!("may message ({}):", others + 1)),
+            "{described}"
+        );
+        (
+            work.get("order view").copied().unwrap_or(0),
+            work.get("agent list").copied().unwrap_or(0),
+        )
+    };
+    let few = looks(1);
+    let many = looks(5);
+    assert_eq!(few, many, "1 other: {few:?}; 5 others: {many:?}");
+    assert_eq!(few.0, 1, "only its own order is viewed");
 }
 
 /// The ids a `board` result lists are what `transcript_reads` labels.

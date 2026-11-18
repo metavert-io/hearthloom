@@ -1298,8 +1298,9 @@ the design log 2026-07-14.
   must return the same `Completion`, usage included, as `complete` — or
   not override it (why `custom` endpoints are not streamed).
   (g) ASK AS COORDINATOR (daemon `agents/coordinator.rs`): THREE ROSTER
-  HANDLES, READS ONLY — `agents {query?, state?}` (find), `agent {name}`
-  (describe), `board {name?, before?, entry?, from?}` (read) — in the
+  HANDLES, READS ONLY — `agents {query?, state?, after?}` (find), `agent
+  {name, section?, from?}` (describe), `board {name?, before?, entry?,
+  from?}` (read) — in the
   RLM's handle set, never MCP tools; a later kind of agent (Claude Code sessions) joins
   `all_agents` and shows through them unchanged. Only the OWNER'S asks
   reach them: `run_query` refuses them for an asker the server didn't name
@@ -1327,7 +1328,16 @@ the design log 2026-07-14.
   to read it whole, and the cursor to earlier ones (from the oldest shown)
   always kept — the preview cut used to drop the newest entries and the
   cursor; a long entry or the board's own text is read whole a stretch at
-  a time (`entry`, `from`), under the page's rules. For briefs, `transcript_reads` labels a
+  a time (`entry`, `from`), under the page's rules. `agents` and `agent`
+  are budgeted the same way (`Fill`): whole items while they fit, then the
+  call for the rest (`after`; `section` + `from`) — never cut by the
+  preview; a line longer than `LINE_BYTES` goes on over the items after it
+  in `agent` (`split_line`), and in `agents` ends with the `agent` call
+  that shows it whole. A page's entries have their labels read again at once
+  (`shown_while_locked` over the page, never per entry), and what waits
+  for the owner is counted before any limit (`pending_approval_counts`).
+  A hand-off naming an agent Ask may not use — switched off too — is
+  refused, never given to another. For briefs, `transcript_reads` labels a
   board read by its note id (`BOARD_WORDS`: only an agent cleared for the
   board takes it) and by the carried labels of every agent entry it listed
   (`coordinator::entry_ids`; never the owner's `OWNER_WORDS` labels, which
@@ -1341,7 +1351,16 @@ the design log 2026-07-14.
   /v1/boards`, `/v1/boards/{name}/entries`), as the owner's entry. A new
   board is made ONCE (`postPlan`): the length is checked before anything
   is written, and the board made is picked at once, so a failed entry
-  write is tried again on it, never by making it again. Ask
+  write is tried again on it, never by making it again; a form cancelled
+  while a request is out updates nothing, and its post still lands. Only an active
+  board is offered, and a new board never takes a name a board holds
+  already, an archived one too (`planBoardChoice`; a vaulted board isn't
+  listed while the vault is locked, so its name can be offered then, and
+  the server refuses it as a duplicate). The notes beside the
+  agents a plan names FAIL CLOSED: a board whose readers can't be read
+  never says an agent can read it (`agentNotes`), and only the latest
+  check for the board picked now, while the form is still there, writes
+  them (`agentChecker`). Ask
   never writes on a board or messages an agent; the plan's progress is the
   agents' own entries.
 - **AN ASK CONVERSATION IS PRIVATE AS A WHOLE (Jon 2026-10-06).** One

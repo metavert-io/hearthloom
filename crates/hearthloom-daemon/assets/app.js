@@ -2,7 +2,9 @@
 // one vendored library, loaded only on the constellation view).
 
 import { handOver, openLinks, openExternal } from "/assets/ember-shell.js";
-import { NEW_BOARD, planClean, planSteps, planText, postPlan } from "/assets/plan.js";
+import {
+  NEW_BOARD, agentChecker, planBoardChoice, planClean, planSteps, planText, postPlan,
+} from "/assets/plan.js";
 
 const API = "";
 const SOURCE_HUES = {
@@ -227,7 +229,8 @@ async function bindCharts(root, charts, askId) {
 }
 
 /* ————— a plan Ask drafted → the owner's own entry on a board ————— */
-// The text and the post live in plan.js (tested in Node); the form is here.
+// The text, the board picked, the agents' notes and the post live in
+// plan.js (tested in Node); the form is here.
 function bindPlan(el, spec) {
   const n = planSteps(spec).length;
   el.innerHTML = `<button class="btn ask-action-btn">📋 put this plan on a board (${n} step${n === 1 ? "" : "s"})</button>
@@ -253,51 +256,53 @@ async function openPlanForm(el, spec) {
       </div>
     </div>`;
   const q = (s) => el.querySelector(s);
-  const say = (t) => { q(".ask-plan-say").textContent = t; };
+  const form = q(".ask-plan");
+  // cancelled (or the panel redrawn) while a request was out: nothing to update
+  const alive = () => el.contains(form);
+  const say = (t) => { if (alive()) q(".ask-plan-say").textContent = t; };
   q(".ask-plan-text").value = planText(spec);
   q(".ask-plan-cancel").onclick = () => bindPlan(el, spec);
   const [listed, roster] = await Promise.all([
     api("/v1/boards").catch((err) => { say(`✗ ${err.message}`); return {}; }),
     api("/v1/agents/roster").catch(() => ({ agents: [] })),
   ]);
-  const boards = (listed.boards || []).map((b) => b.board).filter((b) => b && b.status === "active");
-  const wanted = planClean(spec.board, 64);
-  const known = boards.some((b) => b.name === wanted);
+  if (!alive()) return;
+  // the board Ask named, if it is one agents can write on; never a new
+  // board under a name a board has already (an archived one too)
+  const choice = planBoardChoice((listed.boards || []).map((b) => b.board), spec.board);
   q(".ask-plan-board").innerHTML = [
-    ...boards.map((b) => `<option value="${esc(b.name)}"${b.name === wanted ? " selected" : ""}>${esc(b.title || b.name)} (${esc(b.name)})</option>`),
-    `<option value="${NEW_BOARD}"${known || (boards.length && !wanted) ? "" : " selected"}>＋ a new board…</option>`,
+    ...choice.boards.map((b) => `<option value="${esc(b.name)}"${b.name === choice.pick ? " selected" : ""}>${esc(b.title || b.name)} (${esc(b.name)})</option>`),
+    `<option value="${NEW_BOARD}"${choice.pick === NEW_BOARD ? " selected" : ""}>＋ a new board…</option>`,
   ].join("");
+  if (choice.note) say(choice.note);
   const ch = listed.compartment_choices || {};
   q(".ask-plan-compartment").innerHTML = [
     ...(ch.areas || []).map((a) => `<option value="area:${esc(a)}">area: ${esc(a)}</option>`),
     ...(ch.projects || []).map((p) => `<option value="project:${esc(p.name)}">project: ${esc(p.name)}</option>`),
     ...(ch.sources || []).map((s) => `<option value="source:${esc(s)}">source: ${esc(s)}</option>`),
   ].join("");
-  if (wanted && !known) q(".ask-plan-name").value = wanted.toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-  const cards = roster.agents || [];
-  const named = [...new Set(planSteps(spec).map((s) => planClean(s.agent, 60)).filter(Boolean))];
+  if (choice.name) q(".ask-plan-name").value = choice.name;
   // each agent the plan names: is it yours, is it stopped, can it read the
-  // board picked (its clearance names it — the board's `readers`)?
-  const checkAgents = async () => {
-    const board = q(".ask-plan-board").value;
-    q(".ask-plan-new").hidden = board !== NEW_BOARD;
-    let readers = null;
-    if (board !== NEW_BOARD) {
-      const got = await api(`/v1/boards/${encodeURIComponent(board)}`).catch(() => null);
-      readers = got ? (got.readers || []).map((r) => String(r.name || "").toLowerCase()) : null;
-    }
-    q(".ask-plan-agents").innerHTML = named.map((name) => {
-      const card = cards.find((c) => String(c.name || "").toLowerCase() === name.toLowerCase());
-      let note = "can read this board";
-      if (!card) note = "no agent of yours has this name";
-      else if (card.stopped) note = "stopped — it takes no work until you start it again";
-      else if (board === NEW_BOARD) note = "name the new board in its clearance so it can read it";
-      else if (readers && !readers.includes(name.toLowerCase())) note = "can't read this board — its clearance doesn't name it";
-      return `<div>${esc(name)}: ${esc(note)}</div>`;
-    }).join("");
+  // board picked (its clearance names it — the board's `readers`)? Shown
+  // for the board picked now, while this form is still in place; untold
+  // when the board can't be read
+  const checkAgents = agentChecker({
+    named: [...new Set(planSteps(spec).map((s) => planClean(s.agent, 60)).filter(Boolean))],
+    cards: roster.agents || [],
+    alive,
+    picked: () => q(".ask-plan-board").value,
+    fetchBoard: (board) => api(`/v1/boards/${encodeURIComponent(board)}`),
+    show: (notes) => {
+      q(".ask-plan-agents").innerHTML = notes
+        .map(({ name, note }) => `<div>${esc(name)}: ${esc(note)}</div>`).join("");
+    },
+  });
+  const picked = () => {
+    q(".ask-plan-new").hidden = q(".ask-plan-board").value !== NEW_BOARD;
+    checkAgents();
   };
-  q(".ask-plan-board").onchange = checkAgents;
-  checkAgents();
+  q(".ask-plan-board").onchange = picked;
+  picked();
   q(".ask-plan-post").onclick = async () => {
     const post = q(".ask-plan-post");
     post.disabled = true;
@@ -313,11 +318,12 @@ async function openPlanForm(el, spec) {
         apiPost,
         // the new board exists now: pick it, so trying again posts on it
         made: (b) => {
+          if (!alive()) return;
           const pick = q(".ask-plan-board");
           pick.querySelector(`option[value="${NEW_BOARD}"]`).insertAdjacentHTML("beforebegin",
             `<option value="${esc(b.name)}">${esc(b.title || b.name)} (${esc(b.name)})</option>`);
           pick.value = b.name;
-          q(".ask-plan-new").hidden = true;
+          picked();
         },
       });
       el.innerHTML = `<span class="meta">✓ posted on the board ${esc(board)} as your entry — your agents' progress shows there as their own entries</span>`;

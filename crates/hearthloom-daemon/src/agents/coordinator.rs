@@ -33,6 +33,16 @@
 //!   the entries' own labels — and the board's, by its note id — go on what
 //!   a brief carries (`clearance::transcript_reads`). Agents' words are
 //!   written on one line each, quoted, so none can pass for another line.
+//! - EVERY RESULT FITS WHAT ASK IS SHOWN (`RESULT_BYTES`): whole items
+//!   while they fit, then the call for the rest — a board's earlier entries
+//!   (`before`), the next agents (`after`), the rest of a description
+//!   (`section`, `from`) — so the preview's cut never drops anything. A line
+//!   longer than `LINE_BYTES` goes on over the next items of a description
+//!   (`split_line`), and in `agents` ends with the call that describes the
+//!   agent, which shows all of it.
+//! - CAPPED READS: what waits for the owner is counted before any limit
+//!   (`pending_approval_counts`), a page's entries have their labels read
+//!   again at once, and a description reads only its agent's own orders.
 //!
 //! A later phase lists Claude Code sessions as agents: they join `all_agents`
 //! and these handles show them with no change here.
@@ -82,6 +92,20 @@ const REPORTS: usize = 5;
 const WAITING_LISTED: usize = 10;
 /// How many waiting board entries one read takes (to the end).
 const ENTRIES_READ: usize = 1000;
+/// The longest one line of an `agents` or `agent` result is (bytes). Like a
+/// `board` page, those results are budgeted to `RESULT_BYTES` BEFORE they
+/// are written — whole items while they fit, then the way on (`after` for
+/// `agents`, `section` and `from` for `agent`) — so the cut Ask's preview
+/// makes never drops what comes last. A longer line of `agent` goes on over
+/// the items after it (`split_line`); one of `agents` is cut, ending with
+/// the `agent` call that shows it whole (`clip_line_or`).
+const LINE_BYTES: usize = 600;
+/// What begins a line of `agent` that goes on from the one above it.
+const GOES_ON: &str = "… ";
+/// The longest `query` `agents` takes (characters): the way on repeats it.
+const QUERY_CHARS: usize = 100;
+/// How many boards "waits for you" names (all are counted).
+const BOARDS_NAMED: usize = 5;
 
 /// Run one roster handle for Ask (off the runtime: it reads the store).
 pub fn run(state: &AppState, tool: &str, args: &Value) -> Result<String> {
@@ -118,6 +142,99 @@ fn line(text: &str, max: usize) -> String {
         format!("{}…", one.chars().take(max).collect::<String>())
     } else {
         one
+    }
+}
+
+/// `text` cut to at most `max` bytes, between characters, marked when cut.
+fn clip_line(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    format!("{}…", clip_bytes(text, max.saturating_sub('…'.len_utf8())))
+}
+
+/// `text` cut to at most `max` bytes as `clip_line` cuts it, a cut one
+/// ending with `rest` — the call that shows it whole.
+fn clip_line_or(text: &str, max: usize, rest: &str) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let room = max.saturating_sub('…'.len_utf8() + 1 + rest.len());
+    format!("{}… {rest}", clip_bytes(text, room))
+}
+
+/// `text` as lines of at most `max` bytes, each after the first beginning
+/// `GOES_ON`: cut between characters, after a space when one is in the
+/// line's later half — so a long line is shown whole, a line at a time
+/// (joined without that mark, the lines are `text`).
+fn split_line(text: &str, max: usize) -> Vec<String> {
+    if text.len() <= max {
+        return vec![text.to_string()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let first = lines.is_empty();
+        let room = if first {
+            max
+        } else {
+            max.saturating_sub(GOES_ON.len())
+        };
+        let mut piece = clip_bytes(rest, room);
+        if piece.len() < rest.len() {
+            if let Some(space) = piece.rfind(' ').filter(|&at| at >= piece.len() / 2) {
+                piece = &piece[..=space];
+            }
+        }
+        if piece.is_empty() {
+            // room for no character: one goes on alone
+            piece = &rest[..rest.chars().next().map_or(rest.len(), char::len_utf8)];
+        }
+        lines.push(if first {
+            piece.to_string()
+        } else {
+            format!("{GOES_ON}{piece}")
+        });
+        rest = &rest[piece.len()..];
+    }
+    lines
+}
+
+/// Lines written within `room` bytes (each with its line break): an item's
+/// lines go in whole or not at all, and the first item always goes in — cut
+/// to its share of the room if it must be — so every result moves on.
+struct Fill {
+    room: usize,
+    lines: Vec<String>,
+}
+
+impl Fill {
+    fn new(room: usize) -> Self {
+        Fill {
+            room,
+            lines: Vec::new(),
+        }
+    }
+
+    /// Write an item's lines if they fit (or it is the first); whether it
+    /// was written.
+    fn take(&mut self, item: &[String]) -> bool {
+        let size: usize = item.iter().map(|l| l.len() + 1).sum();
+        if size <= self.room {
+            self.room -= size;
+            self.lines.extend(item.iter().cloned());
+            return true;
+        }
+        if !self.lines.is_empty() || item.is_empty() {
+            return false;
+        }
+        let share = (self.room / item.len()).saturating_sub(1);
+        for l in item {
+            let cut = clip_line(l, share);
+            self.room = self.room.saturating_sub(cut.len() + 1);
+            self.lines.push(cut);
+        }
+        true
     }
 }
 
@@ -159,7 +276,15 @@ struct Seen {
 }
 
 impl Seen {
-    fn of(state: &AppState, hosts: &Hosts, agent: AgentRow, open: bool, listed: usize) -> Self {
+    /// One look at an agent. Its tasks that can't be read fail the look —
+    /// never read as nothing running or waiting, which would say it is idle.
+    fn of(
+        state: &AppState,
+        hosts: &Hosts,
+        agent: AgentRow,
+        open: bool,
+        listed: usize,
+    ) -> Result<Self> {
         let host = hosts.of(state, &agent.id);
         let stop = match state.store.agent_stop(&agent.id) {
             Ok(Some(s)) if s.stopped => Some((s.why, s.by, s.at)),
@@ -178,21 +303,25 @@ impl Seen {
             .then(|| state.store.agent_charter(&agent.id).ok())
             .flatten()
             .map(|c| (c.role, c.strengths));
-        let tasks = state.store.agent_open_tasks(&agent.id, open, listed).ok();
-        let (running, waiting, waiting_total) = match tasks {
-            Some(t) => (t.running, t.waiting, t.waiting_total),
-            None => (Vec::new(), Vec::new(), 0),
-        };
-        Seen {
+        let tasks = state
+            .store
+            .agent_open_tasks(&agent.id, open, listed)
+            .map_err(|e| {
+                anyhow!(
+                    "what {} runs and has waiting couldn't be read: {e:#}",
+                    line(&agent.name, 60)
+                )
+            })?;
+        Ok(Seen {
             agent,
             host,
             stop,
             may_not,
             role,
-            running,
-            waiting,
-            waiting_total,
-        }
+            running: tasks.running,
+            waiting: tasks.waiting,
+            waiting_total: tasks.waiting_total,
+        })
     }
 
     fn is(&self, wanted: &str) -> bool {
@@ -286,7 +415,9 @@ fn report_line(r: &hearthloom_core::store::ReportRef) -> String {
     )
 }
 
-/// `agents {query?, state?}` — FIND: the owner's agents, wherever they live.
+/// `agents {query?, state?, after?}` — FIND: the owner's agents, wherever
+/// they live, as many as fit in `RESULT_BYTES` (each whole), then the way on
+/// to the rest (`after`: the last agent shown).
 fn find(state: &AppState, args: &Value) -> Result<String> {
     let open = !state.store.vault_status().0;
     let wanted = arg(args, "state").map(str::to_lowercase);
@@ -295,7 +426,11 @@ fn find(state: &AppState, args: &Value) -> Result<String> {
             return Err(anyhow!("state must be one of {}", STATES.join(", ")));
         }
     }
-    let words: Vec<String> = arg(args, "query")
+    let query = arg(args, "query");
+    if query.is_some_and(|q| q.chars().count() > QUERY_CHARS) {
+        return Err(anyhow!("query is at most {QUERY_CHARS} characters"));
+    }
+    let words: Vec<String> = query
         .map(|q| q.split_whitespace().map(str::to_lowercase).collect())
         .unwrap_or_default();
     let hosts = Hosts::default();
@@ -304,44 +439,13 @@ fn find(state: &AppState, args: &Value) -> Result<String> {
         return Ok("the user has no agents yet (they are set up on ☰ → Agents)".into());
     }
     let total = all.len();
-    let mut lines = Vec::new();
-    let mut shown = 0usize;
+    let mut matching = Vec::new();
     for (agent, _) in all {
-        let seen = Seen::of(state, &hosts, agent, open, 0);
+        let seen = Seen::of(state, &hosts, agent, open, 0)?;
         if wanted.as_deref().is_some_and(|w| !seen.is(w)) || !seen.matches(&words) {
             continue;
         }
-        shown += 1;
-        let mut head = format!(
-            "- {} ({}) · {} {}",
-            line(&seen.agent.name, 60),
-            seen.agent.id,
-            seen.harness_label(),
-            where_it_runs(state, &seen.host)
-        );
-        if !seen.agent.enabled {
-            head.push_str(" · switched off");
-        }
-        if let Some(stop) = seen.stop_line() {
-            head.push_str(&format!(" · {stop}"));
-        }
-        head.push_str(&format!(
-            " · {} · running {}, waiting {}",
-            seen.may_use_line(),
-            seen.running.len(),
-            seen.waiting_total
-        ));
-        lines.push(head);
-        match seen.role_line() {
-            Some(role) => lines.push(format!("  {role}")),
-            None if seen.role.is_none() => {
-                lines.push("  (how it is set up shows only with the vault open)".into())
-            }
-            None => {}
-        }
-        if let Ok(Some(r)) = state.store.agent_last_report(&seen.agent.id, open) {
-            lines.push(format!("  last report: {}", report_line(&r)));
-        }
+        matching.push(seen);
     }
     let filter = match (&wanted, words.is_empty()) {
         (None, true) => String::new(),
@@ -354,22 +458,115 @@ fn find(state: &AppState, args: &Value) -> Result<String> {
             if words.is_empty() {
                 String::new()
             } else {
-                format!(" \"{}\"", words.join(" "))
+                format!(" \"{}\"", line(&words.join(" "), QUERY_CHARS))
             }
         ),
     };
-    if shown == 0 {
+    if matching.is_empty() {
         return Ok(format!(
             "no agent{filter} — the user has {total} agent{} in all",
             if total == 1 { "" } else { "s" }
         ));
     }
-    Ok(format!(
-        "{shown} of the user's {total} agent{}{filter} (\"Ask may use\" says whether `delegate` \
-         may hand it work; describe one with agent {{\"name\"}})\n{}",
+    // where this result starts: after the agent `after` names
+    let start = match arg(args, "after") {
+        None => 0,
+        Some(after) => {
+            matching
+                .iter()
+                .position(|s| s.agent.id == after)
+                .ok_or_else(|| {
+                    anyhow!("no agent {after:?}{filter} now — list them again without `after`")
+                })?
+                + 1
+        }
+    };
+    let head = format!(
+        "{} of the user's {total} agent{}{filter}{} (\"Ask may use\" says whether `delegate` \
+         may hand it work; describe one with agent {{\"name\"}})",
+        matching.len(),
         if total == 1 { "" } else { "s" },
-        lines.join("\n")
-    ))
+        match start.checked_sub(1).map(|i| &matching[i]) {
+            Some(before) => format!(", continuing after {}", line(&before.agent.name, 60)),
+            None => String::new(),
+        }
+    );
+    // the way on, with the same filter
+    let more = |after: &str| {
+        let mut call = serde_json::Map::new();
+        if !words.is_empty() {
+            call.insert("query".into(), Value::from(words.join(" ")));
+        }
+        if let Some(w) = &wanted {
+            call.insert("state".into(), Value::from(w.as_str()));
+        }
+        call.insert("after".into(), Value::from(after));
+        format!("more agents: agents {}", Value::Object(call))
+    };
+    let longest_id = matching.iter().map(|s| s.agent.id.len()).max().unwrap_or(0);
+    let mut fill = Fill::new(
+        RESULT_BYTES.saturating_sub(head.len() + 1 + more(&"x".repeat(longest_id)).len() + 1),
+    );
+    let mut next = start;
+    for seen in &matching[start..] {
+        if !fill.take(&agent_lines(state, seen, open)) {
+            break;
+        }
+        next += 1;
+    }
+    let mut out = vec![head];
+    out.extend(fill.lines);
+    if next < matching.len() {
+        out.push(more(&matching[next - 1].agent.id));
+    }
+    Ok(out.join("\n"))
+}
+
+/// One agent as `agents` lists it: its line, its role (or that its setup
+/// shows only with the vault open) and its last report, each line at most
+/// `LINE_BYTES` — a longer one cut, ending with the `agent` call that shows
+/// it whole (every line here is part of the agent's description).
+fn agent_lines(state: &AppState, seen: &Seen, open: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut head = format!(
+        "- {} ({}) · {} {}",
+        line(&seen.agent.name, 60),
+        seen.agent.id,
+        seen.harness_label(),
+        where_it_runs(state, &seen.host)
+    );
+    if !seen.agent.enabled {
+        head.push_str(" · switched off");
+    }
+    // the stop's words last: a cut keeps what comes before them
+    head.push_str(&format!(
+        " · {} · running {}, waiting {}",
+        seen.may_use_line(),
+        seen.running.len(),
+        seen.waiting_total
+    ));
+    if let Some(stop) = seen.stop_line() {
+        head.push_str(&format!(" · {stop}"));
+    }
+    lines.push(head);
+    match seen.role_line() {
+        Some(role) => lines.push(format!("  {role}")),
+        None if seen.role.is_none() => {
+            lines.push("  (how it is set up shows only with the vault open)".into())
+        }
+        None => {}
+    }
+    if let Ok(Some(r)) = state.store.agent_last_report(&seen.agent.id, open) {
+        lines.push(format!("  last report: {}", report_line(&r)));
+    }
+    let whole = format!(
+        "(all of it: agent {})",
+        serde_json::json!({"name": seen.agent.id})
+    );
+    lines
+        .iter()
+        .map(|l| clip_line_or(l, LINE_BYTES, &whole))
+        .collect()
 }
 
 /// A task as a line: its request is the owner's words (Ask's hand-offs are
@@ -390,19 +587,120 @@ fn task_line(t: &hearthloom_core::store::AgentTaskRow) -> String {
     )
 }
 
-/// `agent {name}` — DESCRIBE one agent.
+/// One part of `agent`'s description: its name (`section`), a title line
+/// (shown with its first item, or alone when it has none) and its items,
+/// one line each — a line longer than `LINE_BYTES` going on over the items
+/// after it (`split_line`), so `from` reaches all of it.
+struct Part {
+    key: &'static str,
+    title: Option<String>,
+    items: Vec<String>,
+}
+
+impl Part {
+    fn new(key: &'static str, title: Option<String>, items: Vec<String>) -> Self {
+        Part {
+            key,
+            title,
+            items: items
+                .iter()
+                .flat_map(|l| split_line(l, LINE_BYTES))
+                .collect(),
+        }
+    }
+}
+
+/// `agent {name, section?, from?}` — DESCRIBE one agent: what it is and
+/// does first (`about`: where it runs, its state, whether Ask may use it,
+/// what waits for the user, how it is set up), then its running and waiting
+/// tasks, standing orders, recent reports and — with the vault open — whom
+/// it may message and the boards it may use; as much as fits in
+/// `RESULT_BYTES`, then the way on (`section`, `from`) to the rest.
 fn describe(state: &AppState, args: &Value) -> Result<String> {
     let name = arg(args, "name")
         .or_else(|| arg(args, "id"))
         .ok_or_else(|| anyhow!("agent needs args.name (an agent's name or id)"))?;
     let open = !state.store.vault_status().0;
-    let agent = super::supervision::find(state, name)?;
+    // one look at the agents for the whole description (the talk list's
+    // names come from it too)
+    let all = super::all_agents(state);
+    let agent = super::supervision::find_in(&all, name)?;
     let hosts = Hosts::default();
-    let seen = Seen::of(state, &hosts, agent, open, WAITING_LISTED);
+    let seen = Seen::of(state, &hosts, agent, open, WAITING_LISTED)?;
+    let parts = description(state, &all, &hosts, &seen, open)?;
+    let section = arg(args, "section").unwrap_or("about");
+    let from = from_arg(args)?.unwrap_or(0);
+    let at = parts.iter().position(|p| p.key == section).ok_or_else(|| {
+        anyhow!(
+            "section is one of {}",
+            parts.iter().map(|p| p.key).collect::<Vec<_>>().join(", ")
+        )
+    })?;
     let a = &seen.agent;
-    let mut out = vec![format!("{} ({})", line(&a.name, 60), a.id)];
+    let head = if at == 0 && from == 0 {
+        format!("{} ({})", line(&a.name, 60), a.id)
+    } else {
+        format!(
+            "{} ({}) — continued: {section} from item {from}",
+            line(&a.name, 60),
+            a.id
+        )
+    };
+    let more = |key: &str, from: usize| {
+        format!(
+            "more: agent {}",
+            serde_json::json!({"name": a.id, "section": key, "from": from})
+        )
+    };
+    let longest = parts.iter().map(|p| p.key.len()).max().unwrap_or(0);
+    let mut fill = Fill::new(
+        RESULT_BYTES
+            .saturating_sub(head.len() + 1 + more(&"x".repeat(longest), usize::MAX).len() + 1),
+    );
+    let mut next = None;
+    'parts: for (i, part) in parts.iter().enumerate().skip(at) {
+        let first = if i == at { from } else { 0 };
+        if part.items.is_empty() {
+            if let (0, Some(title)) = (first, &part.title) {
+                if !fill.take(std::slice::from_ref(title)) {
+                    next = Some((part.key, 0));
+                    break 'parts;
+                }
+            }
+            continue;
+        }
+        for (j, item) in part.items.iter().enumerate().skip(first) {
+            // a title goes in with its first item, never alone
+            let lines = match (&part.title, j == 0) {
+                (Some(title), true) => vec![title.clone(), item.clone()],
+                _ => vec![item.clone()],
+            };
+            if !fill.take(&lines) {
+                next = Some((part.key, j));
+                break 'parts;
+            }
+        }
+    }
+    let mut out = vec![head];
+    out.extend(fill.lines);
+    if let Some((key, from)) = next {
+        out.push(more(key, from));
+    }
+    Ok(out.join("\n"))
+}
+
+/// Everything `agent` says of one agent, in the order shown (`Part`).
+fn description(
+    state: &AppState,
+    all: &[(AgentRow, String)],
+    hosts: &Hosts,
+    seen: &Seen,
+    open: bool,
+) -> Result<Vec<Part>> {
+    let a = &seen.agent;
+    let mut about = Vec::new();
     let harness = super::harness(&a.harness);
-    out.push(format!(
+    about.push(format!(
         "harness: {}{}",
         seen.harness_label(),
         match harness.map(|h| h.depth) {
@@ -412,8 +710,8 @@ fn describe(state: &AppState, args: &Value) -> Result<String> {
             None => "",
         }
     ));
-    out.push(format!("where: {}", where_it_runs(state, &seen.host)));
-    out.push(format!(
+    about.push(format!("where: {}", where_it_runs(state, &seen.host)));
+    about.push(format!(
         "state: {}",
         match seen.stop_line() {
             Some(stop) => {
@@ -426,9 +724,18 @@ fn describe(state: &AppState, args: &Value) -> Result<String> {
             None => "on".into(),
         }
     ));
-    out.push(seen.may_use_line());
+    about.push(seen.may_use_line());
+    about.push(format!(
+        "waits for you: {}",
+        waits_for_owner(state, a, open)?
+    ));
+    about.push(format!(
+        "unread in its inbox: {}",
+        state.store.agent_unread_count(&a.id)?
+    ));
     // how it is set up: with the vault open (the role and strengths of an
     // agent Ask may use excepted — its prompt carries them)
+    let mut setup = Vec::new();
     if open {
         let charter = state.store.agent_charter(&a.id).unwrap_or_default();
         let mut parts = Vec::new();
@@ -456,7 +763,7 @@ fn describe(state: &AppState, args: &Value) -> Result<String> {
                 }
             ));
         }
-        out.push(format!(
+        about.push(format!(
             "charter: {}",
             if parts.is_empty() {
                 "none set".into()
@@ -474,128 +781,146 @@ fn describe(state: &AppState, args: &Value) -> Result<String> {
                     }
                     MemoryLevel::None => "none (it is told only the user's own words)".into(),
                 };
-                let talk = if c.talk.is_empty() {
-                    "no one".to_string()
-                } else {
-                    c.talk
-                        .iter()
-                        .map(|t| talk_name(state, t))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                out.push(format!("clearance: memory {memory} · may message {talk}"));
-                out.push(format!(
-                    "boards it may use: {}",
-                    if c.boards.is_empty() {
-                        "none".to_string()
+                about.push(format!("clearance: memory {memory}"));
+                // the talk list by name, from the one look at the agents
+                let names: BTreeMap<&str, &str> = all
+                    .iter()
+                    .map(|(agent, _)| (agent.id.as_str(), agent.name.as_str()))
+                    .collect();
+                let talk: Vec<String> = c
+                    .talk
+                    .iter()
+                    .map(|t| {
+                        if t == hearthloom_core::store::TALK_OWNER {
+                            "- the user".to_string()
+                        } else {
+                            format!(
+                                "- {}",
+                                names
+                                    .get(t.as_str())
+                                    .map_or_else(|| t.clone(), |n| line(n, 60))
+                            )
+                        }
+                    })
+                    .collect();
+                setup.push(Part::new(
+                    "talk",
+                    Some(if talk.is_empty() {
+                        "may message: no one".into()
                     } else {
-                        format!("{} (read one with board {{\"name\"}})", c.boards.join(", "))
-                    }
+                        format!("may message ({}):", talk.len())
+                    }),
+                    talk,
+                ));
+                let boards: Vec<String> = c.boards.iter().map(|b| format!("- {b}")).collect();
+                setup.push(Part::new(
+                    "boards",
+                    Some(if boards.is_empty() {
+                        "boards it may use: none".into()
+                    } else {
+                        format!(
+                            "boards it may use ({}; read one with board {{\"name\"}}):",
+                            boards.len()
+                        )
+                    }),
+                    boards,
                 ));
             }
-            Err(_) => out.push("clearance: it couldn't be read (it counts as none)".into()),
+            Err(_) => about.push("clearance: it couldn't be read (it counts as none)".into()),
         }
     } else {
         if let Some(role) = seen.role_line() {
-            out.push(format!("charter: {role}"));
+            about.push(format!("charter: {role}"));
         }
-        out.push(
+        about.push(
             "how it is set up (charter, clearance, boards) shows only with the vault open".into(),
         );
     }
-    out.push(format!("running now ({}):", seen.running.len()));
-    out.extend(seen.running.iter().map(task_line));
-    if seen.waiting_total > 0 {
-        out.push(format!(
-            "waiting ({} in all{}):",
-            seen.waiting_total,
-            if seen.waiting_total > seen.waiting.len() {
-                format!(", the newest {} shown", seen.waiting.len())
-            } else {
-                String::new()
-            }
-        ));
-        out.extend(seen.waiting.iter().map(task_line));
-    } else {
-        out.push("waiting: nothing".into());
-    }
-    // its standing orders: the owner's names and states (never a failed
-    // run's error text, which the run wrote)
-    let orders = super::orders::list_view(state)?;
-    let mine: Vec<&Value> = orders["orders"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|o| o["order"]["agent_id"].as_str() == Some(a.id.as_str()))
+    let mut parts = vec![Part::new("about", None, about)];
+    parts.push(Part::new(
+        "running",
+        Some(format!("running now ({}):", seen.running.len())),
+        seen.running.iter().map(task_line).collect(),
+    ));
+    parts.push(Part::new(
+        "waiting",
+        Some(if seen.waiting_total == 0 {
+            "waiting: nothing".into()
+        } else {
+            format!(
+                "waiting ({} in all{}):",
+                seen.waiting_total,
+                if seen.waiting_total > seen.waiting.len() {
+                    format!(", the newest {} shown", seen.waiting.len())
+                } else {
+                    String::new()
+                }
+            )
+        }),
+        seen.waiting.iter().map(task_line).collect(),
+    ));
+    // its standing orders, only its own read and viewed: the owner's names
+    // and states (never a failed run's error text, which the run wrote)
+    let orders: Vec<String> = super::orders::agent_view(state, &a.id, hosts)?
+        .iter()
+        .map(order_line)
         .collect();
-    out.push(format!("standing orders ({}):", mine.len()));
-    for o in mine {
-        let state_name = o["state"].as_str().unwrap_or("?");
-        let why = match state_name {
-            "failing" => "its last run failed — see it on the Agents page".to_string(),
-            _ => line(o["why"].as_str().unwrap_or(""), 160),
-        };
-        let mut l = format!(
-            "- {}: {state_name}",
-            line(o["order"]["name"].as_str().unwrap_or("?"), 60)
-        );
-        if !why.is_empty() {
-            l.push_str(&format!(" — {why}"));
-        }
-        if let Some(next) = o["next_run"].as_str() {
-            l.push_str(&format!("; next run {next}"));
-        }
-        if let Some(status) = o["last_run"]["status"].as_str() {
-            l.push_str(&format!(
-                "; last run {status} ({})",
-                o["last_run"]["updated_at"].as_str().unwrap_or("?")
-            ));
-        }
-        out.push(l);
-    }
+    parts.push(Part::new(
+        "orders",
+        Some(format!("standing orders ({}):", orders.len())),
+        orders,
+    ));
     let reports = state.store.agent_reports(&a.id, open, REPORTS)?;
-    if reports.is_empty() {
-        out.push("recent reports: none".into());
-    } else {
-        out.push("recent reports (newest first; open one with read_episode):".into());
-        out.extend(reports.iter().map(|r| format!("- {}", report_line(r))));
-    }
-    out.push(format!(
-        "waits for you: {}",
-        waits_for_owner(state, a, open)?
+    parts.push(Part::new(
+        "reports",
+        Some(if reports.is_empty() {
+            "recent reports: none".into()
+        } else {
+            "recent reports (newest first; open one with read_episode):".into()
+        }),
+        reports
+            .iter()
+            .map(|r| format!("- {}", report_line(r)))
+            .collect(),
     ));
-    out.push(format!(
-        "unread in its inbox: {}",
-        state.store.agent_unread_count(&a.id)?
-    ));
-    Ok(out.join("\n"))
+    parts.extend(setup);
+    Ok(parts)
 }
 
-/// A talk-list entry by name: the owner, or an agent's name.
-fn talk_name(state: &AppState, entry: &str) -> String {
-    if entry == hearthloom_core::store::TALK_OWNER {
-        return "the user".into();
+/// A standing order as a line (`orders::view`): its name, state and runs.
+fn order_line(o: &Value) -> String {
+    let state_name = o["state"].as_str().unwrap_or("?");
+    let why = match state_name {
+        "failing" => "its last run failed — see it on the Agents page".to_string(),
+        _ => line(o["why"].as_str().unwrap_or(""), 160),
+    };
+    let mut l = format!(
+        "- {}: {state_name}",
+        line(o["order"]["name"].as_str().unwrap_or("?"), 60)
+    );
+    if !why.is_empty() {
+        l.push_str(&format!(" — {why}"));
     }
-    super::all_agents(state)
-        .into_iter()
-        .find(|(a, _)| a.id == entry)
-        .map(|(a, _)| line(&a.name, 60))
-        .unwrap_or_else(|| entry.to_string())
+    if let Some(next) = o["next_run"].as_str() {
+        l.push_str(&format!("; next run {next}"));
+    }
+    if let Some(status) = o["last_run"]["status"].as_str() {
+        l.push_str(&format!(
+            "; last run {status} ({})",
+            o["last_run"]["updated_at"].as_str().unwrap_or("?")
+        ));
+    }
+    l
 }
 
-/// What of this agent waits for the owner, counted in full: approvals,
-/// messages held, board entries held or proposed (under the vault rules —
-/// a locked viewer counts only an entry whose labels, read again, hold
-/// nothing of the vault, as the digest does).
+/// What of this agent waits for the owner, counted in full: approvals
+/// (every one the viewer may see, counted before any limit —
+/// `pending_approval_counts`), messages held, board entries held or
+/// proposed (under the vault rules — a locked viewer counts only an entry
+/// whose labels, read again, hold nothing of the vault, as the digest does:
+/// a page's labels read again at once, never a read per entry).
 fn waits_for_owner(state: &AppState, agent: &AgentRow, open: bool) -> Result<String> {
-    let approvals: Vec<Value> = state
-        .store
-        .pending_approvals(open)?
-        .into_iter()
-        .filter(|a| a["agent_id"].as_str() == Some(agent.id.as_str()))
-        .collect();
-    let starts = approvals.iter().filter(|a| a["kind"] == "dispatch").count();
-    let actions = approvals.len() - starts;
+    let (starts, actions) = state.store.pending_approval_counts(&agent.id, open)?;
     let held = state
         .store
         .messages_held_from(&format!("agent:{}", agent.id))?;
@@ -606,11 +931,19 @@ fn waits_for_owner(state: &AppState, agent: &AgentRow, open: bool) -> Result<Str
         let page = state
             .store
             .board_entries_waiting(cursor.as_ref(), ENTRIES_READ)?;
-        for (board, entry) in page.entries {
-            if entry.writer == writer
-                && (open
-                    || super::supervision::shown_while_locked_one(state, &entry.carried_labels()))
-            {
+        let its: Vec<_> = page
+            .entries
+            .into_iter()
+            .filter(|(_, entry)| entry.writer == writer)
+            .collect();
+        let shown = if open || its.is_empty() {
+            vec![true; its.len()]
+        } else {
+            let carried: Vec<_> = its.iter().map(|(_, e)| e.carried_labels()).collect();
+            super::supervision::shown_while_locked(state, &carried)
+        };
+        for ((board, _), shown) in its.into_iter().zip(shown) {
+            if shown {
                 *on_boards.entry(board.name).or_default() += 1;
             }
         }
@@ -634,10 +967,14 @@ fn waits_for_owner(state: &AppState, agent: &AgentRow, open: bool) -> Result<Str
     parts.push(if entries == 0 {
         "0 board entries held or proposed".into()
     } else {
+        let mut boards: Vec<String> = on_boards.keys().take(BOARDS_NAMED).cloned().collect();
+        if on_boards.len() > BOARDS_NAMED {
+            boards.push(format!("{} more", on_boards.len() - BOARDS_NAMED));
+        }
         format!(
             "{entries} board entr{} held or proposed (on {})",
             if entries == 1 { "y" } else { "ies" },
-            on_boards.keys().cloned().collect::<Vec<_>>().join(", ")
+            boards.join(", ")
         )
     });
     Ok(format!(
@@ -820,16 +1157,34 @@ fn page(state: &AppState, board: &BoardRow, before: Option<&str>, open: bool) ->
         + earlier_line(&"x".repeat(35)).len()
         + 1;
     let mut room = RESULT_BYTES.saturating_sub(fixed);
+    // whether each agent's entry may show while the vault is locked: the
+    // page's labels read again at once, never a read per entry
+    let locked_ok: Vec<bool> = if open {
+        vec![true; page.entries.len()]
+    } else {
+        let carried: Vec<_> = page
+            .entries
+            .iter()
+            .map(|e| {
+                if e.by_owner() || e.status == "refused" {
+                    Vec::new()
+                } else {
+                    e.carried_labels()
+                }
+            })
+            .collect();
+        super::supervision::shown_while_locked(state, &carried)
+    };
     // the newest first, while they fit; the newest is always shown — cut
     // to its head and the way to read it, if it must be
     let mut shown: Vec<(&BoardEntryRow, String, bool)> = Vec::new();
-    for e in page.entries.iter().rev() {
-        let (mut text, mut words) = entry_text(state, &board.name, e, open, ENTRY_PREVIEW_BYTES);
+    for (e, &ok) in page.entries.iter().zip(&locked_ok).rev() {
+        let (mut text, mut words) = entry_text(&board.name, e, open, ok, ENTRY_PREVIEW_BYTES);
         if text.len() + 1 > room {
             if !shown.is_empty() {
                 break;
             }
-            (text, words) = entry_text(state, &board.name, e, open, 0);
+            (text, words) = entry_text(&board.name, e, open, ok, 0);
         }
         room = room.saturating_sub(text.len() + 1);
         shown.push((e, text, words));
@@ -877,7 +1232,11 @@ fn read_entry(
         entry_by(&e),
         e.created_at
     );
-    if let Some(hidden) = entry_hidden(state, &e, open) {
+    let locked_ok = open
+        || e.by_owner()
+        || e.status == "refused"
+        || super::supervision::shown_while_locked_one(state, &e.carried_labels());
+    if let Some(hidden) = entry_hidden(&e, open, locked_ok) {
         return Ok(format!("{head}{OWNERS_WORDS_ONLY}\n{hidden}"));
     }
     let mark = if e.by_owner() { OWNERS_WORDS_ONLY } else { "" };
@@ -950,17 +1309,16 @@ fn entry_by(e: &BoardEntryRow) -> String {
 }
 
 /// Why an entry's text isn't shown, if it isn't: a refused one isn't on the
-/// board; an agent's whose labels, read again, hold anything of the vault is
-/// withheld while the vault is locked — with neither its section's name nor
-/// a proposal's target (its writer chose those words).
-fn entry_hidden(state: &AppState, e: &BoardEntryRow, open: bool) -> Option<&'static str> {
+/// board; an agent's whose labels, read again, hold anything of the vault
+/// (`locked_ok` false — `supervision::shown_while_locked`, read by the
+/// caller for a whole page at once) is withheld while the vault is locked —
+/// with neither its section's name nor a proposal's target (its writer
+/// chose those words).
+fn entry_hidden(e: &BoardEntryRow, open: bool, locked_ok: bool) -> Option<&'static str> {
     if e.status == "refused" {
         return Some("refused — not on the board");
     }
-    if !e.by_owner()
-        && !open
-        && !super::supervision::shown_while_locked_one(state, &e.carried_labels())
-    {
+    if !e.by_owner() && !open && !locked_ok {
         return Some("withheld: it carries what the user's vault holds — unlock to read it");
     }
     None
@@ -995,14 +1353,14 @@ fn entry_held(e: &BoardEntryRow) -> &'static str {
 /// to `body_bytes` with the way to read it whole; a refused or withheld one
 /// none (`entry_hidden`).
 fn entry_text(
-    state: &AppState,
     board: &str,
     e: &BoardEntryRow,
     open: bool,
+    locked_ok: bool,
     body_bytes: usize,
 ) -> (String, bool) {
     let head = format!("- {} · {} · {}", e.id, entry_by(e), e.created_at);
-    if let Some(hidden) = entry_hidden(state, e, open) {
+    if let Some(hidden) = entry_hidden(e, open, locked_ok) {
         return (format!("{head} · {hidden}"), false);
     }
     let text = hearthloom_core::one_line(&e.body);

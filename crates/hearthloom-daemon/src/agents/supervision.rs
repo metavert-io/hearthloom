@@ -181,16 +181,18 @@ pub fn enforce(state: &AppState) {
 /// An agent by its id, or by a name only one agent has (here or on another
 /// of the owner's nodes).
 pub fn find(state: &AppState, wanted: &str) -> Result<AgentRow> {
+    find_in(&super::all_agents(state), wanted)
+}
+
+/// `find` among agents already read (`all_agents`).
+pub(crate) fn find_in(agents: &[(AgentRow, String)], wanted: &str) -> Result<AgentRow> {
     let wanted = wanted.trim();
-    let agents: Vec<AgentRow> = super::all_agents(state)
-        .into_iter()
-        .map(|(a, _)| a)
-        .collect();
-    if let Some(a) = agents.iter().find(|a| a.id == wanted) {
+    if let Some((a, _)) = agents.iter().find(|(a, _)| a.id == wanted) {
         return Ok(a.clone());
     }
     let named: Vec<&AgentRow> = agents
         .iter()
+        .map(|(a, _)| a)
         .filter(|a| a.name.eq_ignore_ascii_case(wanted))
         .collect();
     match named.as_slice() {
@@ -842,6 +844,8 @@ pub(crate) fn shown_while_locked(
     state: &AppState,
     labels: &[Vec<hearthloom_core::store::ContentLabel>],
 ) -> Vec<bool> {
+    #[cfg(test)]
+    super::work_for_test("labels read again");
     let all: Vec<hearthloom_core::store::ContentLabel> = labels.iter().flatten().cloned().collect();
     let Ok(fresh) = state.store.labels_read_again(&all) else {
         return vec![false; labels.len()];
@@ -865,7 +869,8 @@ pub(crate) fn shown_while_locked(
 }
 
 /// One entry's answer (`shown_while_locked` for a single entry), for Ask's
-/// board reads.
+/// read of one entry — a page of them reads all its entries' labels at
+/// once.
 pub(crate) fn shown_while_locked_one(
     state: &AppState,
     labels: &[hearthloom_core::store::ContentLabel],

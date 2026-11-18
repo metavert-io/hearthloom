@@ -691,7 +691,10 @@ mod tests {
 
     /// The Ask panel's plan form makes a new board once: a plan too long
     /// for one entry makes no board, and a post that fails after the board
-    /// was made is tried again on that board, never by making it again.
+    /// was made is tried again on that board, never by making it again. It
+    /// also picks only an active board, never names a new board after one
+    /// that exists (archived too), and its agents' notes fail closed and
+    /// follow the board picked now.
     /// `tests/plan/post.mjs` runs the real plan.js in Node against a stubbed
     /// server; without Node on the machine the test says so and passes.
     #[test]

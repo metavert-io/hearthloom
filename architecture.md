@@ -702,13 +702,18 @@ handles let Ask find the owner's agents, see what they are doing and read
 the boards they work on — few handles with arguments, never one per
 question:
 
-- `agents {query?, state?}` (find): each agent's harness, host and whether
-  it is live, whether it is stopped, its role and strengths, whether Ask
-  may hand it work, running and waiting counts, and its last report.
-- `agent {name}` (describe): its charter, clearance dial (never its
-  compartments' contents), standing orders and their states, running and
-  waiting tasks, recent reports by memory id, its boards, and what waits
-  for the owner.
+- `agents {query?, state?, after?}` (find): each agent's harness, host and
+  whether it is live, whether it is stopped, its role and strengths,
+  whether Ask may hand it work, running and waiting counts, and its last
+  report. As many agents as fit in one result; `after` goes on from the
+  last one shown. A line too long for one (a charter at its limits) is cut
+  there, ending with the `agent` call that shows all of it.
+- `agent {name, section?, from?}` (describe): its state and what waits for
+  the owner first, then its charter and clearance dial (never its
+  compartments' contents), running and waiting tasks, standing orders and
+  their states, recent reports by memory id, whom it may message and its
+  boards. As much as fits in one result; `section` and `from` go on from
+  where it stopped, and a line too long for one goes on over the next.
 - `board {name?, before?, entry?, from?}` (read): the boards, or one
   board's text and its newest entries with who wrote each. A page is fitted
   to what Ask is shown of one result before it is written — the newest
