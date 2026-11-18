@@ -558,8 +558,11 @@ leg by its own stamp (a tie goes to the stop; a row from a node that
 doesn't know the field leaves it as it is), so every node holds it after
 one sync, and the node that hosts the agent ends whatever is still open
 there on its next tick and pauses every standing order of it still on (one
-made there that the stopping node never held included). A stop that can't
-be read counts as a stop. Every
+made there that the stopping node never held included), and takes back
+every callback token a run of it holds there. A stop that can't
+be read counts as a stop. Moving a stopped agent carries the stop: the
+node it lands on installs it stopped, even before the agents leg brings
+the stop there (a start made since still wins). Every
 node publishes `roles.agent_stop`; an agent is never moved to a node that
 doesn't, and the roster says when one hosts an agent (until it upgrades,
 what runs there ends only when it takes the cancelled task rows). Starting
@@ -571,8 +574,9 @@ them.
 lives — harness, host and whether it is live, the stop and why, its
 standing orders with state and next run, its last report (title and time,
 linking to the memory), every running task and the newest waiting ones
-(`queued`) with how many wait in all (`queued_total`), its pending
-approvals, its unread messages; with the vault open also its charter and
+(`queued`) with how many wait in all (`queued_total`), the newest of its
+pending approvals with how many wait in all (`approvals_total`), its
+unread messages; with the vault open also its charter and
 this month's spend (subscription runs estimated), clearance (memory,
 compartments, talk list, boards), its boards and its envelope (network,
 and whether the machine it lives on holds it). For an agent on another
@@ -587,20 +591,29 @@ vault-open ask show only with the vault open.
 
 **The digest** (`GET /v1/agents/digest`, the Desk's "your agents" card):
 counts first — every item, listed or not — then items: what moved since
-you last looked (finished runs with their reports, settled threads), what's
-stuck (failing or waiting orders, runs waiting or past their time, budgets
+you last looked (finished runs with their reports, settled threads with
+their summaries as they stand — a thread settled again shows its latest),
+decided by when THIS node saw each one finish or settle, so a run that
+finished on another node before you looked, and synced after, is still
+news (each item shows when it happened); what's
+stuck (failing or waiting orders, runs waiting or past their time — each
+held to its own limit: a procedure's longest run, else its agent's limit as
+the node hosting it holds it, which each node publishes for the agents it
+hosts (`roles.agent_limits`) — budgets
 near their limit — spend only with the vault open), what needs you
 (approvals, proposed posts and held entries on boards, held sends; with
 the vault locked, an entry whose labels, read again, hold anything the
 vault now holds is left out — every waiting entry is checked, however many
 wait). What moved comes a page at a time, oldest first (a second holding
 more than a page comes a page at a time too — its runs, then its threads
-— and the mark says how far into it; what the viewer can't see never
-takes a place on a page); `as_of` is that page's mark, and
+— and, once that second has ended, the mark says how far into it; a page
+of the second the digest is read in leaves the mark before that second,
+since what moves in it later could sort behind the page; what the viewer
+can't see never takes a place on a page); `as_of` is that page's mark, and
 `POST /v1/agents/digest/seen
 {"as_of"}` moves "last looked" there — past what was shown, never past
 what wasn't (with no `as_of`, the mark of the page a digest would show
-now). The mark is kept on that node, per viewer (a key, a signed-in
+now), and never into the second it is sent in. The mark is kept on that node, per viewer (a key, a signed-in
 browser session).
 
 All of these are the owner's (`require_owner`), on the ember deny list,

@@ -14443,9 +14443,10 @@ fn propose_from_ask(
 
 /// Every machine this person runs Hearthloom on, with roles and when
 /// each was last seen (the Peering page). Owner only. What a node says of
-/// how it holds its agents' envelopes (`roles.agent_envelopes`) is part of
-/// how agents are set up, which shows only with the viewer's vault open (as
-/// on the Agents page and the roster): left out while it's locked.
+/// how it holds its agents' envelopes (`roles.agent_envelopes`) and of
+/// their time limits (`roles.agent_limits`) is part of how agents are set
+/// up, which shows only with the viewer's vault open (as on the Agents page
+/// and the roster): left out while it's locked.
 async fn nodes_view(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
@@ -14457,6 +14458,7 @@ async fn nodes_view(
         for node in &mut nodes {
             if let Some(roles) = node.get_mut("roles").and_then(Value::as_object_mut) {
                 roles.remove("agent_envelopes");
+                roles.remove("agent_limits");
             }
         }
     }

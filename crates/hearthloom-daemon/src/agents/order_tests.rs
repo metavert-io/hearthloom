@@ -261,7 +261,7 @@ fn recipient_key() -> String {
 /// A move's bundle as `pack` makes it on `from` for the other node (its
 /// secrets sealed to a key no node here holds, so they're left out of what
 /// lands).
-fn packed(from: &AppState, agent: &AgentRow) -> anyhow::Result<Value> {
+pub(super) fn packed(from: &AppState, agent: &AgentRow) -> anyhow::Result<Value> {
     static OTHER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     packed_to(from, agent, OTHER.get_or_init(recipient_key))
 }
@@ -989,7 +989,7 @@ async fn test_a_failed_adoption_leaves_no_agent_behind() {
         state_at(&tmp.path().join("b")),
     );
     let hand = new_agent(&a, "Hand", json!({}));
-    let mut bundle = carried_governance(&a, &hand.id);
+    let mut bundle = carried_governance(&a, &hand.id).unwrap();
     bundle["agent"] = json!(hand);
     bundle["sealed_secrets"] = json!("not sealed to this node");
     assert!(unpack(&b, &bundle).is_err());

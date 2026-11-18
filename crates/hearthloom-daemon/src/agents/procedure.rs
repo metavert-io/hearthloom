@@ -1382,30 +1382,39 @@ pub async fn run(
     ];
     let started = Instant::now();
     let deadline = started + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) => {}
-            Err(_) => break None,
+    // ITS PROCESS IS WAITED ON ONLY AT THE END: until then its pid — and its
+    // group's id — stay its own, so `kill_group` reaches only what the run
+    // left behind, never a group that took the id after (`kill_group`
+    // signals no group whose leader was waited on)
+    let ended = loop {
+        match crate::child_env::ended_unreaped(pid) {
+            Ok(true) => break true,
+            Ok(false) => {}
+            Err(_) => {
+                kill_group(pid);
+                let _ = child.start_kill();
+                break false;
+            }
         }
         let stopped =
             !matches!(state.store.agent_task(&task.id), Ok(Some(t)) if t.status == "running");
         if Instant::now() >= deadline || stopped {
             kill_group(pid);
-            let _ = child.kill().await;
+            let _ = child.start_kill();
             if stopped {
+                let _ = child.wait().await;
                 readers.iter().for_each(|r| r.abort());
                 return Err(not_run("stopped".into()));
             }
-            break None;
+            break false;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
     // NOTHING IT STARTED OUTLIVES IT, however it ended: what it left in its
     // process group goes with it — also when the script exited on its own
     // and a child it started (`cmd >/dev/null 2>&1 &`) closed its output,
-    // so that nothing below holds the run open. The group exists while a
-    // member does, so the id names no other process.
+    // so that nothing below holds the run open. Its leader not yet waited
+    // on, the id names no other process.
     kill_group(pid);
     // THE DEADLINE COVERS THE OUTPUT TOO. A run that left nothing behind
     // has closed its output already, and its group is gone now. Only a
@@ -1432,6 +1441,9 @@ pub async fn run(
         out_abort.abort();
         err_abort.abort();
     }
+    // only now is it waited on (it has ended, or was killed): its group is
+    // never signalled after this
+    let status = child.wait().await.ok().filter(|_| ended);
     let (stdout, cut) = out.take();
     let (stderr, _) = err.take();
     let stderr_tail = scrub(&String::from_utf8_lossy(&stderr), &plan.secrets);

@@ -35,8 +35,10 @@
 //! - THE DIGEST (`digest`): what moved, what's stuck, what needs the owner,
 //!   since the owner last looked — a mark kept node-local per viewer (the
 //!   per-viewer vault's name for it, `viewer_name`). Counts are every item;
-//!   what moved comes a page at a time (`moved_page`), and "I've looked"
-//!   moves the mark past that page only. Every line goes through the vault
+//!   what moved — decided by when THIS node saw a run finish or a thread
+//!   settle (`moved_at`, core `MOVED_AT_DDL`), never the event time the
+//!   sending node stamped — comes a page at a time (`moved_page`), and
+//!   "I've looked" moves the mark past that page only. Every line goes through the vault
 //!   rules: a locked viewer sees no private memory, no task of a vault-open
 //!   ask, no vaulted board, no board entry carrying what the vault now holds
 //!   (`shown_while_locked`) and no spend — never a count of what was left
@@ -137,8 +139,10 @@ pub fn start(state: &AppState, agent: &AgentRow, actor: &Actor) -> Result<StopOu
 /// THE HOST'S SIDE: a stop that arrived by sync ends what is still open of
 /// the agents this node hosts and pauses their standing orders still on —
 /// one made here that the stopping node never held too (the runner's tick,
-/// after the agents leg applied). Cheap when nothing is stopped: one look
-/// at the governance rows.
+/// after the agents leg applied) — and takes back every callback token a
+/// run of a stopped agent holds here, its task's row ended or not
+/// (`revoke_tokens_of_agents`). Cheap when nothing is stopped: one look at
+/// the governance rows.
 pub fn enforce(state: &AppState) {
     let Ok(stopped) = state.store.agents_stopped() else {
         return;
@@ -146,6 +150,10 @@ pub fn enforce(state: &AppState) {
     if stopped.is_empty() {
         return;
     }
+    // every token a run of a stopped agent holds here goes, also when its
+    // task arrived already cancelled (the stopping node's copy, synced with
+    // the stop) and so is nothing left to end below
+    super::revoke_tokens_of_agents(state, &stopped);
     let hosted: Vec<String> = state
         .store
         .agents()
@@ -272,10 +280,13 @@ const ENVELOPES_KEY: &str = "supervision.envelopes";
 /// network, whether one is set, whether this machine holds it, and when
 /// that was read — never its hosts, paths or secrets. Read here (a folder's
 /// settings are read in a child process, so call it OFF the runtime — the
-/// runner does at start and every heartbeat), kept node-local, and
+/// runner starts it in the background at start and every heartbeat, and
+/// never waits on it: `refresh_envelopes_soon`), kept node-local, and
 /// published in this node's entry of the synced node list
 /// (`roles.agent_envelopes`, `published_envelopes`).
 pub fn refresh_envelopes(state: &AppState) {
+    #[cfg(test)]
+    hold_refresh_for_test(state);
     let at = stamp(Utc::now());
     let said: serde_json::Map<String, Value> = state
         .store
@@ -295,6 +306,27 @@ pub fn refresh_envelopes(state: &AppState) {
     let _ = state
         .store
         .set_consolidation_state(ENVELOPES_KEY, &Value::Object(said).to_string());
+}
+
+/// Tests: the data homes whose envelope refresh is held, as a slow folder
+/// read would hold it (released by taking the home off, or after ten
+/// seconds).
+#[cfg(test)]
+pub(crate) static HOLD_REFRESH: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn hold_refresh_for_test(state: &AppState) {
+    let home = state.home.root().to_path_buf();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < until
+        && HOLD_REFRESH
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(&home)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 /// What `refresh_envelopes` last read, for `publish_self` (cheap: one row).
@@ -335,6 +367,10 @@ fn envelope_from_host(said: Option<&Value>, host: &Host) -> Value {
 /// How many waiting tasks a roster card lists (all are counted).
 const CARD_WAITING: usize = 20;
 
+/// How many approvals waiting for the owner a roster card lists, newest
+/// first (all are counted, `approvals_total`).
+const CARD_APPROVALS: usize = 20;
+
 /// THE ROSTER: one card per agent the owner has, wherever it lives. Call
 /// off the runtime (it reads the store, and a Claude Code agent's envelope
 /// reads its folder's settings in a child process).
@@ -358,7 +394,6 @@ pub fn roster(state: &AppState) -> Result<Value> {
             ))
         })
         .collect();
-    let approvals = state.store.pending_approvals(open)?;
     let orders = super::orders::list_view(state)?;
     let orders = orders["orders"].as_array().cloned().unwrap_or_default();
     // the boards the viewer may see (a vaulted one only with its vault
@@ -368,6 +403,12 @@ pub fn roster(state: &AppState) -> Result<Value> {
     } else {
         Vec::new()
     };
+    // what waits for the owner's OK, agent by agent — the viewer's, a page
+    // each and every one counted — by one read for every card (a read per
+    // card walked the whole backlog again for each agent)
+    let mut approvals = state
+        .store
+        .pending_approvals_by_agent(open, CARD_APPROVALS)?;
     let mut cards = Vec::new();
     for (agent, _) in super::all_agents(state) {
         let host = hosts.of(state, &agent.id);
@@ -390,11 +431,7 @@ pub fn roster(state: &AppState) -> Result<Value> {
                 })
             })
             .collect();
-        let its_approvals: Vec<Value> = approvals
-            .iter()
-            .filter(|a| a["agent_id"].as_str() == Some(agent.id.as_str()))
-            .cloned()
-            .collect();
+        let (its_approvals, approvals_total) = approvals.remove(&agent.id).unwrap_or_default();
         let last_report = state.store.agent_last_report(&agent.id, open)?.map(|r| {
             json!({"episode_id": r.episode_id, "title": r.title, "at": r.at,
                             "status": r.status, "link": format!("#/search/{}", r.episode_id)})
@@ -415,6 +452,7 @@ pub fn roster(state: &AppState) -> Result<Value> {
             "queued": queued,
             "queued_total": open_tasks.waiting_total,
             "approvals": its_approvals,
+            "approvals_total": approvals_total,
             "unread": state.store.agent_unread_count(&agent.id)?,
         });
         if open {
@@ -541,8 +579,9 @@ fn last_looked(state: &AppState) -> Mark {
 /// The current viewer has looked, up to `as_of` — the digest's own mark
 /// (the end of the page it showed, so what it left for the next page, or
 /// what arrived while it was read, is still news next time); with none
-/// given, the mark of the page a digest would show now. Never later than
-/// now, never earlier than the mark it replaces. Call off the runtime.
+/// given, the mark of the page a digest would show now. Never into the
+/// second `now` is in (what moves in it later must still be news), never
+/// earlier than the mark it replaces. Call off the runtime.
 pub fn mark_seen(state: &AppState, as_of: Option<&str>) -> Result<String> {
     let now = stamp(Utc::now());
     let held = last_looked(state);
@@ -553,8 +592,8 @@ pub fn mark_seen(state: &AppState, as_of: Option<&str>) -> Result<String> {
             moved_page(state, open, &held, &now, &|_| String::new())?.1
         }
     };
-    let mark = if mark.at > now {
-        Mark::whole(now)
+    let mark = if mark.at >= now {
+        Mark::whole(second_before(&now))
     } else {
         mark
     };
@@ -585,7 +624,10 @@ const ENTRIES_READ: usize = 1000;
 /// two).
 const MOVED_STEPS: usize = 8;
 
-/// One thing that moved, and when.
+/// One thing that moved, and when it moved HERE (`moved_at`: a run seen to
+/// finish, a thread seen to settle — written here or arriving by sync): what
+/// the pages and marks go by, never the event time its node stamped, which
+/// the item shows.
 struct Moved {
     at: String,
     item: Value,
@@ -599,34 +641,35 @@ fn second_before(t: &str) -> String {
         .unwrap_or_else(|_| t.to_string())
 }
 
-/// A finished run as the digest lists it.
+/// A finished run as the digest lists it (when it finished, as its node
+/// stamped it).
 fn run_moved(
-    task: AgentTaskRow,
-    at: String,
-    report: Option<hearthloom_core::store::ReportRef>,
+    run: hearthloom_core::store::FinishedRun,
     name_of: &dyn Fn(Option<&str>) -> String,
 ) -> Moved {
+    let (task, report) = (run.task, run.report);
     Moved {
         item: json!({
             "kind": "run",
             "agent": name_of(task.agent_id.as_deref()),
             "status": task.status,
-            "at": at,
+            "at": run.finished_at.as_deref().unwrap_or(&run.moved_at),
             "request": task.request.chars().take(120).collect::<String>(),
             "report": report.as_ref().map(|r| json!({"episode_id": r.episode_id, "title": r.title})),
             "link": report.as_ref().map_or("#/agents".to_string(), |r| format!("#/search/{}", r.episode_id)),
         }),
-        at,
+        at: run.moved_at,
     }
 }
 
-/// A settled thread as the digest lists it.
+/// A settled thread as the digest lists it (when its latest settling
+/// message was sent).
 fn thread_moved(thread: hearthloom_core::store::SettledThread) -> Moved {
     Moved {
         item: json!({
             "kind": "thread",
             "between": thread.between,
-            "at": thread.at,
+            "at": thread.sent_at,
             "summary": thread.summary.as_ref().map(|r| json!({"episode_id": r.episode_id, "title": r.title})),
             "link": thread.summary.as_ref().map_or("#/agents".to_string(), |r| format!("#/search/{}", r.episode_id)),
         }),
@@ -650,10 +693,10 @@ fn moved_between(
     let mut items = Vec::new();
     let runs = state.store.agent_runs_finished(after, open, limit)?;
     let mut horizon = (runs.len() >= limit)
-        .then(|| runs.last().map(|(_, at, _)| at.clone()))
+        .then(|| runs.last().map(|run| run.moved_at.clone()))
         .flatten();
-    for (task, at, report) in runs {
-        items.push(run_moved(task, at, report, name_of));
+    for run in runs {
+        items.push(run_moved(run, name_of));
     }
     let (threads, read_to) = state.store.threads_settled(after, limit)?;
     if let Some(t) = read_to {
@@ -685,9 +728,9 @@ fn second_page(
         .store
         .agent_runs_finished_in_second(at, within.0, open, MOVED_PAGE + 1)?;
     let mut more = runs.len() > MOVED_PAGE;
-    for (row, task, report) in runs.into_iter().take(MOVED_PAGE) {
+    for (row, run) in runs.into_iter().take(MOVED_PAGE) {
         next.0 = row;
-        items.push(run_moved(task, at.to_string(), report, name_of));
+        items.push(run_moved(run, name_of));
     }
     if !more {
         // every run of it is shown: its threads fill the rest of the page
@@ -717,8 +760,11 @@ fn second_page(
 /// second (stamps have whole seconds) — what shares the second of the first
 /// thing left out comes on the next page — unless more than a page shares
 /// that second: then it comes a page at a time (`second_page`), and the
-/// mark says how far into it. Only what is in this viewer's sight is read,
-/// so hidden things never fill a page in place of those after them. With
+/// mark says how far into it — once that second has ended: a page of the
+/// second `now` is in leaves the mark before it, since what moves in it
+/// later can sort before where the page stops. Only what is in this
+/// viewer's sight is read, so hidden things never fill a page in place of
+/// those after them. With
 /// nothing left out, the mark is `now` less a second, so what lands in the
 /// second the digest was read is still news next time.
 fn moved_page(
@@ -759,6 +805,14 @@ fn moved_page(
             // more than a page within the second right after `from`: a
             // page of it, and a mark that says how far into it
             let (items, mark) = second_page(state, open, &left_at, &(0, String::new()), name_of)?;
+            if left_at.as_str() >= now {
+                // that second isn't over: what moves in it from now on can
+                // sort before where the page stops (a run that finishes
+                // keeps its older row; a thread's name is any), so no part
+                // of it is acknowledged — the page shows, and the mark stays
+                // before it until the second has ended
+                return Ok((items, Mark::whole(from)));
+            }
             if !items.is_empty() {
                 return Ok((items, mark));
             }
@@ -777,19 +831,37 @@ fn moved_page(
 }
 
 /// May a viewer whose vault is locked see a line about what an agent wrote
-/// on a board (a proposal's target, that an entry waits)? What the entry
-/// carries, read again now: nothing in the vault — a memory or note it
-/// carries may have moved there since it was written — and nothing read
-/// with a vault open that can't be told apart from it (`flow_check`'s rule
-/// for `all`). Labels that can't be read keep the line out.
-fn shown_while_locked(state: &AppState, labels: &[hearthloom_core::store::ContentLabel]) -> bool {
-    let Ok(labels) = state.store.labels_read_again(labels) else {
-        return false;
+/// on a board (a proposal's target, that an entry waits)? For each entry,
+/// what it carries (`labels`, one list per entry), read again now: nothing
+/// in the vault — a memory or note it carries may have moved there since it
+/// was written — and nothing read with a vault open that can't be told
+/// apart from it (`flow_check`'s rule for `all`). Read again for all of
+/// them at once (`labels_read_again` keeps each label's place), never a
+/// read per entry. Labels that can't be read keep every line out.
+fn shown_while_locked(
+    state: &AppState,
+    labels: &[Vec<hearthloom_core::store::ContentLabel>],
+) -> Vec<bool> {
+    let all: Vec<hearthloom_core::store::ContentLabel> = labels.iter().flatten().cloned().collect();
+    let Ok(fresh) = state.store.labels_read_again(&all) else {
+        return vec![false; labels.len()];
     };
-    labels.iter().all(|l| {
-        l.area.as_deref() != Some("private")
-            && (l.kind == hearthloom_core::store::OWNER_WORDS || l.area.is_some() || l.locked)
-    })
+    if fresh.len() != all.len() {
+        return vec![false; labels.len()];
+    }
+    let mut fresh = fresh.into_iter();
+    labels
+        .iter()
+        .map(|carried| {
+            fresh.by_ref().take(carried.len()).fold(true, |shown, l| {
+                shown
+                    && l.area.as_deref() != Some("private")
+                    && (l.kind == hearthloom_core::store::OWNER_WORDS
+                        || l.area.is_some()
+                        || l.locked)
+            })
+        })
+        .collect()
 }
 
 /// THE SUPERVISOR DIGEST: counts first — every item, not only those listed
@@ -844,13 +916,34 @@ pub fn digest(state: &AppState) -> Result<Value> {
             }));
         }
     }
-    let local: std::collections::HashMap<String, AgentRow> = state
+    // each agent's time limit as the node that hosts it holds it: read here
+    // for an agent configured here, as its host said in the node list
+    // (`roles.agent_limits`) for one hosted elsewhere
+    let mut limits: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+    let said: std::collections::HashMap<String, Value> = state
         .store
-        .agents()
+        .nodes()
         .unwrap_or_default()
         .into_iter()
-        .map(|a| (a.id.clone(), a))
+        .filter_map(|n| {
+            Some((
+                n["node_id"].as_str()?.to_string(),
+                n["roles"]["agent_limits"].clone(),
+            ))
+        })
         .collect();
+    for (agent, node_id, _) in state.store.agent_directory().unwrap_or_default() {
+        if let Some(secs) = said
+            .get(&node_id)
+            .and_then(|l| l[&agent.id].as_i64())
+            .filter(|s| *s > 0)
+        {
+            limits.insert(agent.id, secs);
+        }
+    }
+    for agent in state.store.agents().unwrap_or_default() {
+        limits.insert(agent.id, super::agent_time_limit_secs(&agent.config));
+    }
     // every running task (none is left out behind a backlog), and the
     // queued ones that look stuck — listed up to a page, every one counted
     let quiet_since = stamp(now - Duration::minutes(QUEUED_TOO_LONG_MINS));
@@ -872,14 +965,17 @@ pub fn digest(state: &AppState) -> Result<Value> {
         let since_update = DateTime::parse_from_rfc3339(&task.updated_at)
             .map(|t| (now - t.with_timezone(&Utc)).num_minutes())
             .unwrap_or(0);
-        let limit_mins = task
-            .agent_id
-            .as_ref()
-            .and_then(|id| local.get(id))
-            .and_then(|a| a.config["timeout_secs"].as_i64())
-            .unwrap_or(1800)
-            .clamp(60, 86_400)
-            / 60;
+        // its limit as `expire_overdue` reads it: a procedure's own, else
+        // its agent's — where that isn't known (its host hasn't said), the
+        // longest any agent can have, so it is never called late too soon
+        let limit = super::run_limit_secs(
+            &task,
+            task.agent_id
+                .as_ref()
+                .and_then(|id| limits.get(id))
+                .copied(),
+        );
+        let limit_mins = limit.unwrap_or(super::LONGEST_AGENT_LIMIT_SECS) / 60;
         let line = match (task.status.as_str(), waiting) {
             ("queued", Some(why)) => Some(("waiting", why)),
             ("queued", None) => Some((
@@ -888,7 +984,15 @@ pub fn digest(state: &AppState) -> Result<Value> {
             )),
             ("running", _) if since_update > limit_mins => Some((
                 "overdue",
-                format!("running for {since_update} minutes, past its {limit_mins}-minute limit"),
+                match limit {
+                    Some(_) => format!(
+                        "running for {since_update} minutes, past its {limit_mins}-minute limit"
+                    ),
+                    None => format!(
+                        "running for {since_update} minutes, past the longest limit an agent \
+                         can have ({limit_mins} minutes); its host hasn't said its own"
+                    ),
+                },
             )),
             _ => None,
         };
@@ -935,7 +1039,10 @@ pub fn digest(state: &AppState) -> Result<Value> {
     // WHAT NEEDS THE OWNER: approvals, proposed posts and held entries on
     // boards, held sends
     let mut needs = Vec::new();
-    for a in state.store.pending_approvals(open)? {
+    // the newest listed, every one the viewer may see counted
+    let (approvals, approvals_total) = state.store.pending_approvals_page(open, LISTED)?;
+    let approvals_unlisted = approvals_total.saturating_sub(approvals.len());
+    for a in approvals {
         needs.push(json!({
             "kind": "approval",
             "id": a["id"],
@@ -948,27 +1055,40 @@ pub fn digest(state: &AppState) -> Result<Value> {
     // an entry's target and its waiting are the agent's words, which can
     // carry a memory: for a locked viewer, only an entry whose labels, read
     // again now, hold nothing of the vault — the line left out, and not
-    // counted, otherwise. Read a page at a time to the end, so entries left
-    // out never stand in for those after them: every one shown is counted,
-    // the first `LISTED` listed
+    // counted, otherwise. With the vault open nothing is left out: the
+    // first `LISTED` are listed and every one counted by one statement.
+    // Locked, they are read a page at a time to the end, so entries left
+    // out never stand in for those after them — each page's labels read
+    // again at once — every one shown counted, the first `LISTED` listed
     let mut entries = Vec::new();
     let mut entries_shown = 0usize;
-    let mut cursor = None;
-    loop {
-        let page = state
-            .store
-            .board_entries_waiting(cursor.as_ref(), ENTRIES_READ)?;
-        for (board, entry) in page.entries {
-            if open || shown_while_locked(state, &entry.carried_labels()) {
-                entries_shown += 1;
-                if entries.len() < LISTED {
-                    entries.push((board, entry));
+    if open {
+        entries = state.store.board_entries_waiting(None, LISTED)?.entries;
+        entries_shown = state.store.board_entries_waiting_count()?;
+    } else {
+        let mut cursor = None;
+        loop {
+            let page = state
+                .store
+                .board_entries_waiting(cursor.as_ref(), ENTRIES_READ)?;
+            let carried: Vec<_> = page
+                .entries
+                .iter()
+                .map(|(_, entry)| entry.carried_labels())
+                .collect();
+            let shown = shown_while_locked(state, &carried);
+            for ((board, entry), shown) in page.entries.into_iter().zip(shown) {
+                if shown {
+                    entries_shown += 1;
+                    if entries.len() < LISTED {
+                        entries.push((board, entry));
+                    }
                 }
             }
-        }
-        match page.next {
-            Some(next) => cursor = Some(next),
-            None => break,
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
         }
     }
     let entries_unlisted = entries_shown.saturating_sub(entries.len());
@@ -1011,7 +1131,7 @@ pub fn digest(state: &AppState) -> Result<Value> {
         "counts": {
             "moved": moved_total.max(moved.len()),
             "stuck": stuck.len() + stuck_unlisted,
-            "needs_you": needs.len() + entries_unlisted + held_unlisted,
+            "needs_you": needs.len() + approvals_unlisted + entries_unlisted + held_unlisted,
         },
         "moved": moved,
         "stuck": stuck,

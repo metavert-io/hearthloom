@@ -295,18 +295,66 @@ const STUCK_QUEUED: &str = "FROM agent_tasks
      WHERE status = 'queued' AND (?1 OR sensitive = 0)
        AND (substr(error, 1, 7) = 'waiting' OR updated_at < ?2)";
 
-/// Runs that finished after `?1`, done or failed
-/// (`idx_agent_tasks_finished`). `?2` as above.
-const RUNS_FINISHED: &str = "FROM agent_tasks
-     WHERE finished_at > ?1 AND status IN ('done', 'failed')
+/// WHEN THIS NODE SAW A ROW MOVE (`moved_at`, v80): a run finish — done or
+/// failed — and a message settle a thread — settling, sent — each stamped
+/// here, in whole seconds as the digest's marks are, when the row ENTERS
+/// that state: written here, or arriving by sync (a peer's copy, inserted or
+/// updated into it). Never again after: a later write — a read, an
+/// acknowledgement, a filing, a peer's newer copy — leaves it, so nothing
+/// the owner looked at comes back (why it isn't `synced_at`, which moves on
+/// every write). The digest pages what moved by it, NEVER by the sending
+/// node's event times: a run finished elsewhere at 10:00, looked past here at
+/// 11:00 and synced at 12:00 moved here at 12:00. Node-local: no leg sends
+/// it — the agents leg names its columns, the messages leg `MESSAGE_COLS` —
+/// and a peer's copy of a message, which replaces the row
+/// (`messages_apply`), keeps the stamp held here. Made by the v80 migration
+/// (store/mod.rs), which stamps the rows that moved before it with their
+/// own event times.
+pub(crate) const MOVED_AT_DDL: &str = "
+    CREATE INDEX IF NOT EXISTS idx_agent_tasks_moved ON agent_tasks(moved_at);
+    CREATE TRIGGER IF NOT EXISTS agent_tasks_moved_ins AFTER INSERT ON agent_tasks
+        WHEN NEW.moved_at IS NULL AND NEW.status IN ('done', 'failed')
+         AND NEW.finished_at IS NOT NULL
+    BEGIN
+        UPDATE agent_tasks SET moved_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE rowid = NEW.rowid;
+    END;
+    CREATE TRIGGER IF NOT EXISTS agent_tasks_moved_upd AFTER UPDATE OF status, finished_at
+        ON agent_tasks
+        WHEN NEW.moved_at IS NULL AND NEW.status IN ('done', 'failed')
+         AND NEW.finished_at IS NOT NULL
+         AND NOT (OLD.status IN ('done', 'failed') AND OLD.finished_at IS NOT NULL)
+    BEGIN
+        UPDATE agent_tasks SET moved_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE rowid = NEW.rowid;
+    END;
+    CREATE TRIGGER IF NOT EXISTS agent_messages_moved_ins AFTER INSERT ON agent_messages
+        WHEN NEW.moved_at IS NULL AND NEW.settles = 1 AND NEW.status = 'sent'
+    BEGIN
+        UPDATE agent_messages SET moved_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE rowid = NEW.rowid;
+    END;
+    CREATE TRIGGER IF NOT EXISTS agent_messages_moved_upd AFTER UPDATE OF status, settles
+        ON agent_messages
+        WHEN NEW.moved_at IS NULL AND NEW.settles = 1 AND NEW.status = 'sent'
+         AND NOT (OLD.settles = 1 AND OLD.status = 'sent')
+    BEGIN
+        UPDATE agent_messages SET moved_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE rowid = NEW.rowid;
+    END;";
+
+/// Runs that moved here after `?1` — finished, done or failed, as this node
+/// saw them finish (`moved_at`, `idx_agent_tasks_moved`). `?2` as above.
+const RUNS_FINISHED: &str = "FROM agent_tasks INDEXED BY idx_agent_tasks_moved
+     WHERE moved_at > ?1 AND status IN ('done', 'failed')
        AND (?2 OR sensitive = 0)";
 
-/// Runs that finished in the second `?1` past this node's row `?2`, done or
-/// failed: a second holding more than a page is read a page at a time, in
-/// row order — `idx_agent_tasks_finished` keeps a stamp's entries in that
+/// Runs that moved here in the second `?1` past this node's row `?2`, done
+/// or failed: a second holding more than a page is read a page at a time,
+/// in row order — `idx_agent_tasks_moved` keeps a stamp's entries in that
 /// order, so a page seeks from its row. `?3` as above.
-const RUNS_IN_SECOND: &str = "FROM agent_tasks INDEXED BY idx_agent_tasks_finished
-     WHERE finished_at = ?1 AND rowid > ?2 AND status IN ('done', 'failed')
+const RUNS_IN_SECOND: &str = "FROM agent_tasks INDEXED BY idx_agent_tasks_moved
+     WHERE moved_at = ?1 AND rowid > ?2 AND status IN ('done', 'failed')
        AND (?3 OR sensitive = 0)";
 
 impl Store {
@@ -324,6 +372,65 @@ impl Store {
             Some((Some(raw), at)) => Some(AgentStop::from_stored(&raw, &at.unwrap_or_default())),
             _ => None,
         })
+    }
+
+    /// An agent's stop exactly as stored, with its own stamp (`stop_at`) —
+    /// what a move carries, so the receiver settles it by the same rule as
+    /// the agents leg; None when it was never stopped.
+    pub fn agent_stop_stored(&self, agent_id: &str) -> Result<Option<(String, String)>> {
+        let conn = self.lock();
+        let row: Option<(Option<String>, Option<String>)> = conn
+            .query_row(
+                "SELECT stop, stop_at FROM governance WHERE id = ?1",
+                [agent_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            Some((Some(raw), at)) => Some((raw, at.unwrap_or_default())),
+            _ => None,
+        })
+    }
+
+    /// Take a stop as stored on another node (`raw`, stamped `at` — a moved
+    /// agent's bundle) by the same rule as the agents leg (`stop_lww`): only
+    /// when it is newer than the one held here, a tie to the stop. The stamp
+    /// is kept as it came, never "now" (a start the owner made after the move
+    /// began must still win). One carried with a stamp this node doesn't take
+    /// (`takes_stamp`) only stands in for none: it is taken where no stop is
+    /// held, under the oldest stamp — read as any stored stop is, so a stop
+    /// that can't be read is a stop. Whether it was taken.
+    pub fn agent_stop_adopt(
+        &self,
+        actor: &Actor,
+        agent_id: &str,
+        raw: &str,
+        at: &str,
+    ) -> Result<bool> {
+        if agent_id == "global" || !agent_id_shaped(agent_id) {
+            return Err(anyhow!("a stop belongs to one agent"));
+        }
+        let conn = self.lock();
+        governance_row_for(&conn, agent_id)?;
+        let taken = match stop_lww(&conn, agent_id, raw, at)? {
+            0 => conn.execute(
+                "UPDATE governance SET stop = ?2, stop_at = ?3 WHERE id = ?1 AND stop IS NULL",
+                rusqlite::params![agent_id, raw, super::charters::OLDEST_STAMP],
+            )?,
+            n => n,
+        };
+        if taken == 0 {
+            return Ok(false);
+        }
+        super::journal_row(&conn, actor, "governance", "governance", agent_id, "update")?;
+        record_mutation(
+            &conn,
+            actor,
+            "agent_stop_adopted",
+            &format!("agent_stop_adopted:{agent_id}:{at}"),
+            &json!({"id": agent_id, "stopped": AgentStop::from_stored(raw, at).stopped}),
+        )?;
+        Ok(true)
     }
 
     /// Is this agent stopped? Fails closed: a stop that can't be read, or a
@@ -581,39 +688,46 @@ impl Store {
         Ok(conn.query_row(UNREAD_OF, [agent_id], |r| r.get(0))?)
     }
 
-    /// The runs that finished after `after`, done or failed, OLDEST first —
-    /// the digest pages forward from the owner's last look, so a page never
-    /// skips what came before it — each with its finish time and its report
-    /// as the viewer may see it (None: not here yet, or private while the
-    /// viewer's vault is locked). Runs born of a vault-open ask only with
-    /// `include_sensitive`.
+    /// The runs that moved here after `after` (finished, done or failed, as
+    /// this node saw them finish — `MOVED_AT_DDL`), OLDEST first — the
+    /// digest pages forward from the owner's last look, so a page never
+    /// skips what came before it — each with when it moved here, when it
+    /// finished, and its report as the viewer may see it (None: not here
+    /// yet, or private while the viewer's vault is locked). Runs born of a
+    /// vault-open ask only with `include_sensitive`.
     pub fn agent_runs_finished(
         &self,
         after: &str,
         include_sensitive: bool,
         limit: usize,
-    ) -> Result<Vec<(AgentTaskRow, String, Option<ReportRef>)>> {
+    ) -> Result<Vec<FinishedRun>> {
         let guard = self.episode_guard("e");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {TASK_COLS}, finished_at {RUNS_FINISHED} ORDER BY finished_at ASC LIMIT ?3"
+            "SELECT {TASK_COLS}, moved_at AS moved, finished_at AS finished {RUNS_FINISHED}
+             ORDER BY moved_at ASC LIMIT ?3"
         ))?;
-        let tasks: Vec<(AgentTaskRow, String)> = stmt
+        let tasks: Vec<(AgentTaskRow, String, Option<String>)> = stmt
             .query_map(
                 rusqlite::params![after, include_sensitive, limit as i64],
-                |r| Ok((row_to_task(r)?, r.get("finished_at")?)),
+                |r| Ok((row_to_task(r)?, r.get("moved")?, r.get("finished")?)),
             )?
             .collect::<std::result::Result<_, _>>()?;
         let mut out = Vec::new();
-        for (task, finished_at) in tasks {
+        for (task, moved_at, finished_at) in tasks {
             let report = report_of_task(&conn, &guard, &task.id)?;
-            out.push((task, finished_at, report));
+            out.push(FinishedRun {
+                task,
+                moved_at,
+                finished_at,
+                report,
+            });
         }
         Ok(out)
     }
 
-    /// How many runs finished after `after` (done or failed) — every one the
-    /// viewer may see, not just a page (`idx_agent_tasks_finished`).
+    /// How many runs moved here after `after` (done or failed) — every one
+    /// the viewer may see, not just a page (`idx_agent_tasks_moved`).
     pub fn agent_runs_finished_count(&self, after: &str, include_sensitive: bool) -> Result<usize> {
         let conn = self.lock();
         let n: i64 = conn.query_row(
@@ -624,38 +738,47 @@ impl Store {
         Ok(n.max(0) as usize)
     }
 
-    /// The runs that finished in the second `at` past this node's row
+    /// The runs that moved here in the second `at` past this node's row
     /// `after_row` (0: from the first), done or failed, in row order, at
     /// most `limit` — a second holding more than a page of the digest is
-    /// read a page at a time, never whole — each with its row and its
-    /// report as the viewer may see it (`agent_runs_finished`'s rules).
+    /// read a page at a time, never whole — each with its row
+    /// (`agent_runs_finished`'s rules).
     pub fn agent_runs_finished_in_second(
         &self,
         at: &str,
         after_row: i64,
         include_sensitive: bool,
         limit: usize,
-    ) -> Result<Vec<(i64, AgentTaskRow, Option<ReportRef>)>> {
+    ) -> Result<Vec<(i64, FinishedRun)>> {
         let guard = self.episode_guard("e");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {TASK_COLS}, rowid AS row_seq {RUNS_IN_SECOND} ORDER BY rowid LIMIT ?4"
+            "SELECT {TASK_COLS}, rowid AS row_seq, finished_at AS finished {RUNS_IN_SECOND}
+             ORDER BY rowid LIMIT ?4"
         ))?;
-        let tasks: Vec<(i64, AgentTaskRow)> = stmt
+        let tasks: Vec<(i64, AgentTaskRow, Option<String>)> = stmt
             .query_map(
                 rusqlite::params![at, after_row, include_sensitive, limit as i64],
-                |r| Ok((r.get("row_seq")?, row_to_task(r)?)),
+                |r| Ok((r.get("row_seq")?, row_to_task(r)?, r.get("finished")?)),
             )?
             .collect::<std::result::Result<_, _>>()?;
         let mut out = Vec::new();
-        for (row, task) in tasks {
+        for (row, task, finished_at) in tasks {
             let report = report_of_task(&conn, &guard, &task.id)?;
-            out.push((row, task, report));
+            out.push((
+                row,
+                FinishedRun {
+                    task,
+                    moved_at: at.to_string(),
+                    finished_at,
+                    report,
+                },
+            ));
         }
         Ok(out)
     }
 
-    /// How many runs finished in the second `at` past the row `after_row`
+    /// How many runs moved here in the second `at` past the row `after_row`
     /// (done or failed) — every one the viewer may see.
     pub fn agent_runs_finished_in_second_count(
         &self,
@@ -770,6 +893,10 @@ impl Store {
     /// first). (board, entry) pairs, and the cursor of the next page when
     /// this one was full (None: nothing follows), so a caller that leaves
     /// some out as it reads can go on past them.
+    ///
+    /// The page is read whole by its one statement (each entry's own
+    /// columns), and the boards it is on by one more — never a read per
+    /// entry, however many a page holds.
     pub fn board_entries_waiting(
         &self,
         after: Option<&EntriesCursor>,
@@ -777,29 +904,60 @@ impl Store {
     ) -> Result<WaitingEntries> {
         let guard = self.scope_guard("n.scope");
         let (from_at, from_id) = after.map_or(("", ""), |c| (c.0.as_str(), c.1.as_str()));
-        let rows: Vec<(String, String, String)> = {
-            let conn = self.lock();
+        let conn = self.lock();
+        let rows: Vec<super::BoardEntryRow> = {
             let mut stmt = conn.prepare(&entries_waiting_sql(&guard))?;
-            let rows = stmt.query_map(rusqlite::params![limit as i64, from_at, from_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?;
+            let rows = stmt.query_map(
+                rusqlite::params![limit as i64, from_at, from_id],
+                super::coordination::row_to_entry,
+            )?;
             rows.collect::<std::result::Result<_, _>>()?
         };
         let next = (rows.len() >= limit)
             .then(|| {
                 rows.last()
-                    .map(|(_, id, at)| EntriesCursor(at.clone(), id.clone()))
+                    .map(|e| EntriesCursor(e.created_at.clone(), e.id.clone()))
             })
             .flatten();
-        let mut entries = Vec::new();
-        for (board_id, entry_id, _) in rows {
-            if let (Some(board), Some(entry)) =
-                (self.board_by_id(&board_id)?, self.board_entry(&entry_id)?)
-            {
-                entries.push((board, entry));
+        // the boards they are on (a handful), by one read
+        let ids: Vec<&str> = rows
+            .iter()
+            .map(|e| e.board_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut boards: std::collections::HashMap<String, super::BoardRow> =
+            std::collections::HashMap::new();
+        for chunk in ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {} FROM notes_index WHERE kind = 'board' AND id IN ({marks})",
+                super::coordination::BOARD_COLS
+            ))?;
+            for board in stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter()),
+                super::coordination::row_to_board,
+            )? {
+                let board = board?;
+                boards.insert(board.id.clone(), board);
             }
         }
+        let entries = rows
+            .into_iter()
+            .filter_map(|e| boards.get(&e.board_id).cloned().map(|b| (b, e)))
+            .collect();
         Ok(WaitingEntries { entries, next })
+    }
+
+    /// How many board entries wait for the owner on the boards the viewer
+    /// may see — every one, by one count (`board_entries_waiting`'s
+    /// entries, none left out: what a locked viewer's digest may show of
+    /// them is decided entry by entry, so it counts as it pages instead).
+    pub fn board_entries_waiting_count(&self) -> Result<usize> {
+        let guard = self.scope_guard("n.scope");
+        let conn = self.lock();
+        let n: i64 = conn.query_row(&entries_waiting_count_sql(&guard), [], |r| r.get(0))?;
+        Ok(n.max(0) as usize)
     }
 }
 
@@ -848,7 +1006,20 @@ fn row_to_settled(r: &rusqlite::Row) -> rusqlite::Result<SettledThread> {
             episode_id: id,
             ..Default::default()
         }),
+        sent_at: r.get(5)?,
     })
+}
+
+/// A run that moved here (`agent_runs_finished`).
+#[derive(Debug, Clone)]
+pub struct FinishedRun {
+    pub task: AgentTaskRow,
+    /// When this node saw it finish (`moved_at`): what the digest pages by.
+    pub moved_at: String,
+    /// When it finished, as the node that ran it stamped it.
+    pub finished_at: Option<String>,
+    /// Its report as the viewer may see it.
+    pub report: Option<ReportRef>,
 }
 
 /// The threads read, each with its summary as the viewer may see it — one
@@ -909,9 +1080,15 @@ pub struct WaitingEntries {
 #[derive(Debug, Clone, Serialize)]
 pub struct SettledThread {
     pub thread: String,
+    /// When this node saw its latest settling message (`moved_at`): what
+    /// the digest pages by.
     pub at: String,
     pub between: Vec<String>,
+    /// Its summary as it stands now (a thread settled again: the latest
+    /// revision), as the viewer may see it.
     pub summary: Option<ReportRef>,
+    /// When that message was sent, as its sender stamped it.
+    pub sent_at: String,
 }
 
 /// An agent's finished runs, newest first (`idx_agent_tasks_agent`), with
@@ -941,23 +1118,37 @@ const HELD_COUNT: &str = "SELECT COUNT(*) FROM agent_messages WHERE status = 'he
 const UNREAD_OF: &str = "SELECT COUNT(*) FROM agent_messages
      WHERE status = 'sent' AND recipient = ?1 AND read_at IS NULL";
 
-/// A SETTLED THREAD STANDS AT ITS LATEST SETTLING MESSAGE: each settling
-/// message `m` (`idx_agent_messages_settled`, whose condition this repeats
-/// word for word) that no settling message of its thread follows (by
-/// time, then id — `idx_agent_messages_thread`), with its two parties and
-/// the summary filed for the thread (on any of its settling messages). So
-/// a thread settled more than once is one thread, in one second, whichever
-/// span a read or a count takes: never in a second and after it too. The
-/// caller adds the span on `m` (`AND …`).
+/// A SETTLED THREAD STANDS AT ITS LATEST SETTLING MESSAGE AS THIS NODE SAW
+/// THEM: each settling message `m` (`idx_agent_messages_settled`, whose
+/// condition this repeats word for word) that no settling message of its
+/// thread follows (by when it moved here — `moved_at` —, then id —
+/// `idx_agent_messages_thread`), with its two parties, when it was sent,
+/// and the thread's summary AS IT STANDS: of the summaries its settling
+/// messages name, the one not replaced (a thread settled again is filed
+/// again under `#r<n>`, which replaces the earlier summary — and the
+/// earlier settling messages keep naming that one), never the greatest id,
+/// which is a hash; with none standing (each replaced or retired, or the
+/// one that replaces them not here yet), one it names, which the reads
+/// then find out of view. So a thread settled more than once is one
+/// thread, in one second, whichever span a read or a count takes: never in
+/// a second and after it too. The caller adds the span on `m` (`AND …`).
 const SETTLED_LATEST: &str =
-    "SELECT m.thread, m.sent_at AS at, m.sender_name AS a, m.recipient_name AS b,
-            (SELECT MAX(s.summary_episode) FROM agent_messages s INDEXED BY idx_agent_messages_thread
-             WHERE s.thread = m.thread AND s.settles = 1 AND s.status = 'sent') AS summary
+    "SELECT m.thread, m.moved_at AS at, m.sender_name AS a, m.recipient_name AS b,
+            COALESCE(
+              (SELECT MAX(s.summary_episode)
+                 FROM agent_messages s INDEXED BY idx_agent_messages_thread
+                 JOIN episodes se ON se.id = s.summary_episode
+                WHERE s.thread = m.thread AND s.settles = 1 AND s.status = 'sent'
+                  AND se.superseded_by IS NULL),
+              (SELECT MAX(s.summary_episode)
+                 FROM agent_messages s INDEXED BY idx_agent_messages_thread
+                WHERE s.thread = m.thread AND s.settles = 1 AND s.status = 'sent')) AS summary,
+            m.sent_at AS sent
      FROM agent_messages m INDEXED BY idx_agent_messages_settled
      WHERE m.settles = 1 AND m.status = 'sent'
        AND NOT EXISTS (SELECT 1 FROM agent_messages l INDEXED BY idx_agent_messages_thread
                        WHERE l.thread = m.thread AND l.settles = 1 AND l.status = 'sent'
-                         AND (l.sent_at, l.id) > (m.sent_at, m.id))";
+                         AND (l.moved_at, l.id) > (m.moved_at, m.id))";
 
 /// The threads of `SETTLED_LATEST` in `span` that the viewer may see (a
 /// summary filed must be in view — `guard`: the episode guard on `e`),
@@ -967,7 +1158,7 @@ const SETTLED_LATEST: &str =
 /// never the rest of the backlog.
 fn settled_sql(span: &str, guard: &str, tail: &str) -> String {
     format!(
-        "SELECT settled.thread, settled.at, settled.a, settled.b, settled.summary
+        "SELECT settled.thread, settled.at, settled.a, settled.b, settled.summary, settled.sent
          FROM ({SETTLED_LATEST} AND {span}) settled
          WHERE settled.summary IS NULL
             OR EXISTS (SELECT 1 FROM episodes e
@@ -976,21 +1167,22 @@ fn settled_sql(span: &str, guard: &str, tail: &str) -> String {
     )
 }
 
-/// The threads settled after `?1`, oldest first, at most `?2`
-/// (`settled_sql`'s rules).
+/// The threads whose latest settling message moved here after `?1`, oldest
+/// first, at most `?2` (`settled_sql`'s rules).
 fn settled_between_sql(guard: &str) -> String {
     settled_sql(
-        "m.sent_at > ?1",
+        "m.moved_at > ?1",
         guard,
         "ORDER BY settled.at, settled.thread LIMIT ?2",
     )
 }
 
-/// The threads settled in the second `?1` whose name sorts past `?2`, by
-/// name, at most `?3` (-1: all) (`settled_sql`'s rules).
+/// The threads whose latest settling message moved here in the second
+/// `?1`, with names past `?2`, by name, at most `?3` (-1: all)
+/// (`settled_sql`'s rules).
 fn settled_in_second_sql(guard: &str) -> String {
     settled_sql(
-        "m.sent_at = ?1 AND m.thread > ?2",
+        "m.moved_at = ?1 AND m.thread > ?2",
         guard,
         "ORDER BY settled.thread LIMIT ?3",
     )
@@ -1001,30 +1193,41 @@ fn settled_in_second_sql(guard: &str) -> String {
 fn settled_count_sql(guard: &str) -> String {
     format!(
         "SELECT COUNT(*) FROM ({})",
-        settled_sql("m.sent_at > ?1", guard, "")
+        settled_sql("m.moved_at > ?1", guard, "")
     )
 }
 
 /// Board entries waiting for the owner: held ones, and proposed posts not
 /// yet marked, on boards that aren't deleted — read by
 /// `idx_board_entries_waiting`, whose condition the first term repeats
-/// word for word, in its (created_at, id) order. The caller adds the guard
-/// on the board's note, then `entries_waiting_sql` the cursor and the limit.
-const ENTRIES_WAITING: &str = "SELECT b.board_id, b.id, b.created_at
-     FROM board_entries b INDEXED BY idx_board_entries_waiting
+/// word for word, in its (created_at, id) order. The caller puts what it
+/// selects before it and adds the guard on the board's note, then
+/// `entries_waiting_sql` the cursor and the limit.
+const ENTRIES_WAITING: &str = "FROM board_entries b INDEXED BY idx_board_entries_waiting
      JOIN notes_index n ON n.id = b.board_id
      WHERE (b.status = 'held'
             OR (b.status = 'live' AND b.kind = 'proposal' AND b.outcome IS NULL))
        AND n.kind = 'board' AND n.status != 'deleted'";
 
-/// A page of `ENTRIES_WAITING` (`guard`: the scope guard on `n.scope`): at
-/// most `?1`, past the cursor (`?2` created_at, `?3` id) — a seek on the
-/// index from the cursor, never a read of every waiting entry again.
+/// A page of `ENTRIES_WAITING` (`guard`: the scope guard on `n.scope`), each
+/// entry's own columns: at most `?1`, past the cursor (`?2` created_at, `?3`
+/// id) — a seek on the index from the cursor, never a read of every waiting
+/// entry again.
 fn entries_waiting_sql(guard: &str) -> String {
+    let cols = super::coordination::ENTRY_COLS
+        .split(',')
+        .map(|c| format!("b.{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "{ENTRIES_WAITING}{guard} AND (b.created_at, b.id) > (?2, ?3)
+        "SELECT {cols} {ENTRIES_WAITING}{guard} AND (b.created_at, b.id) > (?2, ?3)
          ORDER BY b.created_at, b.id LIMIT ?1"
     )
+}
+
+/// How many `ENTRIES_WAITING` there are (`guard` as above).
+fn entries_waiting_count_sql(guard: &str) -> String {
+    format!("SELECT COUNT(*) {ENTRIES_WAITING}{guard}")
 }
 
 #[cfg(test)]
@@ -1152,32 +1355,42 @@ mod tests {
                 entries_waiting_sql(board_guard),
                 &["board_entries", "notes_index"],
             ),
-            (settled_in_second_sql(guard), &["agent_messages", "episodes"]),
+            (
+                settled_in_second_sql(guard),
+                &["agent_messages", "episodes"],
+            ),
             (
                 format!("SELECT COUNT(*) FROM ({})", settled_in_second_sql(guard)),
                 &["agent_messages", "episodes"],
             ),
             (
-                format!("SELECT {TASK_COLS}, rowid AS row_seq {RUNS_IN_SECOND} ORDER BY rowid LIMIT ?4"),
+                format!(
+                    "SELECT {TASK_COLS}, rowid AS row_seq, finished_at AS finished \
+                     {RUNS_IN_SECOND} ORDER BY rowid LIMIT ?4"
+                ),
                 &["agent_tasks"],
             ),
-            (format!("SELECT COUNT(*) {RUNS_IN_SECOND}"), &["agent_tasks"]),
+            (
+                format!("SELECT COUNT(*) {RUNS_IN_SECOND}"),
+                &["agent_tasks"],
+            ),
             (OPEN_TASKS_OF_AGENT.to_string(), &["agent_tasks"]),
             (
                 format!("SELECT {TASK_COLS} {RUNNING_OF_AGENT}"),
                 &["agent_tasks"],
             ),
             (
-                format!(
-                    "SELECT {TASK_COLS} {WAITING_OF_AGENT} ORDER BY created_at DESC LIMIT ?3"
-                ),
+                format!("SELECT {TASK_COLS} {WAITING_OF_AGENT} ORDER BY created_at DESC LIMIT ?3"),
                 &["agent_tasks"],
             ),
             (
                 format!("SELECT COUNT(*) {WAITING_OF_AGENT}"),
                 &["agent_tasks"],
             ),
-            (format!("SELECT {TASK_COLS} {RUNNING_ALL}"), &["agent_tasks"]),
+            (
+                format!("SELECT {TASK_COLS} {RUNNING_ALL}"),
+                &["agent_tasks"],
+            ),
             (
                 format!("SELECT {TASK_COLS} {STUCK_QUEUED} ORDER BY updated_at ASC LIMIT ?3"),
                 &["agent_tasks"],
@@ -1185,7 +1398,8 @@ mod tests {
             (format!("SELECT COUNT(*) {STUCK_QUEUED}"), &["agent_tasks"]),
             (
                 format!(
-                    "SELECT {TASK_COLS}, finished_at {RUNS_FINISHED} ORDER BY finished_at ASC LIMIT ?3"
+                    "SELECT {TASK_COLS}, moved_at AS moved, finished_at AS finished \
+                     {RUNS_FINISHED} ORDER BY moved_at ASC LIMIT ?3"
                 ),
                 &["agent_tasks"],
             ),
@@ -1193,6 +1407,10 @@ mod tests {
             (
                 super::super::charters::AGENT_USAGE_SQL.to_string(),
                 &["agent_tasks", "llm_usage"],
+            ),
+            (
+                super::super::agents::approvals_by_agent_sql(" AND COALESCE(t.sensitive, 0) = 0"),
+                &["agent_approvals", "agent_tasks"],
             ),
         ];
         let plan_of = |sql: &str| -> Vec<String> {
@@ -1208,16 +1426,28 @@ mod tests {
             // every table read is a SEARCH on an index — never a SCAN of
             // any of them (aliases name them in the plan: `SCAN t`); only
             // the threads grouped from the index (`settled`, or a count's
-            // subquery — rows made by the statement itself) are read in turn
+            // subquery) and the approvals ranked from theirs (`ranked`) —
+            // rows made by the statement itself — are read in turn
             assert!(
                 plan.iter().all(|step| !step.starts_with("SCAN")
                     || step == "SCAN settled"
+                    || step == "SCAN ranked"
                     || step.starts_with("SCAN (subquery-")),
                 "a table of {tables:?} is scanned:\n{sql}\n{plan:?}"
             );
             let searched = plan.iter().filter(|s| s.starts_with("SEARCH")).count();
             assert!(searched >= tables.len(), "{sql}\n{plan:?}");
         }
+        // counting every waiting entry walks the partial index that holds
+        // the waiting entries and nothing else, each board by its key —
+        // never the entries table
+        let plan = plan_of(&entries_waiting_count_sql(board_guard));
+        assert!(
+            plan.iter().all(|step| step.starts_with("SEARCH n ")
+                || step.starts_with("SCAN b USING INDEX idx_board_entries_waiting")
+                || step.starts_with("SCAN b USING COVERING INDEX idx_board_entries_waiting")),
+            "{plan:?}"
+        );
         // the pages the digest reads on — waiting entries past a cursor, the
         // threads settled after a mark, a crowded second's runs and threads
         // past a row or a name — come in their index's order: nothing is
@@ -1227,7 +1457,12 @@ mod tests {
             settled_between_sql(guard),
             settled_in_second_sql(guard),
             format!(
-                "SELECT {TASK_COLS}, rowid AS row_seq {RUNS_IN_SECOND} ORDER BY rowid LIMIT ?4"
+                "SELECT {TASK_COLS}, rowid AS row_seq, finished_at AS finished \
+                 {RUNS_IN_SECOND} ORDER BY rowid LIMIT ?4"
+            ),
+            format!(
+                "SELECT {TASK_COLS}, moved_at AS moved, finished_at AS finished \
+                 {RUNS_FINISHED} ORDER BY moved_at ASC LIMIT ?3"
             ),
         ] {
             let plan = plan_of(&sql);
@@ -1236,6 +1471,153 @@ mod tests {
                 "a page is sorted before its limit:\n{sql}\n{plan:?}"
             );
         }
+    }
+
+    /// WHEN A ROW MOVED IS THIS NODE'S, SET ONCE: a run synced in finished
+    /// long ago is stamped with when it arrived, and a peer's later copy of
+    /// it — or of a settling message, which replaces the row — leaves that
+    /// stamp; a held message approved here is stamped as it settles. A file
+    /// from before the stamp gets it from its rows' own event times, its
+    /// relay stamps left as they were (nothing is sent to the peers again).
+    #[test]
+    fn test_when_a_row_moved_is_stamped_here_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("test.db");
+        let long_ago = "2026-01-01T00:00:00Z";
+        let moved = |conn: &rusqlite::Connection, table: &str, id: &str| -> Option<String> {
+            conn.query_row(
+                &format!("SELECT moved_at FROM {table} WHERE id = ?1"),
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        {
+            let s = Store::open(&path).unwrap();
+            s.agents_sync_apply(&json!({"tasks": [{
+                "id": "at_old", "agent_id": "ag_x", "request": "r", "brief": "b",
+                "classes": "[]", "sensitive": 0, "status": "done", "actions": 0,
+                "created_at": long_ago, "updated_at": long_ago, "finished_at": long_ago,
+            }]}))
+            .unwrap();
+            let message = |status: &str, at: &str| {
+                json!({"items": [{
+                    "id": "am_old", "thread": "th_old", "sender": "agent:ag_x",
+                    "sender_name": "x", "recipient": "owner", "recipient_name": "you",
+                    "body": "done", "labels": [], "status": status, "settles": true,
+                    "sent_at": long_ago, "updated_at": at,
+                }]})
+            };
+            s.messages_apply(&message("held", long_ago)).unwrap();
+            let conn = s.lock();
+            let task_moved = moved(&conn, "agent_tasks", "at_old").expect("stamped");
+            assert!(task_moved.as_str() > long_ago, "{task_moved}");
+            assert!(
+                moved(&conn, "agent_messages", "am_old").is_none(),
+                "held: not settled"
+            );
+            drop(conn);
+            // approved: it settles now, and is stamped so
+            s.messages_apply(&message("sent", "2026-01-02T00:00:00Z"))
+                .unwrap();
+            let conn = s.lock();
+            let message_moved = moved(&conn, "agent_messages", "am_old").expect("stamped");
+            drop(conn);
+            // later copies, of both, leave the stamps as they are
+            std::thread::sleep(std::time::Duration::from_millis(1100));
+            s.messages_apply(&message("sent", "2026-01-03T00:00:00Z"))
+                .unwrap();
+            s.agents_sync_apply(&json!({"tasks": [{
+                "id": "at_old", "agent_id": "ag_x", "request": "r", "brief": "b",
+                "classes": "[]", "sensitive": 0, "status": "failed", "actions": 0,
+                "created_at": long_ago, "updated_at": "2026-01-03T00:00:00Z",
+                "finished_at": "2026-01-02T00:00:00Z",
+            }]}))
+            .unwrap();
+            let conn = s.lock();
+            assert_eq!(moved(&conn, "agent_tasks", "at_old"), Some(task_moved));
+            assert_eq!(
+                moved(&conn, "agent_messages", "am_old"),
+                Some(message_moved)
+            );
+
+            // a file from before the stamp
+            conn.execute_batch(
+                "DROP TRIGGER agent_tasks_moved_ins;
+                 DROP TRIGGER agent_tasks_moved_upd;
+                 DROP TRIGGER agent_messages_moved_ins;
+                 DROP TRIGGER agent_messages_moved_upd;
+                 DROP INDEX idx_agent_tasks_moved;
+                 DROP INDEX idx_agent_messages_settled;
+                 CREATE INDEX idx_agent_messages_settled
+                     ON agent_messages(sent_at, thread) WHERE settles = 1 AND status = 'sent';
+                 ALTER TABLE agent_tasks DROP COLUMN moved_at;
+                 ALTER TABLE agent_messages DROP COLUMN moved_at;
+                 PRAGMA user_version = 79;",
+            )
+            .unwrap();
+        }
+        let relay = |conn: &rusqlite::Connection| -> (String, String) {
+            (
+                conn.query_row(
+                    "SELECT synced_at FROM agent_tasks WHERE id = 'at_old'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+                conn.query_row(
+                    "SELECT synced_at FROM agent_messages WHERE id = 'am_old'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            )
+        };
+        let before = {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            relay(&conn)
+        };
+        let s = Store::open(&path).unwrap();
+        let conn = s.lock();
+        assert_eq!(
+            moved(&conn, "agent_tasks", "at_old").as_deref(),
+            Some("2026-01-02T00:00:00Z"),
+            "its own finish time"
+        );
+        assert_eq!(
+            moved(&conn, "agent_messages", "am_old").as_deref(),
+            Some(long_ago),
+            "its own send time"
+        );
+        assert_eq!(relay(&conn), before, "relay stamps left as they were");
+        let indexed: bool = conn
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_index_info('idx_agent_messages_settled')
+                 WHERE name = 'moved_at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(indexed);
+        let triggers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'trigger' AND name LIKE '%_moved_%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(triggers, 4);
+        let relay_triggers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'trigger'
+                   AND name IN ('agent_tasks_synced_at_upd', 'agent_messages_synced_at_upd')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(relay_triggers, 2, "the relay stamps' triggers are back");
     }
 
     /// A stamp `i` seconds past a fixed start.
@@ -1302,7 +1684,7 @@ mod tests {
                 &conn,
                 &entries_waiting_sql(" AND n.scope != 'private'"),
                 &[&10i64, &second(from), &format!("be_{from:05}")],
-                1,
+                0,
             );
             assert_eq!(ids.len(), 10);
             assert_eq!(ids[0], format!("be_{:05}", from + 1));
@@ -1312,6 +1694,170 @@ mod tests {
         assert!(
             many <= few + few / 2,
             "a page cost {few} steps with 400 waiting, {many} with 4000"
+        );
+    }
+
+    /// A PAGE OF WAITING ENTRIES IS READ BY A FEW STATEMENTS, HOWEVER MANY IT
+    /// HOLDS: the page's own, and one for the boards it is on — never a read
+    /// of the board and the entry for each entry — and the count is one
+    /// statement too, counting every one.
+    #[test]
+    fn test_waiting_entries_are_read_without_a_statement_per_entry() {
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let statements = |n: usize| -> usize {
+            let s = Store::open_in_memory().unwrap();
+            {
+                let conn = s.lock();
+                for board in ["nt_launch", "nt_ops"] {
+                    conn.execute(
+                        "INSERT INTO notes_index (id, title, slug, path, kind, created_at, updated_at)
+                         VALUES (?1, ?1, ?1, ?1, 'board', '2026-01-01T00:00:00Z',
+                                 '2026-01-01T00:00:00Z')",
+                        [board],
+                    )
+                    .unwrap();
+                }
+                for i in 0..n {
+                    conn.execute(
+                        "INSERT INTO board_entries
+                             (id, board_id, writer, kind, body, status, created_at, updated_at)
+                         VALUES (?1, ?2, 'owner', 'entry', 'words', 'held', ?3, ?3)",
+                        rusqlite::params![
+                            format!("be_{i:05}"),
+                            if i % 2 == 0 { "nt_launch" } else { "nt_ops" },
+                            second(i)
+                        ],
+                    )
+                    .unwrap();
+                }
+            }
+            let selects = std::sync::Arc::new(AtomicUsize::new(0));
+            {
+                let counted = selects.clone();
+                s.lock()
+                    .authorizer(Some(move |ctx: AuthContext<'_>| {
+                        if matches!(ctx.action, AuthAction::Select) {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Authorization::Allow
+                    }))
+                    .unwrap();
+            }
+            let page = s.board_entries_waiting(None, n + 10).unwrap();
+            let count = s.board_entries_waiting_count().unwrap();
+            s.lock()
+                .authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                .unwrap();
+            assert_eq!(page.entries.len(), n);
+            assert!(page.next.is_none());
+            assert!(page
+                .entries
+                .iter()
+                .all(|(board, entry)| board.id == entry.board_id));
+            assert_eq!(count, n, "every one counted");
+            selects.load(Ordering::SeqCst)
+        };
+        let (few, many) = (statements(10), statements(400));
+        assert_eq!(
+            few, many,
+            "a page of 10 took {few} statements, a page of 400 took {many}"
+        );
+    }
+
+    /// EVERY AGENT'S APPROVALS ARE READ IN ONE WALK OF THOSE WAITING: what
+    /// the roster's read of them costs doesn't grow with how many agents
+    /// there are, nor with how many tasks they ran — only with what waits —
+    /// and each agent gets its newest page and its whole count, the viewer's
+    /// rule for a vault-open ask's tasks applied before both.
+    #[test]
+    fn test_every_agents_approvals_are_read_in_one_walk_however_many_agents() {
+        let work = |agents: usize| -> i64 {
+            let s = Store::open_in_memory().unwrap();
+            let conn = s.lock();
+            let task = |id: &str, agent: &str, status: &str, sensitive: bool, at: &str| {
+                conn.execute(
+                    "INSERT INTO agent_tasks
+                         (id, agent_id, request, brief, sensitive, status, created_at, updated_at,
+                          finished_at)
+                     VALUES (?1, ?2, 'r', 'b', ?3, ?4, ?5, ?5,
+                             CASE WHEN ?4 = 'done' THEN ?5 END)",
+                    rusqlite::params![id, agent, sensitive, status, at],
+                )
+                .unwrap();
+            };
+            let approval = |id: &str, task_id: &str, at: &str| {
+                conn.execute(
+                    "INSERT INTO agent_approvals
+                         (id, task_id, kind, summary, status, created_at, updated_at)
+                     VALUES (?1, ?2, 'dispatch', 's', 'pending', ?3, ?3)",
+                    rusqlite::params![id, task_id, at],
+                )
+                .unwrap();
+            };
+            conn.execute_batch("BEGIN").unwrap();
+            // every agent's history
+            for a in 0..agents {
+                for i in 0..50 {
+                    task(
+                        &format!("at_{a:03}_{i:02}"),
+                        &format!("ag_{a:03}"),
+                        "done",
+                        false,
+                        &second(i),
+                    );
+                }
+            }
+            // what waits: a backlog on one agent, a few on another — one of
+            // them of a vault-open ask
+            for i in 0..1500 {
+                task(
+                    &format!("wt_{i:04}"),
+                    "ag_000",
+                    "proposed",
+                    false,
+                    &second(i),
+                );
+                approval(&format!("ap_{i:04}"), &format!("wt_{i:04}"), &second(i));
+            }
+            for (i, sensitive) in [(0, false), (1, false), (2, false), (3, true)] {
+                task(
+                    &format!("wb_{i}"),
+                    "ag_001",
+                    "proposed",
+                    sensitive,
+                    &second(i),
+                );
+                approval(&format!("bp_{i}"), &format!("wb_{i}"), &second(i));
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            let (steps, ids) = page_work(
+                &conn,
+                &super::super::agents::approvals_by_agent_sql(" AND COALESCE(t.sensitive, 0) = 0"),
+                &[&20i64],
+                0,
+            );
+            assert_eq!(ids.len(), 23, "{ids:?}");
+            drop(conn);
+            for (open, of_b) in [(false, 3), (true, 4)] {
+                let cards = s.pending_approvals_by_agent(open, 20).unwrap();
+                assert_eq!(cards.len(), 2, "only agents with something waiting");
+                let (page, total) = &cards["ag_000"];
+                assert_eq!(*total, 1500);
+                let listed: Vec<&str> = page.iter().filter_map(|a| a["id"].as_str()).collect();
+                let newest: Vec<String> =
+                    (1480..1500).rev().map(|i| format!("ap_{i:04}")).collect();
+                assert_eq!(listed, newest, "its newest page");
+                let (page, total) = &cards["ag_001"];
+                assert_eq!((page.len(), *total), (of_b, of_b), "open: {open}");
+                assert!(page.iter().all(|a| a["agent_id"] == json!("ag_001")));
+            }
+            steps
+        };
+        let (few, many) = (work(2), work(100));
+        assert!(
+            many <= few + few / 2,
+            "every card's approvals cost {few} steps with 2 agents, {many} with 100"
         );
     }
 
@@ -1331,16 +1877,16 @@ mod tests {
                 conn.execute(
                     "INSERT INTO agent_tasks
                          (id, agent_id, request, brief, status, created_at, updated_at,
-                          finished_at)
-                     VALUES (?1, 'ag_x', 'r', 'b', 'done', ?2, ?2, ?2)",
+                          finished_at, moved_at)
+                     VALUES (?1, 'ag_x', 'r', 'b', 'done', ?2, ?2, ?2, ?2)",
                     rusqlite::params![format!("at_{i:05}"), at],
                 )
                 .unwrap();
                 conn.execute(
                     "INSERT INTO agent_messages
                          (id, thread, sender, recipient, body, status, settles, sent_at,
-                          updated_at)
-                     VALUES (?1, ?2, 'agent:ag_x', 'owner', 'done', 'sent', 1, ?3, ?3)",
+                          updated_at, moved_at)
+                     VALUES (?1, ?2, 'agent:ag_x', 'owner', 'done', 'sent', 1, ?3, ?3, ?3)",
                     rusqlite::params![format!("am_{i:05}"), format!("th_{i:05}"), at],
                 )
                 .unwrap();

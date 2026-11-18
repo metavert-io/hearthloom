@@ -221,6 +221,8 @@ function rosterCard(a) {
     ${lines.map((l) => `<div class="meta">${l}</div>`).join("")}
     ${orders}${report}${tasks}
     ${(a.approvals || []).length ? `<div class="roster-approvals">${approvalRows(a.approvals, { compact: true })}</div>` : ""}
+    ${Number(a.approvals_total || 0) > (a.approvals || []).length
+      ? `<div class="meta">and ${esc(Number(a.approvals_total) - (a.approvals || []).length)} more waiting for your OK (the newest are listed)</div>` : ""}
     <p class="meta roster-note" hidden></p>
   </div>`;
 }

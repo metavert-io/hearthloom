@@ -1134,7 +1134,7 @@ async fn test_a_moved_envelope_is_checked_where_it_lands() {
     let (src, _a) = state();
     let (dst, _b) = state();
     let bundle_of = |agent: &AgentRow| {
-        let mut bundle = carried_governance(&src, &agent.id);
+        let mut bundle = carried_governance(&src, &agent.id).unwrap();
         bundle["agent"] = json!(src.store.agent(&agent.id).unwrap().unwrap());
         bundle
     };
@@ -1461,7 +1461,7 @@ async fn test_a_moved_agents_charter_settles_by_its_own_stamp() {
     };
     let (jan, june) = ("2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z");
     let bundle_of = |agent: &AgentRow| {
-        let mut bundle = carried_governance(&src, &agent.id);
+        let mut bundle = carried_governance(&src, &agent.id).unwrap();
         bundle["agent"] = json!(src.store.agent(&agent.id).unwrap().unwrap());
         bundle
     };

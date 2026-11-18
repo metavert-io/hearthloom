@@ -521,15 +521,22 @@ pub async fn run(
         child.start_kill()
     };
     let status = loop {
-        let exited = match child.try_wait() {
-            Ok(exited) => exited,
+        // ended? asked WITHOUT waiting on it: until it is waited on, its pid
+        // — and its group's id — stay its own
+        let ended = match crate::child_env::ended_unreaped(pid) {
+            Ok(ended) => ended,
             Err(e) => {
                 let _ = end(&mut child);
+                let _ = child.wait().await;
                 return Err(e.into());
             }
         };
-        if let Some(status) = exited {
-            break Some(status);
+        if ended {
+            // it ended on its own: what it left running in its group goes
+            // with it (and so can't hold its output open below) — signalled
+            // BEFORE it is waited on, never after (`kill_group`)
+            crate::child_env::kill_group(pid);
+            break Some(child.wait().await?);
         }
         if started.elapsed() > timeout {
             let _ = end(&mut child);
@@ -584,9 +591,8 @@ pub async fn run(
         }
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     };
-    // it ended on its own: what it left running in its group goes with it
-    // (and so can't hold its output open below)
-    crate::child_env::kill_group(pid);
+    // its group was ended before it was waited on, whichever way it ended:
+    // never signalled again now that its pid is free
     let _ = std::fs::remove_file(&config_path);
     let out = reader.await.unwrap_or_default();
     let err = errs.await.unwrap_or_default();

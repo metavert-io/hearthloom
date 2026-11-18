@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 use tower::ServiceExt;
 
 use super::order_tests::{
-    auto, clear_for_all, daily, new_agent, order_in, owner, procedure_order, repo, set_enabled,
-    set_envelope, state, state_at, sync,
+    auto, clear_for_all, daily, new_agent, order_in, owner, packed, procedure_order, repo,
+    set_enabled, set_envelope, state, state_at, sync,
 };
 use super::orders;
 use super::*;
@@ -351,6 +351,66 @@ async fn test_a_stop_ends_a_claude_code_run_and_every_process_it_started() {
     assert!(
         ends(pid).await,
         "a process the run started outlived the stop"
+    );
+}
+
+/// A CLAUDE CODE RUN THAT ENDS ON ITS OWN TAKES WHAT IT LEFT RUNNING WITH
+/// IT: a command it left in the background (its output closed) is ended
+/// with the run's group — signalled while the run's process is ended but
+/// not yet waited on, so the group's id is still the run's.
+#[tokio::test]
+async fn test_a_claude_code_run_that_ends_on_its_own_takes_its_background_command_with_it() {
+    let (state, tmp) = state();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let child_pid = work.join("child.pid");
+    let fake = tmp.path().join("claude.sh");
+    std::fs::write(
+        &fake,
+        format!(
+            "#!/bin/sh\nsleep 60 >/dev/null 2>&1 &\necho $! > '{}'\n\
+             echo '{{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"done\"}}'\n",
+            child_pid.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let agent = new_agent(
+        &state,
+        "research-agent",
+        json!({"workdir": work, "claude_path": fake}),
+    );
+    let task = state
+        .store
+        .create_agent_task(&owner(), None, Some(&agent.id), "r", "b", &[], None, false)
+        .unwrap();
+    state
+        .store
+        .start_agent_task_run(&owner(), &task.id, "claude_code", None, None)
+        .unwrap();
+    let seat = claude_pool::Seat {
+        account: None,
+        config_dir: None,
+        api_key: None,
+    };
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        claude_code::run(&state, &agent, &task, "tok", &seat),
+    )
+    .await
+    .expect("the run ended");
+    assert_eq!(out.unwrap(), "done");
+    let pid: i32 = std::fs::read_to_string(&child_pid)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        ends(pid).await,
+        "a command the run left running outlived it"
     );
 }
 
@@ -1166,6 +1226,83 @@ async fn test_a_proposal_carrying_an_entity_moved_into_the_vault_leaves_the_lock
     assert!(!digest.to_string().contains("the note about Ada"));
 }
 
+/// EVERY APPROVAL WAITING IS COUNTED, PAST ANY PAGE: with more approvals
+/// waiting than a hundred, the digest counts each the viewer may see — a
+/// vault-open ask's only with the vault open — and lists a page; the
+/// roster card lists a page of its agent's and counts them all.
+#[tokio::test]
+async fn test_every_approval_waiting_is_counted() {
+    let (state, _tmp) = state();
+    let agent = new_agent(&state, "research-agent", json!({}));
+    let other = new_agent(&state, "ops-agent", json!({}));
+    let quiet = new_agent(&state, "quiet-agent", json!({}));
+    for (of, n, sensitive) in [(&agent, 110, false), (&agent, 5, true), (&other, 3, false)] {
+        for i in 0..n {
+            let task = state
+                .store
+                .create_agent_task(
+                    &owner(),
+                    None,
+                    Some(&of.id),
+                    &format!("request {i}"),
+                    "b",
+                    &[],
+                    None,
+                    sensitive,
+                )
+                .unwrap();
+            state
+                .store
+                .add_approval(&task.id, "dispatch", None, "s", &json!({}), "pending", None)
+                .unwrap();
+        }
+    }
+    let (admin_id, admin) = admin(&state, "cli");
+    let app = crate::http::router(state.clone());
+    for (open, all) in [(false, 110), (true, 115)] {
+        if open {
+            unlock(&state, &admin_id);
+        }
+        let digest = look(&app, &admin).await;
+        assert_eq!(
+            digest["counts"]["needs_you"],
+            all + 3,
+            "{}",
+            digest["counts"]
+        );
+        let listed = digest["needs_you"].as_array().unwrap().len();
+        assert!(listed > 0 && listed < all, "a page is listed: {listed}");
+        let (_, roster) = call(&app, "GET", "/v1/agents/roster", json!({}), &admin).await;
+        let card_of = |a: &AgentRow| -> Value {
+            roster["agents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["id"] == json!(a.id))
+                .cloned()
+                .unwrap()
+        };
+        let card = card_of(&agent);
+        assert_eq!(card["approvals_total"], all, "{card}");
+        let on_card = card["approvals"].as_array().unwrap();
+        assert!(!on_card.is_empty() && on_card.len() < all);
+        assert!(
+            open || on_card.iter().all(|a| a["sensitive"] == json!(false)),
+            "a vault-open ask's approval shows only with the vault open"
+        );
+        // each card lists and counts its own agent's, and only those
+        assert!(on_card.iter().all(|a| a["agent_id"] == json!(agent.id)));
+        let card = card_of(&other);
+        assert_eq!(card["approvals_total"], 3, "{card}");
+        let on_card = card["approvals"].as_array().unwrap();
+        assert_eq!(on_card.len(), 3);
+        assert!(on_card.iter().all(|a| a["agent_id"] == json!(other.id)));
+        let card = card_of(&quiet);
+        assert_eq!(card["approvals_total"], 0, "{card}");
+        assert_eq!(card["approvals"], json!([]), "{card}");
+    }
+}
+
 /// Hold `n` entries on a public board, each carrying a memory that is in
 /// the vault; then propose one post carrying nothing private.
 fn crowd_a_board(state: &AppState, agent: &AgentRow, n: usize) {
@@ -1241,6 +1378,16 @@ async fn test_hidden_board_entries_never_hide_a_proposal_after_them() {
     assert_eq!(digest["counts"]["needs_you"], 1002, "{}", digest["counts"]);
 }
 
+/// Wait for the start of the next whole second. What moved is stamped as
+/// this node sees it move, in whole seconds: what is written right after
+/// this lands in a second of its own, and a digest read after it isn't read
+/// in the second its items moved in (what moves in the second a digest is
+/// read stays news after "I've looked").
+async fn next_second() {
+    let into = u64::from(chrono::Utc::now().timestamp_subsec_millis());
+    tokio::time::sleep(std::time::Duration::from_millis(1000 - into.min(999) + 30)).await;
+}
+
 /// A message row as a peer sends it on the messages leg: a thread an agent
 /// settled at `at`, its summary filed as `summary`.
 fn settled_message(agent: &AgentRow, i: usize, at: &str, summary: &str) -> Value {
@@ -1266,6 +1413,7 @@ async fn test_a_second_of_hidden_threads_never_hides_a_run_after_it() {
     let items: Vec<Value> = (0..13)
         .map(|i| settled_message(&agent, i, &one_second, &secret))
         .collect();
+    next_second().await;
     assert_eq!(
         state
             .store
@@ -1273,6 +1421,7 @@ async fn test_a_second_of_hidden_threads_never_hides_a_run_after_it() {
             .unwrap(),
         13
     );
+    next_second().await;
     let later = stamp_ago(chrono::Duration::hours(1));
     state
         .store
@@ -1280,6 +1429,7 @@ async fn test_a_second_of_hidden_threads_never_hides_a_run_after_it() {
             "tasks": [task_row(&agent, "at_open_run", "done", &later, Some(&later))]
         }))
         .unwrap();
+    next_second().await;
     let (_, admin) = admin(&state, "cli");
     let app = crate::http::router(state.clone());
 
@@ -1305,6 +1455,180 @@ async fn test_a_second_of_hidden_threads_never_hides_a_run_after_it() {
     assert_eq!(after["counts"]["moved"], 0, "{after}");
 }
 
+/// WHAT SYNCS IN AFTER A LOOK IS NEWS, WHATEVER TIME ITS NODE GAVE IT: a run
+/// that finished elsewhere and a thread settled elsewhere before the owner
+/// last looked here, arriving after that look, are listed and counted — by
+/// when this node saw them, showing when they happened — and a later write
+/// to them (a peer's newer copy: a read, a note on the task) doesn't bring
+/// them back once looked at.
+#[tokio::test]
+async fn test_what_syncs_in_after_a_look_is_news_whatever_its_time() {
+    let (state, _tmp) = state();
+    let agent = new_agent(&state, "research-agent", json!({}));
+    let summary = remember(&state, "summary-elsewhere", "work", "settled elsewhere");
+    let (_, admin) = admin(&state, "cli");
+    let app = crate::http::router(state.clone());
+    // the owner looks: nothing moved
+    let digest = look(&app, &admin).await;
+    assert_eq!(digest["counts"]["moved"], 0, "{digest}");
+    looked(&app, &admin, &digest).await;
+
+    // then a run and a thread of two hours ago arrive from another node
+    let then = stamp_ago(chrono::Duration::hours(2));
+    next_second().await;
+    state
+        .store
+        .agents_sync_apply(&json!({
+            "tasks": [task_row(&agent, "at_from_elsewhere", "done", &then, Some(&then))]
+        }))
+        .unwrap();
+    let message = settled_message(&agent, 0, &then, &summary);
+    state
+        .store
+        .messages_apply(&json!({ "items": [message.clone()] }))
+        .unwrap();
+    next_second().await;
+    let digest = look(&app, &admin).await;
+    assert_eq!(digest["counts"]["moved"], 2, "{digest}");
+    let moved = digest["moved"].as_array().unwrap();
+    let lines: Vec<String> = moved.iter().map(moved_line).collect();
+    assert!(
+        lines.contains(&"request at_from_elsewhere".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        lines.contains(&"thread settled elsewhere".to_string()),
+        "{lines:?}"
+    );
+    assert!(
+        moved.iter().all(|m| m["at"] == json!(then)),
+        "each shows when it happened: {moved:?}"
+    );
+    looked(&app, &admin, &digest).await;
+
+    // later writes to them leave them looked at
+    let read = stamp_ago(chrono::Duration::zero());
+    let mut copy = message;
+    copy["read_at"] = json!(read);
+    copy["updated_at"] = json!(read);
+    assert_eq!(
+        state
+            .store
+            .messages_apply(&json!({ "items": [copy] }))
+            .unwrap(),
+        1
+    );
+    let mut task = task_row(&agent, "at_from_elsewhere", "done", &then, Some(&then));
+    task["updated_at"] = json!(read);
+    task["result"] = json!("three lines");
+    state
+        .store
+        .agents_sync_apply(&json!({ "tasks": [task] }))
+        .unwrap();
+    next_second().await;
+    let digest = look(&app, &admin).await;
+    assert_eq!(digest["counts"]["moved"], 0, "{digest}");
+}
+
+/// The owner's digest, through the router.
+async fn look(app: &axum::Router, admin: &str) -> Value {
+    let (status, digest) = call(app, "GET", "/v1/agents/digest", json!({}), admin).await;
+    assert_eq!(status, StatusCode::OK, "{digest}");
+    digest
+}
+
+/// "I've looked", at the mark that digest gave.
+async fn looked(app: &axum::Router, admin: &str, digest: &Value) {
+    let (status, _) = call(
+        app,
+        "POST",
+        "/v1/agents/digest/seen",
+        json!({"as_of": digest["as_of"]}),
+        admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// A thread summary filed under `source_ref` (the source threads are filed
+/// in, `coordination`), in the open; its id.
+fn file_summary(state: &AppState, source_ref: &str, title: &str) -> String {
+    state
+        .store
+        .apply_batch(
+            &state.home,
+            &hearthloom_core::IngestBatch {
+                actor: "human:dashboard".into(),
+                session_id: None,
+                episodes: vec![hearthloom_core::EpisodeDraft {
+                    source: "coordination".into(),
+                    source_ref: source_ref.into(),
+                    kind: "thread".into(),
+                    title: title.into(),
+                    body: format!("{title} — the agents' words"),
+                    event_time: hearthloom_core::EventTime::parse_rfc3339(
+                        "2026-05-01T09:00:00Z",
+                        hearthloom_core::TimeUncertainty::Exact,
+                    )
+                    .unwrap(),
+                    trust: "agent".into(),
+                    scope: Some("work".into()),
+                    entities: vec![],
+                    edges: vec![],
+                }],
+            },
+        )
+        .unwrap();
+    hearthloom_core::ids::episode_id("coordination", source_ref)
+}
+
+/// A THREAD FILED AGAIN SHOWS ITS SUMMARY AS IT STANDS: settled twice, its
+/// earlier settling message names the first summary — replaced since by
+/// the second filing's — and its later one the second. The digest lists
+/// the thread with the second summary, and counts it, whichever summary's
+/// id sorts first (the thread here is picked so the replaced one's does).
+#[tokio::test]
+async fn test_a_thread_filed_again_shows_its_standing_summary() {
+    let (state, _tmp) = state();
+    let agent = new_agent(&state, "research-agent", json!({}));
+    let id = |r: &str| hearthloom_core::ids::episode_id("coordination", r);
+    // a thread whose first summary's id is the greater
+    let thread = (0..64)
+        .map(|i| format!("th_filed{i:02}"))
+        .find(|t| id(&format!("thread:{t}")) > id(&format!("thread:{t}#r2")))
+        .expect("a thread whose replaced summary's id sorts last");
+    let first = file_summary(&state, &format!("thread:{thread}"), "first summary");
+    let second = file_summary(&state, &format!("thread:{thread}#r2"), "second summary");
+    assert!(first > second);
+    let at = stamp_ago(chrono::Duration::hours(1));
+    let later = stamp_ago(chrono::Duration::minutes(30));
+    let message = |id: &str, at: &str, summary: &str| {
+        let mut m = settled_message(&agent, 0, at, summary);
+        m["id"] = json!(id);
+        m["thread"] = json!(thread);
+        m
+    };
+    state
+        .store
+        .messages_apply(&json!({ "items": [
+            message("am_filed_1", &at, &first),
+            message("am_filed_2", &later, &second),
+        ] }))
+        .unwrap();
+    next_second().await;
+    let (_, admin) = admin(&state, "cli");
+    let app = crate::http::router(state.clone());
+    let (_, digest) = call(&app, "GET", "/v1/agents/digest", json!({}), &admin).await;
+    let lines: Vec<String> = digest["moved"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(moved_line)
+        .collect();
+    assert_eq!(lines, vec!["thread second summary"], "{digest}");
+    assert_eq!(digest["counts"]["moved"], 1, "{digest}");
+}
+
 /// One line of what moved, told apart from the rest: a run by its request,
 /// a thread by its summary's title.
 fn moved_line(item: &Value) -> String {
@@ -1325,8 +1649,8 @@ async fn test_a_crowded_second_comes_a_page_at_a_time_and_looking_passes_only_wh
     let (state, _tmp) = state();
     let agent = new_agent(&state, "research-agent", json!({}));
     let one_second = stamp_ago(chrono::Duration::hours(1));
-    let next_second = stamp_ago(chrono::Duration::hours(1) - chrono::Duration::seconds(1));
-    let mut tasks: Vec<Value> = (0..30)
+    let next_second_at = stamp_ago(chrono::Duration::hours(1) - chrono::Duration::seconds(1));
+    let tasks: Vec<Value> = (0..30)
         .map(|i| {
             task_row(
                 &agent,
@@ -1337,17 +1661,6 @@ async fn test_a_crowded_second_comes_a_page_at_a_time_and_looking_passes_only_wh
             )
         })
         .collect();
-    tasks.push(task_row(
-        &agent,
-        "at_after",
-        "done",
-        &next_second,
-        Some(&next_second),
-    ));
-    state
-        .store
-        .agents_sync_apply(&json!({ "tasks": tasks }))
-        .unwrap();
     let threads: Vec<Value> = (0..9)
         .map(|i| {
             let summary = remember(
@@ -1359,6 +1672,12 @@ async fn test_a_crowded_second_comes_a_page_at_a_time_and_looking_passes_only_wh
             settled_message(&agent, i, &one_second, &summary)
         })
         .collect();
+    // thirty runs and nine threads arrive in one second, a run in the next
+    next_second().await;
+    state
+        .store
+        .agents_sync_apply(&json!({ "tasks": tasks }))
+        .unwrap();
     assert_eq!(
         state
             .store
@@ -1366,6 +1685,18 @@ async fn test_a_crowded_second_comes_a_page_at_a_time_and_looking_passes_only_wh
             .unwrap(),
         9
     );
+    next_second().await;
+    state
+        .store
+        .agents_sync_apply(&json!({ "tasks": [task_row(
+            &agent,
+            "at_after",
+            "done",
+            &next_second_at,
+            Some(&next_second_at),
+        )] }))
+        .unwrap();
+    next_second().await;
     let (_, admin) = admin(&state, "cli");
     let app = crate::http::router(state.clone());
 
@@ -1433,6 +1764,129 @@ async fn test_a_crowded_second_comes_a_page_at_a_time_and_looking_passes_only_wh
     assert_eq!(marks.len(), 5, "{marks:?}");
 }
 
+/// A LOOK READ IN THE SECOND MORE THAN A PAGE MOVED IN ACKNOWLEDGES NONE OF
+/// IT: more than a page of runs finish and a digest is read in one second;
+/// then, still in it, a run that started before them — its row older than
+/// theirs — finishes. "I've looked" at that digest, sent once the second
+/// has ended, passes nothing of it: the digest counts every one of them and
+/// its pages show each once, that run included.
+#[tokio::test]
+async fn test_a_run_finishing_in_the_second_a_digest_is_read_is_still_news() {
+    for _attempt in 0..5 {
+        let (state, _tmp) = state();
+        let agent = new_agent(&state, "research-agent", json!({}));
+        let (_, admin) = admin(&state, "cli");
+        let app = crate::http::router(state.clone());
+        let first = queued_task(&state, &agent, "the first run");
+        state
+            .store
+            .set_agent_task_status(&owner(), &first.id, "running", None, None, None)
+            .unwrap();
+        let digest = look(&app, &admin).await;
+        assert_eq!(digest["counts"]["moved"], 0, "{digest}");
+        looked(&app, &admin, &digest).await;
+
+        // one second: thirteen runs finish, a digest is read, the first run
+        // finishes
+        next_second().await;
+        let at = stamp_ago(chrono::Duration::zero());
+        let crowd: Vec<Value> = (0..13)
+            .map(|i| task_row(&agent, &format!("at_crowd_{i:02}"), "done", &at, Some(&at)))
+            .collect();
+        state
+            .store
+            .agents_sync_apply(&json!({ "tasks": crowd }))
+            .unwrap();
+        let read = look(&app, &admin).await;
+        assert!(!read["moved"].as_array().unwrap().is_empty(), "{read}");
+        state
+            .store
+            .set_agent_task_status(&owner(), &first.id, "done", None, None, None)
+            .unwrap();
+        let runs = state.store.agent_runs_finished("", true, 100).unwrap();
+        let seconds: std::collections::HashSet<&str> =
+            runs.iter().map(|r| r.moved_at.as_str()).collect();
+        if runs.len() != 14 || seconds.len() != 1 {
+            // the second ended part way: try again
+            continue;
+        }
+
+        // "I've looked" at what was read, after that second
+        next_second().await;
+        looked(&app, &admin, &read).await;
+        let mut shown: Vec<String> = Vec::new();
+        for _ in 0..5 {
+            let digest = look(&app, &admin).await;
+            assert_eq!(
+                digest["counts"]["moved"],
+                json!(14 - shown.len()),
+                "{digest}"
+            );
+            let page: Vec<String> = digest["moved"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(moved_line)
+                .collect();
+            if page.is_empty() {
+                break;
+            }
+            shown.extend(page);
+            looked(&app, &admin, &digest).await;
+        }
+        assert!(shown.contains(&"the first run".to_string()), "{shown:?}");
+        assert_eq!(shown.len(), 14, "each once: {shown:?}");
+        return;
+    }
+    panic!("no attempt kept its writes and its look within one second");
+}
+
+/// A MARK FOR A TIME TO COME ACKNOWLEDGES NOTHING OF THE SECOND IT IS SENT
+/// IN: a run that finishes in that second, after it, is still counted and
+/// shown.
+#[tokio::test]
+async fn test_a_mark_for_a_time_to_come_never_passes_the_second_it_is_sent_in() {
+    for _attempt in 0..5 {
+        let (state, _tmp) = state();
+        let agent = new_agent(&state, "research-agent", json!({}));
+        let (_, admin) = admin(&state, "cli");
+        let app = crate::http::router(state.clone());
+        next_second().await;
+        let sent_in = stamp_ago(chrono::Duration::zero());
+        let (status, _) = call(
+            &app,
+            "POST",
+            "/v1/agents/digest/seen",
+            json!({"as_of": "2999-01-01T00:00:00Z"}),
+            &admin,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let late = queued_task(&state, &agent, "the late run");
+        state
+            .store
+            .set_agent_task_status(&owner(), &late.id, "done", None, None, None)
+            .unwrap();
+        let runs = state.store.agent_runs_finished("", true, 10).unwrap();
+        if runs.len() != 1 || runs[0].moved_at != sent_in {
+            // the second ended part way: try again
+            continue;
+        }
+        next_second().await;
+        let digest = look(&app, &admin).await;
+        assert_eq!(digest["counts"]["moved"], 1, "{digest}");
+        let lines: Vec<String> = digest["moved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(moved_line)
+            .collect();
+        assert_eq!(lines, vec!["the late run"], "{digest}");
+        return;
+    }
+    panic!("no attempt kept its mark and its run within one second");
+}
+
 /// A THREAD SETTLED MORE THAN ONCE IS ONE THREAD, AT ITS LATEST SETTLING
 /// MESSAGE: beside a second holding more than a page of runs, a thread
 /// settled in that second and again in the next, and one settled twice
@@ -1444,7 +1898,7 @@ async fn test_a_thread_settled_again_is_counted_and_shown_once() {
     let (state, _tmp) = state();
     let agent = new_agent(&state, "research-agent", json!({}));
     let one_second = stamp_ago(chrono::Duration::hours(1));
-    let next_second = stamp_ago(chrono::Duration::hours(1) - chrono::Duration::seconds(1));
+    let next_second_at = stamp_ago(chrono::Duration::hours(1) - chrono::Duration::seconds(1));
     let tasks: Vec<Value> = (0..30)
         .map(|i| {
             task_row(
@@ -1456,10 +1910,6 @@ async fn test_a_thread_settled_again_is_counted_and_shown_once() {
             )
         })
         .collect();
-    state
-        .store
-        .agents_sync_apply(&json!({ "tasks": tasks }))
-        .unwrap();
     let again = remember(&state, "summary-again", "work", "settled again");
     let twice = remember(&state, "summary-twice", "work", "settled twice");
     let message = |id: &str, thread: &str, at: &str, summary: &str| {
@@ -1468,9 +1918,15 @@ async fn test_a_thread_settled_again_is_counted_and_shown_once() {
         m["thread"] = json!(thread);
         m
     };
+    // the runs, both threads' first settling and the second one's second
+    // arrive in one second; the first thread is settled again in the next
+    next_second().await;
+    state
+        .store
+        .agents_sync_apply(&json!({ "tasks": tasks }))
+        .unwrap();
     let items = vec![
         message("am_again_1", "th_again", &one_second, &again),
-        message("am_again_2", "th_again", &next_second, &again),
         message("am_twice_1", "th_twice", &one_second, &twice),
         message("am_twice_2", "th_twice", &one_second, &twice),
     ];
@@ -1479,8 +1935,18 @@ async fn test_a_thread_settled_again_is_counted_and_shown_once() {
             .store
             .messages_apply(&json!({ "items": items }))
             .unwrap(),
-        4
+        3
     );
+    next_second().await;
+    let items = vec![message("am_again_2", "th_again", &next_second_at, &again)];
+    assert_eq!(
+        state
+            .store
+            .messages_apply(&json!({ "items": items }))
+            .unwrap(),
+        1
+    );
+    next_second().await;
     let (_, admin) = admin(&state, "cli");
     let app = crate::http::router(state.clone());
 
@@ -1595,6 +2061,173 @@ async fn test_a_stop_heard_by_sync_pauses_orders_only_its_host_holds() {
     assert!(!host.store.order(&order.id).unwrap().unwrap().enabled);
 }
 
+/// A STOP TAKES BACK THE HOST'S CALLBACK TOKENS EVEN WHEN THE CANCELLED TASK
+/// ARRIVES WITH IT: stopped on a node that held the running task, the stop
+/// and that node's cancelled copy of the task reach the host on one page of
+/// the agents leg — nothing is left open there to end — and the token the
+/// host issued for the run (a dispatched OpenClaw turn keeps one) is taken
+/// back on the host's next tick all the same.
+#[tokio::test]
+async fn test_a_stop_synced_with_its_cancelled_task_still_takes_back_the_hosts_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = state_at(&tmp.path().join("host"));
+    let other = state_at(&tmp.path().join("other"));
+    let agent = new_agent(&host, "research-agent", json!({}));
+    let running = host
+        .store
+        .create_agent_task(&owner(), None, Some(&agent.id), "r", "b", &[], None, false)
+        .unwrap();
+    host.store
+        .start_agent_task_run(&owner(), &running.id, "openclaw", None, None)
+        .unwrap();
+    // the other node holds the running task too, and stops the agent (a
+    // later second: task rows are last-writer-wins by whole-second stamps)
+    sync(&host, &other);
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let there = supervision::find(&other, "research-agent").unwrap();
+    let stopped = supervision::stop(&other, &there, "", &owner()).unwrap();
+    assert_eq!(stopped.running, vec![running.id.clone()]);
+    // the token the host issued for the run (issued here, after the other
+    // node's stop: the two nodes share this test's process, and its token
+    // map, which the stop there takes its own tokens back from)
+    let token = issue_token(&running.id);
+    // one page brings the stop and the cancelled copy: nothing open is left
+    host.store
+        .agents_sync_apply(&other.store.agents_sync_export("").unwrap())
+        .unwrap();
+    assert_eq!(status_of(&host, &running.id), "cancelled");
+    assert_eq!(task_for_token(&token).as_deref(), Some(running.id.as_str()));
+    supervision::enforce(&host);
+    assert!(
+        task_for_token(&token).is_none(),
+        "the run's token outlived the stop"
+    );
+}
+
+/// THE RUNNER NEVER WAITS ON THE ENVELOPE REFRESH: with the heartbeat due
+/// and the reads of the agents' folder settings held up, a turn of the
+/// runner still ends a stop heard by sync at once; the refresh runs in the
+/// background and publishes what it read once it is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_a_slow_envelope_refresh_never_holds_up_a_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = state_at(&tmp.path().join("host"));
+    let agent = new_agent(&host, "research-agent", json!({}));
+    let queued = queued_task(&host, &agent, "next");
+    // a stop heard by sync (another node's row): nothing ended here yet
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(1))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    host.store
+        .agents_sync_apply(&json!({"governance": [{
+            "id": agent.id, "policy": "{}", "updated_at": later,
+            "stop": "{\"stopped\":true,\"why\":\"\",\"by\":\"human:dashboard\"}",
+            "stop_at": later,
+        }]}))
+        .unwrap();
+    assert!(host.store.agent_stopped(&agent.id));
+    assert_eq!(status_of(&host, &queued.id), "queued");
+
+    let home = host.home.root().to_path_buf();
+    supervision::HOLD_REFRESH.lock().unwrap().push(home.clone());
+    let mut announced = std::time::Instant::now()
+        .checked_sub(HEARTBEAT)
+        .unwrap_or_else(std::time::Instant::now);
+    let started = std::time::Instant::now();
+    runner_turn(&host, &mut announced);
+    let took = started.elapsed();
+    let ended = status_of(&host, &queued.id);
+    supervision::HOLD_REFRESH
+        .lock()
+        .unwrap()
+        .retain(|h| h != &home);
+    assert!(
+        took < std::time::Duration::from_secs(2),
+        "the turn waited {took:?} on the envelope refresh"
+    );
+    assert_eq!(ended, "cancelled", "the stop was enforced on that turn");
+    // the refresh still runs, in the background, and is published
+    let mut published = false;
+    for _ in 0..100 {
+        if supervision::published_envelopes(&host)
+            .get(&agent.id)
+            .is_some()
+        {
+            published = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(published, "the refresh ran once released");
+}
+
+/// A MOVE CARRIES THE STOP: an agent stopped where it lives and moved before
+/// the stop reached the node it goes to lands there stopped — a key bound to
+/// it refused at the door, a task queued for it there cancelled as it would
+/// start, a task handed to it refused — and a start the owner made after the
+/// move began still wins over the stop the bundle carries.
+#[tokio::test]
+async fn test_a_move_carries_the_stop() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        state_at(&tmp.path().join("a")),
+        state_at(&tmp.path().join("b")),
+    );
+    publish_self(&a);
+    publish_self(&b);
+    let agent = new_agent(&a, "research-agent", json!({}));
+    clear_for_all(&a, &agent);
+    let queued = queued_task(&a, &agent, "waiting for its turn");
+    sync(&a, &b);
+    supervision::stop(&a, &agent, "", &owner()).unwrap();
+    assert!(!b.store.agent_stopped(&agent.id), "b hasn't heard of it");
+
+    // moved before any sync: it lands stopped
+    let bundle = packed(&a, &agent).unwrap();
+    let installed = unpack(&b, &bundle).unwrap();
+    assert!(b.store.agent_stopped(&agent.id), "it lands stopped");
+    let secret = agent_key(&b, &installed);
+    let app = crate::http::router(b.clone());
+    let (status, _) = call(&app, "POST", "/mcp", mcp_list(), &secret).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "its key is refused there");
+    assert_eq!(status_of(&b, &queued.id), "queued");
+    assert!(matches!(
+        b.store
+            .start_agent_task(
+                &owner(),
+                &queued.id,
+                &node_id(&b),
+                "b",
+                false,
+                "claude_code"
+            )
+            .unwrap(),
+        hearthloom_core::store::TaskStart::Cancelled(_)
+    ));
+    let handed = b
+        .store
+        .create_agent_task(&owner(), None, Some(&agent.id), "r", "b", &[], None, false)
+        .unwrap();
+    dispatch(&b, &owner(), &installed, &handed, false).unwrap();
+    assert_eq!(status_of(&b, &handed.id), "refused");
+
+    // a second agent: stopped, packed, then started by the owner before it
+    // lands — the start reaches b first, and the bundle's older stop loses
+    let other = new_agent(&a, "writer-agent", json!({}));
+    sync(&a, &b);
+    supervision::stop(&a, &other, "", &owner()).unwrap();
+    let bundle = packed(&a, &other).unwrap();
+    supervision::start(&a, &other, &owner()).unwrap();
+    b.store
+        .agents_sync_apply(&a.store.agents_sync_export("").unwrap())
+        .unwrap();
+    assert!(!b.store.agent_stopped(&other.id));
+    unpack(&b, &bundle).unwrap();
+    assert!(
+        !b.store.agent_stopped(&other.id),
+        "the start made since wins"
+    );
+}
+
 /// A task row as an older node sends it on the agents leg.
 fn task_row(agent: &AgentRow, id: &str, status: &str, at: &str, finished: Option<&str>) -> Value {
     json!({
@@ -1658,6 +2291,68 @@ async fn test_a_backlog_never_hides_a_running_task() {
     );
 }
 
+/// "PAST ITS LIMIT" IS EACH RUN'S OWN LIMIT: a procedure's run is held to
+/// the longest a procedure can run, never its agent's limit; a run of an
+/// agent hosted on another node to the limit that node says it holds —
+/// never a default in their place.
+#[tokio::test]
+async fn test_the_digest_holds_each_run_to_its_own_time_limit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = state_at(&tmp.path().join("host"));
+    let here = state_at(&tmp.path().join("here"));
+    // an agent of two hours' limit, hosted on the other node
+    let slow = new_agent(&host, "slow-agent", json!({"timeout_secs": 7200}));
+    publish_self(&host);
+    sync(&host, &here);
+    // an agent of the default limit (thirty minutes), hosted here
+    let keeper = new_agent(&here, "keeper", json!({}));
+    let ago = |mins: i64| stamp_ago(chrono::Duration::minutes(mins));
+    let procedure_run = |id: &str, mins: i64| {
+        let mut row = task_row(&keeper, id, "running", &ago(mins), None);
+        row["preset"] = json!(hearthloom_core::store::PRESET_PROCEDURE);
+        row
+    };
+    here.store
+        .agents_sync_apply(&json!({"tasks": [
+            procedure_run("at_procedure_45", 45),
+            procedure_run("at_procedure_90", 90),
+            task_row(&keeper, "at_keeper_45", "running", &ago(45), None),
+            task_row(&slow, "at_slow_60", "running", &ago(60), None),
+            task_row(&slow, "at_slow_150", "running", &ago(150), None),
+        ]}))
+        .unwrap();
+    let (_, admin) = admin(&here, "cli");
+    let app = crate::http::router(here.clone());
+    let (_, digest) = call(&app, "GET", "/v1/agents/digest", json!({}), &admin).await;
+    let overdue: std::collections::HashMap<String, String> = digest["stuck"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["kind"] == "overdue")
+        .map(|i| {
+            (
+                i["task"].as_str().unwrap().to_string(),
+                i["why"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let longest = procedure::LONGEST_RUN_SECS / 60;
+    assert!(!overdue.contains_key("at_procedure_45"), "{overdue:?}");
+    assert!(
+        overdue["at_procedure_90"].contains(&format!("past its {longest}-minute limit")),
+        "{overdue:?}"
+    );
+    assert!(
+        overdue["at_keeper_45"].contains("past its 30-minute limit"),
+        "{overdue:?}"
+    );
+    assert!(!overdue.contains_key("at_slow_60"), "{overdue:?}");
+    assert!(
+        overdue["at_slow_150"].contains("past its 120-minute limit"),
+        "{overdue:?}"
+    );
+}
+
 /// THE DIGEST COUNTS EVERYTHING THAT MOVED, AND LOOKING NEVER SKIPS A PAGE:
 /// with more runs than a page, the count is all of them, a page shows the
 /// oldest, and "I've looked" acknowledges only that page — each next look
@@ -1667,33 +2362,33 @@ async fn test_a_backlog_never_hides_a_running_task() {
 async fn test_the_digest_counts_everything_and_looking_never_skips_a_page() {
     let (state, _tmp) = state();
     let agent = new_agent(&state, "research-agent", json!({}));
-    let mut tasks = Vec::new();
-    // sixty runs, a second apart, two hours ago
-    for i in 0..60i64 {
-        let at = stamp_ago(chrono::Duration::hours(2) - chrono::Duration::seconds(i));
-        tasks.push(task_row(
-            &agent,
-            &format!("at_run_{i:02}"),
-            "done",
-            &at,
-            Some(&at),
-        ));
+    let at = stamp_ago(chrono::Duration::hours(2));
+    let runs = |prefix: &str, n: usize| -> Value {
+        let tasks: Vec<Value> = (0..n)
+            .map(|i| {
+                task_row(
+                    &agent,
+                    &format!("at_{prefix}_{i:02}"),
+                    "done",
+                    &at,
+                    Some(&at),
+                )
+            })
+            .collect();
+        json!({ "tasks": tasks })
+    };
+    // runs arriving in four seconds: five, five, twenty (more than a page)
+    // and five
+    for batch in [
+        runs("run_a", 5),
+        runs("run_b", 5),
+        runs("burst", 20),
+        runs("run_c", 5),
+    ] {
+        next_second().await;
+        state.store.agents_sync_apply(&batch).unwrap();
     }
-    // and twenty in one second, an hour ago
-    let one_second = stamp_ago(chrono::Duration::hours(1));
-    for i in 0..20 {
-        tasks.push(task_row(
-            &agent,
-            &format!("at_burst_{i:02}"),
-            "done",
-            &one_second,
-            Some(&one_second),
-        ));
-    }
-    state
-        .store
-        .agents_sync_apply(&json!({ "tasks": tasks }))
-        .unwrap();
+    next_second().await;
     let (_, admin) = admin(&state, "cli");
     let app = crate::http::router(state.clone());
 
@@ -1711,7 +2406,7 @@ async fn test_the_digest_counts_everything_and_looking_never_skips_a_page() {
         let seen: std::collections::HashSet<&String> = shown.iter().collect();
         assert_eq!(
             digest["counts"]["moved"],
-            json!(80 - seen.len()),
+            json!(35 - seen.len()),
             "{digest}"
         );
         if page.is_empty() {
@@ -1739,9 +2434,10 @@ async fn test_the_digest_counts_everything_and_looking_never_skips_a_page() {
         assert!(looks < 20, "the pages end");
     }
     let unique: std::collections::HashSet<&String> = shown.iter().collect();
-    assert_eq!(unique.len(), 80, "every run was shown: {shown:?}");
-    assert_eq!(shown.len(), 80, "and once");
-    assert!(looks > 1);
+    assert_eq!(unique.len(), 35, "every run was shown: {shown:?}");
+    assert_eq!(shown.len(), 35, "and once");
+    // the first two seconds on one page, the crowded one on two, the last
+    assert_eq!(looks, 4, "{shown:?}");
 }
 
 /// AN AGENT HOSTED ELSEWHERE SHOWS ITS ENVELOPE AS ITS HOST LAST SAID: the

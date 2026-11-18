@@ -2523,7 +2523,7 @@ mod tests {
         src.store
             .agents_sync_apply(&row(&hand.id, &all, jan))
             .unwrap();
-        let mut bundle = crate::agents::carried_governance(&src, &hand.id);
+        let mut bundle = crate::agents::carried_governance(&src, &hand.id).unwrap();
         bundle["agent"] = json!(hand);
         src.store
             .agents_sync_apply(&row(&hand.id, &none, june))
@@ -2548,7 +2548,7 @@ mod tests {
         src.store
             .agents_sync_apply(&row(&scout.id, &none, june))
             .unwrap();
-        let mut bundle = crate::agents::carried_governance(&src, &scout.id);
+        let mut bundle = crate::agents::carried_governance(&src, &scout.id).unwrap();
         bundle["agent"] = json!(scout);
         let installed = crate::agents::unpack(&dst, &bundle).unwrap();
         assert_eq!(dst.store.agent_clearance(&scout.id).unwrap(), none);
@@ -2565,7 +2565,7 @@ mod tests {
         let (dst, _b) = state();
         let hand = agent(&src, "Hand");
         clear(&src, &hand, json!({"memory": "all"}));
-        let mut bundle = crate::agents::carried_governance(&src, &hand.id);
+        let mut bundle = crate::agents::carried_governance(&src, &hand.id).unwrap();
         bundle["agent"] = json!(hand);
         let narrowed = json!({"memory": "compartments", "compartments": ["area:work"]});
         clear(&src, &hand, narrowed.clone());
