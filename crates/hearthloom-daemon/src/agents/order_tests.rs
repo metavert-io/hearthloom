@@ -903,45 +903,49 @@ async fn test_a_stop_during_an_install_leaves_the_stay_untaken() {
 #[tokio::test]
 async fn test_a_run_an_earlier_host_made_never_starts_whatever_the_clocks() {
     use hearthloom_core::store::TaskStart;
-    let tmp = tempfile::tempdir().unwrap();
-    let (a, b) = (
-        state_at(&tmp.path().join("a")),
-        state_at(&tmp.path().join("b")),
-    );
-    let hand = new_agent(&a, "Hand", json!({}));
-    publish_self(&a);
-    publish_self(&b);
-    let order = a
-        .store
-        .order_create(&owner(), &order_in(&a, &hand, hourly(), None))
-        .unwrap();
-    sync(&a, &b);
-    // a makes a run, and it is queued there
-    let run = orders::fire(&a, &order, &hand, "now", &stamp(Utc::now()), None)
-        .unwrap()
-        .unwrap();
-    a.store
-        .set_agent_task_status(&owner(), &run.id, "queued", None, None, None)
-        .unwrap();
-    let copy = a.store.agents_sync_export("").unwrap()["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["id"] == json!(run.id))
-        .unwrap()
-        .clone();
-    // the agent moves to b, and the owner resumes the order there
-    unpack(&b, &packed(&a, &hand).unwrap()).unwrap();
-    let resumed = set_enabled(&b, &order, true).unwrap();
-    let since = resumed.resumed_at.clone().unwrap();
-    // a's queued copy arrives late: stamped by a clock ahead of b's, then
-    // in the very second b resumed it
-    for (n, created) in ["2099-01-01T00:00:00Z", since.as_str()].iter().enumerate() {
+    // a's queued copy arrives late: stamped by a clock ahead of b's, or in
+    // the very second b resumed it — each on a node that never held the run
+    for ahead in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            state_at(&tmp.path().join("a")),
+            state_at(&tmp.path().join("b")),
+        );
+        let hand = new_agent(&a, "Hand", json!({}));
+        publish_self(&a);
+        publish_self(&b);
+        let order = a
+            .store
+            .order_create(&owner(), &order_in(&a, &hand, hourly(), None))
+            .unwrap();
+        sync(&a, &b);
+        // a makes a run, and it is queued there
+        let run = orders::fire(&a, &order, &hand, "now", &stamp(Utc::now()), None)
+            .unwrap()
+            .unwrap();
+        a.store
+            .set_agent_task_status(&owner(), &run.id, "queued", None, None, None)
+            .unwrap();
+        let copy = a.store.agents_sync_export("").unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == json!(run.id))
+            .unwrap()
+            .clone();
+        // the agent moves to b, and the owner resumes the order there
+        unpack(&b, &packed(&a, &hand).unwrap()).unwrap();
+        let resumed = set_enabled(&b, &order, true).unwrap();
+        let since = resumed.resumed_at.clone().unwrap();
         let mut late = copy.clone();
-        late["created_at"] = json!(created);
-        late["updated_at"] = json!(format!("2099-01-0{}T00:00:00Z", n + 2));
+        late["created_at"] = json!(if ahead {
+            "2099-01-01T00:00:00Z"
+        } else {
+            since.as_str()
+        });
+        late["updated_at"] = json!("2099-01-02T00:00:00Z");
         b.store
-            .agents_sync_apply(&json!({ "tasks": [late] }))
+            .agents_sync_apply(&json!({ "tasks": [late.clone()] }))
             .unwrap();
         assert_eq!(
             b.store.agent_task(&run.id).unwrap().unwrap().status,
@@ -956,26 +960,35 @@ async fn test_a_run_an_earlier_host_made_never_starts_whatever_the_clocks() {
             .start_agent_task(&owner(), &run.id, &node_id(&b), "b", false, "claude_code")
             .unwrap();
         assert!(matches!(start, TaskStart::Cancelled(_)), "{start:?}");
+        // and a later copy of it, newer still, never queues it again
+        late["updated_at"] = json!("2099-01-03T00:00:00Z");
+        b.store
+            .agents_sync_apply(&json!({ "tasks": [late] }))
+            .unwrap();
+        assert_eq!(
+            b.store.agent_task(&run.id).unwrap().unwrap().status,
+            "cancelled"
+        );
+        // a run b makes since the resume starts
+        let fresh = orders::fire(
+            &b,
+            &resumed,
+            &find(&b, &hand.id),
+            "now",
+            &stamp(Utc::now() + Duration::minutes(1)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        b.store
+            .set_agent_task_status(&owner(), &fresh.id, "queued", None, None, None)
+            .unwrap();
+        let start = b
+            .store
+            .start_agent_task(&owner(), &fresh.id, &node_id(&b), "b", false, "claude_code")
+            .unwrap();
+        assert!(matches!(start, TaskStart::Started(_)), "{start:?}");
     }
-    // a run b makes since the resume starts
-    let fresh = orders::fire(
-        &b,
-        &resumed,
-        &find(&b, &hand.id),
-        "now",
-        &stamp(Utc::now() + Duration::minutes(1)),
-        None,
-    )
-    .unwrap()
-    .unwrap();
-    b.store
-        .set_agent_task_status(&owner(), &fresh.id, "queued", None, None, None)
-        .unwrap();
-    let start = b
-        .store
-        .start_agent_task(&owner(), &fresh.id, &node_id(&b), "b", false, "claude_code")
-        .unwrap();
-    assert!(matches!(start, TaskStart::Started(_)), "{start:?}");
 }
 
 /// AN ERROR ANSWER MEANS IT WASN'T TAKEN: a bundle that fails after the

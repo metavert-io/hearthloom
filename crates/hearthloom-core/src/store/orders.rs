@@ -1622,9 +1622,23 @@ mod tests {
                 continue;
             }
             assert_ne!(back.resumed_at, made.resumed_at, "a generation of its own");
-            // the first generation's queued copy arrives late
+            // the first generation's queued copy arrives late: the run was
+            // cancelled here when the order went off, and stays so (an
+            // ended task stays ended, `agents_sync_apply`)
             let mut late = copy;
             late["updated_at"] = json!("2099-01-01T00:00:00Z");
+            s.agents_sync_apply(&json!({ "tasks": [late.clone()] }))
+                .unwrap();
+            assert_eq!(
+                s.agent_task(&first.id).unwrap().unwrap().status,
+                "cancelled"
+            );
+            assert!(s.order_open_run(&made.id).unwrap().is_none());
+            // where the copy is new (a node that never held the run), it
+            // lands queued, yet neither counts as open nor starts
+            s.lock()
+                .execute("DELETE FROM agent_tasks WHERE id = ?1", [&first.id])
+                .unwrap();
             s.agents_sync_apply(&json!({ "tasks": [late] })).unwrap();
             assert_eq!(s.agent_task(&first.id).unwrap().unwrap().status, "queued");
             assert!(s.order_open_run(&made.id).unwrap().is_none());
