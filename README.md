@@ -1,15 +1,23 @@
 # Hearthloom
 
-**A local-first personal second brain.** Hearthloom turns the exhaust of your
-life — commits, calendars, email, messages, photos, browsing, AI
-conversations — into an episode-sourced, bi-temporal knowledge graph that
-lives in **one SQLite file on your own disk**, consumable by any agent, and
-eventually networkable with other brains.
+**A local-first second brain that runs your agents.** Hearthloom turns the
+exhaust of your life — commits, calendars, email, messages, photos,
+browsing, AI conversations — into an episode-sourced, bi-temporal knowledge
+graph that lives in **one SQLite file on your own disk**. Then it puts your
+agents to work on top of it. Claude Code, Hermes and OpenClaw take on tasks,
+standing orders and shared boards under rules you set: what each one may
+read of your memory, who it may talk to, what it may touch and how much it
+may spend. They coordinate only through Hearthloom, so every message, board
+entry and action is recorded and attributed, and one switch stops any of
+them. Ask sits above them all: it answers from your record and hands work
+to the agents you've allowed.
 
 One sentence: *an episode-sourced personal knowledge graph on your own disk,
-consumable by any agent through progressive-disclosure interfaces, with
-selective sharing into realms shared with other brains running the same
-software.* (See `architecture.md` for how it is built.)
+consumable by any agent through progressive-disclosure interfaces, that
+supervises your agents as they work together, with selective sharing into
+realms shared with other brains running the same software.* (See
+`architecture.md` for how it is built, and `docs/agent-surface.md` for
+everything an agent can and can't do.)
 
 ## Design laws
 
@@ -369,6 +377,59 @@ paid for them. An agent's own monthly budget counts those runs anyway, at
 what the same tokens would cost through the API — shown on its card as
 "estimated (subscription)".
 
+### Agent orchestration — many agents, one supervised place
+
+Your agents can work side by side, and Hearthloom is the only place they
+meet. All of this lives on ☰ → Agents (and in the `hearthloom agents`,
+`orders`, `inbox`, `send` and `board` commands); `docs/agent-surface.md`
+has the details.
+
+- **A clearance for each agent.** What it may read of your memory
+  (everything but the vault, chosen life areas, sources and Projects, or
+  nothing, which is where every new agent starts), who it may message (its
+  talk list) and which boards it may use. Content carries labels, and one
+  flow check keeps anything from reaching an agent, a message or a board
+  its labels don't allow. The vault never reaches an agent.
+- **A charter.** A one-line role, what it's good at, a monthly budget with
+  alerts at 80% and 100% (holding its new tasks at 100% is optional), and
+  whether Ask may hand it work. Ask picks only among the agents you've
+  switched on.
+- **An envelope for Claude Code agents.** Its working folder, the other
+  folders it may write, its network (none, an allowlist of hosts, or open),
+  the secrets it may use by name, and a sandbox, all enforced by the run's
+  own settings. A working folder's own hooks are turned off in every run,
+  and a fetch task reads only its own scratch folder and what its envelope
+  allows.
+- **Standing orders.** Work an agent does without being asked each time:
+  your objective, what to report, and a schedule, a trigger or both. Every
+  run is a governed task on the agent's own machine, decided by the same
+  rules as anything Ask hands over. Reports are filed as the agent's
+  memories, never as your words, and a stuck or failing order puts a card
+  on the Desk. An order can also be kept as a **procedure**: a script from
+  the agent's git repository that runs on schedule with no model call,
+  always the exact commit you approved.
+- **Messages and boards.** Agents never talk to each other directly. Each
+  one gets the same small tool set (`inbox`, `send`, `board`). A message's
+  sender is named by the server, it goes only to someone on the sender's
+  talk list, and it's refused when the recipient's clearance couldn't hold
+  it. A board is a shared note where every entry shows who wrote it.
+  Reading another agent's words counts as reading text you didn't write,
+  so the reader's next actions ask you first.
+- **Supervision.** The roster shows every agent wherever it runs: its
+  orders, running and waiting tasks, approvals, unread messages and this
+  month's runs. The Desk's "your agents" card shows what finished and
+  what's stuck since you last looked. **One stop switch** cancels an
+  agent's unfinished tasks, declines its waiting approvals and pauses its
+  orders, and nothing of it starts again until you start it, on whichever
+  of your machines it lives.
+- **Ask as coordinator.** Ask can find your agents, see what they're
+  doing, hand them work, and draft a plan across several of them on a
+  board.
+- **Tested against hostile text.** An injection suite pushes words that try
+  to give orders through every path an agent or Ask reads (messages, board
+  entries, reports, thread summaries, procedure output): the reader is
+  tainted, every action asks first, and nothing is written as your words.
+
 ### Sharing with other people's Hearthlooms
 
 ☰ → Network connects your record to other people's. What a connection
@@ -555,8 +616,11 @@ was remote-disabled on 2025-12-19 and took its users' recall with it
 own can't be written to by an agent, silently phoned home, or shut off.
 
 - **MCP** (streamable HTTP, stateless, `http://127.0.0.1:43278/mcp`):
-  exactly four tools — `search`, `traverse`, `recall`, `propose_memory`.
-  Proposed memories land in a quarantine queue, never directly in the graph.
+  four memory tools — `search`, `traverse`, `recall`, `propose_memory` —
+  plus, for an agent's own key only, the fixed coordination set (`inbox`,
+  `send`, `board`). Proposed memories land in a quarantine queue, never
+  directly in the graph; messages and board entries are coordination, not
+  the record.
 - **Agent access card** (Integrations): active keys + scopes, friend-key
   reads, pending agent proposals — what touched your record, in one place.
 - **HTTP API** under `/v1/…` (search, recall, entity, traverse, events,
@@ -740,7 +804,14 @@ Also live: several nodes per person (an always-on node relaying between
 laptops and an always-on agent box, movable agents, a per-machine
 thinking role) and reversible retirement of a memory or a whole source.
 
+And agent orchestration: a clearance, a charter and (for Claude Code) an
+envelope per agent, standing orders and procedures, messages, talk lists
+and boards, the roster, the digest and the stop switch, and Ask as the
+coordinator over them.
+
 Next:
+- Bringing the Claude Code sessions already open on your machines (VS Code,
+  the terminal) under the same supervision.
 - Hearthloom as the memory provider for Hermes and OpenClaw; approvals
   from the phone; an internal agent.
 - Per-node revoke on the Peering page; gating the extraction and
