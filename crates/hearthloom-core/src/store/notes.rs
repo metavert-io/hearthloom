@@ -49,6 +49,12 @@ pub struct NoteRow {
     /// v29: the subject (project entity id / goal name) this note is the
     /// 1:1 primary description of, if any.
     pub primary_for: Option<String>,
+    /// v79: a board's name (kind `board`; store `coordination.rs`).
+    #[serde(default)]
+    pub board: Option<String>,
+    /// v79: the one compartment a board belongs to.
+    #[serde(default)]
+    pub compartment: Option<String>,
 }
 
 fn note_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteRow> {
@@ -73,12 +79,14 @@ fn note_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NoteRow> {
         kind: row.get("kind")?,
         origin_ref: row.get("origin_ref")?,
         primary_for: row.get("primary_for")?,
+        board: row.get("board")?,
+        compartment: row.get("compartment")?,
     })
 }
 
 const NOTE_COLUMNS: &str = "id, title, slug, path, scope, version, status, \
      linked_task, tags, created_at, updated_at, settled_at, views, origin, kind, \
-     origin_ref, primary_for";
+     origin_ref, primary_for, board, compartment";
 
 /// What an importer upsert did (the ingest report vocabulary).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -322,8 +330,44 @@ impl Store {
         timestamps: Option<(&str, &str)>,
         kind: &str,
     ) -> Result<String> {
+        // a board is made only by `create_board` (store coordination.rs)
         if !matches!(kind, "note" | "template" | RECIPE_KIND) {
             return Err(anyhow!("note kind must be note|template|recipe"));
+        }
+        self.insert_note(
+            actor,
+            home,
+            title,
+            body,
+            tags,
+            scope,
+            linked_task,
+            origin,
+            timestamps,
+            kind,
+            None,
+        )
+    }
+
+    /// Write a new note's file and index row. `board` = a board's (name,
+    /// compartment), for kind `board` only.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert_note(
+        &self,
+        actor: &Actor,
+        home: &Home,
+        title: &str,
+        body: &str,
+        tags: &[String],
+        scope: &str,
+        linked_task: Option<&str>,
+        origin: &str,
+        timestamps: Option<(&str, &str)>,
+        kind: &str,
+        board: Option<(&str, &str)>,
+    ) -> Result<String> {
+        if (kind == super::coordination::BOARD_KIND) != board.is_some() {
+            return Err(anyhow!("a board needs a name and a compartment"));
         }
         let title = title.trim();
         if title.is_empty() {
@@ -384,8 +428,8 @@ impl Store {
         let settled_at: Option<&str> = if live { None } else { Some(&now) };
         conn.execute(
             "INSERT INTO notes_index (id, title, slug, path, scope, linked_task,
-                 tags, created_at, updated_at, origin, settled_at, kind)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 tags, created_at, updated_at, origin, settled_at, kind, board, compartment)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             rusqlite::params![
                 id,
                 title,
@@ -399,6 +443,8 @@ impl Store {
                 origin,
                 settled_at,
                 kind,
+                board.map(|(name, _)| name),
+                board.map(|(_, compartment)| compartment),
             ],
         )?;
         conn.execute(
@@ -634,7 +680,7 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<NoteRow>> {
-        let guard = self.scope_guard("scope");
+        let guard = self.note_guard("");
         let conn = self.lock();
         let q = q.map(str::trim).filter(|s| !s.is_empty());
         let mut clauses = String::new();
@@ -723,7 +769,7 @@ impl Store {
         home: &Home,
         subject: &str,
     ) -> Result<Option<(String, String, String)>> {
-        let guard = self.scope_guard("scope");
+        let guard = self.note_guard("");
         let hit: Option<(String, String, String)> = {
             let conn = self.lock();
             conn.query_row(
@@ -746,7 +792,7 @@ impl Store {
     /// Tag census for the quick tabs + # typeahead: (tag, note count),
     /// most common first. Vault-guarded.
     pub fn note_tags(&self, limit: usize) -> Result<Vec<(String, i64)>> {
-        let guard = self.scope_guard("scope");
+        let guard = self.note_guard("");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT json_each.value, COUNT(*) AS n
@@ -762,7 +808,7 @@ impl Store {
 
     /// Index row + body (from the file). Vault-guarded.
     pub fn note(&self, home: &Home, id: &str) -> Result<Option<(NoteRow, String)>> {
-        let guard = self.scope_guard("scope");
+        let guard = self.note_guard("");
         let row = {
             let conn = self.lock();
             conn.query_row(
@@ -795,7 +841,7 @@ impl Store {
     /// `note()`, so a vaulted note has no history surface while locked.
     /// Returns None when the note is absent or invisible.
     pub fn note_versions(&self, id: &str) -> Result<Option<Vec<serde_json::Value>>> {
-        let guard = self.scope_guard("scope");
+        let guard = self.note_guard("");
         let conn = self.lock();
         let visible: Option<String> = conn
             .query_row(
@@ -845,7 +891,7 @@ impl Store {
     /// One journaled version in full (title + markdown body). Same
     /// visibility gate as `note_versions`.
     pub fn note_version(&self, id: &str, entry_id: &str) -> Result<Option<serde_json::Value>> {
-        let guard = self.scope_guard("scope");
+        let guard = self.note_guard("");
         let conn = self.lock();
         let visible: Option<String> = conn
             .query_row(
@@ -949,6 +995,16 @@ impl Store {
                 "note {id} is in the vault — unlock it to change the note"
             ));
         }
+        // A BOARD'S FILE IS THE OWNER'S (v79): agents add entries or update
+        // a section through the board (store coordination.rs) and never
+        // rewrite it — so the rule below, which files a whole note as an
+        // agent's once one edits it, never reaches a board: the owner's
+        // words on it stay the owner's, entry by entry.
+        if is_agent(actor) && row.kind == super::coordination::BOARD_KIND {
+            return Err(anyhow!(
+                "a board's text is the owner's: add an entry or update a section through the board"
+            ));
+        }
         if row.version != expected_version {
             return Err(anyhow!(
                 "version conflict: note is at v{}, you edited v{expected_version}",
@@ -958,8 +1014,12 @@ impl Store {
         // An agent's edit makes the text partly the agent's: an owner note
         // it touches is filed as `agent` from here on (its snapshots stop
         // landing as the owner's words, a recipe stops being one), and the
-        // owner's later edits don't launder it back.
-        let (origin, kind) = if is_agent(actor) && row.origin == NATIVE_ORIGIN {
+        // owner's later edits don't launder it back. (Never a board's: an
+        // agent can't edit one — above.)
+        let (origin, kind) = if is_agent(actor)
+            && row.origin == NATIVE_ORIGIN
+            && row.kind != super::coordination::BOARD_KIND
+        {
             (
                 AGENT_ORIGIN,
                 if row.kind == RECIPE_KIND {
@@ -1006,10 +1066,17 @@ impl Store {
                 kind
             ],
         )?;
+        // a board's index holds its live entries too, each with its writer
+        // (store coordination.rs `board_index_body`)
+        let indexed = if row.kind == super::coordination::BOARD_KIND {
+            super::coordination::board_index_body(&conn, id, &new_body)?
+        } else {
+            new_body.clone()
+        };
         conn.execute("DELETE FROM notes_fts WHERE note_id = ?1", [id])?;
         conn.execute(
             "INSERT INTO notes_fts (title, body, note_id) VALUES (?1, ?2, ?3)",
-            rusqlite::params![new_title, new_body, id],
+            rusqlite::params![new_title, indexed, id],
         )?;
         index_mentions(&conn, id, &format!("{new_title}\n{new_body}"))?;
         index_wiki_links(&conn, id, &new_body)?;
@@ -1036,6 +1103,18 @@ impl Store {
         if !matches!(status, "active" | "archived" | "deleted") {
             return Err(anyhow!("status must be active|archived|deleted"));
         }
+        let board = {
+            let conn = self.lock();
+            let kind: Option<String> = conn
+                .query_row("SELECT kind FROM notes_index WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            kind.as_deref() == Some(super::coordination::BOARD_KIND)
+        };
+        if board && is_agent(actor) {
+            return Err(anyhow!("only the owner archives or deletes a board"));
+        }
         {
             let conn = self.lock();
             let changed = conn.execute(
@@ -1058,7 +1137,14 @@ impl Store {
             journal_note_with_body(&conn, home, actor, id, "update")?;
         }
         if status == "archived" {
-            return self.snapshot_note(actor, home, id).map(Some);
+            // the snapshot first (it holds the owner's entries); then, a
+            // board archived being a workstream closed, its log is filed in
+            // the record as the agents' words and trimmed (coordination.rs)
+            let snapshot = self.snapshot_note(actor, home, id)?;
+            if board {
+                self.board_trim(actor, home, id, None)?;
+            }
+            return Ok(Some(snapshot));
         }
         Ok(None)
     }
@@ -1088,7 +1174,52 @@ impl Store {
             )?;
             (row, body, entities)
         };
-        let source_ref = format!("note:{id}:v{}", row.version);
+        // A BOARD IS SEEN ENTRY BY ENTRY (v79): its snapshot holds the
+        // owner's own words — the file and the owner's live entries — at the
+        // owner's trust; agents' entries are never folded into it (they reach
+        // the record only as the agents' words, when the log is trimmed —
+        // coordination.rs `board_trim`). A project board's snapshot is linked
+        // to its Project. IT IS FILED IN THE VAULT: an agent sees a board only
+        // when its clearance names the board and covers the board's ONE
+        // compartment (`board_check`), which no memory's area, source or
+        // Project can say — a memory in the board's area would reach agents
+        // the board doesn't, so what is on a board reaches agents only
+        // through the board.
+        let mut entities = entities;
+        let mut body = body;
+        let mut source_ref = format!("note:{id}:v{}", row.version);
+        let mut scope = row.scope.clone();
+        if row.kind == super::coordination::BOARD_KIND {
+            scope = "private".into();
+            let owners = self.board_owner_entries(id)?;
+            source_ref = board_snapshot_ref(id, row.version, &owners);
+            if !owners.is_empty() {
+                body.push_str("\n\n## The owner's entries\n\n");
+                for e in &owners {
+                    match &e.section {
+                        Some(name) => body.push_str(&format!(
+                            "- {} (section {}): {}\n",
+                            e.created_at,
+                            crate::one_line(name),
+                            e.body.trim()
+                        )),
+                        None => body.push_str(&format!("- {}: {}\n", e.created_at, e.body.trim())),
+                    }
+                }
+            }
+            if let Some(super::compartments::Compartment::Project(project)) = row
+                .compartment
+                .as_deref()
+                .and_then(super::compartments::Compartment::parse)
+            {
+                entities.push(crate::ingest::EntityRef {
+                    entity_type: "Project".into(),
+                    name: project,
+                    attributes: vec![],
+                    role: "subject".into(),
+                });
+            }
+        }
         let draft = crate::ingest::EpisodeDraft {
             source: "notes".into(),
             source_ref: source_ref.clone(),
@@ -1105,7 +1236,7 @@ impl Store {
                 },
             },
             trust: NoteWriter::of(&row.origin).trust().into(),
-            scope: Some(row.scope.clone()),
+            scope: Some(scope),
             entities,
             edges: vec![],
         };
@@ -1139,7 +1270,7 @@ impl Store {
         if fts.is_empty() {
             return Ok(vec![]);
         }
-        let guard = self.scope_guard("scope");
+        let guard = self.note_guard("");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT {NOTE_COLUMNS} FROM notes_index
@@ -1158,7 +1289,7 @@ impl Store {
     /// Notes mentioning an entity, newest first (the query the link
     /// table exists for). Merge-group aware, vault-guarded.
     pub fn notes_mentioning(&self, entity_id: &str, limit: usize) -> Result<Vec<NoteRow>> {
-        let guard = self.scope_guard("scope");
+        let guard = self.note_guard("");
         let conn = self.lock();
         let winner = super::graph::resolve_merged(&conn, entity_id)?;
         let mut stmt = conn.prepare(&format!(
@@ -1176,7 +1307,7 @@ impl Store {
     /// Vault-guarded on the TARGET (a locked vault must not reveal a
     /// private note's title through someone else's backlink panel).
     pub fn note_links(&self, note_id: &str) -> Result<Vec<(String, String)>> {
-        let guard = self.scope_guard("n.scope");
+        let guard = self.note_guard("n.");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT n.id, n.title FROM note_links l
@@ -1192,7 +1323,7 @@ impl Store {
     /// Backlinks: notes whose body wiki-links TO this note. Same guard,
     /// applied to the linking note.
     pub fn note_backlinks(&self, note_id: &str) -> Result<Vec<(String, String)>> {
-        let guard = self.scope_guard("n.scope");
+        let guard = self.note_guard("n.");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT n.id, n.title FROM note_links l
@@ -1286,7 +1417,7 @@ impl Store {
     /// The resonant lane for one note: (id, title, score), best first.
     /// Vault-guarded on the neighbor.
     pub fn note_resonant(&self, note_id: &str, limit: usize) -> Result<Vec<(String, String, f64)>> {
-        let guard = self.scope_guard("n.scope");
+        let guard = self.note_guard("n.");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT n.id, n.title, r.score FROM note_neighbors r
@@ -1367,7 +1498,7 @@ impl Store {
     /// Returns snapshot count. (Editing later re-dirties it: the next
     /// quiet period snapshots the new version — history at rest points.)
     pub fn settle_notes(&self, actor: &Actor, home: &Home, quiet_hours: i64) -> Result<usize> {
-        let ids: Vec<String> = {
+        let (mut ids, boards): (Vec<String>, Vec<(String, i64)>) = {
             let conn = self.lock();
             // updated_at is RFC 3339 ("…T…Z"); julianday() parses it,
             // where a lexical compare against datetime('now') would not.
@@ -1379,8 +1510,36 @@ impl Store {
                  LIMIT 50",
             )?;
             let rows = stmt.query_map([quiet_hours as f64], |row| row.get(0))?;
-            rows.collect::<std::result::Result<_, _>>()?
+            let notes = rows.collect::<std::result::Result<_, _>>()?;
+            // A BOARD is quiet when its file and the owner's entries are
+            // (v79: its snapshot holds them), and due when the snapshot it
+            // would get now isn't stored (`board_snapshot_ref`) — never by
+            // comparing stamps: an entry from another node can carry a stamp
+            // older than this node's latest snapshot, and two in one second
+            // compare equal.
+            let mut stmt = conn.prepare(
+                "SELECT id, version FROM (
+                     SELECT n.id, n.version, MAX(n.updated_at, COALESCE(
+                                (SELECT MAX(e.updated_at) FROM board_entries e
+                                 WHERE e.board_id = n.id AND e.writer = 'owner'), ''))
+                            AS changed
+                     FROM notes_index n
+                     WHERE n.status = 'active' AND n.kind = 'board')
+                 WHERE julianday(changed) <= julianday('now') - (?1 / 24.0)",
+            )?;
+            let rows =
+                stmt.query_map([quiet_hours as f64], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            (notes, rows.collect::<std::result::Result<_, _>>()?)
         };
+        for (id, version) in boards {
+            if ids.len() >= 50 {
+                break;
+            }
+            let owners = self.board_owner_entries(&id)?;
+            if !self.episode_exists("notes", &board_snapshot_ref(&id, version, &owners))? {
+                ids.push(id);
+            }
+        }
         let mut settled = 0usize;
         for id in ids {
             self.snapshot_note(actor, home, &id)?;
@@ -1449,10 +1608,28 @@ impl Store {
             )?;
             index_mentions(&conn, id, &format!("{title}\n{body}"))?;
             index_wiki_links(&conn, id, body)?;
+            // a board's index holds its live entries too
+            super::coordination::reindex_board(&conn, home, id)?;
         }
         journal_note_with_body(&conn, home, actor, id, "update")?;
         Ok(())
     }
+}
+
+/// The ref a board's snapshot is filed under (v79): its version and the
+/// owner's live entries it holds, by id — one snapshot per state of the
+/// board, the same on every node, so `settle_notes` knows a board is due
+/// when the one its state would get isn't stored.
+fn board_snapshot_ref(id: &str, version: i64, owners: &[super::BoardEntryRow]) -> String {
+    let mut source_ref = format!("note:{id}:v{version}");
+    if !owners.is_empty() {
+        let ids: Vec<&str> = owners.iter().map(|e| e.id.as_str()).collect();
+        source_ref.push_str(&format!(
+            ":e{}",
+            &ids::content_hash(ids.join(",").as_bytes())[..12]
+        ));
+    }
+    source_ref
 }
 
 /// Rebuild a note's wiki-links from its current body (derived, like
@@ -1625,7 +1802,7 @@ impl Store {
     /// Every active template note, parsed and ready for the task system.
     /// Vault-guarded like all note reads.
     pub fn list_templates(&self, home: &Home) -> Result<Vec<TemplateDef>> {
-        let guard = self.scope_guard("scope");
+        let guard = self.note_guard("");
         let rows: Vec<NoteRow> = {
             let conn = self.lock();
             let mut stmt = conn.prepare(&format!(

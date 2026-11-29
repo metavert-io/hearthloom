@@ -8,6 +8,7 @@ mod calendar;
 mod charters;
 mod clearance;
 mod client;
+mod coordinate;
 mod embers;
 mod eval;
 mod mail;
@@ -76,6 +77,38 @@ enum Cmd {
     Orders {
         #[command(subcommand)]
         command: Option<OrdersCmd>,
+    },
+    /// Messages between your agents and you: list them (the default), read
+    /// a thread, acknowledge one sent to you, or send on / refuse one your
+    /// agent settings held for your OK. Agents talk only through Hearthloom,
+    /// and only to whom their talk list names.
+    Inbox {
+        #[command(subcommand)]
+        command: Option<InboxCmd>,
+        /// Only this agent's messages (its name or id), or `owner`'s.
+        #[arg(long)]
+        agent: Option<String>,
+        /// Only those waiting for your OK.
+        #[arg(long)]
+        held: bool,
+    },
+    /// Message one of your agents (your own words).
+    Send {
+        /// The agent's name or id.
+        to: String,
+        text: Vec<String>,
+        /// Answer in this thread.
+        #[arg(long)]
+        thread: Option<String>,
+        /// This settles the thread: it is filed in your record.
+        #[arg(long)]
+        settles: bool,
+    },
+    /// Boards: shared notes, one compartment each, where agents add entries
+    /// (each with its writer) and you read and write like any note.
+    Board {
+        #[command(subcommand)]
+        command: Option<BoardCmd>,
     },
     /// Sign in to a node and keep a CLI key (keychain-stored).
     Auth {
@@ -602,6 +635,66 @@ enum OrdersCmd {
         order: String,
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum InboxCmd {
+    /// A message and its thread (marks one sent to you read).
+    Read { id: String },
+    /// Acknowledge a message sent to you.
+    #[command(alias = "acknowledge")]
+    Ack { id: String },
+    /// Send on a message your agent settings held for your OK.
+    Approve { id: String },
+    /// Refuse a held message.
+    Refuse { id: String },
+}
+
+#[derive(Subcommand)]
+enum BoardCmd {
+    /// Every board (the default).
+    List,
+    /// A board: its text, its newest entries with their writers, which
+    /// agents see it.
+    Show {
+        name: String,
+        /// The page of entries written before this one (the id it names
+        /// under "earlier entries").
+        #[arg(long)]
+        before: Option<String>,
+    },
+    /// Make a board belonging to one compartment (area:<area>,
+    /// source:<name> or project:<Project name>).
+    New {
+        name: String,
+        #[arg(long)]
+        compartment: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// Its life area when the compartment isn't one (default personal).
+        #[arg(long)]
+        scope: Option<String>,
+        /// Its opening text (your words).
+        #[arg(long)]
+        text: Option<String>,
+    },
+    /// Add an entry (or, with --section, set a section's text).
+    Add {
+        name: String,
+        text: Vec<String>,
+        #[arg(long)]
+        section: Option<String>,
+    },
+    /// approve | refuse a held entry; posted | dismissed a proposed post.
+    Decide { entry: String, action: String },
+    /// File the board's log in your record as the agents' words, then empty
+    /// it (each section's current text stays).
+    Trim {
+        name: String,
+        /// Only what was written before this RFC 3339 time.
+        #[arg(long)]
+        before: Option<String>,
     },
 }
 
@@ -2181,6 +2274,68 @@ async fn main() -> Result<()> {
             let client = Client::with_url(home, url.clone())?;
             orders::run(&client, op, as_json).await?;
         }
+        Cmd::Inbox {
+            command,
+            agent,
+            held,
+        } => {
+            let op = match command {
+                None => coordinate::Op::Inbox { agent, held },
+                Some(InboxCmd::Read { id }) => coordinate::Op::Read(id),
+                Some(InboxCmd::Ack { id }) => coordinate::Op::Ack(id),
+                Some(InboxCmd::Approve { id }) => coordinate::Op::Decide { id, send: true },
+                Some(InboxCmd::Refuse { id }) => coordinate::Op::Decide { id, send: false },
+            };
+            let client = Client::with_url(home, url.clone())?;
+            coordinate::run(&client, op, as_json).await?;
+        }
+        Cmd::Send {
+            to,
+            text,
+            thread,
+            settles,
+        } => {
+            let op = coordinate::Op::Send {
+                to,
+                text: text.join(" "),
+                thread,
+                settles,
+            };
+            let client = Client::with_url(home, url.clone())?;
+            coordinate::run(&client, op, as_json).await?;
+        }
+        Cmd::Board { command } => {
+            let op = match command.unwrap_or(BoardCmd::List) {
+                BoardCmd::List => coordinate::Op::Boards,
+                BoardCmd::Show { name, before } => coordinate::Op::BoardShow { name, before },
+                BoardCmd::New {
+                    name,
+                    compartment,
+                    title,
+                    scope,
+                    text,
+                } => coordinate::Op::BoardNew {
+                    name,
+                    compartment,
+                    title,
+                    scope,
+                    text,
+                },
+                BoardCmd::Add {
+                    name,
+                    text,
+                    section,
+                } => coordinate::Op::BoardAdd {
+                    name,
+                    text: text.join(" "),
+                    section,
+                },
+                BoardCmd::Decide { entry, action } => coordinate::Op::BoardDecide { entry, action },
+                BoardCmd::Trim { name, before } => coordinate::Op::BoardTrim { name, before },
+            };
+            let client = Client::with_url(home, url.clone())?;
+            coordinate::run(&client, op, as_json).await?;
+        }
         Cmd::Repair {
             command,
             allow_older_nodes,
@@ -3069,6 +3224,77 @@ mod tests {
         assert_eq!(body["path"], full.display().to_string());
         assert_eq!(body["include_labels"], json!([]));
         assert_eq!(body["exclude_labels"], json!([]));
+    }
+
+    #[test]
+    fn test_inbox_send_and_board_parse() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["hearthloom"].iter().chain(args)).map(|c| (c.command, c.json))
+        };
+        let Ok((
+            Cmd::Inbox {
+                command: None,
+                held: true,
+                ..
+            },
+            true,
+        )) = parse(&["inbox", "--held", "--json"])
+        else {
+            panic!("bare `inbox` lists");
+        };
+        let Ok((
+            Cmd::Inbox {
+                command: Some(InboxCmd::Approve { id }),
+                ..
+            },
+            _,
+        )) = parse(&["inbox", "approve", "am_1"])
+        else {
+            panic!("not an approve");
+        };
+        assert_eq!(id, "am_1");
+        let Ok((
+            Cmd::Send {
+                to, text, settles, ..
+            },
+            _,
+        )) = parse(&["send", "writer-agent", "the", "draft", "--settles"])
+        else {
+            panic!("not a send");
+        };
+        assert_eq!(
+            (to.as_str(), text.join(" ").as_str(), settles),
+            ("writer-agent", "the draft", true)
+        );
+        let Ok((
+            Cmd::Board {
+                command:
+                    Some(BoardCmd::New {
+                        name, compartment, ..
+                    }),
+            },
+            _,
+        )) = parse(&[
+            "board",
+            "new",
+            "release-board",
+            "--compartment",
+            "area:work",
+        ])
+        else {
+            panic!("not a new board");
+        };
+        assert_eq!(
+            (name.as_str(), compartment.as_str()),
+            ("release-board", "area:work")
+        );
+        assert!(
+            parse(&["board", "new", "release-board"]).is_err(),
+            "a board needs its compartment"
+        );
+        let Ok((Cmd::Board { command: None }, _)) = parse(&["board"]) else {
+            panic!("bare `board` lists");
+        };
     }
 
     #[test]

@@ -18,6 +18,7 @@ mod clearance;
 mod compartments;
 mod connections;
 mod contacts;
+mod coordination;
 mod device_state;
 mod episodes;
 mod export_all;
@@ -85,8 +86,9 @@ pub use browse::{
 pub use cascades::{CascadeContext, CascadeSeed};
 pub use charters::{check_read_command, plain_command_words, read_command_match, Charter};
 pub use clearance::{
-    flow_check, Channel, Clearance, ContentLabel, MemoryLevel, ReadAccess, ResolvedClearance,
-    OWNER_WORDS, READ_IN_PLACE,
+    agent_id_shaped, board_check, board_shaped, flow_check, talk_shaped, Channel, Clearance,
+    ContentLabel, MemoryLevel, ReadAccess, ResolvedClearance, WrittenUnder, AGENT_WORDS,
+    BOARD_WORDS, OWNER_WORDS, READ_IN_PLACE, TALK_OWNER,
 };
 pub use compartments::{
     check_compartments, enter_area_filter, enter_compartments, Compartment, CompartmentFilter,
@@ -94,6 +96,11 @@ pub use compartments::{
 };
 pub use connections::ConnectionUpsert;
 pub use contacts::{ContactCardIn, PendingContact};
+pub use coordination::{
+    trim_cutoff, BoardEntryRow, BoardRow, EntryPage, EntryView, MessageRow, NewBoardEntry,
+    NewMessage, BOARD_KIND, BOARD_PAGE, ENTRY_CHARS, MESSAGE_CHARS, MESSAGE_KEEP_DAYS,
+    OWNER_WRITER,
+};
 pub use device_state::DeviceStateIn;
 pub use episodes::{printable_name, source_lines, EpisodeRow, PendingExtraction, SourceShare};
 pub use export_all::{is_internal_table, TableClass, TABLE_CLASSES};
@@ -233,6 +240,17 @@ thread_local! {
     /// viewer (background work), which reads LOCKED. Set only through
     /// `enter_viewer` / `ReadScope::enter`.
     static VIEWER: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The read running on THIS thread is a request by a key that isn't
+    /// the owner's (an agent's, a scoped or ordinary key, an ember's, a
+    /// friend's): note readers leave boards out (`Store::note_guard`) — a
+    /// board reaches an agent only through the board (`board_check`).
+    /// Set only through `ReadScope::enter`.
+    static BOARDS_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Are boards left out of the note reads on this thread?
+pub(crate) fn boards_hidden() -> bool {
+    BOARDS_HIDDEN.with(|b| b.get())
 }
 
 /// Restores the previous viewer when dropped.
@@ -271,6 +289,8 @@ fn current_viewer() -> String {
 pub struct ReadScope {
     viewer: Option<String>,
     compartments: Option<std::sync::Arc<CompartmentFilter>>,
+    /// A request by a key that isn't the owner's: no boards in note reads.
+    boards_hidden: bool,
 }
 
 /// The read scope in force on this thread.
@@ -278,6 +298,7 @@ pub fn capture_read_scope() -> ReadScope {
     ReadScope {
         viewer: VIEWER.with(|v| v.borrow().clone()),
         compartments: compartments::current_compartments(),
+        boards_hidden: boards_hidden(),
     }
 }
 
@@ -294,16 +315,26 @@ impl ReadScope {
         ReadScope {
             viewer: Some(viewer.to_string()),
             compartments: filter.map(std::sync::Arc::new),
+            boards_hidden: false,
         }
+    }
+
+    /// The same scope for a request by a key that ISN'T the owner's: note
+    /// reads leave boards out (`Store::note_guard`).
+    pub fn not_the_owner(mut self) -> Self {
+        self.boards_hidden = true;
+        self
     }
 
     /// Make this the read scope of the current thread until the guard drops.
     pub fn enter(&self) -> ReadScopeGuard {
         let viewer = VIEWER.with(|v| std::mem::replace(&mut *v.borrow_mut(), self.viewer.clone()));
         let compartments = compartments::swap_compartments(self.compartments.clone());
+        let boards_hidden = BOARDS_HIDDEN.with(|b| b.replace(self.boards_hidden));
         ReadScopeGuard {
             viewer: Some(viewer),
             compartments: Some(compartments),
+            boards_hidden: Some(boards_hidden),
         }
     }
 }
@@ -312,6 +343,7 @@ impl ReadScope {
 pub struct ReadScopeGuard {
     viewer: Option<Option<String>>,
     compartments: Option<Option<std::sync::Arc<CompartmentFilter>>>,
+    boards_hidden: Option<bool>,
 }
 
 impl Drop for ReadScopeGuard {
@@ -322,10 +354,13 @@ impl Drop for ReadScopeGuard {
         if let Some(compartments) = self.compartments.take() {
             compartments::swap_compartments(compartments);
         }
+        if let Some(hidden) = self.boards_hidden.take() {
+            BOARDS_HIDDEN.with(|b| b.set(hidden));
+        }
     }
 }
 
-const SCHEMA_VERSION: i64 = 78;
+const SCHEMA_VERSION: i64 = 79;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -655,6 +690,27 @@ const MAIL_HELD_SHADOW_VIEWS: &str = "
     CREATE TEMP VIEW mail_threads AS SELECT * FROM main.mail_threads WHERE 0;
     CREATE TEMP VIEW mail_drafts AS SELECT * FROM main.mail_drafts WHERE 0;
     CREATE TEMP VIEW mail_matches AS SELECT * FROM main.mail_matches WHERE 0;
+";
+
+/// For a request by a key that isn't the owner's (`boards_hidden`, v79),
+/// raw SQL sees no board, as the note readers don't (`Store::note_guard`):
+/// a board reaches an agent only through the board tool. Created after
+/// VAULT_SHADOW_VIEWS, replacing its notes_index, notes_fts and
+/// note_mentions views; dropped by VAULT_SHADOW_DROP.
+const BOARDS_HIDDEN_SHADOW_VIEWS: &str = "
+    DROP VIEW IF EXISTS temp.notes_index;
+    DROP VIEW IF EXISTS temp.notes_fts;
+    DROP VIEW IF EXISTS temp.note_mentions;
+    CREATE TEMP VIEW notes_index AS
+        SELECT * FROM main.notes_index WHERE scope != 'private' AND kind != 'board';
+    CREATE TEMP VIEW notes_fts AS
+        SELECT f.title, f.body, f.note_id FROM main.notes_fts f
+        JOIN main.notes_index n ON n.id = f.note_id
+        WHERE n.scope != 'private' AND n.kind != 'board';
+    CREATE TEMP VIEW note_mentions AS
+        SELECT m.* FROM main.note_mentions m
+        JOIN main.notes_index n ON n.id = m.note_id
+        WHERE n.scope != 'private' AND n.kind != 'board';
 ";
 
 /// Register the sqlite-vec extension for every connection this process
@@ -2762,6 +2818,97 @@ impl Store {
                      ON agent_tasks(order_id, order_slot);",
             )?;
         }
+        if version < 79 {
+            // v79: COORDINATION (store/coordination.rs, daemon
+            // agents/coordination.rs) — agents talk only through Hearthloom.
+            // `agent_messages` — one message: a server-named sender (an
+            // agent `agent:<id>`, the owner `owner`, a system origin
+            // `system:<what>`), one recipient (an agent id or `owner`), a
+            // thread, the body (bounded), the labels it carries, whether it
+            // was sent, held for the owner's OK or refused (and why — every
+            // refusal is recorded), when it was read and acknowledged, and
+            // whether it settles its thread (the summary pass's flag). Its
+            // own sync leg (/v1/sync/messages), LWW by `updated_at`, paged
+            // by the relay stamp `synced_at`. `board_entries` — the entries
+            // of a board (a note of kind `board`): each with its writer, so
+            // the owner's stay the owner's words beside agents'; an entry, a
+            // section's text (the newest live row of that name), or a post
+            // proposed for the owner to make elsewhere. Mirrored and
+            // journaled like the notes it belongs to. `notes_index.board` —
+            // a board's name (what a clearance's `boards` names);
+            // `notes_index.compartment` — the one compartment it belongs to.
+            //
+            // Made only where missing: a file whose `user_version` was put
+            // back already has them.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_messages (
+                     id TEXT PRIMARY KEY,
+                     thread TEXT NOT NULL,
+                     sender TEXT NOT NULL,
+                     sender_name TEXT NOT NULL DEFAULT '',
+                     recipient TEXT NOT NULL,
+                     recipient_name TEXT NOT NULL DEFAULT '',
+                     body TEXT NOT NULL,
+                     labels TEXT NOT NULL DEFAULT '[]',
+                     status TEXT NOT NULL,
+                     reason TEXT,
+                     task_id TEXT,
+                     settles INTEGER NOT NULL DEFAULT 0,
+                     summary_episode TEXT,
+                     sent_at TEXT NOT NULL,
+                     read_at TEXT,
+                     acked_at TEXT,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_agent_messages_recipient
+                     ON agent_messages(recipient, status, sent_at);
+                 CREATE INDEX IF NOT EXISTS idx_agent_messages_thread
+                     ON agent_messages(thread);
+                 CREATE TABLE IF NOT EXISTS board_entries (
+                     id TEXT PRIMARY KEY,
+                     board_id TEXT NOT NULL,
+                     writer TEXT NOT NULL,
+                     writer_name TEXT NOT NULL DEFAULT '',
+                     kind TEXT NOT NULL,
+                     section TEXT,
+                     target TEXT,
+                     body TEXT NOT NULL,
+                     labels TEXT NOT NULL DEFAULT '[]',
+                     status TEXT NOT NULL,
+                     reason TEXT,
+                     outcome TEXT,
+                     task_id TEXT,
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_board_entries_board
+                     ON board_entries(board_id, created_at);",
+            )?;
+            add_missing_columns(
+                &conn,
+                &[
+                    ("notes_index", "board", "TEXT"),
+                    ("notes_index", "compartment", "TEXT"),
+                ],
+            )?;
+            // the relay stamp the messages leg pages by (not in
+            // RELAY_STAMPED: the v57 step replays that list before this
+            // table exists — the mail_matches precedent)
+            let stamped: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('agent_messages')
+                 WHERE name = 'synced_at'",
+                [],
+                |r| r.get(0),
+            )?;
+            if !stamped {
+                conn.execute_batch(&relay_stamp_sql(
+                    "agent_messages",
+                    "synced_at",
+                    "updated_at",
+                    "",
+                ))?;
+            }
+        }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -2876,6 +3023,20 @@ impl Store {
         clause
     }
 
+    /// SQL tail for a read of `notes_index` (columns prefixed `prefix`, ""
+    /// or "n."): `scope_guard`, and — for a request by a key that isn't the
+    /// owner's (`ReadScope::not_the_owner`) — no board (v79): an agent sees
+    /// a board only through the board tool, as its clearance allows
+    /// (`board_check`), never through the note routes. Every note reader
+    /// that serves a request uses it.
+    pub(crate) fn note_guard(&self, prefix: &str) -> String {
+        let mut clause = self.scope_guard(&format!("{prefix}scope"));
+        if boards_hidden() {
+            clause.push_str(&format!(" AND {prefix}kind != 'board'"));
+        }
+        clause
+    }
+
     /// Is a row with this scope label hidden from the current read? The
     /// row-at-a-time twin of `scope_guard`, for checks made in Rust.
     pub(crate) fn scope_hidden(&self, scope: &str) -> bool {
@@ -2981,7 +3142,10 @@ impl Store {
             ));
         }
         let mut conn = self.lock();
-        let locked = !self.private_visible();
+        // a key that isn't the owner's never opens the vault, and sees no
+        // board (`BOARDS_HIDDEN_SHADOW_VIEWS`)
+        let hide_boards = boards_hidden();
+        let locked = !self.private_visible() || hide_boards;
         let shadowed = always_exclude_private || locked;
         // while mail is held no thread is shown where private ones aren't
         let held = shadowed && self.mail_held.load(std::sync::atomic::Ordering::SeqCst);
@@ -2992,6 +3156,9 @@ impl Store {
         }];
         if held {
             batches.push(MAIL_HELD_SHADOW_VIEWS);
+        }
+        if hide_boards {
+            batches.push(BOARDS_HIDDEN_SHADOW_VIEWS);
         }
         let reader = if always_exclude_private {
             raw_sql::Reader::Public
@@ -3558,6 +3725,7 @@ mod tests {
             VAULT_SHADOW_VIEWS,
             MAIL_HELD_SHADOW_VIEWS,
             LIVE_SHADOW_VIEWS,
+            BOARDS_HIDDEN_SHADOW_VIEWS,
         ]
         .iter()
         .flat_map(|views| views.split("CREATE TEMP VIEW ").skip(1))

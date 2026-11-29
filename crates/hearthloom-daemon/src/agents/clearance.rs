@@ -358,7 +358,7 @@ fn agent_read_scope(resolved: &ResolvedClearance) -> ReadScope {
         // never used to read for an agent of none; admit nothing anyway
         ReadAccess::Nothing => Some(CompartmentFilter::default()),
     };
-    ReadScope::with_compartments(&format!("agent:{}", resolved.agent_id), filter)
+    ReadScope::with_compartments(&format!("agent:{}", resolved.agent_id), filter).not_the_owner()
 }
 
 /// The owner's words, once each, in order — the request ALWAYS last, so a

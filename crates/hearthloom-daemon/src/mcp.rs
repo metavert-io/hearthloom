@@ -1,9 +1,13 @@
 //! Stateless streamable-HTTP MCP server (target: 2026-07-28 spec — no
 //! sessions, explicit handles, ttlMs on list results).
 //!
-//! Exactly four tools (the N-tools data is unambiguous): search, traverse,
+//! FOUR MEMORY TOOLS (the N-tools data is unambiguous): search, traverse,
 //! recall, propose_memory. Writes via propose_memory land in quarantine,
-//! never directly in high-trust rows.
+//! never directly in high-trust rows. PLUS ONE FIXED COORDINATION SET
+//! (v79, agents/coordination.rs): inbox, send, board — the same for every
+//! agent, whatever runs it, with modes as parameters, never more tools.
+//! An agent's key sees only those its clearance allows (`tools_for`); a key
+//! that isn't an agent's sees none; `tools/list` and `tools/call` agree.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -68,7 +72,10 @@ pub async fn handle(
             },
         })),
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tool_definitions(), "ttlMs": LIST_TTL_MS})),
+        "tools/list" => Ok(json!({
+            "tools": tools_listed(&state, &auth, access.as_ref().map(|a| &a.0)),
+            "ttlMs": LIST_TTL_MS,
+        })),
         "tools/call" => call_tool(
             &state,
             &auth,
@@ -86,6 +93,47 @@ pub async fn handle(
         }),
     };
     Json(body).into_response()
+}
+
+/// The access a request's key reads under: what the middleware resolved,
+/// or — for a scoped key that somehow got past it without one — resolved
+/// now. None for every other caller.
+fn access_of(
+    state: &AppState,
+    auth: &crate::http::AuthInfo,
+    access: Option<&crate::agents::clearance::KeyAccess>,
+) -> Option<crate::agents::clearance::KeyAccess> {
+    match (access, auth.0.as_ref()) {
+        (Some(access), _) => Some(access.clone()),
+        (None, Some(claims)) if claims.grants.is_some() => {
+            Some(crate::agents::clearance::key_access(state, claims))
+        }
+        _ => None,
+    }
+}
+
+/// The coordination tools this caller sees (none for a key that isn't an
+/// agent's).
+fn coordination_tools(
+    state: &AppState,
+    auth: &crate::http::AuthInfo,
+    access: Option<&crate::agents::clearance::KeyAccess>,
+) -> Vec<&'static str> {
+    crate::agents::coordination::tools_for(state, access_of(state, auth, access).as_ref())
+}
+
+/// What `tools/list` shows this caller: the four memory tools, and the
+/// coordination tools its agent's clearance allows.
+fn tools_listed(
+    state: &AppState,
+    auth: &crate::http::AuthInfo,
+    access: Option<&crate::agents::clearance::KeyAccess>,
+) -> Value {
+    let mut tools = tool_definitions().as_array().cloned().unwrap_or_default();
+    tools.extend(crate::agents::coordination::definitions(
+        &coordination_tools(state, auth, access),
+    ));
+    Value::Array(tools)
 }
 
 /// A tool result as the agent's model reads it: unseen characters dropped.
@@ -158,6 +206,19 @@ fn call_tool(
         "traverse" => tool_traverse(state, &args),
         "recall" => tool_recall(state, &args),
         "propose_memory" => tool_propose_memory(state, auth, &args),
+        // THE COORDINATION SET: a tool this caller doesn't see is refused as
+        // unknown — `tools/list` and `tools/call` agree. The writer is the
+        // key's agent, named here, never by the arguments, and what it reads
+        // is read under this request's access (the agent's clearance and any
+        // limit of the key's own).
+        tool if crate::agents::coordination::TOOLS.contains(&tool) => {
+            let resolved = access_of(state, auth, access);
+            let visible = crate::agents::coordination::tools_for(state, resolved.as_ref());
+            match resolved.filter(|_| visible.contains(&tool)) {
+                Some(access) => crate::agents::coordination::call(state, &access, tool, &args),
+                None => return Err(format!("unknown tool: {tool}")),
+            }
+        }
         other => return Err(format!("unknown tool: {other}")),
     };
     // THE FLOW CHECK on what an agent's key read (agents/clearance.rs): the

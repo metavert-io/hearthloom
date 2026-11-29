@@ -492,7 +492,9 @@ impl Store {
         let conn = self.lock();
         let sql = match kind {
             "task" => "SELECT scope FROM tasks WHERE id = ?1",
-            "note" => "SELECT scope FROM notes_index WHERE id = ?1",
+            // a board is never a friend's to read or be shared (v79: what is
+            // on a board reaches others only through the board)
+            "note" => "SELECT scope FROM notes_index WHERE id = ?1 AND kind != 'board'",
             "relationship" => {
                 "SELECT e.scope FROM relationships r JOIN entities e ON e.id = r.entity_id
                  WHERE r.id = ?1"
@@ -663,7 +665,7 @@ impl Store {
                      WHERE s.kind='note' AND s.item_id = n.id AND {target}
                        AND (s.expires_at IS NULL OR s.expires_at > ?2)) AS shared
              FROM notes_index n
-             WHERE n.scope != 'private' AND n.status = 'active'
+             WHERE n.scope != 'private' AND n.status = 'active' AND n.kind != 'board'
                AND ({cat_clause} OR EXISTS (
                     SELECT 1 FROM shared_items s
                     WHERE s.kind='note' AND s.item_id = n.id AND {target}

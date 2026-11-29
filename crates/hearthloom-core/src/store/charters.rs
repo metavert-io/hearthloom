@@ -371,6 +371,11 @@ fn stamp_time(at: &str) -> Option<chrono::NaiveDateTime> {
     (t.format("%Y-%m-%dT%H:%M:%SZ").to_string() == at).then_some(t)
 }
 
+/// Is `at` a real whole-second UTC time in the one form nodes write?
+pub(crate) fn stamp_shaped(at: &str) -> bool {
+    stamp_time(at).is_some()
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's stand-in for this node's clock (`clock`), so tests can give

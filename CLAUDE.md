@@ -109,7 +109,22 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v78**: v78 standing orders (`orders` — an agent, the owner's
+  **currently v79**: v79 COORDINATION (`agent_messages` — one message: a
+  server-named sender `agent:<id>` | `owner` | `system:<what>`, one
+  recipient (an agent id or `owner`), a thread, the body (bounded), the
+  labels it carries, sent | held | refused (+ why) | trimmed, read and
+  acknowledged stamps, `settles`; its own leg /v1/sync/messages, LWW by
+  `updated_at` with read/acknowledged/filed/trimmed merged from both copies
+  (`merge_for_good`), paged by the relay stamp `synced_at` (made by the
+  migration, the mail_matches precedent — not in RELAY_STAMPED), not
+  journaled — a log, its reads, acknowledgements and trims in the
+  mutations log; `board_entries` — a board's entries, each with its
+  writer (`owner` | `agent:<id>`), kind entry | section | proposal,
+  live | held | refused | trimmed, a proposal's outcome; mirrored and
+  journaled (`board_entry`) like the notes they belong to;
+  `notes_index.board` + `.compartment` — a board's name and its ONE
+  compartment (kind `board`); see COORDINATION; each made only where
+  missing), v78 standing orders (`orders` — an agent, the owner's
   objective and what to report, a schedule and/or a trigger, an optional
   procedure (script path + the commit the owner approved), `needs`,
   enabled, `host` + `resumed_at` (the one node it runs on, and since when);
@@ -511,7 +526,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   the same source_refs);
   adapters emit `EpisodeDraft`s and never touch the store
 - `crates/hearthloom-daemon` — axum HTTP API + stateless streamable-HTTP MCP
-  at `/mcp` (exactly four tools: search, traverse, recall, propose_memory);
+  at `/mcp` (four memory tools: search, traverse, recall, propose_memory —
+  plus the fixed coordination set inbox, send, board, which only an
+  agent's key sees, as its clearance allows; see COORDINATION);
   consolidation loop (source refresh ≤1/20h, location backfill,
   embeddings backfill, intents, daily LLM digest, scope classification,
   entity extraction, monthly CHAPTER headings — kind=chapter episodes,
@@ -634,7 +651,12 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   argv), `orders list|show|add|edit|pause|resume|run-now|approve-procedure|
   inputs-changed|rm` (v78, cli orders.rs — reads owner, changes owner +
   vault open; `approve-procedure` shows the new commit's files and line
-  counts unless `--yes`, `rm` asks for `--yes`), `repair mail|calendar
+  counts unless `--yes`, `rm` asks for `--yes`), `inbox [read|ack|approve|
+  refuse <id>] [--agent …] [--held]`, `send <agent> <text…> [--thread]
+  [--settles]`, `board [list|show [--before]|new --compartment|add [--section]|decide
+  <entry> approve|refuse|posted|dismissed|trim [--before]]` (v79, cli
+  coordinate.rs — the owner's side of coordination through the HTTP API;
+  `--json` everywhere), `repair mail|calendar
   --file <ics>…|chatgpt --export <path>|health --export <path>|copies|
   photo-days|list|undo <run> --yes` (v69, cli repair.rs — owner + vault
   open; a dry run unless `--apply`, refused while a node of yours doesn't
@@ -1326,10 +1348,17 @@ the design log 2026-07-14.
   `CompartmentFilter::with_own_reports`, both twins, never a nameable
   compartment and never alone: a clearance that admits nothing here still
   admits nothing; only reports of runs STARTED UNDER the clearance it
-  holds now — each run records WHICH clearance when it starts, its stamp
-  and a hash of its VALUE (`clearance_identity`: the clearance as this
-  build reads it, lists sorted, in canonical form — two texts of one value
-  are one clearance, a text that isn't one names none; in
+  holds now — each run records WHICH clearance when it starts, the stamp
+  its MEMORY last changed under and a hash of that memory's VALUE
+  (`clearance_identity`: its level and compartments as this build reads
+  them, sorted, in canonical form — two texts of one value are one
+  clearance, a text that isn't one names none; the TALK LIST AND BOARDS
+  ARE NOT PART OF IT, so the owner changing either never makes running
+  tasks count as started under another clearance — what a task read of a
+  board travels as `BOARD_WORDS` instead; the memory stamp is `memory_at`
+  inside the stored clearance's text, kept by `agent_clearance_set` while
+  only talk/boards change, believed only when no later than
+  `clearance_at`, else `clearance_at`; in
   `agent_tasks.clearance_at` / `ContentLabel::report_clearance_at`),
   admitted when equal to the one held now or stamped later; never by when
   the run started (a host that hadn't heard of a narrowing starts runs
@@ -1338,8 +1367,9 @@ the design log 2026-07-14.
   replaces one without moving it) — so a report written under a wider
   clearance stays out once the owner narrows it) |
   `none` (no key at all;
-  still orchestrated, told only the owner's words); `talk` (agents it may
-  message) and `boards` (boards it may use), empty, for later phases.
+  still orchestrated, told only the owner's words); `talk` (its talk list:
+  agents it may message, and `owner`) and `boards` (boards it may use),
+  empty by default (v79 — see COORDINATION).
   A NEW AGENT STARTS WITH `none` (v77): `Store::save_agent` stores it with
   the agent, in one transaction, under the oldest stamp
   (`start_with_no_memory` — so any clearance the owner sets anywhere wins,
@@ -1454,9 +1484,10 @@ the design log 2026-07-14.
   store/sync.rs): on another node the Project has no repos and its
   compartment admits its own links only; the owner names the repo too
   (`project:<repo>` — repo Projects are minted by name from synced
-  episodes) to clear it everywhere; (c) later phases
-  — messages (`Channel::Message`, the sender's `talk`) and board entries
-  (`Channel::Board`) — go through the same function (tests pin both). It
+  episodes) to clear it everywhere; (c) messages (`Channel::Message`, the
+  sender's `talk`) and board entries (`Channel::Board`; `board_check` for
+  the board itself) go through the same function (v79, see COORDINATION;
+  an agent's own words carry `written_under`, `written_within`). It
   fails closed: a stored clearance that can't be read is `none`, an
   unknown compartment is dropped, content whose area isn't known never
   reaches a `compartments` agent nor, unless read with the vault locked,
@@ -1849,6 +1880,203 @@ the design log 2026-07-14.
   Escalations raise once per `order:<id>:<kind>:<day>` (origin
   `system:orders`, `notification_exists` first — re-raising would mark it
   unread). A new kind of run, trigger or escalation keeps all of this.
+- **COORDINATION: AGENTS TALK ONLY THROUGH HEARTHLOOM, NAMED BY THE SERVER,
+  DECIDED, FLOW-CHECKED, AND TAINTING THE READER (v79, core
+  `store/coordination.rs`, daemon `agents/coordination.rs`).** ONE TOOL SET
+  for every agent however it runs (bridges, pull-mode keys, later Claude
+  Code sessions — whose messages arrive through the same inbox): `inbox`
+  (list | read | acknowledge), `send`, `board` (read | add | update_section
+  | propose_post) — modes are parameters (`TOOLS`, `INBOX_MODES`,
+  `BOARD_MODES`, pinned by `coordination_tests.rs`); never add a tool or a
+  harness-specific path. A key sees only what its agent's clearance allows
+  (`tools_for`: none for a key that isn't an agent's or is refused; `inbox`
+  for an agent's; `send` only with a talk list; `board` only when a board
+  it names exists and passes `board_check` — `usable_board`), and
+  `call_tool` refuses a hidden one as unknown — `tools/list` and
+  `tools/call` must agree. EVERY READ IS UNDER THE REQUEST'S ACCESS
+  (`reader_for`): the agent's clearance narrowed to the `KeyAccess` the
+  middleware resolved — a key with a limit of its own reads no further
+  through these tools than through the memory tools (its compartments by
+  name are those both name, `CompartmentFilter::common_labels`); never
+  read for a coordination call by the agent's clearance alone. THE WRITER IS THE SERVER'S: the key's agent
+  (`agent:<id>`), the owner (`owner`, HTTP/CLI only) or a system origin —
+  never a sender, writer or actor the call names. THE TALK LIST is the
+  clearance's `talk` (agent ids and `owner`, `talk_shaped`; empty by
+  default; owner + vault to change, `/v1/agents/talk` or the clearance
+  route); a send off it is REFUSED AND RECORDED (a `refused` row with why).
+  Every agent write is decided (`decide`): a message `communicate`, a board
+  write `write_record` HOWEVER IT ARRIVES (the `board` tool, or `send` to
+  `board:<name>` — `BOARD_WRITE_CLASS`), under the writer's policy, its
+  charter (budget pause → held) and its taint — an agent running no task
+  Hearthloom started counts as tainted (`writer_taint`, the
+  `taint_if_unseen` rule) — sent/live, HELD for the owner (☰ → Agents, the
+  board) or refused. `decide_held` checks an approved message AGAIN AS A
+  MESSAGE (`may_still_send`: the sender's talk list as it is now must still
+  name the recipient, owner included, and `Channel::Message` on its labels
+  read again) — never as a plain read. A Claude Code permission prompt lets
+  `send` and board writes through (`decided_on_arrival`, recorded `auto`)
+  so the owner is asked once, where they land; reads (`inbox`, board
+  `read`) are decided at the prompt, BY WHAT THE CALL DOES
+  (`agents::classify_call` → `coordination::class_of_call`, what
+  `envelope::judge` uses: a `board` call in mode `read`, or none, is
+  `read`; any other mode, or a `send` to a board, `write_record`) — never
+  by the tool's name alone.
+  LABELS TRAVEL WITH THE WORDS: an agent's words carry the clearance it
+  wrote under (`ContentLabel::agent_wrote`, kind `AGENT_WORDS`,
+  `written_under` — its own clearance, never a key's narrower limit; NOT
+  KNOWN, `None`, while a task it runs started under another clearance,
+  `words_label` + `Store::agent_runs_under_its_clearance`: that task can
+  hold what the old one let it read) plus EVERY running task's taint
+  labels; `flow_check`
+  admits them for a `compartments` reader only from a writer cleared for
+  no more (`written_within`: none, or compartments it holds too — an
+  unknown clearance, `all`, or one more compartment is wider), for `all`
+  (written with the vault shut), never for `none`. WHAT A BOARD HOLDS
+  NEVER LEAVES THE BOARD'S READERS: reading a board — and reading a message
+  or entry that carries one — records the board on the reader's running
+  tasks (`carry_boards` → `Store::label_agent_task`: a `BOARD_WORDS` label,
+  `ContentLabel::board_read` — name, ONE compartment, area — kept with
+  `taint_labels` WITHOUT tainting, the board's text being the owner's;
+  recorded before anything is handed over, and a label that can't be
+  recorded hands nothing over), so everything the agent writes next
+  carries it — and so does a board its accepted brief carries
+  (`brief_labels`: an ask that read a board's index delegated it;
+  `boards_carried`, read by `writer_taint` and `report_place`, which reads
+  the task as stored when the report is filed, never the runner's copy
+  from its start) — and `flow_check` admits a `BOARD_WORDS` label, at ANY
+  level and by any channel, only for a reader cleared for that board
+  (`board_cleared`: its `boards` names it and it is cleared for the
+  compartment, as `board_check`); one naming no board reaches no one. So
+  a talk-list peer the board doesn't name is refused, `summary_area` (no
+  boards) files the thread in the vault, and `report_place` files the
+  run's report in the vault. An agent running no task Hearthloom started
+  carries every board it may use (`boards_it_may_use`: nothing records what
+  it read of them); a running task whose record can't be read adds a board
+  label no one is cleared for (`unknown_board`). `note_labels` labels a
+  board note `BOARD_WORDS` too (Ask reading a board's index), and
+  `labels_read_again` reads board labels again by note id. Stored rows always read
+  as carrying their writer's words (`carried`: a row that lost its labels
+  never reads as carrying nothing). A message the recipient can't hold is
+  REFUSED, never trimmed (`Channel::Message`, at send); every message and
+  entry is checked AGAIN as read (`labels_read_again`) and withheld if it
+  can't reach the reader now — the reader's OWN earlier words too — and a
+  withheld entry shows neither its section's name nor a proposal's target
+  (`entry_json`: writer-chosen words); reading one that isn't the owner's
+  words TAINTS the reader's running tasks (`taint_reader`) — only the
+  words of the task running now don't, and only while it is the ONE task
+  its agent runs (`from_this_run`: an earlier task's context isn't this
+  one's, and an agent's key is shared by its tasks, so with two running a
+  read can't say which one reads — nor a write which one writes: words
+  written while two ran name no task, `writer_taint`, and taint whichever
+  is left). Push delivery puts REFERENCES (ids, senders) in a run's brief
+  (`with_inbox`, in memory, never stored, not for fetch tasks or
+  procedures); bodies reach a model only through `inbox`/`board`, inside
+  defused fences (`fence::outside`), unseen characters dropped (MCP's
+  `for_model_text`). Messages sync on /v1/sync/messages (peer scope; a
+  page holds every row of its last relay stamp — one statement, a trim,
+  stamps many rows alike — `messages_since`); LWW by `updated_at`, BUT
+  WHAT ONLY EVER MOVES ONE WAY IS MERGED FROM BOTH COPIES whichever wins
+  (`merge_for_good`: read and acknowledged — the earlier time —, filed,
+  trimmed): stamps have whole seconds, and a read in the second of the last
+  change would otherwise lose the tie to the unread copy; never rely on
+  the stamp for them. A read, an acknowledgement and a trim are recorded
+  in the mutations log under who made them (`message_mark`,
+  `messages_trim` take an actor — law #4). A
+  settled thread is filed as the agents' words (source `coordination`,
+  trust `agent`, `summary_area` on its labels READ AGAIN when filed: in
+  the area only when a reader cleared for that area alone could hold
+  everything in it, else the vault); A THREAD THAT SETTLES AGAIN is filed
+  in full under `thread:<id>#r<n>` (`thread_summary_ref`: `n` the
+  settling messages it has had, sent or trimmed — a count that only grows;
+  `coordination` is in `REVISIONED_SOURCES` and `OWNER_ONLY_SOURCES`),
+  putting the earlier summary behind it — never dropped as a duplicate —
+  and only the settling messages it read are marked filed: the messages
+  and the ref are read in ONE hold of the store (`thread_snapshot`), so the
+  revision counts exactly what was read. A thread is due while a settling
+  message is unfiled OR the summary its settling messages would get isn't
+  stored (`threads_to_summarise`, `SUMMARY_REF_SQL` — never by the filed
+  marks alone: two nodes apart can each file a different settling under
+  one revision, and once they meet every mark is set while no summary holds
+  them all) — unless a mark already NAMES that summary (`summary_marked`),
+  even while another settling message here is unmarked (its mark can come
+  on a later page), and read again in the snapshot the filing reads (a mark
+  can arrive after the listing): another node filed it and its memory
+  comes on the episode leg, and rebuilt here from
+  messages whose context was trimmed since it would take that memory's id
+  with less text and the fuller copy would be dropped. `tend` files
+  each thread on its own (`file_thread`: one that fails is logged and tried
+  next pass, in no fixed order, `threads_to_summarise`) and trims
+  messages after `MESSAGE_KEEP_DAYS` whatever a thread did. BOARDS are notes
+  of kind `board` (`BOARD_KIND`) with a name and ONE compartment, made only
+  by the owner (`create_board`; `create_note_kind` refuses the kind); an
+  agent sees one only when its `boards` names it AND it is cleared for that
+  exact compartment (`board_check`; `all` is cleared for every one); a
+  vaulted board never reaches an agent. Agents read boards only through
+  `board_by_name` + `board_check` (it reads past the guards on purpose) and
+  the file only through `read_note`. A BOARD REACHES NO KEY BUT THE
+  OWNER'S THROUGH THE NOTE SURFACES: the middleware marks every request by
+  a key that isn't the owner's (`ReadScope::not_the_owner`, carried across
+  threads like the viewer) and every note reader uses `Store::note_guard`
+  (`scope_guard` + no board) — a new reader of `notes_index` that serves a
+  request uses it too; raw SQL for such a request (Ask's `sql`, which a
+  key allowed to ask reaches) reads locked and through
+  `BOARDS_HIDDEN_SHADOW_VIEWS` (notes_index, notes_fts, note_mentions with
+  no board); friends never get one (`network_notes`, `item_scope`). And what a board holds reaches the record ONLY IN THE
+  VAULT — its snapshot (the owner's words) and its trimmed log (the
+  agents') — since no memory's area, source or Project can say which
+  agents a board names. AN AGENT NEVER REWRITES A BOARD:
+  `update_note_as` and `set_note_status` refuse an agent actor on one, so
+  the rule that an agent's edit makes the whole note agent-written never
+  reaches a board (it still applies to every other note). Entries keep
+  their writers (the owner's stay the owner's words); a section the owner
+  last wrote is never replaced by an agent (`section_writer`); which row
+  is a section's current text is decided alike on every node
+  (`SECTION_NEWEST`: time, then the owner's before an agent's, then id —
+  never rowid; entry ids are time-ordered, `entry_id`); A BOARD'S ENTRIES
+  ARE READ NEWEST FIRST, A PAGE AT A TIME (`board_entries_page`: the view's
+  filter — `EntryView::Live` for an agent, `Untrimmed` for the owner —
+  BEFORE the limit, `BOARD_PAGE`, `before` an entry id, `earlier` the next
+  cursor; counts by `board_counts`) — never the oldest N, nor filtered
+  after the limit; the owner's clients page back too (Notes' "earlier
+  entries…", `hearthloom board show --before`), and the owner's route
+  counts what waits over the whole board (`counts`) so both say when a held
+  entry sits on an earlier page; a board's
+  search index holds its file and its NEWEST live entries
+  (`INDEX_ENTRIES`, the earlier ones counted) one a line, each
+  naming its writer (`board_index_body`, written again on every entry
+  change, owner edit, restore and mirror apply, and for every board when
+  the daemon starts, `reindex_boards`, so an index an earlier build wrote
+  doesn't wait for its board to change: a board whose index can't be
+  written then is taken out of the index and the rest are still
+  rewritten, and a node that can do neither doesn't start — what the
+  Notes search and Ask read as the board) — but an entry whose labels name a memory, note
+  or entity (or the vault, or can't be read) only by its writer
+  (`indexable`): such a memory can move into the vault after the index is
+  written, which nothing writes again then, while the board reader checks
+  the entry's labels as it is read; a board's
+  snapshot holds only the owner's words (the file + ALL the owner's live
+  entries, `board_owner_entries` — never the capped `board_entries` —
+  trust `self`), filed under its version and its owner entries' ids
+  (`board_snapshot_ref`), and a quiet board is due whenever the snapshot
+  its state would get isn't stored (`settle_notes` — never by stamps: a
+  peer's entry can be stamped before this node's last snapshot); trimming (owner, or archiving the board) files the log as
+  the agents' words (`board_trim`) and empties it, keeping
+  each section's current text — NEVER A HELD ENTRY (it waits for the
+  owner), and NOTHING EMPTIED THAT ISN'T FILED: rounds (`trim_plan`, as
+  much as one memory holds; `trim_round`) file what they read, then empty
+  each entry in one transaction ONLY WHILE IT IS AS READ (status, text,
+  labels, outcome, stamp) — one approved, marked posted or replaced in
+  between stays for the next trim, whose memory is named by WHAT it files
+  (the entries and each one's line, never their ids alone, or the next
+  round would find the earlier memory under its name and keep that); the
+  cutoff is read as the instant it
+  names (`trim_cutoff`: any RFC 3339 time to whole-second UTC, rounded up)
+  — never compared as the text given; `propose_post` is a marked entry the owner
+  marks posted/dismissed — Hearthloom posts nothing. Routes
+  (`/v1/agents/messages*`, `/v1/agents/talk`, `/v1/boards*`,
+  `/v1/board-entries/*`) are the owner's (`require_owner`; talk + vault),
+  on the ember deny list, in no key table. A new coordination path keeps
+  all of this.
 - **Ask's outbound guard (0.5.67, hardened 0.5.71):** taint is recorded
   per ask (`ask_log.tainted`) and inherited by later turns; a friend's
   answer taints the ask too (0.5.77, `Flow::friend_taint` — another person
@@ -2408,9 +2636,11 @@ the design log 2026-07-14.
   modal can open the exact entity past a case-collision.
 - Raw episode content is never discarded after extraction.
 - **`#r<n>` SUPERSEDES ONLY FOR `REVISIONED_SOURCES`** (ingest_apply.rs:
-  photos, visits, contacts, trips — 0.5.66). A source whose `source_ref` a
-  third party can choose (mail Message-ID, calendar UID, a URL) must
-  never be added: it lets a sender hide a known record. **The one other
+  photos, visits, contacts, trips — 0.5.66; coordination — v79, a thread
+  settled again, refs `thread:<th_… server id>`, and in
+  `OWNER_ONLY_SOURCES` so no ingest key writes under it). A source whose
+  `source_ref` a third party can choose (mail Message-ID, calendar UID, a
+  URL) must never be added: it lets a sender hide a known record. **The one other
   path (0.5.82): an ember revises only what IT wrote** —
   `provenance::plugin_revision` + `same_writer_sql`: a `#r<n>` whose writer
   is `plugin:<name>` (the batch actor here; the sent origin's writer on a
@@ -2769,8 +2999,12 @@ the design log 2026-07-14.
 - BRAIN.md regeneration must stay byte-stable for unchanged store contents
   (≤200 lines / ≤25KB); the self-model section renders the latest stored
   consolidation digest, never fresh LLM output.
-- The MCP tool count stays at four; add detail levels, not tools (search and
-  recall both take `detail: summary|full`; summary is the default).
+- MCP keeps FOUR MEMORY TOOLS PLUS ONE FIXED COORDINATION SET (v79):
+  search, traverse, recall, propose_memory, and inbox, send, board — add
+  detail levels and modes, never tools (search and recall both take
+  `detail: summary|full`; summary is the default; inbox and board take
+  `mode`). `agents/coordination_tests.rs` pins the names, the modes and
+  which caller sees which.
 - The system must run degraded-but-useful with NO LLM provider configured
   and with no embedding model present (search falls back to FTS-only).
 - Embedding/LLM spend happens only in the consolidation cycle — never on the

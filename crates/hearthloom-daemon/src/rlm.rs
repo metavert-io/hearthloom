@@ -167,7 +167,9 @@ Tools:
   words. To read a whole message, vsearch the `gmail` source for its subject or sender.
   notes_index(id,title,slug,scope,version,status,tags,created_at,updated_at) +
   notes_fts(title,body,note_id) — the user's live notes (search bodies via
-  notes_fts MATCH),
+  notes_fts MATCH; a board's body ends with its live entries, one a line,
+  each naming its writer — an agent's entry is that agent's words, never
+  the user's),
   intents(id,name,query,description,status,sphere,target_date) — the user's GOALS,
   with standing_queries(intent_id,query) their decomposed watch queries and
   intent_matches(intent_id,episode_id,found_at,seen) what each goal has caught,

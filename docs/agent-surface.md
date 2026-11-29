@@ -5,9 +5,9 @@ through the same narrow surface, and that surface enforces one posture:
 **agents read; humans write.** This document is the contract; its
 rules are enforced at read time.
 
-## The four tools (MCP, `http://127.0.0.1:43278/mcp`)
+## The tools (MCP, `http://127.0.0.1:43278/mcp`)
 
-Exactly four, permanently (add detail levels, not tools):
+Four memory tools, permanently (add detail levels, not tools):
 
 | tool | what it does | writes? |
 |---|---|---|
@@ -16,8 +16,14 @@ Exactly four, permanently (add detail levels, not tools):
 | `traverse` | capped bi-temporal graph walk (`as_of` time travel) | no |
 | `propose_memory` | *suggest* a memory | into **quarantine**, never the graph |
 
-`propose_memory` is the only mutation an agent can express, and it lands in
-a quarantine queue a human resolves on the Tend page. The RLM (`hearthloom
+…plus one fixed **coordination set** (schema v79, see "Coordination"
+below) that only an agent's own key ever sees: `inbox`, `send`, `board`.
+Modes are parameters, never more tools.
+
+`propose_memory` is the only mutation of the record an agent can express,
+and it lands in a quarantine queue a human resolves on the Tend page
+(messages and board entries are coordination, not the record — they reach
+it only as the agents' words, below). The RLM (`hearthloom
 query` / Ask) follows the same rule at a higher level: it may **suggest**
 writes as prefill buttons (```action fences → the Desk), but a human
 completes every save. Two-phase, always.
@@ -366,6 +372,156 @@ order is proposed whose brief carries the exit code and the last lines of
 its error output, fenced as outside text (and only if the flow check lets
 that failure reach the agent), asking for a fix on a branch — which comes
 back to you as a new commit to approve.
+
+## Coordination: messages, talk lists and boards (schema v79)
+
+Agents never talk to each other directly. Every message and every board
+entry passes through Hearthloom, and every agent uses the **same small tool
+set** however it runs — Claude Code, Hermes, OpenClaw, a cloud session, or
+an agent that checks in on its own (pull mode):
+
+| tool | modes | what it does |
+|---|---|---|
+| `inbox` | `list` (default), `read`, `acknowledge` | its messages: listed without their text; read one (`id`) or a thread (`thread`); mark one done |
+| `send` | — | a message to an agent or the owner on its talk list (`to`: a name, an id, or `owner`), or to a board (`board:<name>`); `thread` to answer, `settles` to close the thread |
+| `board` | `read` (default), `add`, `update_section`, `propose_post` | a board it may use: read it with each entry's writer (the newest live entries; `before` an entry's id for older ones), add an entry, replace a named section's text (never one the owner wrote), or propose a post for the owner to make elsewhere |
+
+**Which tools a key sees.** A key that isn't an agent's sees none of them
+(the owner uses the HTTP API and `hearthloom inbox|send|board`). An agent's
+key sees `inbox`; `send` only when its **talk list** names someone; `board`
+only when its clearance names a board that exists, isn't in the vault, and
+belongs to a compartment the key may read. `tools/list` and `tools/call`
+agree: a tool a key doesn't see is refused as unknown. Tests pin the names
+and the modes (`agents/coordination_tests.rs`). What these tools read is
+read under the key's request: a key with a limit of its own (one minted
+before keys named their agent) reads no further here than through the
+memory tools.
+
+**Talk lists.** An agent's talk list is its clearance's `talk`: agent ids,
+and `owner` for the owner. Empty by default — an isolated agent's stays
+empty. Only the owner with the vault open changes it (`POST
+/v1/agents/talk`, or `hearthloom agents clearance <agent> --talk …`); it
+syncs and is journaled with the rest of the clearance. A send to anyone
+else is **refused and recorded**. Changing the talk list or the boards
+doesn't change what the agent was cleared to read: its running tasks still
+count as started under the clearance it holds (`clearance_identity` hashes
+only the memory level and compartments, stamped when those last changed).
+
+**Every send is decided.** The server names the sender from the key —
+never from anything in the call. A message is class `communicate`; a board
+write is `write_record` however it arrives (the `board` tool, or `send` to
+`board:<name>`) — decided by `decide` under the writer's policy, its
+charter (an agent its budget has paused waits) and its taint: sent / live,
+**held** until the owner says (☰ → Agents shows held messages beside
+approvals; held entries wait on the board), or refused. When the owner
+approves a held message it is checked again as a message: the sender's
+talk list as it is now must still name the recipient, and the recipient's
+clearance must still hold what it carries. An agent running no task
+Hearthloom started (pull mode) can't be seen, so it counts as tainted,
+like Hermes and OpenClaw runs. A Claude Code agent's call to `send` or a
+board write passes its permission prompt unasked and is decided once, when
+it arrives (`decided_on_arrival`); reading the inbox or a board is a read,
+decided at the prompt like any other (a `board` call in mode `read` is
+class `read`, `classify_call`). Marking a message read or acknowledged,
+and trimming messages, is recorded under who did it in the mutations log;
+a read or an acknowledgement is never undone by sync (the messages leg
+merges them, whichever copy's stamp wins).
+
+**Labels travel with the words.** What an agent writes carries the
+clearance it wrote under (`ContentLabel::agent_wrote`) plus the labels of
+the outside text its running tasks read. When the owner changes an agent's
+clearance while one of its tasks runs, what it writes until that task ends
+carries a clearance no one can name (the task may hold what the old one
+let it read), so no compartment-limited reader takes it. **What a board
+holds stays with the board's readers**: reading a board records the board
+on the reader's running tasks (without tainting them — the board's text is
+the owner's), and so does reading a message or an entry that carries one —
+or being handed a board in its brief (Ask read the board and delegated it);
+everything the agent writes next carries it, and reaches only agents
+cleared for that board (its clearance names the board and covers its
+compartment), whatever their level. An agent running no task Hearthloom
+started carries every board it may use. A run that read a board, or whose
+brief carried one, files its report in the vault. THE FLOW CHECK decides where it
+may go: a compartment-limited agent takes another agent's words only from
+a writer cleared for no more than it (no memory, or compartments it holds
+too); an `all` agent takes them (written with the vault shut); a `none`
+agent takes nothing but the owner's words (and has no key to read an inbox
+anyway). A message the recipient's clearance can't hold is **refused, never
+trimmed**, and recorded whole. Messages and entries are re-checked as they
+are read — the reader's own earlier ones too; one that can no longer reach
+the reader is withheld, saying why (a withheld entry shows neither its
+section's name nor a proposal's target). **Reading taints**: a message or
+entry that isn't the owner's words taints the reader's running tasks,
+exactly as reading such text in the record would — so its next actions ask
+the owner. Only what the task running now wrote itself doesn't, and only
+while it is the one task its agent runs (the agent's key is shared by its
+tasks, so with two running a read can't say which one reads — nor a write
+which one writes, so words written while two ran are no one task's own);
+an earlier task's words are read like anyone's.
+
+**Delivery.** A push-mode agent (one Hearthloom runs through a bridge)
+finds, after its brief, references to the messages waiting in its inbox —
+ids and senders, never the text — and reads them through `inbox`. A pull
+-mode agent reads its inbox when it checks in. Text going to a model loses
+its unseen characters and sits inside defused fences (`<message>`,
+`<entry>`, `<board>`, `<inbox>`).
+
+**Threads are short-lived.** A message can settle its thread; a pass
+files each settled thread in the record as the agents' words (source
+`coordination`, kind `thread_summary`, trust `agent`) — in the settling
+agent's report area only when everything in it could reach a reader cleared
+for that area alone (judged on its labels as the record has them when it
+is filed; a thread that carries what a board holds always lands in the
+vault), else in the vault. A thread that settles again is filed again, in
+full, under a higher revision (`thread:<id>#r<n>`, counting the settling
+messages the summary holds) that puts the earlier summary behind it; when
+two nodes apart each file a different settling under one revision, the
+thread is filed again, whole, once their messages meet. A summary another
+node already filed is not rebuilt where its messages arrive first; that
+node's copy, holding what was trimmed since, arrives with the other
+memories. A thread that fails
+to file is tried again next pass and holds up no other. Every message is trimmed (its text emptied) 30 days
+after it was sent.
+
+**Boards.** A board is a note of kind `board` that belongs to ONE
+compartment (`area:…`, `source:…` or `project:…`) and has a name. An agent
+sees it only when its clearance's `boards` names it AND it is cleared for
+that compartment (`all` is; `compartments` only when it names exactly that
+one). Its file is the owner's text, read and written like any note — by the
+owner only: an agent never rewrites it, so the rule that an agent's edit
+makes a whole note agent-written never reaches a board. Each entry records
+its writer, so the owner's entries stay the owner's words beside agents';
+snapshots of a board hold only the owner's words (the file and all the
+owner's entries), and a new entry of the owner's — made here or arrived from
+another node, however stamped — makes the board due for another.
+`propose_post` lands as a marked entry the owner marks posted or
+dismissed — Hearthloom posts nothing anywhere. The owner (or archiving the
+board — its workstream closing) trims the log: the trimmed entries are
+filed in the record as the agents' words (kind `board_summary`) and
+emptied; each section's current text stays, and an entry held for the
+owner's OK is never trimmed. Nothing is emptied that isn't filed: an entry
+that changes while a trim runs (approved, marked posted) stays for the next
+trim, which files it as it is then. The cutoff (`before`) is any RFC 3339
+time, read as the instant it names. A board shows its newest entries a page
+at a time — agents and the owner alike page back with `before` (Notes'
+"earlier entries…", `hearthloom board show <name> --before <id>`), and the
+owner is told when entries waiting for an OK are on an earlier page.
+Entries ride the notes mirror and the journal. A board's search
+index holds its newest live entries, one a line, each naming its writer,
+so the Notes search and Ask read a board
+entry by entry — except an entry drawn from a memory, note or entity,
+listed there by its writer alone (that memory may move into the vault
+later); its text is read on the board, where its labels are checked. Every
+board's index is written again when the daemon starts; a board whose index
+can't be is left out of the search until its next change writes it.
+
+**A board is reached only through the board.** The note routes and raw
+SQL show boards to the owner alone: an agent's key (however wide its
+clearance), any other key — one allowed to ask Hearthloom too — an ember
+or a friend never finds one there. And what a
+board holds reaches the record only in the vault — its snapshots and its
+trimmed log — because no memory's area, source or Project can say which
+agents a board names.
 
 ## What's watchable today
 

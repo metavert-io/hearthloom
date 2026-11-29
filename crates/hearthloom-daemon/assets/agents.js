@@ -124,11 +124,20 @@ export function wireApprovals(host, apiPostFn, after) {
 async function load() {
   try {
     data = await api("/v1/agents");
+    // messages held for your OK (v79): like approvals, they need only you
+    const held = await api("/v1/agents/messages?held=true&limit=50").catch(() => ({ messages: [] }));
+    data.held_messages = held.messages || [];
     // standing orders (v78): owner-only to read; shown once the vault is open
     if (!data.locked) {
       const listed = await api("/v1/orders").catch(() => ({ orders: [] }));
       data.orders = listed.orders || [];
       data.order_topics = listed.topics;
+      // coordination (v79): recent messages, and the boards a clearance can name
+      const msgs = await api("/v1/agents/messages?limit=80").catch(() => ({ messages: [] }));
+      data.messages = msgs.messages || [];
+      data.unread = msgs.unread || 0;
+      const boards = await api("/v1/boards").catch(() => ({ boards: [] }));
+      data.boards = (boards.boards || []).map((b) => b.board);
     }
   } catch (err) {
     view.querySelector("#agents-body").innerHTML = `<div class="card"><p class="meta">${esc(err.message)}</p></div>`;
@@ -141,13 +150,15 @@ function paint() {
   const d = data;
   const body = view.querySelector("#agents-body");
   const waiting = `<div class="section-title">waiting for your OK</div>
-    <div id="agents-approvals">${approvalRows(d.approvals || [])}</div>`;
+    <div id="agents-approvals">${approvalRows(d.approvals || [], { compact: (d.held_messages || []).length > 0 })}
+      ${heldMessageRows(d.held_messages || [])}</div>`;
   if (d.locked) {
     body.innerHTML = `${waiting}
       <div class="card" style="margin-top:var(--s5)"><b>🔒 Unlock the vault to see or change your agents</b>
         <p class="meta">How your agents are set up — what they can reach, and what they may do without
         asking — is kept behind the vault (the 🔒 in the top bar). Approving what's waiting above doesn't need it.</p></div>`;
     wireApprovals(body, apiPost, load);
+    wireMessages(body);
     return;
   }
   const elsewhere = (d.elsewhere || []).map((e) => `
@@ -167,6 +178,8 @@ function paint() {
       Ask answers questions and explains what an agent would need when you ask it to do something.</p>`}
     ${elsewhere ? `<div class="section-title" style="margin-top:var(--s4)">on your other machines</div>${elsewhere}` : ""}
     ${addAgent()}
+    <div class="section-title" style="margin-top:var(--s5)">messages${d.unread ? ` <span class="navbadge">${d.unread}</span>` : ""}</div>
+    ${messagesCard()}
     <div class="section-title" style="margin-top:var(--s5)">rules for every agent</div>
     ${rules()}
     <div class="section-title" style="margin-top:var(--s5)">fetch first, then act</div>
@@ -546,6 +559,7 @@ function agentCard(entry) {
       ${charterSection(a.id, entry.charter, a.harness)}
       ${envelopeSection(entry)}
       ${clearanceSection(entry)}
+      ${talkSection(entry)}
       ${a.harness !== "claude_code" ? `
       <div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s2)">
         <label class="meta agent-field">${a.harness === "hermes" ? "API key" : "webhook token"}
@@ -606,6 +620,120 @@ function clearanceSection(entry) {
         <button class="btn btn-quiet agent-clearance-save">save what it can read</button>
         <button class="btn btn-quiet agent-mint" ${c.memory === "none" ? "disabled" : ""}>${entry.has_key ? "replace its key" : "give it its key"}</button>
       </div>`;
+}
+
+/* ————— messages, talk lists, boards (coordination, v79) —————
+   Agents never talk to each other directly: every message and board entry
+   passes through Hearthloom, which names who wrote it, keeps it, holds
+   what your rules say to ask about, and refuses what the reader isn't
+   cleared for. An agent may message only whom its talk list names, and
+   sees a board only when it's named here AND it is cleared for the board's
+   compartment. */
+const msgWho = (m) => m.sender === "owner" ? "you" : m.sender_name || m.sender;
+const msgTo = (m) => m.recipient === "owner" ? "you" : m.recipient_name || m.recipient;
+
+function heldMessageRows(held) {
+  return held.map((m) => `
+    <div class="agent-approval" data-message="${esc(m.id)}">
+      <div><b>Send this message on?</b> <span class="task-tag plain-tag">${esc(CLASS_LABEL.communicate || "communicate")}</span></div>
+      <div class="meta">${esc(msgWho(m))} → ${esc(msgTo(m))}</div>
+      ${m.reason ? `<div class="meta agent-why">${esc(m.reason)}</div>` : ""}
+      ${m.hidden > 0 ? `<p class="agent-hidden">⚠ ${m.hidden} hidden character${m.hidden === 1 ? " is" : "s are"} in
+        this — shown below as ⟦U+…⟧.</p>` : ""}
+      ${shownBlock("the message", m.body)}
+      <div class="tend-actions">
+        <button class="btn agent-msg-act" data-action="send">send it on</button>
+        <button class="btn btn-quiet agent-msg-act" data-action="refuse">don't</button>
+      </div>
+    </div>`).join("");
+}
+
+function messageRow(m) {
+  const fresh = m.recipient === "owner" && m.status === "sent" && !m.read_at;
+  const status = m.status === "sent" ? "" : ` <span class="task-tag plain-tag">${esc(m.status)}</span>`;
+  return `<div class="agent-message" data-message="${esc(m.id)}">
+    <div class="meta">${fresh ? "● " : ""}<b>${esc(msgWho(m))}</b> → <b>${esc(msgTo(m))}</b>
+      · ${esc((m.sent_at || "").slice(0, 16).replace("T", " "))}${status}${m.settles ? " · settles its thread" : ""}</div>
+    ${m.reason && m.status === "refused" ? `<div class="meta agent-why">${esc(m.reason)}</div>` : ""}
+    ${m.status === "trimmed" ? "" : `<pre class="agent-message-body">${marked(m.body)}</pre>`}
+    ${fresh ? `<button class="linkish agent-msg-act" data-action="read">mark read</button>` : ""}
+  </div>`;
+}
+
+function messagesCard() {
+  const agents = (data.agents || []).map((e) => e.agent).concat(data.elsewhere || []);
+  const recent = (data.messages || []).filter((m) => m.status !== "held").slice(0, 25);
+  return `<div class="card">
+    <p class="meta">Agents message each other and you only through Hearthloom, and only whom their talk list names
+      (set it under "set up…"). A message is your agents' words, never yours — reading one counts as reading
+      outside text, so the agent's next actions ask you first.</p>
+    ${recent.length ? recent.map(messageRow).join("") : `<p class="meta">No messages yet.</p>`}
+    ${agents.length ? `<div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s3)">
+      <label class="meta agent-field">to <select id="agent-msg-to">${agents.map((a) =>
+        `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("")}</select></label>
+      <label class="meta agent-field" style="flex:1">message <input id="agent-msg-text" maxlength="8000"
+        placeholder="your words, for its next run"></label>
+      <button class="btn btn-quiet" id="agent-msg-send">send</button>
+    </div><p class="meta" id="agent-msg-note" hidden></p>` : ""}
+  </div>`;
+}
+
+function talkSection(entry) {
+  const c = entry.clearance || {};
+  const talk = new Set(c.talk || []);
+  const boards = new Set(c.boards || []);
+  const others = (data.agents || []).map((e) => e.agent).concat(data.elsewhere || [])
+    .filter((a) => a.id !== entry.agent.id);
+  const box = (cls, value, text, on) => `<label class="meta"><input type="checkbox" class="${cls}" value="${esc(value)}"
+    ${on ? "checked" : ""}> ${esc(text)}</label>`;
+  const known = new Set((data.boards || []).map((b) => b.name));
+  const mine = (entry.agent && (data.messages || []).filter((m) =>
+    m.sender === `agent:${entry.agent.id}` || m.recipient === entry.agent.id)) || [];
+  return `
+      <div class="meta" style="margin-top:var(--s3)"><b>Whom it may message</b> — its talk list. Empty, it can't send
+        at all (its tools don't even show it). Every message is still decided by its rules, and refused when the
+        recipient isn't cleared to read it.</div>
+      <div class="searchbar" style="flex-wrap:wrap; align-items:baseline">
+        ${box("agent-talk", "owner", "you", talk.has("owner"))}
+        ${others.map((a) => box("agent-talk", a.id, a.name, talk.has(a.id))).join("")}
+        <button class="btn btn-quiet agent-talk-save">save whom it may message</button>
+      </div>
+      <div class="meta" style="margin-top:var(--s2)"><b>Its boards</b> — it sees one only when it's named here and it
+        is cleared for the board's compartment.</div>
+      <div class="searchbar" style="flex-wrap:wrap; align-items:baseline">
+        ${(data.boards || []).map((b) => box("agent-board", b.name, `${b.name} (${b.compartment})`, boards.has(b.name))).join("")
+          || `<span class="meta">No boards yet — make one in Notes, or hearthloom board new.</span>`}
+        ${[...boards].filter((b) => !known.has(b)).map((b) => box("agent-board", b, `${b} (not on this machine)`, true)).join("")}
+        ${(data.boards || []).length || boards.size ? `<button class="btn btn-quiet agent-boards-save">save its boards</button>` : ""}
+      </div>
+      ${mine.length ? `<div class="meta" style="margin-top:var(--s2)"><b>Its recent messages</b></div>
+        ${mine.slice(0, 5).map(messageRow).join("")}` : ""}`;
+}
+
+function wireMessages(body) {
+  body.querySelectorAll(".agent-msg-act").forEach((btn) => {
+    btn.onclick = async () => {
+      const row = btn.closest("[data-message]");
+      row.querySelectorAll("button").forEach((b) => { b.disabled = true; });
+      try {
+        await apiPost(`/v1/agents/messages/${encodeURIComponent(row.dataset.message)}`, { action: btn.dataset.action });
+      } catch (err) {
+        row.insertAdjacentHTML("beforeend", `<p class="meta">✗ ${esc(err.message)}</p>`);
+        return;
+      }
+      load();
+    };
+  });
+  const send = body.querySelector("#agent-msg-send");
+  if (send) send.onclick = async () => {
+    const noteEl = body.querySelector("#agent-msg-note");
+    const text = body.querySelector("#agent-msg-text").value.trim();
+    if (!text) { noteEl.hidden = false; noteEl.textContent = "write the message first"; return; }
+    try {
+      await apiPost("/v1/agents/messages", { to: body.querySelector("#agent-msg-to").value, text });
+    } catch (err) { noteEl.hidden = false; noteEl.textContent = `✗ ${err.message}`; return; }
+    load();
+  };
 }
 
 function wirePool(card, post, note) {
@@ -742,6 +870,7 @@ function activity() {
 
 function wire(body) {
   wireApprovals(body, apiPost, load);
+  wireMessages(body);
   const note = (el, text) => { if (el) { el.hidden = false; el.textContent = text; } };
   const post = async (path, payload, noteEl) => {
     try { return await apiPost(path, payload); } catch (err) { note(noteEl, `✗ ${err.message}`); return null; }
@@ -836,6 +965,28 @@ function wire(body) {
       if (res) {
         await load();
         note(document.querySelector(`[data-agent="${CSS.escape(id)}"] .agent-status`), `saved — it ${res.clearance.says}`);
+      }
+    };
+    card.querySelector(".agent-talk-save").onclick = async () => {
+      const talk = [...card.querySelectorAll(".agent-talk:checked")].map((b) => b.value);
+      const res = await post("/v1/agents/talk", { id, talk }, status);
+      if (res) {
+        await load();
+        note(document.querySelector(`[data-agent="${CSS.escape(id)}"] .agent-status`),
+          talk.length ? "saved — it may message whom you ticked" : "saved — it can't message anyone");
+      }
+    };
+    const boardsSave = card.querySelector(".agent-boards-save");
+    if (boardsSave) boardsSave.onclick = async () => {
+      const c = entry.clearance || {};
+      const clearance = {
+        memory: c.memory || "none", compartments: c.compartments || [], talk: c.talk || [],
+        boards: [...card.querySelectorAll(".agent-board:checked")].map((b) => b.value),
+      };
+      const res = await post("/v1/agents/clearance", { id, clearance }, status);
+      if (res) {
+        await load();
+        note(document.querySelector(`[data-agent="${CSS.escape(id)}"] .agent-status`), "saved its boards");
       }
     };
     card.querySelector(".agent-mint").onclick = async () => {
@@ -1205,6 +1356,15 @@ export async function mount(target, helpers) {
       with no model, only at the commit you approved; where its envelope can't be held, each run asks first, and on
       a machine that runs Hearthloom as root it doesn't run at all. If it fails, the agent is asked to fix it, and
       the fix waits for your approval.</p>
+    <p class="subhead">Agents never talk to each other directly. They message each other — and you — only through
+      Hearthloom, and only whom their talk list names (empty until you tick someone under "set up…"). Hearthloom
+      names who sent each message, decides it by the sender's rules (by default it waits for your OK), and refuses
+      one the recipient isn't cleared to read. Boards are shared notes in Notes, one compartment each: an agent sees
+      one only when you name it in its boards and it is cleared for that compartment. Agents add entries, update a
+      section or propose a post for you to make — each entry keeps its writer, your words stay yours, and no agent
+      rewrites a board; a board reaches agents only through the board (the note routes show it to you alone, and
+      its snapshots and trimmed log go to your vault). What one agent wrote counts as outside text for the next —
+      an agent's own words from an earlier task too: reading it makes that agent's next actions ask you first.</p>
     <div id="agents-body"><div class="loading"><span class="spinner"></span> …</div></div>`;
   await load();
 }
