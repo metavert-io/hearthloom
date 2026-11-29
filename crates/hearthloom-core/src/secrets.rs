@@ -246,6 +246,15 @@ fn shred(path: &Path) -> Result<()> {
 /// that .env is sealed — a naive `.env` rewrite would clobber the sealed
 /// file and lose every other secret on the next boot.
 pub fn set_env_vars(home_root: &Path, updates: &[(&str, &str)]) -> Result<()> {
+    // what `std::env::set_var` would panic on — with the value in its
+    // message — is refused before anything is set or written, naming only
+    // the variable
+    if let Some((k, _)) = updates
+        .iter()
+        .find(|(k, v)| k.is_empty() || k.contains(['=', '\0']) || v.contains('\0'))
+    {
+        bail!("{k:?} can't be set: a name needs no = or NUL, and a value no NUL");
+    }
     let plain_path = home_root.join(".env");
     let sealed_path = home_root.join(".env.sealed");
     let key = master_key();
@@ -540,5 +549,33 @@ mod tests {
         std::fs::remove_file(&key_file).unwrap();
         assert!(unseal_node(&home, &sealed).is_err());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// What no environment variable can hold — a NUL in its value, a NUL
+    /// or `=` in its name — is refused before anything is set or written
+    /// (`std::env::set_var` would panic, the value in its message), and the
+    /// error names only the variable.
+    #[test]
+    fn test_a_value_no_variable_can_hold_is_refused_unwritten() {
+        let home = tempfile::tempdir().unwrap();
+        for (name, value) in [
+            ("NULTEST_CORE_VALUE", "abc\0secret-part"),
+            ("NULTEST\0CORE_NAME", "plain"),
+            ("NULTEST=CORE_NAME", "plain"),
+            ("", "plain"),
+        ] {
+            let err = set_env_vars(
+                home.path(),
+                &[("NULTEST_CORE_FIRST", "fine"), (name, value)],
+            )
+            .unwrap_err();
+            assert!(!format!("{err:#}").contains("secret-part"), "{err:#}");
+        }
+        assert!(
+            std::env::var_os("NULTEST_CORE_FIRST").is_none(),
+            "nothing set"
+        );
+        assert!(std::env::var_os("NULTEST_CORE_VALUE").is_none());
+        assert!(!home.path().join(".env").exists() && !home.path().join(".env.sealed").exists());
     }
 }

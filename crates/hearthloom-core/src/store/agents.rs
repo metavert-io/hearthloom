@@ -65,6 +65,20 @@ pub const HARNESSES: &[&str] = &["claude_code", "hermes", "openclaw", "internal"
 
 pub const MODES: &[&str] = &["auto", "ask", "never"];
 
+/// The most of a task's brief a task keeps, in characters (made, or given
+/// a new one). A brief built to carry fenced text (the daemon's
+/// `chain::chained_brief`) fits itself within it, so its closing tag is
+/// never the part cut off.
+pub const TASK_BRIEF_CHARS: usize = 8000;
+
+/// The note a chained task carries while one pass hands its fetch on
+/// (`Store::claim_chained_task`).
+pub const CHAIN_CLAIMED: &str = "waiting: handing on what its fetch task brought back";
+
+/// How long a chained task's claim holds: far longer than handing a fetch
+/// on takes. One older is the claim of a pass that stopped part way.
+const CHAIN_CLAIM_SECS: i64 = 300;
+
 /// Named starting points for the policy matrix.
 pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
     ("cautious", &[]),
@@ -802,7 +816,7 @@ impl Store {
                 ask_id,
                 agent_id,
                 request.chars().take(4000).collect::<String>(),
-                brief.chars().take(8000).collect::<String>(),
+                brief.chars().take(TASK_BRIEF_CHARS).collect::<String>(),
                 json!(classes).to_string(),
                 tainted,
                 sensitive as i64,
@@ -831,12 +845,15 @@ impl Store {
     ) -> Result<AgentTaskRow> {
         let conn = self.lock();
         conn.execute(
-            "UPDATE agent_tasks SET brief = ?2, brief_limited = ?3, brief_labels = ?4,
-                 updated_at = ?5
-             WHERE id = ?1",
+            &format!(
+                "UPDATE agent_tasks SET brief = ?2, brief_limited = ?3, brief_labels = ?4,
+                     updated_at = {}
+                 WHERE id = ?1",
+                task_stamp_sql(5)
+            ),
             rusqlite::params![
                 id,
-                brief.chars().take(8000).collect::<String>(),
+                brief.chars().take(TASK_BRIEF_CHARS).collect::<String>(),
                 brief_limited,
                 serde_json::to_string(&brief_labels_kept(brief_labels))?,
                 now_utc(),
@@ -862,7 +879,10 @@ impl Store {
         }
         let conn = self.lock();
         conn.execute(
-            "UPDATE agent_tasks SET preset = ?2, chain_from = ?3, updated_at = ?4 WHERE id = ?1",
+            &format!(
+                "UPDATE agent_tasks SET preset = ?2, chain_from = ?3, updated_at = {} WHERE id = ?1",
+                task_stamp_sql(4)
+            ),
             rusqlite::params![id, preset, chain_from, now_utc()],
         )?;
         super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
@@ -874,7 +894,10 @@ impl Store {
     pub fn set_agent_task_output_labels(&self, id: &str, labels: &[ContentLabel]) -> Result<()> {
         let conn = self.lock();
         conn.execute(
-            "UPDATE agent_tasks SET output_labels = ?2, updated_at = ?3 WHERE id = ?1",
+            &format!(
+                "UPDATE agent_tasks SET output_labels = ?2, updated_at = {} WHERE id = ?1",
+                task_stamp_sql(3)
+            ),
             rusqlite::params![
                 id,
                 serde_json::to_string(&brief_labels_kept(labels))?,
@@ -893,6 +916,56 @@ impl Store {
         let rows = stmt.query_map([fetch_id], row_to_task)?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(Into::into)
+    }
+
+    /// CLAIM A CHAINED TASK TO HAND ITS FETCH ON, in one store operation —
+    /// the run that finished the fetch, a report and the runner's tick can
+    /// each catch up at once, and of passes that all saw it waiting only the
+    /// one that claims it goes on: none decides it a second time, nor puts a
+    /// task another queued or started back to proposed. Claimed only while
+    /// it still waits (proposed, taking from a fetch, no dispatch decision —
+    /// every decision leaves an approval) and no other pass holds it: the
+    /// claim (`CHAIN_CLAIMED`, its note) stays until the decision is made
+    /// (`clear_agent_task_note`), and one older than `CHAIN_CLAIM_SECS` —
+    /// its pass stopped part way — is claimed again. True when this call
+    /// claimed it.
+    pub fn claim_chained_task(&self, actor: &Actor, id: &str) -> Result<bool> {
+        let now = now_utc();
+        let stale = (chrono::Utc::now() - chrono::Duration::seconds(CHAIN_CLAIM_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let conn = self.lock();
+        let claimed = conn.execute(
+            &format!(
+                "UPDATE agent_tasks SET error = ?2, updated_at = {}
+                 WHERE id = ?1 AND status = 'proposed' AND chain_from IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM agent_approvals a WHERE a.task_id = ?1)
+                   AND (error IS NOT ?2 OR updated_at < ?4)",
+                task_stamp_sql(3)
+            ),
+            rusqlite::params![id, CHAIN_CLAIMED, now, stale],
+        )?;
+        if claimed > 0 {
+            super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+        }
+        Ok(claimed > 0)
+    }
+
+    /// Take a note off a task when it still carries that one (a chained
+    /// task's claim, once it is decided): any other — a refusal's reason,
+    /// the runner's — stays. Journaled; the stamp moves.
+    pub fn clear_agent_task_note(&self, actor: &Actor, id: &str, note: &str) -> Result<()> {
+        let conn = self.lock();
+        let cleared = conn.execute(
+            &format!(
+                "UPDATE agent_tasks SET error = '', updated_at = {} WHERE id = ?1 AND error = ?2",
+                task_stamp_sql(3)
+            ),
+            rusqlite::params![id, note, now_utc()],
+        )?;
+        if cleared > 0 {
+            super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+        }
+        Ok(())
     }
 
     /// Chained tasks still waiting for their fetch (`proposed`, with a task
@@ -1013,18 +1086,21 @@ impl Store {
         let conn = self.lock();
         let under = clearance_under(&conn, task.agent_id.as_deref())?;
         conn.execute(
-            "UPDATE agent_tasks SET status = ?2, result = COALESCE(?3, result),
-                 error = COALESCE(?4, error), updated_at = ?5,
-                 clearance_at = CASE WHEN ?2 = 'running' AND started_at IS NULL
-                     THEN ?7 ELSE clearance_at END,
-                 started_at = CASE WHEN ?2 = 'running' AND started_at IS NULL THEN ?5 ELSE started_at END,
-                 finished_at = CASE WHEN ?2 IN ('done','failed','cancelled','refused') THEN ?5 ELSE finished_at END,
-                 node = COALESCE(?6, node),
-                 harness = CASE WHEN ?2 <> 'running' THEN harness
-                                WHEN started_at IS NULL THEN ?8
-                                WHEN harness = ?8 THEN harness
-                                ELSE NULL END
-             WHERE id = ?1",
+            &format!(
+                "UPDATE agent_tasks SET status = ?2, result = COALESCE(?3, result),
+                     error = COALESCE(?4, error), updated_at = {},
+                     clearance_at = CASE WHEN ?2 = 'running' AND started_at IS NULL
+                         THEN ?7 ELSE clearance_at END,
+                     started_at = CASE WHEN ?2 = 'running' AND started_at IS NULL THEN ?5 ELSE started_at END,
+                     finished_at = CASE WHEN ?2 IN ('done','failed','cancelled','refused') THEN ?5 ELSE finished_at END,
+                     node = COALESCE(?6, node),
+                     harness = CASE WHEN ?2 <> 'running' THEN harness
+                                    WHEN started_at IS NULL THEN ?8
+                                    WHEN harness = ?8 THEN harness
+                                    ELSE NULL END
+                 WHERE id = ?1",
+                task_stamp_sql(5)
+            ),
             rusqlite::params![id, status, result, error, now, node, under, harness],
         )?;
         super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
@@ -1116,9 +1192,12 @@ impl Store {
             if super::supervision::stopped_in(&conn, agent)? {
                 let why = super::supervision::STOPPED_WHY;
                 conn.execute(
-                    "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?3,
-                         finished_at = ?3
-                     WHERE id = ?1 AND status = 'queued'",
+                    &format!(
+                        "UPDATE agent_tasks SET status = 'cancelled', error = ?2,
+                             updated_at = {}, finished_at = ?3
+                         WHERE id = ?1 AND status = 'queued'",
+                        task_stamp_sql(3)
+                    ),
                     rusqlite::params![id, why, now],
                 )?;
                 super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
@@ -1190,9 +1269,12 @@ impl Store {
             };
             if let Some(why) = why {
                 conn.execute(
-                    "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?3,
-                         finished_at = ?3
-                     WHERE id = ?1 AND status = 'queued'",
+                    &format!(
+                        "UPDATE agent_tasks SET status = 'cancelled', error = ?2,
+                             updated_at = {}, finished_at = ?3
+                         WHERE id = ?1 AND status = 'queued'",
+                        task_stamp_sql(3)
+                    ),
                     rusqlite::params![id, why, now],
                 )?;
                 super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
@@ -1218,14 +1300,17 @@ impl Store {
         }
         let under = clearance_under(&conn, agent.as_deref())?;
         conn.execute(
-            "UPDATE agent_tasks SET status = 'running', updated_at = ?2,
-                 error = CASE WHEN ?3 THEN '' ELSE error END,
-                 clearance_at = CASE WHEN started_at IS NULL THEN ?5 ELSE clearance_at END,
-                 harness = CASE WHEN started_at IS NULL THEN ?6
-                                WHEN harness = ?6 THEN harness
-                                ELSE NULL END,
-                 started_at = COALESCE(started_at, ?2), node = ?4
-             WHERE id = ?1 AND status = 'queued'",
+            &format!(
+                "UPDATE agent_tasks SET status = 'running', updated_at = {},
+                     error = CASE WHEN ?3 THEN '' ELSE error END,
+                     clearance_at = CASE WHEN started_at IS NULL THEN ?5 ELSE clearance_at END,
+                     harness = CASE WHEN started_at IS NULL THEN ?6
+                                    WHEN harness = ?6 THEN harness
+                                    ELSE NULL END,
+                     started_at = COALESCE(started_at, ?2), node = ?4
+                 WHERE id = ?1 AND status = 'queued'",
+                task_stamp_sql(2)
+            ),
             rusqlite::params![id, now, clear_waiting, node, under, harness],
         )?;
         super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
@@ -1252,8 +1337,11 @@ impl Store {
     ) -> Result<bool> {
         let conn = self.lock();
         let tainted = conn.execute(
-            "UPDATE agent_tasks SET tainted = ?2, updated_at = ?3
-             WHERE id = ?1 AND (tainted IS NULL OR tainted = '')",
+            &format!(
+                "UPDATE agent_tasks SET tainted = ?2, updated_at = {}
+                 WHERE id = ?1 AND (tainted IS NULL OR tainted = '')",
+                task_touch_sql(3)
+            ),
             rusqlite::params![id, why, now_utc()],
         )? > 0;
         if let Some(label) = label {
@@ -1270,7 +1358,11 @@ impl Store {
                 if !labels.contains(label) && labels.len() < MAX_TAINT_LABELS {
                     labels.push(label.clone());
                     conn.execute(
-                        "UPDATE agent_tasks SET taint_labels = ?2, updated_at = ?3 WHERE id = ?1",
+                        &format!(
+                            "UPDATE agent_tasks SET taint_labels = ?2, updated_at = {}
+                             WHERE id = ?1",
+                            task_touch_sql(3)
+                        ),
                         rusqlite::params![id, serde_json::to_string(&labels)?, now_utc()],
                     )?;
                 }
@@ -1307,7 +1399,10 @@ impl Store {
         }
         labels.push(label.clone());
         conn.execute(
-            "UPDATE agent_tasks SET taint_labels = ?2, updated_at = ?3 WHERE id = ?1",
+            &format!(
+                "UPDATE agent_tasks SET taint_labels = ?2, updated_at = {} WHERE id = ?1",
+                task_touch_sql(3)
+            ),
             rusqlite::params![id, serde_json::to_string(&labels)?, now_utc()],
         )?;
         Ok(true)
@@ -1348,8 +1443,9 @@ fn append_task_log_in(
     conn.execute(
         &format!(
             "UPDATE agent_tasks SET {column} = json_insert({column}, '$[#]', json(?2)),
-                 updated_at = ?3
-             WHERE id = ?1 AND json_array_length({column}) < 200"
+                 updated_at = {stamp}
+             WHERE id = ?1 AND json_array_length({column}) < 200",
+            stamp = task_touch_sql(3)
         ),
         rusqlite::params![id, entry.to_string(), now_utc()],
     )?;
@@ -1384,7 +1480,10 @@ impl Store {
     pub fn bump_agent_task_actions(&self, id: &str) -> Result<i64> {
         let conn = self.lock();
         conn.execute(
-            "UPDATE agent_tasks SET actions = actions + 1, updated_at = ?2 WHERE id = ?1",
+            &format!(
+                "UPDATE agent_tasks SET actions = actions + 1, updated_at = {} WHERE id = ?1",
+                task_touch_sql(2)
+            ),
             rusqlite::params![id, now_utc()],
         )?;
         Ok(
@@ -2142,6 +2241,48 @@ fn publish_on(
     Ok(())
 }
 
+/// A TASK'S STAMP ONLY MOVES FORWARD: the SQL a write to an `agent_tasks`
+/// row sets `updated_at` to — `?{now}` (this node's clock), or a second past
+/// the row's own stamp when that isn't earlier (`repair::stamp_after`, in
+/// SQL; one that can't be read gives way to now). The agents leg takes a
+/// row only when strictly newer, and stamps have whole seconds: writes made
+/// one after another — a fetch's output labels then its `done`, a chained
+/// task made, given its chain, then set waiting — would otherwise tie, and
+/// a write after one stamped ahead of the clock would go back, so a peer
+/// that read the row between them would keep the earlier state for good.
+/// Every write that changes a task's STATE stamps it this way — its status
+/// (a cancel, a start, an end), its chain and its claim, its output labels,
+/// its brief; the counts and notes a run's tool calls add use
+/// `task_touch_sql`.
+pub(super) fn task_stamp_sql(now: usize) -> String {
+    format!(
+        "CASE WHEN ?{now} > updated_at THEN ?{now}
+              ELSE COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?{now})
+         END"
+    )
+}
+
+/// A COUNT OR A NOTE A RUN'S TOOL CALLS ADD — an action counted, an input
+/// or output noted, a taint or a label, a held write — stamps the row the
+/// later of `?{now}` and its own stamp: never back, and never further
+/// ahead of the clock. A busy run makes several such writes a second, and each a second
+/// past the last would carry the row minutes ahead of every clock, so a
+/// cancel made on another node later would lose to it (the agents leg
+/// takes only a newer row). One that ties with what a peer read reaches it
+/// with the next write in a later second, or with the task's next state
+/// change (`task_stamp_sql`, past it) — but once the task has ENDED
+/// nothing comes after it, so then it stamps past its own as a state change
+/// does. A stamp that can't be read gives way to now.
+pub(super) fn task_touch_sql(now: usize) -> String {
+    format!(
+        "CASE WHEN ?{now} > updated_at THEN ?{now}
+              WHEN status IN ('done','failed','cancelled','refused')
+                  THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?{now})
+              ELSE COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at), ?{now})
+         END"
+    )
+}
+
 /// The clearance a run starting now starts under, as this node holds it
 /// (`clearance_identity`: its stamp and its value): its reports count in
 /// the agent's compartments only while that is the clearance it holds.
@@ -2427,6 +2568,91 @@ mod tests {
     }
     fn actor() -> Actor {
         Actor::new("human:test")
+    }
+
+    /// A CHAINED TASK IS CLAIMED ONCE: a second claim while the first holds
+    /// is refused; once it is decided (an approval) none is taken; a claim
+    /// a pass left part way is taken again only once it is stale; and a
+    /// task that isn't waiting — queued, or not chained — is never claimed.
+    #[test]
+    fn test_a_chained_task_is_claimed_once_until_its_claim_goes_stale() {
+        let s = store();
+        let made = |chained: bool| {
+            let t = s
+                .create_agent_task(
+                    &actor(),
+                    None,
+                    Some("ag_doer"),
+                    "use it",
+                    "use it",
+                    &[],
+                    None,
+                    false,
+                )
+                .unwrap();
+            if chained {
+                s.set_agent_task_chain(&actor(), &t.id, None, Some("at_fetch"))
+                    .unwrap();
+            }
+            t.id
+        };
+        let id = made(true);
+        assert!(s.claim_chained_task(&actor(), &id).unwrap());
+        assert_eq!(
+            s.agent_task(&id).unwrap().unwrap().error.as_deref(),
+            Some(CHAIN_CLAIMED)
+        );
+        assert!(!s.claim_chained_task(&actor(), &id).unwrap(), "held");
+        // the pass that held it stopped part way: stale, it is claimed again
+        s.lock()
+            .execute(
+                "UPDATE agent_tasks SET updated_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        assert!(s.claim_chained_task(&actor(), &id).unwrap(), "stale");
+        // decided: never claimed again, the claim's note cleared
+        s.add_approval(
+            &id,
+            "dispatch",
+            None,
+            "Doer → use it",
+            &json!({}),
+            "pending",
+            None,
+        )
+        .unwrap();
+        s.clear_agent_task_note(&actor(), &id, CHAIN_CLAIMED)
+            .unwrap();
+        assert_eq!(
+            s.agent_task(&id).unwrap().unwrap().error.as_deref(),
+            Some("")
+        );
+        assert!(!s.claim_chained_task(&actor(), &id).unwrap(), "decided");
+        // another note stays
+        let refused = made(true);
+        s.set_agent_task_status(
+            &actor(),
+            &refused,
+            "refused",
+            None,
+            Some("not allowed"),
+            None,
+        )
+        .unwrap();
+        s.clear_agent_task_note(&actor(), &refused, CHAIN_CLAIMED)
+            .unwrap();
+        assert_eq!(
+            s.agent_task(&refused).unwrap().unwrap().error.as_deref(),
+            Some("not allowed")
+        );
+        assert!(!s.claim_chained_task(&actor(), &refused).unwrap(), "ended");
+        // queued, or not chained: not waiting
+        let queued = made(true);
+        s.set_agent_task_status(&actor(), &queued, "queued", None, None, None)
+            .unwrap();
+        assert!(!s.claim_chained_task(&actor(), &queued).unwrap());
+        assert!(!s.claim_chained_task(&actor(), &made(false)).unwrap());
     }
 
     /// The request path's key lookup searches an index, never the table.
@@ -2955,8 +3181,10 @@ mod tests {
         for c in ["harness", "taint_labels", "brief_limited", "brief_labels"] {
             obj.remove(c);
         }
-        std::thread::sleep(std::time::Duration::from_millis(1100));
-        obj.insert("updated_at".into(), json!(now_utc()));
+        // a later write there (a task's writes are stamped past its own
+        // stamp, which can run a second ahead of the clock)
+        let later = super::super::repair::stamp_after(obj["updated_at"].as_str().unwrap());
+        obj.insert("updated_at".into(), json!(later));
         a.agents_sync_apply(&json!({ "tasks": [row] })).unwrap();
         assert_eq!(harness(&a), None, "the run's harness can't be told");
         assert_eq!(
@@ -2964,6 +3192,173 @@ mod tests {
             1,
             "a column the sender doesn't know of stays"
         );
+    }
+
+    /// A TASK'S NEXT STATE NEVER TIES WITH THE ONE A PEER READ BEFORE IT: the
+    /// writes a fetch's end and a chain's making put one after another — the
+    /// fetch's output labels then `done`; the acting task made, given its
+    /// chain, then set waiting — and every write after them are each stamped
+    /// past the row's own stamp, so a peer that pulled the row between two of
+    /// them (in that same second, or with this node's clock behind the
+    /// stamp) takes the next.
+    #[test]
+    fn test_back_to_back_task_writes_reach_a_peer_that_read_between_them() {
+        let a = store();
+        let b = store();
+        // what the peer holds: the row as it was, stamped ahead of this
+        // node's clock (a write in this same second, or a clock ahead)
+        let pulled_at_ahead = |id: &str| {
+            let ahead = (chrono::Utc::now() + chrono::Duration::seconds(30))
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string();
+            a.lock()
+                .execute(
+                    "UPDATE agent_tasks SET updated_at = ?2 WHERE id = ?1",
+                    [id, ahead.as_str()],
+                )
+                .unwrap();
+            b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+                .unwrap();
+        };
+        let pass = |write: &dyn Fn()| {
+            write();
+            b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+                .unwrap();
+        };
+        // a fetch ends: its output labels, then done
+        let fetch = a
+            .create_agent_task(&actor(), None, None, "fetch", "b", &[], None, false)
+            .unwrap();
+        a.start_agent_task_run(&actor(), &fetch.id, "claude_code", None, None)
+            .unwrap();
+        pulled_at_ahead(&fetch.id);
+        pass(&|| {
+            a.set_agent_task_output_labels(&fetch.id, &[ContentLabel::outside("a web page", true)])
+                .unwrap()
+        });
+        assert_eq!(
+            b.agent_task(&fetch.id)
+                .unwrap()
+                .unwrap()
+                .output_labels
+                .len(),
+            1
+        );
+        pass(&|| {
+            a.set_agent_task_status(&actor(), &fetch.id, "done", Some("out"), None, None)
+                .unwrap();
+        });
+        let seen = b.agent_task(&fetch.id).unwrap().unwrap();
+        assert_eq!(
+            (seen.status.as_str(), seen.result.as_deref()),
+            ("done", Some("out"))
+        );
+        // and a write after those (its report, noted as what it wrote) never
+        // goes back past them
+        pass(&|| {
+            a.add_agent_task_output(&fetch.id, "episode", "ep_report")
+                .unwrap()
+        });
+        assert_eq!(
+            b.agent_task(&fetch.id).unwrap().unwrap().outputs,
+            a.agent_task(&fetch.id).unwrap().unwrap().outputs
+        );
+        assert_eq!(
+            a.agent_task(&fetch.id).unwrap().unwrap().outputs[0]["id"],
+            "ep_report"
+        );
+        // a chain's acting task: made, given its chain, then set waiting
+        let act = a
+            .create_agent_task(&actor(), None, None, "act", "b", &[], None, false)
+            .unwrap();
+        pulled_at_ahead(&act.id);
+        pass(&|| {
+            a.set_agent_task_chain(&actor(), &act.id, None, Some(&fetch.id))
+                .unwrap();
+        });
+        assert_eq!(
+            b.agent_task(&act.id)
+                .unwrap()
+                .unwrap()
+                .chain_from
+                .as_deref(),
+            Some(fetch.id.as_str())
+        );
+        pass(&|| {
+            a.set_agent_task_status(
+                &actor(),
+                &act.id,
+                "proposed",
+                None,
+                Some("waiting: for the fetch"),
+                None,
+            )
+            .unwrap();
+        });
+        assert_eq!(
+            b.agent_task(&act.id).unwrap().unwrap().error.as_deref(),
+            Some("waiting: for the fetch")
+        );
+    }
+
+    /// A BUSY RUN NEVER CARRIES ITS TASK'S STAMP AHEAD OF THE CLOCK: many
+    /// tool calls in one second — actions counted, inputs and outputs noted,
+    /// taints, labels — leave the stamp at most a second or two past now
+    /// (`task_touch_sql`), so a cancel the owner makes on another node a
+    /// moment later wins on both nodes.
+    #[test]
+    fn test_a_busy_runs_counts_never_outrun_a_cancel_made_later_elsewhere() {
+        let a = store();
+        let b = store();
+        let task = a
+            .create_agent_task(&actor(), None, None, "r", "b", &[], None, false)
+            .unwrap();
+        a.start_agent_task_run(&actor(), &task.id, "claude_code", None, None)
+            .unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        for i in 0..40 {
+            let page = format!("page {i}");
+            a.bump_agent_task_actions(&task.id).unwrap();
+            a.add_agent_task_input(&task.id, &page, "WebFetch").unwrap();
+            a.add_agent_task_output(&task.id, "note", &format!("nt_{i:03}"))
+                .unwrap();
+            a.taint_agent_task(
+                &task.id,
+                "a web page",
+                Some(&ContentLabel::outside(&page, true)),
+            )
+            .unwrap();
+            a.label_agent_task(
+                &task.id,
+                &ContentLabel::board_read(&format!("bd_{i:03}"), &page, "area:work", "work"),
+            )
+            .unwrap();
+        }
+        let held = a.agent_task(&task.id).unwrap().unwrap();
+        assert_eq!(held.actions, 40);
+        let soon = (chrono::Utc::now() + chrono::Duration::seconds(2))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        assert!(
+            held.updated_at <= soon,
+            "{} runs ahead of the clock ({soon})",
+            held.updated_at
+        );
+        // the owner cancels it on the other node, a moment later
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        b.set_agent_task_status(&actor(), &task.id, "cancelled", None, None, None)
+            .unwrap();
+        a.agents_sync_apply(&b.agents_sync_export("").unwrap())
+            .unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        for node in [&a, &b] {
+            assert_eq!(
+                node.agent_task(&task.id).unwrap().unwrap().status,
+                "cancelled"
+            );
+        }
     }
 
     /// A TASK'S HELD COUNT ONLY GROWS, ON EVERY NODE (v81): it is merged from

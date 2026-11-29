@@ -1218,23 +1218,85 @@ impl Store {
         conn.execute("DELETE FROM sources WHERE kind = 'peer'", [])?;
         // Reset every peer watermark: a future re-pair must re-offer
         // everything (stale cursors against a FRESH node silently pushed
-        // nothing — 2026-07-18). Idempotent against a duplicate node.
+        // nothing — 2026-07-18). Idempotent against a duplicate node. What
+        // the old peer said about itself goes too.
+        forget_peer_cursors(&conn)?;
         conn.execute(
-            "DELETE FROM consolidation_state WHERE key IN (
-                 'peer_push_cursor','peer_pull_cursor','peer_scope_push_ts',
-                 'peer_scope_pull_ts','peer_mirror_ts','peer_inbound',
-                 'peer_telemetry_push_ts','peer_telemetry_pull_ts',
-                 'peer_notif_push_ts','peer_notif_pull_ts',
-                 'peer_verdict_push_ts','peer_verdict_pull_ts',
-                 'peer_journal_push_seq','peer_journal_pull_seq',
-                 'peer_photo_push_seq','peer_photo_pull_seq',
-                 'peer_sharing_push_ts','peer_sharing_pull_ts',
-                 'peer_bus_cursor','peer_first_sync_notified','peer_fail_streak')",
+            "DELETE FROM consolidation_state WHERE key = 'peer_inbound'",
             [],
         )?;
         super::record_mutation(&conn, actor, "peer_unpaired", "peer_unpaired", &json!({}))?;
         Ok(())
     }
+
+    /// Forget every peer cursor (`PEER_CURSOR_KEYS`): the next exchange
+    /// offers and asks for everything from the start — a new pairing
+    /// (daemon `reset_cursors_for_new_peer`) as an unpairing does.
+    pub fn reset_peer_cursors(&self) -> Result<()> {
+        forget_peer_cursors(&self.lock())
+    }
+}
+
+/// EVERY CURSOR A FRESH PEER NEEDS FROM THE START — each sync leg's push and
+/// pull watermark (the daemon's `sync.rs`, `bus.rs`), and the progress kept
+/// of the exchange with the peer before. Unpairing (`remove_peer`) and a new
+/// pairing (`reset_peer_cursors`) both forget exactly these: a cursor left
+/// behind keeps everything older than it from a fresh node — the agents leg
+/// (stops, clearances, charters, tasks) as much as the episodes. A new leg
+/// adds its cursors here; a daemon test fails on a leg's cursor missing.
+pub const PEER_CURSOR_KEYS: &[&str] = &[
+    "peer_push_cursor",
+    "peer_pull_cursor",
+    "peer_scope_push_ts",
+    "peer_scope_pull_ts",
+    "peer_mirror_ts",
+    "peer_journal_push_seq",
+    "peer_journal_pull_seq",
+    "peer_photo_push_seq",
+    "peer_photo_pull_seq",
+    "peer_agents_push_ts",
+    "peer_agents_pull_ts",
+    "peer_retire_push_ts",
+    "peer_retire_pull_ts",
+    "peer_repair_push_ts",
+    "peer_repair_pull_ts",
+    "peer_sharing_push_ts",
+    "peer_sharing_pull_ts",
+    "peer_sharing_groups_sig",
+    "peer_telemetry_push_ts",
+    "peer_telemetry_pull_ts",
+    "peer_llm_usage_push_ts",
+    "peer_llm_usage_pull_ts",
+    "peer_locations_push_ts",
+    "peer_locations_pull_ts",
+    "peer_contacts_push_ts",
+    "peer_contacts_pull_ts",
+    "peer_device_state_push_ts",
+    "peer_device_state_pull_ts",
+    "peer_movements_push_ts",
+    "peer_movements_pull_ts",
+    "peer_vehicles_push_ts",
+    "peer_vehicles_pull_ts",
+    "peer_mail_matches_push_ts",
+    "peer_mail_matches_pull_ts",
+    "peer_messages_push_ts",
+    "peer_messages_pull_ts",
+    "peer_notif_push_ts",
+    "peer_notif_pull_ts",
+    "peer_verdict_push_ts",
+    "peer_verdict_pull_ts",
+    "peer_plugin_kv_push_ts",
+    "peer_plugin_kv_pull_ts",
+    "peer_bus_cursor",
+    "peer_first_sync_notified",
+    "peer_fail_streak",
+];
+
+fn forget_peer_cursors(conn: &rusqlite::Connection) -> Result<()> {
+    for key in PEER_CURSOR_KEYS {
+        conn.execute("DELETE FROM consolidation_state WHERE key = ?1", [key])?;
+    }
+    Ok(())
 }
 
 use rusqlite::OptionalExtension;
@@ -1959,6 +2021,26 @@ mod tests {
         assert_eq!(url, "https://brain.example.com"); // trailing slash trimmed
         store.remove_peer(&actor).unwrap();
         assert!(store.peer().unwrap().is_none());
+    }
+
+    /// Unpairing forgets the agent-messages leg's cursors too (v79): a
+    /// fresh node paired next is offered every message from the start.
+    #[test]
+    fn test_unpairing_resets_the_messages_cursors() {
+        let (store, _home, _tmp) = seeded();
+        let actor = Actor::new("human:test");
+        store
+            .set_peer(&actor, "attic", "https://brain.example.com/")
+            .unwrap();
+        for key in ["peer_messages_push_ts", "peer_messages_pull_ts"] {
+            store
+                .set_consolidation_state(key, "2026-11-01T00:00:00.000Z")
+                .unwrap();
+        }
+        store.remove_peer(&actor).unwrap();
+        for key in ["peer_messages_push_ts", "peer_messages_pull_ts"] {
+            assert_eq!(store.consolidation_state(key).unwrap(), None, "{key}");
+        }
     }
 
     #[test]

@@ -111,7 +111,8 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
   **currently v81**: v81 `agent_tasks.held_writes` (how many of a task's
   writes — a message, a board entry — were held for the owner's OK, counted
-  in the write's own transaction, `coordination.rs::count_held`; a count
+  in the write's own transaction, `coordination.rs::count_held` — on every
+  task its agent runs when the write names none (two ran at once); a count
   that only grows — the owner's decision changes the write's status, never
   it — which an agent's month on its roster card counts as a run that put
   something to the owner; synced on the agents leg and merged from both
@@ -816,7 +817,8 @@ bucket-click → Browse handoff; Day view mounts it as the day-scrubber
 (settle = navigate, span in sessionStorage); density from
 GET /v1/timeline/histogram, vault-guarded), **Privacy**
 (vault card + privacy rules + the notes card: vault/unvault whole
-note ORIGINS — live notes AND their settled snapshots; unvault re-runs
+note ORIGINS — live notes AND their settled snapshots (a board's stay in
+the vault); unvault re-runs
 the rules, which always win; single notes vault via the editor's scope
 selector; masthead 🔒 toggle), **Pulse** (pulse.js —
 the oscilloscope: metric registry over vquery health series +
@@ -1267,7 +1269,8 @@ the design log 2026-07-14.
   the cursor is `page_cursor`); episodes' scope leg by `scope_synced_at`;
   rowid/seq legs (episodes, photos, journal) were already safe. A new
   timestamp leg: add its table to RELAY_STAMPED in a migration and page by
-  synced_at. Last-writer-wins decisions still use the TRUE stamps.
+  synced_at. Last-writer-wins decisions still use the TRUE stamps. Every
+  leg's cursors go in `store::PEER_CURSOR_KEYS` (unpairing and a new pairing forget exactly those; a test checks sync.rs).
 - **PEER-SYNC IS THE DEFAULT FOR EVERY NEW SYSTEM (Jon 2026-08-16,
   recorded as law).** Any new table/subsystem holding user-visible state
   gets a peering leg unless a specific exclusion is decided and written
@@ -1351,8 +1354,10 @@ the design log 2026-07-14.
   A hand-off naming an agent Ask may not use — switched off too — is
   refused, never given to another. For briefs, `transcript_reads` labels a
   board read by its note id (`BOARD_WORDS`: only an agent cleared for the
-  board takes it) and by the carried labels of every agent entry it listed
-  (`coordinator::entry_ids`; never the owner's `OWNER_WORDS` labels, which
+  board takes it) and by the carried labels of every agent entry whose text
+  it SHOWED (`coordinator::shown_entry_ids` — a refused or withheld one
+  carries nothing; read again, `labels_read_again`; one trimmed or gone
+  since is `unlabeled`; never the owner's `OWNER_WORDS` labels, which
   dispatch would rebuild as the owner's turns). THE PLAN FENCE: an `action`
   fence of type `plan` (`{title, board, steps: [{agent, do, reports}]}`)
   the dashboard renders as a form (`app.js` `openPlanForm`; its text and
@@ -1426,7 +1431,10 @@ the design log 2026-07-14.
   (g)). Agent CONFIG routes need owner + vault; approvals need owner
   only (vault too when the task is `sensitive`). Agent configs are
   node-local (secrets in .env.sealed as HEARTHLOOM_AGENT_<ID>_{KEY,TOKEN,
-  HOOK}); policy/tasks/approvals sync (/v1/sync/agents, LWW). Harness
+  HOOK}); policy/tasks/approvals sync (/v1/sync/agents, LWW; a write that
+  changes a task's state stamps it forward, past its own stamp —
+  `agents.rs::task_stamp_sql` — and a tool call's count or note never
+  past the clock, `task_touch_sql`; never a bare `now_utc()`). Harness
   callbacks (`/mcp/governance`, `/v1/agents/tasks/{id}/report`,
   `/v1/agents/hook/{agent}`) bypass API-key auth in the middleware and
   check their OWN tokens (per-task in memory, or the sealed hook token).
@@ -1662,8 +1670,8 @@ the design log 2026-07-14.
   `checked_envelope`; one that can't hold there refuses the move, never
   stored as sent nor dropped, which would be the open default; unreadable =
   `strictest`, so one that doesn't read as an `Envelope` — a field of the
-  wrong type or null, which `check` would take as absent — refuses the
-  move too). A MOVE GOES ONLY TO A NODE THAT KEEPS THE ENVELOPE AND
+  wrong type, which `check` refuses, or null, which it takes as absent —
+  refuses the move too). A MOVE GOES ONLY TO A NODE THAT KEEPS THE ENVELOPE AND
   CHARTER (`agents::move_refusal`): the receiver's node id — from
   `/v1/peer/pubkey` when this node sends, from the release request's
   `node_id` when it asks — must publish `roles.agent_charters` in the
@@ -1690,6 +1698,10 @@ the design log 2026-07-14.
   an allow rule (it would skip the permission tool) — and the env is
   `child_env::inherited()` + exactly the named secrets (`run_env`); the
   governance MCP strips `dangerouslyDisableSandbox` from what it allows.
+  WEBFETCH AND WEBSEARCH (no sandbox holds them) are judged by the envelope
+  AS IT IS NOW, refused before any policy (`web_tool_outside`, in `judge`):
+  under `allowlist` a fetch only from a host it lists, never a search;
+  under `none` neither — so a network narrowed mid-run holds for them.
   BASH IS JUDGED BY WHAT IT COULD CROSS (`envelope::judge`, used by
   `decide_tool`): plain words only (core `plain_command_words`) — one of
   the charter's read commands crossing nothing is `read`, matched as the
@@ -1700,14 +1712,17 @@ the design log 2026-07-14.
   `files`, + `web` if it could reach a host the envelope doesn't allow, +
   `other` if it asks to leave the sandbox, decided by `decide_all`
   (strictest) — so nothing is looser than plain `files` unless the owner
-  named it. A WRITE TOOL (`Write`, `Edit`…; no sandbox holds them) aimed
+  named it. A WRITE TOOL (`Write`, `Edit`…; no sandbox holds them — EVERY
+  path a call names judged, `path` and each `…_path`, `named_paths`) aimed
   outside the working folder and the write paths — links resolved, a link
   to nowhere counts as outside, folders still to be made (the path's or
   an allowed root's) judged by the nearest that exists — is `other` +
   `files`; one aimed into ANOTHER RUN'S OWN FOLDER (`envelope::
   run_folders`: a procedure runs its approved files from one), or where
-  that can't be told, is refused before any policy, and every sandbox
-  denies those folders too (`deny_run_folders`; a procedure's profile and
+  that can't be told, is refused before any policy — as is one landing on
+  the working folder's own `.claude/settings{,.local}.json` (where they
+  land, any case, or a hard link: `on_own_settings`) — and every sandbox
+  denies those folders too (`deny_run_folders`, as written and resolved; a procedure's profile and
   binds allow only its own again). Where a write tool's path lands is
   walked IN A CHILD PROCESS given two seconds (`envelope::written_at`,
   once per call; a walk that doesn't finish can't be told, remembered
@@ -1721,7 +1736,14 @@ the design log 2026-07-14.
   folder other than `agents/scratch`); no `realpath`: can't be told. What the platform
   can't hold is UNENFORCED (`enforcement_with`: sandbox off, unavailable —
   Linux without bwrap+socat — or widened by the folder's own
-  `.claude/settings.json`, which is read in a child process given two
+  `.claude/settings.json` (the commands Claude Code runs itself —
+  `statusLine`, the credential helpers —, `env`, and the sandbox's socket,
+  port and proxy settings count too — `folder_review`; HOOKS DON'T: every
+  run's settings set `disableAllHooks`, which outranks the folder's own,
+  its `false` too — checked with Claude Code 2.1.330 — so a folder with
+  hooks holds and its card says they're off, `HOOKS_OFF_NOTE`; never drop
+  `disableAllHooks` from `run_settings` without counting hooks again),
+  which is read in a child process given two
   seconds (`child_env::run_within`, the `mount_alive` pattern: never on a
   thread of the daemon) — `.claude` can be a mount that never answers — without
   following a link: anything but a plain file in a real `.claude` folder,
@@ -1755,7 +1777,7 @@ the design log 2026-07-14.
   sandbox's `denyRead` = the data home, `allowRead` = the scratch folder
   (`envelope::fetch_reads`), and `judge` refuses before any policy every
   call that names a path outside it (`file_path`/`notebook_path`/`path`,
-  links resolved) or an absolute/`..` file pattern (`fetch_reaches_out`);
+  links resolved) or an absolute/`..`/brace/backslash file pattern (`fetch_reaches_out`);
   `run_plan` refuses to start one where the sandbox
   can't hold it, and a fetch's command is refused while nothing holds it
   (or it asks to leave the sandbox); its output is DATA with `output_labels`
@@ -1764,7 +1786,7 @@ the design log 2026-07-14.
   read again where and when it is handed on (`labels_read_again`, as
   dispatch does: they were recorded where the fetch ran, and a label's
   Projects are that node's ids), quoted inside
-  defused `<fetched>` tags, and is then TAINTED by it — `decide` and the
+  defused `<fetched>` tags (`chained_brief` fits `TASK_BRIEF_CHARS` whole, so the closing tag is never cut), handed on ONCE (`claim_chained_task`: one store operation), and is then TAINTED by it — `decide` and the
   taint rule are NOT relaxed; trusting labelled chains is a later,
   separately reviewed change. EVERY node of the owner's seen in the last
   30 days must publish `roles.agent_presets` (`chain::presets_unknown_to`,
@@ -1800,7 +1822,7 @@ the design log 2026-07-14.
   it was last SWITCHED ON on (made on, resumed, given to another agent —
   `checked_input` → `switch_on_here`: only where the agent lives and the
   agent directory names this node; the store records `host` and
-  `resumed_at`, the clock). A run is made (`create_order_task`) and started
+  `resumed_at`, the clock; a resume where the agent lives moves an order still on for another node here). A run is made (`create_order_task`) and started
   (`Store::start_agent_task`) only while the order STANDS for that node —
   on, its agent's, `host` = the node, the directory there naming it live
   (`ORDER_STANDS`) — checked IN THE SAME STORE OPERATION as the write, so
@@ -1810,9 +1832,9 @@ the design log 2026-07-14.
   an agent task with `order_id` + `order_slot` and the id
   `order_task_id(order, slot)`, made only if absent — never a random id.
   Only the host fires (`orders::tick`, `Host::Here` + `host`); elsewhere it
-  waits and a quiet host is escalated. SWITCHING AN ORDER OFF (pause,
+  waits and a quiet host is escalated. A procedure's run is decided only where its agent is hosted now and the order runs (`fire` refuses a directory copy and a row a move left behind: the envelope is node-local). SWITCHING AN ORDER OFF (pause,
   delete, another agent, a move) cancels its runs that haven't started
-  (`cancel_unstarted`), and a resume starts fresh: no slot before
+  (`cancel_unstarted`, denying the approvals they wait on, each stamped past its own), and a resume starts fresh: no slot before
   `resumed_at` runs, and a run keeps the GENERATION it was made in
   (`agent_tasks.order_gen` = `ORDER_GEN`, `<host>@<resumed_at>`, read in
   the transaction that makes it; every switch-on stamps its node's clock,
@@ -1923,7 +1945,11 @@ the design log 2026-07-14.
   every object, so an object rewritten in the folder's store under the
   approved id fails the fetch), with replacement objects and grafts off
   (`GIT_NO_REPLACE_OBJECTS`, `--no-replace-objects`,
-  `core.useReplaceRefs=false`, `GIT_GRAFT_FILE`), and writes its files raw
+  `core.useReplaceRefs=false`, `GIT_GRAFT_FILE`) — and EVERY git in the
+  folder with no lazy fetch and no transport (`procedure::confine`:
+  `GIT_NO_LAZY_FETCH`, `GIT_ALLOW_PROTOCOL`, `file` only for this fetch,
+  whose upload-pack gets none; no credential helper, askpass or ssh
+  command: a promisor remote the folder names would run its own) — and writes its files raw
   (`ls-tree` + `cat-file --batch`: never `git archive` or a checkout, which
   apply filters the folder's config names) — no path out of the tree, no
   link out of it (each link's whole chain followed through the commit's
@@ -2067,16 +2093,18 @@ the design log 2026-07-14.
   carries every board it may use (`boards_it_may_use`: nothing records what
   it read of them); a running task whose record can't be read adds a board
   label no one is cleared for (`unknown_board`). `note_labels` labels a
-  board note `BOARD_WORDS` too (Ask reading a board's index), and
+  board note `BOARD_WORDS` too (Ask reading a board's index — read as a
+  note, with its indexed agents' entries' labels, `board_index_labels`), and
   `labels_read_again` reads board labels again by note id. Stored rows always read
   as carrying their writer's words (`carried`: a row that lost its labels
   never reads as carrying nothing). A message the recipient can't hold is
-  REFUSED, never trimmed (`Channel::Message`, at send); every message and
+  REFUSED, never trimmed (`Channel::Message`, at send, on its labels read
+  again); every message and
   entry is checked AGAIN as read (`labels_read_again`) and withheld if it
   can't reach the reader now — the reader's OWN earlier words too — and a
   withheld entry shows neither its section's name nor a proposal's target
   (`entry_json`: writer-chosen words); reading one that isn't the owner's
-  words TAINTS the reader's running tasks (`taint_reader`) — only the
+  words TAINTS the reader's running tasks (`taint_reader`; a taint it can't record withholds the words) — only the
   words of the task running now don't, and only while it is the ONE task
   its agent runs (`from_this_run`: an earlier task's context isn't this
   one's, and an agent's key is shared by its tasks, so with two running a
@@ -2199,7 +2227,8 @@ the design log 2026-07-14.
   (`/v1/agents/start`: + `agents_vault_open`). `Store::agent_stop_set`, ONE
   transaction: the stop stored, every task of the agent that hasn't ended
   (proposed, queued, running) cancelled with `STOPPED_WHY` and the
-  approvals waiting on them denied, its standing orders paused
+  approvals waiting on them denied (each stamped past its row's own,
+  `stamp_after`), its standing orders paused
   (`orders::pause_orders_in`, the move's pause). A running task's bridge
   sees its status and kills its process GROUP — a procedure's and Claude
   Code's alike: each run leads a session of its own
@@ -2580,8 +2609,8 @@ the design log 2026-07-14.
   default OFF; the key reaches a run only through the fallback seat
   (`Seat::env`), and a subscription run whose init event shows any
   `apiKeySource` but `none` is killed before it spends. A run that hit a
-  limit restarts only when it used nothing outside `LOOK_ONLY` — a run
-  that changed something must not run twice. Waiting reasons live in the
+  limit restarts only when it used nothing outside `LOOK_ONLY` (`inbox`
+  counts only in mode `list`) — a run that changed something must not run twice. Waiting reasons live in the
   queued task's `error` (prefix `waiting`), written only when they change
   (every write syncs).
 - **AN UPGRADE SETS THE KEPT KEY'S SCOPES (0.5.84).** `install_from_dir`

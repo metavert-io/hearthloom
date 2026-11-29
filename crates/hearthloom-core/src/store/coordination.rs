@@ -409,13 +409,41 @@ pub(super) fn row_to_board(row: &rusqlite::Row) -> rusqlite::Result<BoardRow> {
 /// the owner was asked about (`agent_month_runs`) — the count keeps it
 /// whatever the owner decides; the write's own status doesn't. Never in the
 /// task's `outputs`: that is what the run WROTE (provenance shows it so),
-/// and it stops at 200 entries. Called in the write's own transaction.
-fn count_held(conn: &rusqlite::Connection, task: Option<&str>, status: &str) -> Result<()> {
-    if let (Some(task), "held") = (task, status) {
-        conn.execute(
-            "UPDATE agent_tasks SET held_writes = held_writes + 1, updated_at = ?2 WHERE id = ?1",
-            rusqlite::params![task, now_utc()],
-        )?;
+/// and it stops at 200 entries. Called in the write's own transaction. A
+/// write that names no task (its agent ran several at once, so the write
+/// can't say which one wrote — `writer_taint`) is counted on EVERY task its
+/// agent is running, as what it reads and writes is recorded on them all.
+fn count_held(
+    conn: &rusqlite::Connection,
+    task: Option<&str>,
+    writer: &str,
+    status: &str,
+) -> Result<()> {
+    if status != "held" {
+        return Ok(());
+    }
+    match (task, writer.strip_prefix("agent:")) {
+        (Some(task), _) => {
+            conn.execute(
+                &format!(
+                    "UPDATE agent_tasks SET held_writes = held_writes + 1, updated_at = {}
+                     WHERE id = ?1",
+                    super::agents::task_touch_sql(2)
+                ),
+                rusqlite::params![task, now_utc()],
+            )?;
+        }
+        (None, Some(agent)) => {
+            conn.execute(
+                &format!(
+                    "UPDATE agent_tasks SET held_writes = held_writes + 1, updated_at = {}
+                     WHERE agent_id = ?1 AND finished_at IS NULL AND status = 'running'",
+                    super::agents::task_touch_sql(2)
+                ),
+                rusqlite::params![agent, now_utc()],
+            )?;
+        }
+        (None, None) => {}
     }
     Ok(())
 }
@@ -591,7 +619,7 @@ impl Store {
                 now,
             ],
         )?;
-        count_held(&conn, m.task_id.as_deref(), &m.status)?;
+        count_held(&conn, m.task_id.as_deref(), &m.sender, &m.status)?;
         record_mutation(
             &conn,
             actor,
@@ -1304,7 +1332,7 @@ impl Store {
             ],
         )?;
         journal_row(&conn, actor, "board_entry", "board_entries", &id, "create")?;
-        count_held(&conn, e.task_id.as_deref(), &e.status)?;
+        count_held(&conn, e.task_id.as_deref(), &e.writer, &e.status)?;
         if e.status == "live" {
             reindex_board(&conn, home, &e.board_id)?;
         }
@@ -1334,6 +1362,41 @@ impl Store {
         )
         .optional()
         .map_err(Into::into)
+    }
+
+    /// WHAT A BOARD'S SEARCH INDEX CARRIES OF ITS AGENTS' WORDS, for the
+    /// boards among these note ids (others name nothing): the carried labels
+    /// (`carried` — the writer's words and what the entry carried, never the
+    /// owner's words) of every entry an agent wrote whose text the index
+    /// holds (`board_index_body`: the newest live ones that are `indexable`;
+    /// one listed by its writer alone shows none of its text). Ask reading
+    /// a board as a note (search finds it by its index) read them, so they
+    /// go with the board's own label (`note_labels`) on what it read. Each
+    /// label once.
+    pub fn board_index_labels(&self, ids: &[String]) -> Result<Vec<ContentLabel>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT writer, labels FROM board_entries WHERE board_id = ?1 AND status = 'live'
+             ORDER BY {ENTRY_NEWEST} LIMIT {INDEX_ENTRIES}"
+        ))?;
+        let mut out: Vec<ContentLabel> = Vec::new();
+        for id in ids.iter().collect::<std::collections::BTreeSet<_>>() {
+            let rows = stmt.query_map([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (writer, raw) = row?;
+                if writer == OWNER_WRITER || !indexable(&raw) {
+                    continue;
+                }
+                for label in carried(&writer, &labels_of(&raw)) {
+                    if label.kind != OWNER_WORDS && !out.contains(&label) {
+                        out.push(label);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// A board's NEWEST entries not trimmed (`BOARD_PAGE` of them, held and
@@ -2661,6 +2724,66 @@ mod tests {
             .unwrap();
         assert_eq!(n, 1);
         assert_eq!(scope_of(&filed.unwrap()), "private");
+    }
+
+    /// SCOPING A WHOLE ORIGIN NEVER TAKES A BOARD'S SNAPSHOT OUT OF THE
+    /// VAULT: the owner's bulk gesture over the native notes moves a plain
+    /// note's snapshot with it, while a board's stays private whatever area
+    /// the board is given.
+    #[test]
+    fn test_scoping_an_origin_keeps_a_boards_snapshots_in_the_vault() {
+        let (_tmp, home) = home();
+        let store = Store::open_in_memory().unwrap();
+        let board = store
+            .create_board(
+                &owner(),
+                &home,
+                "launch",
+                "Launch",
+                "Plan.",
+                "project:Launch",
+                "work",
+            )
+            .unwrap();
+        store
+            .board_entry_add(
+                &owner(),
+                &home,
+                &entry(&board, OWNER_WRITER, "owner says go"),
+            )
+            .unwrap();
+        let plain = store
+            .create_note(&owner(), &home, "Plain", "mine", &[], "work", None)
+            .unwrap();
+        let board_snapshot = store
+            .set_note_status(&owner(), &home, &board.id, "archived")
+            .unwrap()
+            .unwrap();
+        let plain_snapshot = store
+            .set_note_status(&owner(), &home, &plain, "archived")
+            .unwrap()
+            .unwrap();
+        let scope_of = |id: &str| -> String {
+            store
+                .lock()
+                .query_row("SELECT scope FROM episodes WHERE id = ?1", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(scope_of(&board_snapshot), "private");
+        for scope in ["personal", "work"] {
+            store
+                .set_notes_scope_by_origin(
+                    &owner(),
+                    &home,
+                    super::super::notes::NATIVE_ORIGIN,
+                    scope,
+                )
+                .unwrap();
+            assert_eq!(scope_of(&plain_snapshot), scope);
+            assert_eq!(scope_of(&board_snapshot), "private", "scoped to {scope}");
+        }
     }
 
     /// What the Notes search and Ask read as a board holds its live entries,

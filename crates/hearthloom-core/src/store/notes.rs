@@ -614,14 +614,20 @@ impl Store {
         // A viewer whose vault is locked can't see a vaulted note, so a
         // bulk unvault passes over those (they stay private).
         let hide_private = !self.private_visible();
-        let notes: Vec<(String, String, String, String)> = {
+        let notes: Vec<(String, String, String, String, String)> = {
             let conn = self.lock();
             let mut stmt = conn.prepare(
-                "SELECT id, title, path, scope FROM notes_index
+                "SELECT id, title, path, scope, kind FROM notes_index
                  WHERE origin = ?1 AND status != 'deleted'",
             )?;
             let rows = stmt.query_map([origin], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?;
             rows.collect::<std::result::Result<_, _>>()?
         };
@@ -630,7 +636,7 @@ impl Store {
             {
                 let conn = self.lock();
                 let rules = super::privacy::load_rules(&conn)?;
-                for (id, title, path, current) in chunk {
+                for (id, title, path, current, kind) in chunk {
                     if hide_private && current == "private" && scope != "private" {
                         continue;
                     }
@@ -648,10 +654,18 @@ impl Store {
                         "UPDATE notes_index SET scope = ?1 WHERE id = ?2",
                         rusqlite::params![scope, id],
                     )?;
+                    // a board's snapshots stay in the vault whatever the
+                    // board's own scope (`snapshot_note`: what a board holds
+                    // reaches agents only through the board)
+                    let snapshots = if kind == super::coordination::BOARD_KIND {
+                        "private"
+                    } else {
+                        scope
+                    };
                     conn.execute(
                         "UPDATE episodes SET scope = ?1, scope_changed_at = strftime('%Y-%m-%dT%H:%M:%SZ','now')
                          WHERE source = 'notes' AND source_ref LIKE 'note:' || ?2 || ':%'",
-                        rusqlite::params![scope, id],
+                        rusqlite::params![snapshots, id],
                     )?;
                     journal_note_with_body(&conn, home, actor, id, "update")?;
                     changed += 1;

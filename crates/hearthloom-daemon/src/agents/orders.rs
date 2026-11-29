@@ -621,8 +621,17 @@ pub fn checked_input(
     };
     // SWITCHED ON ONLY WHERE ITS AGENT LIVES: made on, resumed, or given to
     // another agent — it then runs here, from now (the store records this
-    // node as its host)
-    let switching_on = enabled && held.is_none_or(|h| !h.enabled || h.agent_id != agent.id);
+    // node as its host). Resumed where its agent lives while it is still on
+    // for another node (an edit there beat a move's pause), it moves here.
+    let resumed_here = body.enabled == Some(true)
+        && held.is_some_and(|h| {
+            h.enabled
+                && h.agent_id == agent.id
+                && h.host.as_deref() != Some(super::node_id(state).as_str())
+        })
+        && matches!(host(state, &agent.id), Host::Here(_) | Host::Disabled(_));
+    let switching_on =
+        enabled && (held.is_none_or(|h| !h.enabled || h.agent_id != agent.id) || resumed_here);
     let host = if switching_on {
         Some(switch_on_here(state, &agent)?)
     } else {
@@ -683,6 +692,14 @@ pub fn approve(state: &AppState, order: &OrderRow, commit: &str) -> Result<Order
     })?;
     let workdir = super::workdir(&agent.config)
         .ok_or_else(|| anyhow!("{} has no working folder", agent.name))?;
+    // git runs in the folder: probed first, as every git call is — a mount
+    // that never answers stalls the spawn before its deadline starts
+    if !crate::virtual_source::mount_alive(&workdir) {
+        return Err(anyhow!(
+            "{}'s working folder doesn't answer — approve the procedure once it does",
+            agent.name
+        ));
+    }
     let full = procedure::resolve(&workdir, commit.trim())?;
     if commit.trim().is_empty() || !full.starts_with(commit.trim()) {
         return Err(anyhow!(
@@ -1254,7 +1271,7 @@ pub fn fire(
     hits: Option<&Hits>,
 ) -> Result<Option<AgentTaskRow>> {
     let actor = Actor::new(ORIGIN);
-    let Some(host) = order.host.as_deref() else {
+    let Some(host_id) = order.host.as_deref() else {
         return Ok(None);
     };
     let slot = order_slot(kind, at);
@@ -1264,7 +1281,32 @@ pub fn fire(
     let (classes, preset) = match &procedure {
         Some(p) if p.commit.is_none() => return Ok(None),
         Some(_) => {
-            let env = super::envelope::Envelope::of(agent);
+            // DECIDED BY THE ENVELOPE WHERE ITS AGENT LIVES: envelopes are
+            // node-local, and the directory's copy of an agent kept on
+            // another node carries none — read as the open default, an
+            // enforced, offline run would be decided as unenforced and its
+            // output labelled outside text. Only the node that hosts the
+            // agent now, and that the order runs on, decides one (as
+            // `switch_on_here` and `tick` tell "here"): a row a move left
+            // behind (`Host::Leaving`) holds the envelope and the sandbox
+            // of a node the agent no longer runs on.
+            let here = match host(state, &agent.id) {
+                Host::Here(here) | Host::Disabled(here) if host_id == super::node_id(state) => here,
+                // say which node, so the owner knows where to run it
+                Host::Elsewhere { node, .. } => {
+                    return Err(anyhow!(
+                        "its agent lives on {node} — run its procedure there, where its \
+                         envelope is"
+                    ))
+                }
+                _ => {
+                    return Err(anyhow!(
+                        "its agent lives on another node — run its procedure there, where its \
+                         envelope is"
+                    ))
+                }
+            };
+            let env = super::envelope::Envelope::of(&here);
             (
                 procedure::classes(&env, &procedure::hold(&env)),
                 Some(PRESET_PROCEDURE),
@@ -1278,7 +1320,7 @@ pub fn fire(
         &OrderTask {
             order_id: &order.id,
             agent_id: &agent.id,
-            host,
+            host: host_id,
             slot: &slot,
             request: &order.objective,
             brief: &brief,
@@ -1933,10 +1975,15 @@ fn view_with(state: &AppState, order: &OrderRow, now: DateTime<Utc>, hosts: &Hos
         })
         .map(|k| json!(k))
         .collect();
+    // on, but for another node while its agent lives here: resuming it here
+    // moves it here (`checked_input`), so the page offers that, not a pause
+    let resume_here =
+        order.enabled && here && order.host.as_deref() != Some(super::node_id(state).as_str());
     json!({
         "order": order,
         "agent": agent.as_ref().map(|a| json!({"id": a.id, "name": a.name, "harness": a.harness,
                                                "node": node, "here": here})),
+        "resume_here": resume_here,
         "state": status,
         "why": why,
         "schedule_text": schedule.as_ref().map(Schedule::describe),

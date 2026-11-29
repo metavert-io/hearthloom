@@ -163,26 +163,61 @@ pub fn is_commit_id(s: &str) -> bool {
 
 /* ————— git, read only and without the folder's commands ————— */
 
-/// Run git (in `cwd`), within `wait`: an empty environment plus what any
-/// child may see, the folder's fsmonitor, untracked cache and hooks
-/// switched off from the command line (the folder's own settings can name
-/// a program for each), no pager, no prompt — and NO REPLACEMENT OBJECTS
-/// AND NO GRAFTS: with `refs/replace` honoured, `git replace <approved>
-/// <other>` would make the approved id read as another object.
+/// Run git (in `cwd`), within `wait`, as `confine` sets it up: no program
+/// the folder's repository names runs, and no transport at all.
 fn git(
     cwd: &Path,
     args: &[&str],
     stdin: Option<&[u8]>,
     wait: Duration,
 ) -> Result<std::process::Output> {
+    git_over(cwd, args, stdin, wait, "")
+}
+
+/// `git`, with only these transports (`GIT_ALLOW_PROTOCOL`, `:`-separated;
+/// "" none): only `export`'s fetch of the approved commit reads over one,
+/// `file`, from the folder.
+fn git_over(
+    cwd: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    wait: Duration,
+    transports: &str,
+) -> Result<std::process::Output> {
     let mut command = std::process::Command::new("git");
+    command.env_clear().envs(crate::child_env::inherited());
+    confine(&mut command, transports);
+    command.args(args).current_dir(cwd);
+    crate::child_env::run_within(command, stdin.map(<[u8]>::to_vec), wait)
+        .map_err(|e| anyhow!("git {}: {e}", args.first().copied().unwrap_or("")))
+}
+
+/// NOTHING THE FOLDER'S REPOSITORY CONFIGURES RUNS: every git started here
+/// (unsandboxed, as the daemon's user, in a folder an agent and its
+/// procedures write, `.git/config` included) gets, after an empty
+/// environment plus what any child may see — the folder's fsmonitor,
+/// untracked cache and hooks switched off from the command line (its
+/// settings can name a program for each), no pager, no prompt, no
+/// credential helper or askpass, no ssh command but one that fails; NO
+/// LAZY FETCH (`GIT_NO_LAZY_FETCH`: a promisor remote the folder names
+/// would be fetched from for an object its store lacks — one `rev-parse`
+/// of a missing commit — running that remote's `uploadpack` or ssh
+/// command) and NO TRANSPORT but `transports` (`GIT_ALLOW_PROTOCOL`, which
+/// outranks every `protocol.*.allow` the folder sets, for a git that
+/// predates the first) — and NO REPLACEMENT OBJECTS AND NO GRAFTS: with
+/// `refs/replace` honoured, `git replace <approved> <other>` would make the
+/// approved id read as another object. What it sets reaches the git
+/// programs it starts, as its environment.
+fn confine(command: &mut std::process::Command, transports: &str) {
     command
-        .env_clear()
-        .envs(crate::child_env::inherited())
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_GRAFT_FILE", "/dev/null")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", transports)
+        .env("GIT_SSH_COMMAND", "false")
+        .env("GIT_ASKPASS", "false")
         .args([
             "--no-replace-objects",
             "-c",
@@ -193,12 +228,10 @@ fn git(
             "core.untrackedCache=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "credential.helper=",
             "--no-pager",
-        ])
-        .args(args)
-        .current_dir(cwd);
-    crate::child_env::run_within(command, stdin.map(<[u8]>::to_vec), wait)
-        .map_err(|e| anyhow!("git {}: {e}", args.first().copied().unwrap_or("")))
+        ]);
 }
 
 fn git_ok(cwd: &Path, args: &[&str]) -> Result<Vec<u8>> {
@@ -418,7 +451,11 @@ pub fn export(
         ));
     }
     let git_dir = format!("--git-dir={}", store.display());
-    let fetched = git(
+    // over `file` alone, from the folder: the git serving it there reads
+    // the folder's config, and is started with no transport at all, so a
+    // lazy fetch it was led to (a git that ignores `GIT_NO_LAZY_FETCH`)
+    // reaches no remote the folder names
+    let fetched = git_over(
         scratch,
         &[
             &git_dir,
@@ -430,11 +467,13 @@ pub fn export(
             "--quiet",
             "--no-tags",
             "--depth=1",
+            "--upload-pack=GIT_ALLOW_PROTOCOL= git-upload-pack",
             &workdir.display().to_string(),
             commit,
         ],
         None,
         GIT_WAIT,
+        "file",
     )
     .map_err(failed)?;
     if !fetched.status.success() {
@@ -829,12 +868,10 @@ fn read_blobs(
         .collect();
     wanted.sort();
     wanted.dedup();
-    let mut child = std::process::Command::new("git")
-        .env_clear()
-        .envs(crate::child_env::inherited())
-        .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env("GIT_GRAFT_FILE", "/dev/null")
-        .arg("--no-replace-objects")
+    let mut command = std::process::Command::new("git");
+    command.env_clear().envs(crate::child_env::inherited());
+    confine(&mut command, "");
+    let mut child = command
         .arg(format!("--git-dir={}", store.display()))
         .args(["cat-file", "--batch"])
         .current_dir(cwd)

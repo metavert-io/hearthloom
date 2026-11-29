@@ -189,8 +189,13 @@ changing files, plus using websites if it
 could reach a host the envelope doesn't allow. A file edit aimed outside
 the working folder and the folders allowed (a folder allowed that doesn't
 exist yet counts as it will be once made) is judged as "anything else"
-too. Where the machine can't hold part of the envelope (the sandbox off,
-or unavailable — Linux needs bubblewrap and socat), that part counts as
+too, and one aimed at the working folder's own Claude Code settings is
+refused, by any name. With an allowlist, WebFetch reaches only the hosts
+listed and WebSearch is refused; with no network both are — and a
+narrower network holds for them in a run already going. Where the machine can't hold part of the envelope (the sandbox off,
+or unavailable — Linux needs bubblewrap and socat — or widened by the
+working folder's own Claude Code settings, its hooks and variables
+included), that part counts as
 open — with the network limited, every command but a read command then
 counts as using websites — and the Agents page says so. A
 run is judged by the envelope it was started with: changing the envelope
@@ -217,7 +222,8 @@ agent's key) — whether through Claude Code's file tools or a command, and
 its commands can't read your home folder's files (credentials such as
 `~/.git-credentials` included); it won't start where Claude Code can't
 hold that (a data folder whose path holds `*`, `?` or `[`, or that is a
-link to such a folder).
+link to such a folder). A file pattern it searches with may hold no `{`,
+`}` or `\` (one pattern per search instead of `*.{html,json}`).
 Fetch tasks need every one of your machines seen in the last 30 days to
 run a version that knows them, and the hub they sync through however
 long ago it was last seen; until then a chain is refused, and one already
@@ -256,6 +262,7 @@ or a peer's request.
   finished; one another machine made before it heard of the first is
   cancelled instead of starting. An edit made from an order as it was
   before a pause or another change reached it is refused — look again.
+  An order still on for a machine its agent has left is resumed where the agent lives (no pause first), and a procedure's "run now" works only there.
 - **Triggers** (new memories of a source, a notification from a named
   origin whose key starts with a prefix, or an event this node publishes
   on its bus) fire at most once in their interval and hand the run only
@@ -275,7 +282,7 @@ or a peer's request.
   it another trigger or none.
 - **Pausing or deleting ends what hasn't started**: a run still waiting
   (for its budget, an account, or your OK) is cancelled when its order is
-  paused or deleted. A resume starts fresh: no slot from before it runs,
+  paused or deleted, and the OK it waited for is withdrawn. A resume starts fresh: no slot from before it runs,
   and no run made before it — or on another machine — starts, whatever
   the machines' clocks say.
 - **Moving the agent pauses its orders**: the move first marks the agent

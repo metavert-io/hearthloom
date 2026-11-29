@@ -577,7 +577,8 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
   // the node sends a board's NEWEST entries a page at a time; `earlier`
   // names where the page before starts, and "earlier entries…" brings it in
   // above the ones shown (a held entry or a waiting proposal can be there)
-  const paintBoard = async (note) => {
+  // `said`: what the last action said, kept on the board painted anew
+  const paintBoard = async (note, said) => {
     if (!note || note.kind !== "board" || !note.board) {
       boardEl.hidden = true;
       boardEl.innerHTML = "";
@@ -585,9 +586,9 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
     }
     const data = await api(boardUrl(note.board)).catch(() => null);
     if (!data) { boardEl.hidden = true; return; }
-    renderBoard(note, data, data.entries || [], data.earlier);
+    renderBoard(note, data, data.entries || [], data.earlier, said);
   };
-  const renderBoard = (note, data, all, earlier) => {
+  const renderBoard = (note, data, all, earlier, said) => {
     const marked = (t) => esc(t).replace(/⟦U\+[0-9A-F]{4,6}⟧/g, (m) => `<mark class="unseen">${m}</mark>`);
     const entries = all.filter((e) => e.status !== "refused");
     const heldElsewhere = (data.counts?.held || 0) - entries.filter((e) => e.status === "held").length;
@@ -623,6 +624,7 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
     boardEl.hidden = false;
     const noteEl = boardEl.querySelector("#board-note");
     const say = (t) => { noteEl.hidden = false; noteEl.textContent = t; };
+    if (said) say(said);
     const earlierBtn = boardEl.querySelector("#board-earlier");
     if (earlierBtn) earlierBtn.onclick = async () => {
       let page;
@@ -656,11 +658,14 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
         action: "trim",
       });
       if (!ok) return;
+      let done;
       try {
         const res = await apiPost(`/v1/boards/${encodeURIComponent(note.board)}/trim`, {});
-        say(`trimmed ${res.trimmed}${res.summary ? " — filed in your record" : ""}`);
+        done = `trimmed ${res.trimmed}${res.summary ? " — filed in your record" : ""}`;
       } catch (err) { say(`✗ ${err.message}`); return; }
-      paintBoard(note);
+      say(done);
+      // the board painted anew makes its note anew: it keeps saying so
+      paintBoard(note, done);
     };
   };
 

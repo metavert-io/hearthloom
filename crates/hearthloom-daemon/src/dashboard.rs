@@ -678,6 +678,88 @@ mod tests {
         );
     }
 
+    /// Every page app.js mounts (`const { mount } = await import(…)` then
+    /// `mount(view, { … })`) is handed every helper its `mount` takes —
+    /// named in its parameters, destructured from `helpers`, or read as
+    /// `helpers.<name>`. One left out is `undefined` there, and the control
+    /// that calls it fails before any request is sent (the Agents page's
+    /// order delete did).
+    #[test]
+    fn test_every_page_is_handed_the_helpers_its_mount_takes() {
+        let assets = concat!(env!("CARGO_MANIFEST_DIR"), "/assets");
+        let app = std::fs::read_to_string(format!("{assets}/app.js")).unwrap();
+        // the names of an object literal or a destructuring pattern
+        let names = |inner: &str| -> Vec<String> {
+            inner
+                .split(',')
+                .map(|part| part.split([':', '=']).next().unwrap_or("").trim())
+                .filter(|n| !n.is_empty())
+                .map(String::from)
+                .collect()
+        };
+        let braced = |text: &str| -> Option<String> {
+            let open = text.find('{')?;
+            let close = open + text[open..].find('}')?;
+            Some(text[open + 1..close].to_string())
+        };
+        const IMPORT: &str = "const { mount } = await import(\"/assets/";
+        let mut checked = 0;
+        let mut missing = Vec::new();
+        for (at, _) in app.match_indices(IMPORT) {
+            let rest = &app[at + IMPORT.len()..];
+            let module = &rest[..rest.find('"').unwrap()];
+            let Some(call) = rest.find("mount(view") else {
+                continue;
+            };
+            let call = &rest[call + "mount(view".len()..];
+            let args = &call[..call.find(')').unwrap()];
+            let passed = match args.trim_start().strip_prefix(',') {
+                Some(object) => names(&braced(object).unwrap_or_default()),
+                None => Vec::new(),
+            };
+            let page = std::fs::read_to_string(format!("{assets}/{module}")).unwrap();
+            const MOUNT: &str = "export async function mount(";
+            let Some(start) = page.find(MOUNT) else {
+                continue;
+            };
+            let signature = &page[start + MOUNT.len()..];
+            let params = &signature[..signature.find(')').unwrap()];
+            let body = &signature[..signature.find("\n}\n").unwrap_or(signature.len())];
+            let mut taken = Vec::new();
+            match params.split_once(',').map(|(_, second)| second.trim()) {
+                Some(second) if second.starts_with('{') => {
+                    taken = names(&braced(second).unwrap_or_default());
+                }
+                Some(helpers) if !helpers.is_empty() => {
+                    let pattern = format!("}} = {helpers})");
+                    if let Some(end) = body.find(&pattern) {
+                        let open = body[..end].rfind('{').unwrap();
+                        taken.extend(names(&body[open + 1..end]));
+                    }
+                    let read = format!("{helpers}.");
+                    for (i, _) in body.match_indices(&read) {
+                        let name: String = body[i + read.len()..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        taken.push(name);
+                    }
+                }
+                _ => {}
+            }
+            checked += 1;
+            for name in taken.iter().filter(|n| !passed.contains(n)) {
+                missing.push(format!("{module}: {name}"));
+            }
+        }
+        assert!(checked >= 15, "only {checked} pages were checked");
+        assert!(
+            missing.is_empty(),
+            "app.js mounts these pages without a helper their mount takes:\n{}",
+            missing.join("\n")
+        );
+    }
+
     /// Pulse keeps a series for the page's life only when every request
     /// for it was answered: a failed one (the health sidecar still being
     /// brought up to date after an upgrade) is asked again on the next

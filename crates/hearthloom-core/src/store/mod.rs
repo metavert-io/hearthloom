@@ -70,8 +70,8 @@ mod verdicts;
 
 pub use agents::{
     decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, Policy, TaskStart,
-    ACTION_CLASSES, ENVELOPE_KEY, HARNESSES, MAX_BRIEF_LABELS, MOVES_OUT_KEY, PRESETS,
-    PRESET_FETCH,
+    ACTION_CLASSES, CHAIN_CLAIMED, ENVELOPE_KEY, HARNESSES, MAX_BRIEF_LABELS, MOVES_OUT_KEY,
+    PRESETS, PRESET_FETCH, TASK_BRIEF_CHARS,
 };
 pub use api_keys::{
     Access, ApiKeyClaims, ApiKeyRow, GrantVerdict, KeyGrants, API_KEY_SCOPES, REQUEST_WINDOW_SECS,
@@ -163,7 +163,7 @@ pub use supervision::{
     AgentOpenTasks, AgentStop, Enforced, EntriesCursor, FinishedRun, MonthRuns, ReportRef,
     SettledThread, StopOutcome, WaitingEntries, GOVERNANCE_DECIDER, STOPPED_WHY, STOP_WHY_CHARS,
 };
-pub use sync::SyncPage;
+pub use sync::{SyncPage, PEER_CURSOR_KEYS};
 pub use tasks::{CompletionOutcome, TaskRow, TaskTemplate, TASK_FREQUENCIES, TASK_KINDS};
 pub use telemetry::{HealthBucket, LogRow};
 pub use vectors::VectorHit;

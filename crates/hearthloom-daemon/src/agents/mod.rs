@@ -2973,7 +2973,7 @@ fn carried(bundle: &Value, key: &str) -> Option<(String, String)> {
 /// stored as sent, nor dropped (no envelope at all is the open default).
 /// One that can't be read as an envelope (a field of the wrong type, or
 /// null) is the strictest where it is (`Envelope::of`), so it refuses the
-/// move too: `check` reads such a field as absent, which is the open
+/// move too: `check` reads a null field as absent, which is the open
 /// default.
 fn checked_envelope(state: &AppState, agent: &mut AgentRow) -> Result<()> {
     let Some(raw) = agent

@@ -1728,6 +1728,89 @@ async fn test_replacement_refs_and_rewritten_objects_never_change_what_runs() {
     envelope::pretend_sandbox_for_test(None);
 }
 
+/// NOTHING THE FOLDER'S REPOSITORY CONFIGURES RUNS: its `.git/config` is
+/// the agent's and its procedure's to write, and git runs here unsandboxed
+/// as the daemon's user. A repository made a partial clone, whose promisor
+/// remote's upload-pack — or ssh command — would leave a mark, with HEAD
+/// at a commit its store lacks (so reading it fetches lazily): the owner's
+/// look at the order, an approval, and a run whose approved script's object
+/// is gone from the folder's store run none of it.
+#[tokio::test]
+async fn test_a_folders_git_config_never_runs_a_command() {
+    let (state, tmp) = state();
+    envelope::pretend_sandbox_for_test(Some(false));
+    let work = tmp.path().join("work");
+    let approved = repo(&work, "echo approved");
+    let script_blob = git(&work, &["rev-parse", &format!("{approved}:run.sh")]);
+    let keeper = new_agent(&state, "Keeper", json!({"workdir": work}));
+    set_envelope(
+        &state,
+        &keeper,
+        json!({"network": "none", "sandbox": false}),
+    );
+    let keeper = state.store.agent(&keeper.id).unwrap().unwrap();
+    auto(&state, &keeper, &["files", "web", "other"]);
+    let order = procedure_order(&state, &keeper, &approved);
+    let remote = tmp.path().join("promisor");
+    std::fs::create_dir_all(&remote).unwrap();
+    let marks = tmp.path().join("marks");
+    std::fs::create_dir_all(&marks).unwrap();
+    let mark = |name: &str| format!("touch '{}'; false #", marks.join(name).display());
+    for (key, value) in [
+        ("core.repositoryformatversion", "1".to_string()),
+        ("extensions.partialclone", "away".to_string()),
+        ("remote.away.promisor", "true".to_string()),
+        ("remote.away.url", remote.display().to_string()),
+        ("remote.away.uploadpack", mark("upload-pack")),
+        ("core.sshCommand", mark("ssh")),
+    ] {
+        git(&work, &["config", key, &value]);
+    }
+    let missing = "1".repeat(40);
+    let nothing_ran = |when: &str| {
+        let ran: Vec<_> = std::fs::read_dir(&marks)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(ran.is_empty(), "{when}: {ran:?} ran");
+    };
+    let point_head_at = |commit: &str| {
+        std::fs::write(work.join(".git/HEAD"), format!("{commit}\n")).unwrap();
+    };
+    for url in [
+        remote.display().to_string(),
+        "ssh://git.invalid/away".to_string(),
+    ] {
+        git(&work, &["config", "remote.away.url", &url]);
+        point_head_at(&missing);
+        let order_now = state.store.order(&order.id).unwrap().unwrap();
+        let status = procedure::status(&state, &order_now).unwrap();
+        assert_eq!(status["head"], Value::Null, "{status}");
+        nothing_ran(&format!("the order's view ({url})"));
+        assert!(orders::approve(&state, &order_now, &missing).is_err());
+        nothing_ran(&format!("an approval ({url})"));
+        assert!(procedure::diff_summary(&work, Some(&approved), &missing).is_err());
+        nothing_ran(&format!("a review ({url})"));
+    }
+    // the approved script's object gone from the folder's store: the run
+    // reads the commit over `file` alone, its server allowed no transport
+    git(
+        &work,
+        &["config", "remote.away.url", &remote.display().to_string()],
+    );
+    point_head_at(&approved);
+    let object = work
+        .join(".git/objects")
+        .join(&script_blob[..2])
+        .join(&script_blob[2..]);
+    std::fs::remove_file(object).unwrap();
+    let refused = run_at(&state, &keeper, &order, "2026-11-15T10:00:00Z").await;
+    assert_eq!(refused.status, "refused", "{:?}", refused.result);
+    nothing_ran("a run");
+    envelope::pretend_sandbox_for_test(None);
+}
+
 /// THE DEADLINE COVERS THE OUTPUT: a script that leaves a background child
 /// holding its output open and exits finishes with the script (the child
 /// goes with it); one whose child left its process group can't hold the
@@ -3877,4 +3960,287 @@ async fn test_one_pass_reads_where_agents_live_once() {
         orders::Hosts::default().of(&state, &remote.id),
         orders::Host::Gone
     ));
+}
+
+/// APPROVING A PROCEDURE PROBES ITS FOLDER FIRST: git runs in the working
+/// folder, and in a mount that never answers the spawn stalls before its
+/// deadline starts (a blocking-pool thread and an HTTP permit held for
+/// good) — so a folder that doesn't answer the probe is refused before any
+/// git call, and nothing is approved.
+#[tokio::test]
+async fn test_approving_a_procedure_never_runs_git_where_the_folder_doesnt_answer() {
+    let (state, tmp) = state();
+    let work = tmp.path().join("work");
+    let commit = repo(&work, "echo ok");
+    let keeper = new_agent(&state, "Keeper", json!({"workdir": work}));
+    let mut input = order_in(&state, &keeper, daily(), None);
+    input.procedure = Some(json!({"path": "run.sh", "timeout_secs": 30}));
+    let order = state.store.order_create(&owner(), &input).unwrap();
+    // the folder no longer answers (gone, as a dead mount reads to the probe)
+    std::fs::rename(&work, tmp.path().join("moved")).unwrap();
+    let err = orders::approve(&state, &order, &commit).unwrap_err();
+    assert!(format!("{err:#}").contains("doesn't answer"), "{err:#}");
+    let held = state.store.order(&order.id).unwrap().unwrap();
+    assert!(procedure::Procedure::of(&held).unwrap().commit.is_none());
+}
+
+/// RESUMED WHERE ITS AGENT LIVES, AN ORDER STILL ON FOR ANOTHER NODE MOVES
+/// HERE: an edit on the node its agent left can beat the move's pause, so
+/// the order reads on, hosted there. It waits ("resumed elsewhere — resume
+/// it here"), the page offers to resume it here, and resuming it here makes
+/// it this node's, in a generation of its own — its runs that hadn't
+/// started cancelled, their approvals closed — with no pause first. An edit
+/// that doesn't resume it keeps where it runs.
+#[tokio::test]
+async fn test_resuming_an_order_on_for_another_node_moves_it_where_its_agent_lives() {
+    let (state, _tmp) = state();
+    let hand = new_agent(&state, "Hand", json!({}));
+    let order = state
+        .store
+        .order_create(&owner(), &order_in(&state, &hand, daily(), None))
+        .unwrap();
+    let made = t(&order.created_at);
+    let day = (made + Duration::days(1)).date_naive();
+    let slot = |day: chrono::NaiveDate| day.and_hms_opt(7, 30, 0).unwrap().and_utc();
+    orders::tick(&state, slot(day) + Duration::minutes(30));
+    let waiting = state.store.order_runs(&order.id, 10).unwrap().remove(0);
+    assert_eq!(waiting.status, "proposed", "it waits for the owner's OK");
+    // the old node's copy wins: on, hosted there
+    let mut row = state.store.export_operational(&state.home).unwrap()["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == json!(order.id))
+        .unwrap()
+        .clone();
+    row["host"] = json!("nd_left");
+    row["updated_at"] = json!(stamp(Utc::now() + Duration::seconds(5)));
+    state
+        .store
+        .apply_operational(&state.home, &json!({ "orders": [row] }))
+        .unwrap();
+    let stale = state.store.order(&order.id).unwrap().unwrap();
+    assert!(stale.enabled);
+    assert_eq!(stale.host.as_deref(), Some("nd_left"));
+    let view = orders::view(&state, &stale, Utc::now());
+    assert_eq!(view["state"], "waiting", "{view}");
+    assert!(
+        view["why"].as_str().unwrap().contains("resume it here"),
+        "{view}"
+    );
+    assert_eq!(view["resume_here"], true, "{view}");
+    // an edit that doesn't resume it leaves it where it runs
+    let body: orders::OrderBody = serde_json::from_value(json!({"report": "Five lines."})).unwrap();
+    let input = orders::checked_input(&state, &body, Some(&stale)).unwrap();
+    let edited = state
+        .store
+        .order_update(&owner(), &order.id, &input)
+        .unwrap();
+    assert_eq!(edited.host.as_deref(), Some("nd_left"));
+    // resumed here: it runs here, from now
+    let resumed = set_enabled(&state, &edited, true).unwrap();
+    assert_eq!(resumed.host, Some(node_id(&state)));
+    assert_ne!(
+        resumed.resumed_at, order.resumed_at,
+        "a generation of its own"
+    );
+    let view = orders::view(&state, &resumed, Utc::now());
+    assert_ne!(view["state"], "waiting", "{view}");
+    assert_eq!(view["resume_here"], false, "{view}");
+    let ended = state.store.agent_task(&waiting.id).unwrap().unwrap();
+    assert_eq!(ended.status, "cancelled", "{:?}", ended.error);
+    assert!(state
+        .store
+        .pending_approvals(true)
+        .unwrap()
+        .iter()
+        .all(|p| p["task_id"] != json!(waiting.id)));
+    orders::tick(
+        &state,
+        slot(day + Duration::days(1)) + Duration::minutes(30),
+    );
+    assert!(state
+        .store
+        .order_runs(&order.id, 10)
+        .unwrap()
+        .iter()
+        .any(|r| r.status == "proposed"));
+}
+
+/// SWITCHING AN ORDER OFF CLOSES WHAT ITS UNSTARTED RUNS WAIT ON: a run
+/// waiting for the owner's OK is cancelled with its order's pause, and its
+/// approval with it — denied, stamped past its own stamp so the other node
+/// keeps the close — never left "waiting for your OK", whose approve would
+/// fail on the cancelled run and whose "don't" would write over why it
+/// ended. A delete does the same.
+#[tokio::test]
+async fn test_switching_an_order_off_closes_the_approvals_its_runs_wait_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        state_at(&tmp.path().join("a")),
+        state_at(&tmp.path().join("b")),
+    );
+    let hand = new_agent(&a, "Hand", json!({}));
+    publish_self(&a);
+    let order = a
+        .store
+        .order_create(&owner(), &order_in(&a, &hand, daily(), None))
+        .unwrap();
+    let waiting_run = |at: &str| {
+        let order = a.store.order(&order.id).unwrap().unwrap();
+        let run = orders::fire(&a, &order, &hand, "now", at, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.status, "proposed", "it asks first");
+        let approval = a.store.task_approvals(&run.id).unwrap().remove(0);
+        assert_eq!(approval["status"], "pending");
+        (run, approval)
+    };
+    let waits = |node: &AppState, run: &AgentTaskRow| {
+        node.store
+            .pending_approvals(true)
+            .unwrap()
+            .iter()
+            .any(|p| p["task_id"] == json!(run.id))
+    };
+    // paused: the run and its approval end together
+    let (run, approval) = waiting_run("2026-11-15T07:30:00Z");
+    let approval_id = approval["id"].as_str().unwrap().to_string();
+    sync(&a, &b);
+    assert!(waits(&b, &run), "the other node holds it waiting");
+    set_enabled(&a, &order, false).unwrap();
+    assert!(!waits(&a, &run));
+    let closed = a.store.approval(&approval_id).unwrap().unwrap();
+    assert_eq!(closed["status"], "denied");
+    let stamped = a.store.agents_sync_export("").unwrap()["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == json!(approval_id))
+        .unwrap()["updated_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        stamped.as_str() > approval["created_at"].as_str().unwrap(),
+        "stamped past its own"
+    );
+    // neither approve nor "don't" goes through, and why it ended stands
+    assert!(decide_approval(&a, &approval_id, true, "human:dashboard").is_err());
+    assert!(decide_approval(&a, &approval_id, false, "human:dashboard").is_err());
+    let ended = a.store.agent_task(&run.id).unwrap().unwrap();
+    assert_eq!(ended.status, "cancelled");
+    assert_eq!(
+        ended.error.as_deref(),
+        Some("its standing order was paused")
+    );
+    // the close reaches the other node
+    sync(&a, &b);
+    assert!(!waits(&b, &run), "closed there too");
+    // deleted while one waited: closed too
+    set_enabled(&a, &order, true).unwrap();
+    let (run, _) = waiting_run("2026-11-15T08:30:00Z");
+    a.store.order_delete(&owner(), &order.id).unwrap();
+    assert!(!waits(&a, &run));
+}
+
+/// A PROCEDURE'S RUN IS DECIDED ONLY WHERE ITS AGENT LIVES: envelopes are
+/// node-local, and the directory's copy of an agent on another node holds
+/// none — a run decided from it would be judged by the open default (an
+/// enforced, offline procedure asking as unenforced, its output labelled
+/// outside text). "Run now" on a node that doesn't keep the agent refuses,
+/// saying where to run it, and makes nothing; where it lives, the run is
+/// decided by its envelope there.
+#[tokio::test]
+async fn test_a_procedure_runs_now_only_from_where_its_agent_lives() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        state_at(&tmp.path().join("a")),
+        state_at(&tmp.path().join("b")),
+    );
+    envelope::pretend_sandbox_for_test(Some(true));
+    let work = tmp.path().join("work");
+    let commit = repo(&work, "echo ok");
+    let keeper = new_agent(&a, "Keeper", json!({"workdir": work}));
+    let keeper = set_envelope(&a, &keeper, json!({"network": "none", "sandbox": true}));
+    publish_self(&a);
+    publish_self(&b);
+    let order = procedure_order(&a, &keeper, &commit);
+    sync(&a, &b);
+    let on_b = b.store.order(&order.id).unwrap().unwrap();
+    let err = orders::run_now(&b, &on_b).unwrap_err();
+    let orders::Host::Elsewhere { node, .. } = orders::host(&b, &keeper.id) else {
+        panic!("b knows the agent only from the directory");
+    };
+    assert!(
+        format!("{err:#}").contains(&format!("lives on {node} —")),
+        "{err:#}"
+    );
+    sync(&a, &b);
+    for node in [&a, &b] {
+        assert!(node.store.order_runs(&order.id, 10).unwrap().is_empty());
+    }
+    // where it lives: decided by its envelope, held to no network
+    let run = orders::run_now(&a, &order).unwrap();
+    assert_eq!(run.classes, ["files"]);
+    envelope::pretend_sandbox_for_test(None);
+}
+
+/// A ROW A MOVE LEFT BEHIND NEVER DECIDES A PROCEDURE: the agent moved from
+/// a to b, which narrowed its envelope and resumed its order there, while a
+/// still holds its old row (the move's answer lost: leaving). "Run now" on
+/// a refuses, as on any node that doesn't host the agent, and makes
+/// nothing; on b the run is decided by b's envelope.
+#[tokio::test]
+async fn test_a_procedure_is_never_decided_from_a_row_a_move_left_behind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        state_at(&tmp.path().join("a")),
+        state_at(&tmp.path().join("b")),
+    );
+    envelope::pretend_sandbox_for_test(Some(true));
+    let work = tmp.path().join("work");
+    let commit = repo(&work, "echo ok");
+    let keeper = new_agent(&a, "Keeper", json!({"workdir": work}));
+    publish_self(&a);
+    publish_self(&b);
+    let order = procedure_order(&a, &keeper, &commit);
+    sync(&a, &b);
+    let bundle = packed(&a, &keeper).unwrap();
+    unpack(&b, &bundle).unwrap();
+    let landed = b.store.agent(&keeper.id).unwrap().unwrap();
+    set_envelope(&b, &landed, json!({"network": "none", "sandbox": true}));
+    let resumed = set_enabled(&b, &order, true).unwrap();
+    assert_eq!(resumed.host, Some(node_id(&b)));
+    sync(&a, &b);
+    assert!(
+        matches!(orders::host(&a, &keeper.id), orders::Host::Leaving(_)),
+        "a still holds the row it moved"
+    );
+    let on_a = a.store.order(&order.id).unwrap().unwrap();
+    assert!(on_a.enabled && on_a.host == Some(node_id(&b)));
+    let err = orders::run_now(&a, &on_a).unwrap_err();
+    assert!(format!("{err:#}").contains("another node"), "{err:#}");
+    sync(&a, &b);
+    for node in [&a, &b] {
+        assert!(node.store.order_runs(&order.id, 10).unwrap().is_empty());
+    }
+    // a node that knows the agent only from the directory says where it lives
+    let c = state_at(&tmp.path().join("c"));
+    publish_self(&c);
+    sync(&b, &c);
+    let orders::Host::Elsewhere { node, .. } = orders::host(&c, &keeper.id) else {
+        panic!("c knows the agent only from the directory");
+    };
+    let on_c = c.store.order(&order.id).unwrap().unwrap();
+    let err = orders::run_now(&c, &on_c).unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!("lives on {node} —")),
+        "{err:#}"
+    );
+    assert!(c.store.order_runs(&order.id, 10).unwrap().is_empty());
+    // where it lives now: decided by its envelope there
+    let run = orders::run_now(&b, &resumed).unwrap();
+    assert_eq!(run.classes, ["files"]);
+    envelope::pretend_sandbox_for_test(None);
 }

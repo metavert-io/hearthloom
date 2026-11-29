@@ -30,8 +30,9 @@
 //!   didn't write) and an agent's board entry are the agents' words. A
 //!   `board` result marks its first line (`OWNERS_WORDS_ONLY`) only when
 //!   every entry it shows is the owner's; anything else taints the ask, and
-//!   the entries' own labels — and the board's, by its note id — go on what
-//!   a brief carries (`clearance::transcript_reads`). Agents' words are
+//!   the labels of the entries whose text it shows (`shown_entry_ids`) — and
+//!   the board's, by its note id — go on what a brief carries
+//!   (`clearance::transcript_reads`). Agents' words are
 //!   written on one line each, quoted, so none can pass for another line.
 //! - EVERY RESULT FITS WHAT ASK IS SHOWN (`RESULT_BYTES`): whole items
 //!   while they fit, then the call for the rest — a board's earlier entries
@@ -133,6 +134,41 @@ pub fn entry_ids(text: &str) -> Vec<String> {
         }
     }
     ids.into_iter().collect()
+}
+
+/// Why an entry's text isn't shown, as a `board` result says it
+/// (`entry_hidden`): a refused one, and an agent's withheld while the vault
+/// is locked.
+const REFUSED_ENTRY: &str = "refused — not on the board";
+const WITHHELD_ENTRY: &str = "withheld: it carries what the user's vault holds — unlock to read it";
+
+/// The entries a `board` result SHOWED the text of — what Ask read of each
+/// (`clearance::transcript_reads` takes their labels): every id `entry_ids`
+/// finds but on a line that only names an entry it doesn't show — a page's
+/// line for a refused or withheld one (`entry_text`: it ENDS with why,
+/// which no line showing an agent's text can: that text is quoted and
+/// escaped, one line), the way to earlier entries (a cursor, whatever the
+/// oldest entry shows), and a read of one entry whose text isn't shown
+/// (`read_entry`: its head and why, nothing else). An id that shown text
+/// quotes still counts — fail closed.
+pub fn shown_entry_ids(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let hidden = |line: &str| {
+        [REFUSED_ENTRY, WITHHELD_ENTRY].contains(&line)
+            || [REFUSED_ENTRY, WITHHELD_ENTRY]
+                .iter()
+                .any(|why| line.ends_with(&format!(" · {why}")) && line.starts_with("- be_"))
+    };
+    if let [head, why] = lines.as_slice() {
+        if head.starts_with("board ") && hidden(why) {
+            return Vec::new();
+        }
+    }
+    let shown: Vec<&str> = lines
+        .into_iter()
+        .filter(|line| !hidden(line) && !line.starts_with("earlier entries: board {"))
+        .collect();
+    entry_ids(&shown.join("\n"))
 }
 
 /// One line, at most `max` characters, for text that isn't ours.
@@ -1353,10 +1389,10 @@ fn entry_by(e: &BoardEntryRow) -> String {
 /// chose those words).
 fn entry_hidden(e: &BoardEntryRow, open: bool, locked_ok: bool) -> Option<&'static str> {
     if e.status == "refused" {
-        return Some("refused — not on the board");
+        return Some(REFUSED_ENTRY);
     }
     if !e.by_owner() && !open && !locked_ok {
-        return Some("withheld: it carries what the user's vault holds — unlock to read it");
+        return Some(WITHHELD_ENTRY);
     }
     None
 }
