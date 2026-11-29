@@ -811,6 +811,84 @@ async fn test_sends_are_decided_under_the_senders_policy_and_taint() {
     ));
 }
 
+/// A SEND IS CHECKED ON WHAT ITS TASKS READ AS THE RECORD HAS IT NOW: a
+/// memory the sender's running task read, moved into the vault since, is
+/// refused at the send — never recorded as sent (to wait in the inbox as
+/// something no read can deliver) nor held for the owner's OK.
+#[tokio::test]
+async fn test_a_send_is_checked_on_its_tasks_labels_read_again() {
+    let (state, _tmp) = state();
+    // sends go without asking, the taint rule off: the flow check alone
+    // decides
+    state
+        .store
+        .set_policy(
+            &owner(),
+            "global",
+            &json!({"modes": {"communicate": "auto"}, "taint_guard": false}),
+        )
+        .unwrap();
+    let a = new_agent(&state, "research-agent");
+    let b = new_agent(&state, "writer-agent");
+    clear(&state, &a, json!({"memory": "all", "talk": [b.id]}));
+    clear(&state, &b, json!({"memory": "all"}));
+    let task = running_task(&state, &a);
+    state
+        .store
+        .apply_batch(
+            &state.home,
+            &hearthloom_core::IngestBatch {
+                actor: "human:dashboard".into(),
+                session_id: None,
+                episodes: vec![hearthloom_core::EpisodeDraft {
+                    source: "imessage".into(),
+                    source_ref: "chat-1".into(),
+                    kind: "message".into(),
+                    title: "a chat".into(),
+                    body: "someone else's words".into(),
+                    event_time: hearthloom_core::EventTime::parse_rfc3339(
+                        "2026-05-01T09:00:00Z",
+                        hearthloom_core::TimeUncertainty::Exact,
+                    )
+                    .unwrap(),
+                    trust: "imported".into(),
+                    scope: Some("work".into()),
+                    entities: vec![],
+                    edges: vec![],
+                }],
+            },
+        )
+        .unwrap();
+    let memory = hearthloom_core::ids::episode_id("imessage", "chat-1");
+    // the task read it in its area, and its label says so
+    let read = state
+        .store
+        .episode_labels(std::slice::from_ref(&memory))
+        .unwrap()
+        .remove(0);
+    assert_eq!(read.area.as_deref(), Some("work"));
+    state
+        .store
+        .taint_agent_task(&task, "a chat", Some(&read))
+        .unwrap();
+    let secret = key(&state, &a);
+    let send = |text: &str| json!({"to": b.id, "text": text});
+    let out = tool(&state, Some(&secret), "send", send("what the chat said"))
+        .await
+        .unwrap();
+    assert_eq!(out["status"], "sent", "{out}");
+    // the owner moves it into the vault while the task still runs
+    state
+        .store
+        .set_episode_scopes(&owner(), std::slice::from_ref(&memory), "private")
+        .unwrap();
+    let out = tool(&state, Some(&secret), "send", send("more of the chat"))
+        .await
+        .unwrap();
+    assert_eq!(out["status"], "refused", "{out}");
+    assert!(out["reason"].as_str().unwrap().contains("vault"), "{out}");
+}
+
 /// Push delivery: a run's brief gets references to what waits in the
 /// inbox — never the text — and settled threads are filed in the record as
 /// the agents' words.

@@ -394,9 +394,12 @@ fn cancel_unstarted(
         };
         for id in ids {
             conn.execute(
-                "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?3,
-                     finished_at = ?3
-                 WHERE id = ?1 AND status IN ('proposed', 'queued')",
+                &format!(
+                    "UPDATE agent_tasks SET status = 'cancelled', error = ?2,
+                         updated_at = {}, finished_at = ?3
+                     WHERE id = ?1 AND status IN ('proposed', 'queued')",
+                    super::agents::task_stamp_sql(3)
+                ),
                 rusqlite::params![id, why, now],
             )?;
             super::journal_row(conn, actor, "agent_task", "agent_tasks", &id, "update")?;

@@ -1229,6 +1229,7 @@ impl Store {
                  'peer_journal_push_seq','peer_journal_pull_seq',
                  'peer_photo_push_seq','peer_photo_pull_seq',
                  'peer_sharing_push_ts','peer_sharing_pull_ts',
+                 'peer_messages_push_ts','peer_messages_pull_ts',
                  'peer_bus_cursor','peer_first_sync_notified','peer_fail_streak')",
             [],
         )?;
@@ -1959,6 +1960,26 @@ mod tests {
         assert_eq!(url, "https://brain.example.com"); // trailing slash trimmed
         store.remove_peer(&actor).unwrap();
         assert!(store.peer().unwrap().is_none());
+    }
+
+    /// Unpairing forgets the agent-messages leg's cursors too (v79): a
+    /// fresh node paired next is offered every message from the start.
+    #[test]
+    fn test_unpairing_resets_the_messages_cursors() {
+        let (store, _home, _tmp) = seeded();
+        let actor = Actor::new("human:test");
+        store
+            .set_peer(&actor, "attic", "https://brain.example.com/")
+            .unwrap();
+        for key in ["peer_messages_push_ts", "peer_messages_pull_ts"] {
+            store
+                .set_consolidation_state(key, "2026-11-01T00:00:00.000Z")
+                .unwrap();
+        }
+        store.remove_peer(&actor).unwrap();
+        for key in ["peer_messages_push_ts", "peer_messages_pull_ts"] {
+            assert_eq!(store.consolidation_state(key).unwrap(), None, "{key}");
+        }
     }
 
     #[test]

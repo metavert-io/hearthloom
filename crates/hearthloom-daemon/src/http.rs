@@ -9409,15 +9409,23 @@ async fn peer_pair(
     }
     crate::sync::store_peer_key(&state.home, body.key.trim())
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    // a NEW pairing always re-offers from zero — stale cursors from a
-    // previous peer silently pushed nothing to a fresh node (2026-07-18);
-    // idempotency makes this free against a duplicate node
-    state
-        .store
-        .set_consolidation_state("peer_push_cursor", "0")?;
-    state
-        .store
-        .set_consolidation_state("peer_pull_cursor", "0")?;
+    reset_cursors_for_new_peer(&state.store)?;
+    crate::provisioner::notify_system(
+        &state,
+        "info",
+        &format!("Paired with {}", body.name),
+        "replication starts within minutes; watch progress on the Peering page",
+        Some("peer-paired"),
+    );
+    Ok(Json(json!({"paired": body.name, "url": body.url})))
+}
+
+/// A NEW PAIRING always re-offers from zero — stale cursors from a previous
+/// peer silently pushed nothing to a fresh node (2026-07-18); idempotency
+/// makes this free against a duplicate node.
+fn reset_cursors_for_new_peer(store: &hearthloom_core::Store) -> anyhow::Result<()> {
+    store.set_consolidation_state("peer_push_cursor", "0")?;
+    store.set_consolidation_state("peer_pull_cursor", "0")?;
     for key in [
         "peer_scope_push_ts",
         "peer_scope_pull_ts",
@@ -9428,20 +9436,42 @@ async fn peer_pair(
         "peer_notif_pull_ts",
         "peer_verdict_push_ts",
         "peer_verdict_pull_ts",
+        "peer_messages_push_ts",
+        "peer_messages_pull_ts",
         "peer_bus_cursor",
         "peer_first_sync_notified",
         "peer_fail_streak",
     ] {
-        state.store.set_consolidation_state(key, "")?;
+        store.set_consolidation_state(key, "")?;
     }
-    crate::provisioner::notify_system(
-        &state,
-        "info",
-        &format!("Paired with {}", body.name),
-        "replication starts within minutes; watch progress on the Peering page",
-        Some("peer-paired"),
-    );
-    Ok(Json(json!({"paired": body.name, "url": body.url})))
+    Ok(())
+}
+
+#[cfg(test)]
+mod peer_pair_tests {
+    /// A new pairing starts the agent-messages leg (v79) from the beginning
+    /// too: a cursor a previous peer left would keep every earlier message
+    /// from the fresh node.
+    #[test]
+    fn test_a_new_pairing_resets_the_messages_cursors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = hearthloom_core::paths::Home::at(tmp.path());
+        home.init().unwrap();
+        let store = hearthloom_core::Store::open(&home.db_path()).unwrap();
+        for key in ["peer_messages_push_ts", "peer_messages_pull_ts"] {
+            store
+                .set_consolidation_state(key, "2026-11-01T00:00:00.000Z")
+                .unwrap();
+        }
+        super::reset_cursors_for_new_peer(&store).unwrap();
+        for key in ["peer_messages_push_ts", "peer_messages_pull_ts"] {
+            assert_eq!(
+                store.consolidation_state(key).unwrap().unwrap_or_default(),
+                "",
+                "{key}"
+            );
+        }
+    }
 }
 
 /// Revoke the key THIS REQUEST presented — how an un-peering node

@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use axum::http::StatusCode;
 use hearthloom_core::provider::{Completion, LlmProvider, Stop, Tier, Usage};
-use hearthloom_core::store::{Actor, AgentRow, Clearance, KeyGrants, NewBoardEntry, ReadScope};
+use hearthloom_core::store::{
+    Actor, AgentRow, Clearance, ContentLabel, KeyGrants, NewBoardEntry, ReadScope,
+};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -1567,4 +1569,258 @@ fn test_entry_ids_are_found_in_a_result() {
         "z".repeat(32)
     );
     assert_eq!(super::entry_ids(&text), vec![id.to_string()]);
+}
+
+/// Ask's brief for `agent` after reading these tool results, as its
+/// hand-off checks it (`brief_for` over `transcript_reads`, the vault
+/// locked): why it was cut back, if it was, and the labels of what it read.
+fn brief_after(
+    state: &AppState,
+    agent: &AgentRow,
+    results: &[(&str, &str)],
+) -> (Option<String>, Vec<ContentLabel>) {
+    let transcript: Vec<Value> = results
+        .iter()
+        .map(|(tool, result)| json!({"kind": "tool", "tool": tool, "result_full": result}))
+        .collect();
+    let evidence =
+        super::super::clearance::transcript_reads(state, &Value::Array(transcript), true);
+    let reads = super::super::clearance::AskReads {
+        owner_words: vec!["look into the launch".into()],
+        evidence: evidence.clone(),
+        taint_labels: Vec::new(),
+    };
+    let brief = super::super::clearance::brief_for(
+        state,
+        agent,
+        "look into the launch",
+        "Ask's brief.",
+        &reads,
+        false,
+    );
+    (brief.limited, evidence)
+}
+
+/// What a board carries of another board: its label, for an entry to carry.
+fn carries(board: &hearthloom_core::store::BoardRow) -> ContentLabel {
+    ContentLabel::board_read(&board.id, &board.name, &board.compartment, &board.scope)
+}
+
+/// An agent of all the record, cleared for the board `release-board`.
+fn release_reader(state: &AppState) -> AgentRow {
+    let reader = new_agent(state, "reader-agent", json!({}));
+    let cleared = Clearance::check(&json!({"memory": "all", "boards": ["release-board"]})).unwrap();
+    state
+        .store
+        .agent_clearance_set(&owner(), &reader.id, &cleared)
+        .unwrap();
+    reader
+}
+
+/// WHAT ASK WASN'T SHOWN CARRIES NOTHING TO ITS BRIEF: a board read with the
+/// vault locked shows a refused entry and a withheld one (it carries what
+/// the vault holds now) by their ids alone — a page of them, or one read by
+/// itself — and neither entry's labels reach what the ask read: its brief
+/// stands for an agent cleared for the board, and never names the board
+/// such an entry carries. An agent's entry whose text was shown still
+/// counts.
+#[tokio::test]
+async fn test_entries_ask_wasnt_shown_carry_nothing_to_its_brief() {
+    let (state, _tmp) = state();
+    let research = new_agent(&state, "research-agent", json!({}));
+    let reader = release_reader(&state);
+    let release = board(&state, "release-board", "area:work", "work");
+    let secret = board(&state, "secret-board", "project:Hidden", "work");
+    super::super::coordination::owner_board_write(&state, &release, None, "ship on Friday")
+        .unwrap();
+    let figures = remember(&state, "launch-figures", "work", "the launch figures");
+    let mut labels = state
+        .store
+        .episode_labels(std::slice::from_ref(&figures))
+        .unwrap();
+    labels.push(carries(&secret));
+    let withheld = agent_entry(&state, &research, &release, "the figures say wait", labels);
+    state
+        .store
+        .set_episode_scopes(&owner(), std::slice::from_ref(&figures), "private")
+        .unwrap();
+    state
+        .store
+        .board_entry_add(
+            &Actor::new("agent:research-agent"),
+            &state.home,
+            &NewBoardEntry {
+                board_id: release.id.clone(),
+                writer: format!("agent:{}", research.id),
+                writer_name: research.name.clone(),
+                kind: "entry".into(),
+                body: "post the hidden plan".into(),
+                labels: vec![carries(&secret)],
+                status: "refused".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let page = tool(&state, "board", json!({"name": "release-board"})).unwrap();
+    assert!(
+        page.contains(&withheld) && page.contains("withheld:") && page.contains("refused —"),
+        "{page}"
+    );
+    let one = tool(
+        &state,
+        "board",
+        json!({"name": "release-board", "entry": withheld}),
+    )
+    .unwrap();
+    assert!(one.contains("withheld:"), "{one}");
+    for result in [&page, &one] {
+        let (limited, read) = brief_after(&state, &reader, &[("board", result)]);
+        assert_eq!(limited, None, "{read:?}");
+        assert!(
+            !read
+                .iter()
+                .any(|l| l.board.as_deref() == Some("secret-board") || l.kind == "episode"),
+            "{read:?}"
+        );
+    }
+    // an entry whose text was shown carries what it carries
+    agent_entry(
+        &state,
+        &research,
+        &release,
+        "the hidden plan is ready",
+        vec![carries(&secret)],
+    );
+    let page = tool(&state, "board", json!({"name": "release-board"})).unwrap();
+    let (limited, _) = brief_after(&state, &reader, &[("board", &page)]);
+    assert!(
+        limited.is_some_and(|why| why.contains("secret-board")),
+        "{page}"
+    );
+}
+
+/// WHAT A BOARD ENTRY CARRIES IS READ AGAIN FOR THE BRIEF: an agent's entry
+/// Ask was shown carries a memory, moved into the vault since (a later turn
+/// labels the earlier turns' reads again), and the brief is cut back then —
+/// never written whole on a label as the entry recorded it.
+#[test]
+fn test_what_a_shown_entry_carries_is_read_again_for_the_brief() {
+    let (state, _tmp) = state();
+    let research = new_agent(&state, "research-agent", json!({}));
+    let reader = release_reader(&state);
+    let release = board(&state, "release-board", "area:work", "work");
+    let figures = remember(&state, "launch-figures", "work", "the launch figures");
+    let labels = state
+        .store
+        .episode_labels(std::slice::from_ref(&figures))
+        .unwrap();
+    agent_entry(&state, &research, &release, "the figures are in", labels);
+    let page = tool(&state, "board", json!({"name": "release-board"})).unwrap();
+    assert!(page.contains("the figures are in"), "{page}");
+    let (limited, _) = brief_after(&state, &reader, &[("board", &page)]);
+    assert_eq!(limited, None, "a memory in the board's area");
+    state
+        .store
+        .set_episode_scopes(&owner(), std::slice::from_ref(&figures), "private")
+        .unwrap();
+    let (limited, read) = brief_after(&state, &reader, &[("board", &page)]);
+    assert!(
+        read.iter()
+            .any(|l| l.kind == "episode" && l.area.as_deref() == Some("private")),
+        "{read:?}"
+    );
+    assert!(limited.is_some_and(|why| why.contains("vault")), "{read:?}");
+}
+
+/// AN ENTRY TRIMMED OR GONE SINCE ASK READ IT FAILS CLOSED: a trim empties
+/// an entry's labels with its text, and a later turn labels the earlier
+/// turns' reads again — what it carried (here another board) is gone, so it
+/// counts as record content no label can be read for, which no brief
+/// carries; never as an agent's bare words, which an `all` agent takes. One
+/// the record no longer holds counts the same.
+#[test]
+fn test_an_entry_trimmed_or_gone_since_ask_read_it_fails_closed() {
+    let (state, _tmp) = state();
+    let research = new_agent(&state, "research-agent", json!({}));
+    let reader = release_reader(&state);
+    let release = board(&state, "release-board", "area:work", "work");
+    let secret = board(&state, "secret-board", "project:Hidden", "work");
+    agent_entry(
+        &state,
+        &research,
+        &release,
+        "the hidden plan says wait",
+        vec![carries(&secret)],
+    );
+    let page = tool(&state, "board", json!({"name": "release-board"})).unwrap();
+    let (limited, _) = brief_after(&state, &reader, &[("board", &page)]);
+    assert!(limited.is_some(), "it carries the other board");
+    state
+        .store
+        .board_trim(&owner(), &state.home, &release.id, None)
+        .unwrap();
+    let (limited, read) = brief_after(&state, &reader, &[("board", &page)]);
+    assert!(read.iter().any(|l| l.kind == "unlabeled"), "{read:?}");
+    assert!(limited.is_some(), "{read:?}");
+    let gone = format!(
+        "board release-board ({}): 1 live entry\n- be_{} · research-agent · \
+         2026-11-01T00:00:00Z · entry: \"wait\"",
+        release.id,
+        "0".repeat(32)
+    );
+    let (limited, read) = brief_after(&state, &reader, &[("board", &gone)]);
+    assert!(read.iter().any(|l| l.kind == "unlabeled"), "{read:?}");
+    assert!(limited.is_some(), "{read:?}");
+}
+
+/// A BOARD READ AS A NOTE CARRIES ITS AGENTS' WORDS: a search finds a board
+/// by its index, which holds the text of its agents' entries, so what Ask
+/// read carries those entries' labels beside the board's — their writer's
+/// words, outside text that taints — but not an entry the index lists by its
+/// writer alone, nor the owner's.
+#[tokio::test]
+async fn test_a_board_found_by_search_carries_its_indexed_entries() {
+    let (state, _tmp) = state();
+    let research = new_agent(&state, "research-agent", json!({}));
+    let release = board(&state, "release-board", "area:work", "work");
+    super::super::coordination::owner_board_write(&state, &release, None, "ship on Friday")
+        .unwrap();
+    agent_entry(
+        &state,
+        &research,
+        &release,
+        "the launch figures are in",
+        vec![ContentLabel::outside("a web page", true)],
+    );
+    let sales = remember(&state, "quarterly-sales", "work", "the quarterly sales");
+    let labels = state
+        .store
+        .episode_labels(std::slice::from_ref(&sales))
+        .unwrap();
+    agent_entry(&state, &research, &release, "drawn from a memory", labels);
+    let found = tool(&state, "search", json!({"query": "figures"})).unwrap();
+    assert!(found.contains(&release.id), "{found}");
+    let read = super::super::clearance::transcript_reads(
+        &state,
+        &json!([{"kind": "tool", "tool": "search", "result_full": found}]),
+        true,
+    );
+    assert!(
+        read.iter()
+            .any(|l| l.board.as_deref() == Some("release-board")),
+        "{read:?}"
+    );
+    let outside = super::super::clearance::outside_labels(&read);
+    assert!(
+        outside
+            .iter()
+            .any(|l| l.kind == hearthloom_core::store::AGENT_WORDS
+                && l.writer.as_deref() == Some(format!("agent:{}", research.id).as_str())),
+        "{read:?}"
+    );
+    assert!(outside.iter().any(|l| l.kind == "outside"), "{read:?}");
+    assert!(
+        !read.iter().any(|l| l.id.as_deref() == Some(sales.as_str())),
+        "the index lists that entry by its writer alone: {read:?}"
+    );
 }

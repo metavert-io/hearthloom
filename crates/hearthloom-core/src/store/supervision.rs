@@ -211,39 +211,49 @@ fn end_open_tasks(
     agent_id: &str,
     why: &str,
 ) -> Result<(Vec<String>, Vec<String>, usize)> {
-    let open: Vec<(String, String)> = {
+    let open: Vec<(String, String, String)> = {
         let mut stmt = conn.prepare(OPEN_TASKS_OF_AGENT)?;
-        let rows = stmt.query_map([agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let rows = stmt.query_map([agent_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<std::result::Result<_, _>>()?
     };
     let now = now_utc();
     let mut cancelled = Vec::new();
     let mut running = Vec::new();
     let mut denied = 0;
-    for (id, status) in open {
+    // each row stamped past its own stamp (`stamp_after`): the agents leg
+    // takes a row only when strictly newer, and stamps have whole seconds —
+    // a cancellation in the second of the row's last write would never
+    // reach a peer that holds that write
+    for (id, status, updated_at) in open {
         let changed = conn.execute(
-            "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?3,
+            "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?4,
                  finished_at = ?3
              WHERE id = ?1 AND status IN ('proposed', 'queued', 'running')",
-            rusqlite::params![id, why, now],
+            rusqlite::params![id, why, now, super::repair::stamp_after(&updated_at)],
         )?;
         if changed == 0 {
             continue;
         }
         super::journal_row(conn, actor, "agent_task", "agent_tasks", &id, "update")?;
-        let waiting: Vec<String> = {
+        let waiting: Vec<(String, String)> = {
             let mut stmt = conn.prepare(
-                "SELECT id FROM agent_approvals WHERE task_id = ?1 AND status = 'pending'",
+                "SELECT id, updated_at FROM agent_approvals
+                 WHERE task_id = ?1 AND status = 'pending'",
             )?;
-            let rows = stmt.query_map([&id], |r| r.get(0))?;
+            let rows = stmt.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<std::result::Result<_, _>>()?
         };
-        for approval in waiting {
+        for (approval, updated_at) in waiting {
             conn.execute(
                 "UPDATE agent_approvals SET status = 'denied', decided_by = ?2, decided_at = ?3,
-                     updated_at = ?3
+                     updated_at = ?4
                  WHERE id = ?1 AND status = 'pending'",
-                rusqlite::params![approval, actor.actor, now],
+                rusqlite::params![
+                    approval,
+                    actor.actor,
+                    now,
+                    super::repair::stamp_after(&updated_at)
+                ],
             )?;
             super::journal_row(
                 conn,
@@ -265,7 +275,7 @@ fn end_open_tasks(
 
 /// An agent's tasks that haven't ended — `idx_agent_tasks_agent`, then the
 /// rows whose status says so. `?1` agent.
-const OPEN_TASKS_OF_AGENT: &str = "SELECT id, status FROM agent_tasks
+const OPEN_TASKS_OF_AGENT: &str = "SELECT id, status, updated_at FROM agent_tasks
      WHERE agent_id = ?1 AND finished_at IS NULL
        AND status IN ('proposed', 'queued', 'running')";
 
@@ -1469,6 +1479,55 @@ mod tests {
             1
         );
         assert!(stopped_in(&conn, "ag_x").unwrap());
+    }
+
+    /// WHAT A STOP ENDS REACHES EVERY NODE: each cancellation and denial is
+    /// stamped past its row's own stamp, so a peer holding the task and its
+    /// approval at a stamp of this second — or one ahead of this node's
+    /// clock — takes them (the agents leg applies a row only when strictly
+    /// newer), and never keeps the task open or the approval pending.
+    #[test]
+    fn test_what_a_stop_ends_outranks_the_rows_it_ends() {
+        let a = Store::open_in_memory().unwrap();
+        let b = Store::open_in_memory().unwrap();
+        let owner = Actor::new("human:test");
+        let agent = a
+            .save_agent(
+                &owner,
+                None,
+                &super::super::AgentIn {
+                    name: "stopped-agent".into(),
+                    harness: "claude_code".into(),
+                    config: json!({}),
+                    enabled: Some(true),
+                },
+            )
+            .unwrap();
+        let task = a
+            .create_agent_task(&owner, None, Some(&agent.id), "r", "b", &[], None, false)
+            .unwrap();
+        let approval = a
+            .add_approval(&task.id, "dispatch", None, "s", &json!({}), "pending", None)
+            .unwrap();
+        // their last write, as the peer holds it: stamped ahead of this
+        // node's clock (a write in this same second, or a clock ahead)
+        let ahead = (chrono::Utc::now() + chrono::Duration::seconds(30))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        for table in ["agent_tasks", "agent_approvals"] {
+            a.lock()
+                .execute(&format!("UPDATE {table} SET updated_at = ?1"), [&ahead])
+                .unwrap();
+        }
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        let stopped = a.agent_stop_set(&owner, &agent.id, true, "enough").unwrap();
+        assert_eq!(stopped.cancelled, vec![task.id.clone()]);
+        assert_eq!(stopped.approvals_denied, 1);
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(b.agent_task(&task.id).unwrap().unwrap().status, "cancelled");
+        assert_eq!(b.approval(&approval).unwrap().unwrap()["status"], "denied");
     }
 
     /// Every supervision read is narrowed by an index — never a scan of the

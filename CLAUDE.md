@@ -111,7 +111,8 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
   **currently v81**: v81 `agent_tasks.held_writes` (how many of a task's
   writes — a message, a board entry — were held for the owner's OK, counted
-  in the write's own transaction, `coordination.rs::count_held`; a count
+  in the write's own transaction, `coordination.rs::count_held` — on every
+  task its agent runs when the write names none (two ran at once); a count
   that only grows — the owner's decision changes the write's status, never
   it — which an agent's month on its roster card counts as a run that put
   something to the owner; synced on the agents leg and merged from both
@@ -816,7 +817,8 @@ bucket-click → Browse handoff; Day view mounts it as the day-scrubber
 (settle = navigate, span in sessionStorage); density from
 GET /v1/timeline/histogram, vault-guarded), **Privacy**
 (vault card + privacy rules + the notes card: vault/unvault whole
-note ORIGINS — live notes AND their settled snapshots; unvault re-runs
+note ORIGINS — live notes AND their settled snapshots (a board's stay in
+the vault); unvault re-runs
 the rules, which always win; single notes vault via the editor's scope
 selector; masthead 🔒 toggle), **Pulse** (pulse.js —
 the oscilloscope: metric registry over vquery health series +
@@ -1351,8 +1353,10 @@ the design log 2026-07-14.
   A hand-off naming an agent Ask may not use — switched off too — is
   refused, never given to another. For briefs, `transcript_reads` labels a
   board read by its note id (`BOARD_WORDS`: only an agent cleared for the
-  board takes it) and by the carried labels of every agent entry it listed
-  (`coordinator::entry_ids`; never the owner's `OWNER_WORDS` labels, which
+  board takes it) and by the carried labels of every agent entry whose text
+  it SHOWED (`coordinator::shown_entry_ids` — a refused or withheld one
+  carries nothing; read again, `labels_read_again`; one trimmed or gone
+  since is `unlabeled`; never the owner's `OWNER_WORDS` labels, which
   dispatch would rebuild as the owner's turns). THE PLAN FENCE: an `action`
   fence of type `plan` (`{title, board, steps: [{agent, do, reports}]}`)
   the dashboard renders as a form (`app.js` `openPlanForm`; its text and
@@ -1426,7 +1430,9 @@ the design log 2026-07-14.
   (g)). Agent CONFIG routes need owner + vault; approvals need owner
   only (vault too when the task is `sensitive`). Agent configs are
   node-local (secrets in .env.sealed as HEARTHLOOM_AGENT_<ID>_{KEY,TOKEN,
-  HOOK}); policy/tasks/approvals sync (/v1/sync/agents, LWW). Harness
+  HOOK}); policy/tasks/approvals sync (/v1/sync/agents, LWW; every write
+  to a task's row stamps it forward, past its own stamp —
+  `agents.rs::task_stamp_sql`, never a bare `now_utc()`). Harness
   callbacks (`/mcp/governance`, `/v1/agents/tasks/{id}/report`,
   `/v1/agents/hook/{agent}`) bypass API-key auth in the middleware and
   check their OWN tokens (per-task in memory, or the sealed hook token).
@@ -2080,11 +2086,13 @@ the design log 2026-07-14.
   carries every board it may use (`boards_it_may_use`: nothing records what
   it read of them); a running task whose record can't be read adds a board
   label no one is cleared for (`unknown_board`). `note_labels` labels a
-  board note `BOARD_WORDS` too (Ask reading a board's index), and
+  board note `BOARD_WORDS` too (Ask reading a board's index — read as a
+  note, with its indexed agents' entries' labels, `board_index_labels`), and
   `labels_read_again` reads board labels again by note id. Stored rows always read
   as carrying their writer's words (`carried`: a row that lost its labels
   never reads as carrying nothing). A message the recipient can't hold is
-  REFUSED, never trimmed (`Channel::Message`, at send); every message and
+  REFUSED, never trimmed (`Channel::Message`, at send, on its labels read
+  again); every message and
   entry is checked AGAIN as read (`labels_read_again`) and withheld if it
   can't reach the reader now — the reader's OWN earlier words too — and a
   withheld entry shows neither its section's name nor a proposal's target
@@ -2212,7 +2220,8 @@ the design log 2026-07-14.
   (`/v1/agents/start`: + `agents_vault_open`). `Store::agent_stop_set`, ONE
   transaction: the stop stored, every task of the agent that hasn't ended
   (proposed, queued, running) cancelled with `STOPPED_WHY` and the
-  approvals waiting on them denied, its standing orders paused
+  approvals waiting on them denied (each stamped past its row's own,
+  `stamp_after`), its standing orders paused
   (`orders::pause_orders_in`, the move's pause). A running task's bridge
   sees its status and kills its process GROUP — a procedure's and Claude
   Code's alike: each run leads a session of its own

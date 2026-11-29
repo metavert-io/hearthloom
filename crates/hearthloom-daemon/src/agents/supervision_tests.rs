@@ -3057,3 +3057,71 @@ async fn test_a_held_write_counts_past_a_full_log_and_is_never_shown_as_written(
         "both runs put a write to the owner: {month}"
     );
 }
+
+/// A HELD WRITE OF AN AGENT RUNNING TWO TASKS AT ONCE COUNTS ON EACH: its
+/// key is shared by both, so the write names neither run (`writer_taint`),
+/// and it is counted on every task the agent is running — neither run is
+/// left out of the month as one that put nothing to the owner.
+#[tokio::test]
+async fn test_a_held_write_while_two_tasks_run_counts_on_each() {
+    let (state, _tmp) = state();
+    let agent = new_agent(&state, "twin-agent", json!({}));
+    let clearance = hearthloom_core::store::Clearance::check(&json!({
+        "memory": "compartments", "compartments": ["area:work"], "talk": ["owner"],
+    }))
+    .unwrap();
+    super::clearance::set_clearance(&state, &agent.id, &clearance, &owner()).unwrap();
+    let key = agent_key(&state, &agent);
+    let app = crate::http::router(state.clone());
+    let run = |request: &str| {
+        let task = state
+            .store
+            .create_agent_task(
+                &owner(),
+                None,
+                Some(&agent.id),
+                request,
+                "Brief.",
+                &[],
+                None,
+                false,
+            )
+            .unwrap();
+        state
+            .store
+            .start_agent_task_run(&owner(), &task.id, "claude_code", None, None)
+            .unwrap();
+        task.id
+    };
+    let runs = [run("the first"), run("the second")];
+    let send = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "send", "arguments": {"to": "owner", "text": "both are done"}}});
+    let (status, body) = call(&app, "POST", "/mcp", send, &key).await;
+    assert_eq!(status, StatusCode::OK);
+    let sent: Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sent["status"], "held", "{sent}");
+    // the count as the agents leg carries it
+    let held = |task: &str| -> i64 {
+        state.store.agents_sync_export("").unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == task)
+            .and_then(|row| row["held_writes"].as_i64())
+            .unwrap_or(-1)
+    };
+    for task in &runs {
+        assert_eq!(held(task), 1, "counted on {task}");
+        state
+            .store
+            .set_agent_task_status(&owner(), task, "done", None, None, None)
+            .unwrap();
+    }
+    let month = supervision::month(&state, &agent.id, chrono::Utc::now().date_naive()).unwrap();
+    assert_eq!(month["runs"], 2, "{month}");
+    assert_eq!(
+        month["needed_approval"], 2,
+        "neither run is left out: {month}"
+    );
+}

@@ -626,9 +626,14 @@ pub fn send_from_agent(
         ))
     } else if to_id != TALK_OWNER {
         let to = state.store.resolve_clearance(&to_id)?;
-        flow_check(&message.labels, &to, Channel::Message { sender: &sender })
-            .err()
-            .map(|why| format!("{to_name} can't be sent this: {why}"))
+        // its tasks' labels as the record has them NOW (a memory they read
+        // may have moved into the vault since), as every later check reads
+        // them (`may_still_send`, `readable`)
+        match state.store.labels_read_again(&message.labels) {
+            Ok(labels) => flow_check(&labels, &to, Channel::Message { sender: &sender }).err(),
+            Err(_) => Some("its labels couldn't be read".to_string()),
+        }
+        .map(|why| format!("{to_name} can't be sent this: {why}"))
     } else {
         None
     };

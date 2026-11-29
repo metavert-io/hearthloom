@@ -650,6 +650,11 @@ pub fn brief_at_dispatch(state: &AppState, agent: &AgentRow, task: &AgentTaskRow
 pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> Vec<ContentLabel> {
     let mut episodes: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
+    // notes read as notes (a search hit, a raw query) — a board among them
+    // was read by its index, which holds its agents' entries
+    let mut indexed: Vec<String> = Vec::new();
+    // what the board entries Ask was shown carry, read again below
+    let mut carried: Vec<ContentLabel> = Vec::new();
     let mut other: Vec<ContentLabel> = Vec::new();
     for step in transcript.as_array().into_iter().flatten() {
         if !matches!(step["kind"].as_str(), Some("tool" | "seed")) {
@@ -708,20 +713,35 @@ pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> V
             )),
             // a board Ask read (agents/coordinator.rs): the board itself by
             // its note id, below (`note_labels`: what it holds reaches only
-            // a reader cleared for it); each entry an agent wrote that the
-            // result listed carries its own labels — its writer's words and
-            // clearance, the boards and outside text it carried — read from
-            // the record. The owner's entries carry nothing but their words.
+            // a reader cleared for it); each entry an agent wrote whose text
+            // the result SHOWED carries its own labels — its writer's words
+            // and clearance, the boards and outside text it carried — read
+            // from the record, and read again below; a refused or withheld
+            // one, whose text wasn't shown, carries nothing
+            // (`shown_entry_ids`). One trimmed since, or no longer held,
+            // lost what it carried: it counts as record content no label
+            // can be read for (fail closed). The owner's entries carry
+            // nothing but their words.
             "board" => {
-                for id in super::coordinator::entry_ids(result) {
+                for id in super::coordinator::shown_entry_ids(result) {
                     match state.store.board_entry(&id) {
-                        Ok(Some(entry)) if !entry.by_owner() => other.extend(
+                        Ok(Some(entry)) if entry.by_owner() => {}
+                        Ok(Some(entry)) if entry.status == "trimmed" => {
+                            other.push(ContentLabel::unlabeled(
+                                "a board entry trimmed since it was read",
+                                locked,
+                            ))
+                        }
+                        Ok(Some(entry)) => carried.extend(
                             entry
                                 .carried_labels()
                                 .into_iter()
                                 .filter(|l| l.kind != hearthloom_core::store::OWNER_WORDS),
                         ),
-                        Ok(_) => {}
+                        Ok(None) => other.push(ContentLabel::unlabeled(
+                            "a board entry no longer held",
+                            locked,
+                        )),
                         Err(_) => other.push(ContentLabel::unlabeled(
                             "a board entry whose labels couldn't be read",
                             locked,
@@ -732,7 +752,25 @@ pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> V
             _ => {}
         }
         episodes.extend(crate::rlm::episode_ids_in(result));
-        notes.extend(crate::rlm::note_ids(result));
+        let found = crate::rlm::note_ids(result);
+        if tool != "board" {
+            indexed.extend(found.iter().cloned());
+        }
+        notes.extend(found);
+    }
+    // what the entries carry as the record has it NOW (a memory one carries
+    // moved into the vault since it was written), as dispatch reads it
+    if !carried.is_empty() {
+        match state.store.labels_read_again(&carried) {
+            Ok(now) => other.extend(now),
+            Err(_) => {
+                other.extend(carried);
+                other.push(ContentLabel::unlabeled(
+                    "board entries whose labels couldn't be read again",
+                    locked,
+                ));
+            }
+        }
     }
     let mut labels = match state.store.episode_labels(&episodes) {
         Ok(labels) => labels,
@@ -747,6 +785,15 @@ pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> V
         Err(_) if notes.is_empty() => {}
         Err(_) => labels.push(ContentLabel::unlabeled(
             "notes whose labels couldn't be read",
+            locked,
+        )),
+    }
+    // a board read as a note: the agents' entries its index holds
+    match state.store.board_index_labels(&indexed) {
+        Ok(found) => other.extend(found),
+        Err(_) if indexed.is_empty() => {}
+        Err(_) => other.push(ContentLabel::unlabeled(
+            "a board's entries whose labels couldn't be read",
             locked,
         )),
     }
