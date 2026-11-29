@@ -103,6 +103,14 @@ pub fn key_access(state: &AppState, claims: &ApiKeyClaims) -> KeyAccess {
     if !matches!(state.store.agent(&agent_id), Ok(Some(_))) {
         return refused(agent, "this key's agent doesn't live on this node");
     }
+    // A STOPPED AGENT'S KEY READS AND WRITES NOTHING (v80, supervision.rs):
+    // refused while the stop holds, never revoked — a start brings it back
+    if state.store.agent_stopped(&agent_id) {
+        return refused(
+            agent,
+            "this agent is stopped — the owner starts it again on the Agents page",
+        );
+    }
     match state.store.agent_clearance_is_set(&agent_id) {
         Ok(false) => {
             return refused(
@@ -2515,7 +2523,7 @@ mod tests {
         src.store
             .agents_sync_apply(&row(&hand.id, &all, jan))
             .unwrap();
-        let mut bundle = crate::agents::carried_governance(&src, &hand.id);
+        let mut bundle = crate::agents::carried_governance(&src, &hand.id).unwrap();
         bundle["agent"] = json!(hand);
         src.store
             .agents_sync_apply(&row(&hand.id, &none, june))
@@ -2540,7 +2548,7 @@ mod tests {
         src.store
             .agents_sync_apply(&row(&scout.id, &none, june))
             .unwrap();
-        let mut bundle = crate::agents::carried_governance(&src, &scout.id);
+        let mut bundle = crate::agents::carried_governance(&src, &scout.id).unwrap();
         bundle["agent"] = json!(scout);
         let installed = crate::agents::unpack(&dst, &bundle).unwrap();
         assert_eq!(dst.store.agent_clearance(&scout.id).unwrap(), none);
@@ -2557,7 +2565,7 @@ mod tests {
         let (dst, _b) = state();
         let hand = agent(&src, "Hand");
         clear(&src, &hand, json!({"memory": "all"}));
-        let mut bundle = crate::agents::carried_governance(&src, &hand.id);
+        let mut bundle = crate::agents::carried_governance(&src, &hand.id).unwrap();
         bundle["agent"] = json!(hand);
         let narrowed = json!({"memory": "compartments", "compartments": ["area:work"]});
         clear(&src, &hand, narrowed.clone());

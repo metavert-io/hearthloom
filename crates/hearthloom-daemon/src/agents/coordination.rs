@@ -236,6 +236,11 @@ pub fn call(state: &AppState, access: &KeyAccess, tool: &str, args: &Value) -> R
         .store
         .agent(&agent_id)?
         .ok_or_else(|| anyhow!("this key's agent doesn't live on this node"))?;
+    // a stopped agent reads and writes nothing (v80; its key is refused
+    // before it gets here — this holds even if a request was let in first)
+    if state.store.agent_stopped(&agent.id) {
+        return Err(anyhow!("{} is stopped", agent.name));
+    }
     let reader = reader_for(state, &agent.id, &access.reads)?;
     match tool {
         "inbox" => inbox(state, &agent, &reader, args),

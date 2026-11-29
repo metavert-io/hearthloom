@@ -12,13 +12,13 @@ use super::orders::{self, Hits};
 use super::procedure::{self, UNAVAILABLE_PREFIX};
 use super::*;
 
-fn state() -> (AppState, tempfile::TempDir) {
+pub(super) fn state() -> (AppState, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let state = state_at(&tmp.path().join("home"));
     (state, tmp)
 }
 
-fn state_at(dir: &Path) -> AppState {
+pub(super) fn state_at(dir: &Path) -> AppState {
     let home = hearthloom_core::paths::Home::at(dir);
     home.init().unwrap();
     AppState {
@@ -33,12 +33,12 @@ fn state_at(dir: &Path) -> AppState {
     }
 }
 
-fn owner() -> Actor {
+pub(super) fn owner() -> Actor {
     Actor::new("human:dashboard")
 }
 
 /// A Claude Code agent living on this node, as the directory says.
-fn new_agent(state: &AppState, name: &str, config: Value) -> AgentRow {
+pub(super) fn new_agent(state: &AppState, name: &str, config: Value) -> AgentRow {
     let agent = state
         .store
         .save_agent(
@@ -59,7 +59,7 @@ fn new_agent(state: &AppState, name: &str, config: Value) -> AgentRow {
 /// Let an agent read the whole record but the vault (a new one reads none
 /// until the owner raises it — v77): what a trigger hands it and what its
 /// procedure printed reach it only so.
-fn clear_for_all(state: &AppState, agent: &AgentRow) {
+pub(super) fn clear_for_all(state: &AppState, agent: &AgentRow) {
     state
         .store
         .agent_clearance_set(
@@ -70,7 +70,7 @@ fn clear_for_all(state: &AppState, agent: &AgentRow) {
         .unwrap();
 }
 
-fn set_envelope(state: &AppState, agent: &AgentRow, raw: Value) -> AgentRow {
+pub(super) fn set_envelope(state: &AppState, agent: &AgentRow, raw: Value) -> AgentRow {
     let checked = envelope::Envelope::check(&raw, state.home.root()).unwrap();
     state
         .store
@@ -83,7 +83,7 @@ fn set_envelope(state: &AppState, agent: &AgentRow, raw: Value) -> AgentRow {
 }
 
 /// The agent's own policy: these classes automatic, the rest as set.
-fn auto(state: &AppState, agent: &AgentRow, classes: &[&str]) {
+pub(super) fn auto(state: &AppState, agent: &AgentRow, classes: &[&str]) {
     let modes: serde_json::Map<String, Value> = classes
         .iter()
         .map(|c| (c.to_string(), json!("auto")))
@@ -95,7 +95,7 @@ fn auto(state: &AppState, agent: &AgentRow, classes: &[&str]) {
 }
 
 /// An order of `agent`, on, made on `state` (where the agent lives).
-fn order_in(
+pub(super) fn order_in(
     state: &AppState,
     agent: &AgentRow,
     schedule: Option<Value>,
@@ -116,7 +116,7 @@ fn order_in(
     }
 }
 
-fn daily() -> Option<Value> {
+pub(super) fn daily() -> Option<Value> {
     Some(json!({"kind": "daily", "at": "07:30", "tz": "UTC"}))
 }
 
@@ -140,7 +140,11 @@ fn finish(state: &AppState, task: &AgentTaskRow) {
 }
 
 /// Pause or resume an order on this node, as the owner's routes do.
-fn set_enabled(state: &AppState, order: &OrderRow, enabled: bool) -> anyhow::Result<OrderRow> {
+pub(super) fn set_enabled(
+    state: &AppState,
+    order: &OrderRow,
+    enabled: bool,
+) -> anyhow::Result<OrderRow> {
     let held = state.store.order(&order.id)?.expect("the order");
     let body = orders::OrderBody {
         enabled: Some(enabled),
@@ -186,7 +190,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// A repository holding `run.sh` (an executable script); its commit.
-fn repo(dir: &Path, body: &str) -> String {
+pub(super) fn repo(dir: &Path, body: &str) -> String {
     std::fs::create_dir_all(dir).unwrap();
     git(dir, &["init", "-q"]);
     script(dir, "run.sh", body);
@@ -201,7 +205,7 @@ fn commit_all(dir: &Path, message: &str) -> String {
 }
 
 /// An order kept as the procedure `run.sh`, approved at `commit`.
-fn procedure_order(state: &AppState, agent: &AgentRow, commit: &str) -> OrderRow {
+pub(super) fn procedure_order(state: &AppState, agent: &AgentRow, commit: &str) -> OrderRow {
     let mut input = order_in(state, agent, daily(), None);
     input.name = "fetch-listings".into();
     input.procedure = Some(json!({"path": "run.sh", "timeout_secs": 30}));
@@ -232,7 +236,7 @@ fn escalated(state: &AppState, order: &OrderRow, kind: &str) -> bool {
 
 /// What two nodes hold, exchanged both ways: the agents leg (tasks, the
 /// directory, governance) and the operational mirror (orders).
-fn sync(a: &AppState, b: &AppState) {
+pub(super) fn sync(a: &AppState, b: &AppState) {
     for (from, to) in [(a, b), (b, a)] {
         to.store
             .agents_sync_apply(&from.store.agents_sync_export("").unwrap())
@@ -257,7 +261,7 @@ fn recipient_key() -> String {
 /// A move's bundle as `pack` makes it on `from` for the other node (its
 /// secrets sealed to a key no node here holds, so they're left out of what
 /// lands).
-fn packed(from: &AppState, agent: &AgentRow) -> anyhow::Result<Value> {
+pub(super) fn packed(from: &AppState, agent: &AgentRow) -> anyhow::Result<Value> {
     static OTHER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     packed_to(from, agent, OTHER.get_or_init(recipient_key))
 }
@@ -985,7 +989,7 @@ async fn test_a_failed_adoption_leaves_no_agent_behind() {
         state_at(&tmp.path().join("b")),
     );
     let hand = new_agent(&a, "Hand", json!({}));
-    let mut bundle = carried_governance(&a, &hand.id);
+    let mut bundle = carried_governance(&a, &hand.id).unwrap();
     bundle["agent"] = json!(hand);
     bundle["sealed_secrets"] = json!("not sealed to this node");
     assert!(unpack(&b, &bundle).is_err());
@@ -1020,7 +1024,7 @@ async fn test_a_pull_pauses_the_orders_where_it_is_asked() {
             "nd_b",
             "b",
             "laptop",
-            &json!({"agent_charters": true, "agent_memory_opt_in": true}),
+            &json!({"agent_charters": true, "agent_memory_opt_in": true, "agent_stop": true}),
             "0.5.101",
         )
         .unwrap();

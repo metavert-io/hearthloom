@@ -59,6 +59,7 @@ mod retire;
 mod search;
 mod self_model;
 mod sharing;
+mod supervision;
 mod sync;
 mod tasks;
 mod telemetry;
@@ -158,6 +159,10 @@ pub use retire::{
 pub use search::SearchHit;
 pub use self_model::{Proposition, PROPOSITION_KINDS, SPHERES};
 pub use sharing::{EffectiveGrant, DEFAULT_FRIEND, SHAREABLE_KINDS, SHARE_CLASSES};
+pub use supervision::{
+    AgentOpenTasks, AgentStop, Enforced, EntriesCursor, FinishedRun, ReportRef, SettledThread,
+    StopOutcome, WaitingEntries, STOPPED_WHY, STOP_WHY_CHARS,
+};
 pub use sync::SyncPage;
 pub use tasks::{CompletionOutcome, TaskRow, TaskTemplate, TASK_FREQUENCIES, TASK_KINDS};
 pub use telemetry::{HealthBucket, LogRow};
@@ -278,6 +283,15 @@ fn current_viewer() -> String {
     VIEWER.with(|v| v.borrow().clone()).unwrap_or_default()
 }
 
+/// The viewer reads on this thread run as — the per-viewer vault's name for
+/// it (`key:<id>`, `session:<digest>`, `local`; "" when none is set). For
+/// what is kept per viewer beside the unlock: the supervisor digest's "since
+/// you last looked" (daemon agents/supervision.rs). Never a secret: a
+/// session is named by a digest of its cookie.
+pub fn viewer_name() -> String {
+    current_viewer()
+}
+
 /// Everything that narrows reads on a thread — the vault viewer and the
 /// compartment filter (`compartments.rs`; an area-limited key's areas, an
 /// agent's clearance) — so work moved to another thread or task reads
@@ -360,7 +374,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 79;
+const SCHEMA_VERSION: i64 = 80;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -737,6 +751,50 @@ fn register_sqlite_vec() {
 /// only when the table lacks it: a file an earlier build of the same change
 /// made, or one whose `user_version` was put back, already has them, and
 /// `ALTER TABLE … ADD COLUMN` on a column that exists fails the open.
+/// Does `table` have `column`?
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
+        [column],
+        |r| r.get(0),
+    )?)
+}
+
+/// Run `sql` with the trigger `name` set aside (dropped, then made again
+/// from its own stored text), in one savepoint: a migration's backfill that
+/// must not fire it — a relay stamp's, which would send every row it touches
+/// to the peers again. No such trigger: `sql` runs as it is.
+fn without_trigger(conn: &Connection, name: &str, sql: &str) -> Result<()> {
+    let made: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+            [name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    conn.execute_batch("SAVEPOINT without_trigger")?;
+    let run = || -> Result<()> {
+        if made.is_some() {
+            conn.execute_batch(&format!("DROP TRIGGER {name}"))?;
+        }
+        conn.execute_batch(sql)?;
+        if let Some(made) = &made {
+            conn.execute_batch(made)?;
+        }
+        Ok(())
+    };
+    match run() {
+        Ok(()) => {
+            conn.execute_batch("RELEASE without_trigger")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK TO without_trigger; RELEASE without_trigger");
+            Err(e)
+        }
+    }
+}
+
 fn add_missing_columns(conn: &Connection, columns: &[(&str, &str, &str)]) -> Result<()> {
     for (table, column, decl) in columns {
         let has: bool = conn.query_row(
@@ -2908,6 +2966,109 @@ impl Store {
                     "",
                 ))?;
             }
+        }
+        if version < 80 {
+            // v80: THE STOP SWITCH and the supervision views
+            // (store/supervision.rs, daemon agents/supervision.rs).
+            // `governance.stop` — whether the owner stopped the agent (JSON
+            // `{"stopped", "why", "by"}`; NULL = never stopped), beside its
+            // policy, clearance and charter on the same row: synced and
+            // journaled with them, under a stamp of its own,
+            // `governance.stop_at` (`supervision::stop_lww` — a policy
+            // edit's `updated_at` never moves it, and a stop never touches
+            // `updated_at`, so an older node's policy edit can't undo it).
+            // `idx_agent_tasks_agent` — an agent's tasks by when they
+            // finished: the roster's last report and an agent's spend
+            // search it instead of reading every task, per agent.
+            // `idx_agent_messages_status` — the messages held for the owner,
+            // and an agent's unread ones. The threads settled and the board
+            // entries waiting for the owner have theirs below.
+            //
+            // Each made only where missing: a file whose `user_version` was
+            // put back already has them.
+            add_missing_columns(
+                &conn,
+                &[
+                    ("governance", "stop", "TEXT"),
+                    ("governance", "stop_at", "TEXT"),
+                ],
+            )?;
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS idx_agent_tasks_agent
+                     ON agent_tasks(agent_id, finished_at);
+                 CREATE INDEX IF NOT EXISTS idx_agent_messages_status
+                     ON agent_messages(status, recipient, read_at);",
+            )?;
+        }
+        if version <= 80 {
+            // v80, the digest's pages (store/supervision.rs, whose queries
+            // name these indexes and repeat their conditions word for word),
+            // each a seek from where the last page stopped:
+            // `idx_agent_messages_settled` — the threads settled since the
+            // owner last looked, by thread within a second, so a second
+            // holding more than a page is read a page at a time;
+            // `idx_board_entries_waiting` — the entries held and the posts
+            // proposed and not yet marked, in the order the digest pages
+            // them, never every waiting entry again for each page. An
+            // earlier build of v80 made the first on `sent_at` alone, or on
+            // (sent_at, thread) (made again here when it lacks `moved_at`)
+            // and, in place of the second, `idx_board_entries_status` on
+            // (status, kind).
+            //
+            // `moved_at` on agent_tasks and agent_messages — when THIS node
+            // saw a run finish or a message settle its thread, set by
+            // trigger as the row enters that state, written here or synced
+            // (store/supervision.rs `MOVED_AT_DDL`, with its index and
+            // triggers): what moved is paged by it, never by the sending
+            // node's event times, which a row synced late carries from
+            // before the owner's last look. Node-local. Made only where
+            // missing; the rows that moved before it are stamped once with
+            // their own event times (as the digest read them until now),
+            // leaving their relay stamps as they are — nothing is sent to
+            // the peers again for it.
+            let fresh: Vec<&str> = [("agent_tasks", "moved_at"), ("agent_messages", "moved_at")]
+                .into_iter()
+                .filter(|(table, column)| !has_column(&conn, table, column).unwrap_or(true))
+                .map(|(table, _)| table)
+                .collect();
+            add_missing_columns(
+                &conn,
+                &[
+                    ("agent_tasks", "moved_at", "TEXT"),
+                    ("agent_messages", "moved_at", "TEXT"),
+                ],
+            )?;
+            for table in fresh {
+                let backfill = if table == "agent_tasks" {
+                    "UPDATE agent_tasks SET moved_at = finished_at
+                      WHERE status IN ('done', 'failed') AND finished_at IS NOT NULL"
+                } else {
+                    "UPDATE agent_messages SET moved_at = sent_at
+                      WHERE settles = 1 AND status = 'sent'"
+                };
+                without_trigger(&conn, &format!("{table}_synced_at_upd"), backfill)?;
+            }
+            conn.execute_batch(supervision::MOVED_AT_DDL)?;
+            let by_moved: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_index_info('idx_agent_messages_settled')
+                 WHERE name = 'moved_at'",
+                [],
+                |r| r.get(0),
+            )?;
+            if !by_moved {
+                conn.execute_batch(
+                    "DROP INDEX IF EXISTS idx_agent_messages_settled;
+                     CREATE INDEX idx_agent_messages_settled
+                         ON agent_messages(moved_at, thread) WHERE settles = 1 AND status = 'sent';",
+                )?;
+            }
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS idx_board_entries_status;
+                 CREATE INDEX IF NOT EXISTS idx_board_entries_waiting
+                     ON board_entries(created_at, id)
+                     WHERE status = 'held'
+                        OR (status = 'live' AND kind = 'proposal' AND outcome IS NULL);",
+            )?;
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

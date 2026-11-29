@@ -1308,6 +1308,88 @@ async function paintOrders(host) {
   });
 }
 
+/* ————— your agents (v80): the supervisor digest — counts first (what moved
+   since you last looked, what's stuck, what needs you), then the items,
+   each linking to its place. "Since you last looked" is kept on this
+   machine for this sign-in; "I've looked" moves it — past the page of what
+   moved that was shown, never further (`as_of` is that page's mark). The
+   server applies the vault to every line: locked, nothing private shows and
+   nothing is counted for it. Hidden while there's nothing to say. ————— */
+async function paintSupervisor(host) {
+  if (!host) return;
+  let d;
+  try { d = await api("/v1/agents/digest"); } catch { host.hidden = true; return; }
+  const c = d.counts || {};
+  const total = (c.moved || 0) + (c.stuck || 0) + (c.needs_you || 0);
+  if (!total && !(d.stopped || []).length) { host.hidden = true; host.innerHTML = ""; return; }
+  host.hidden = false;
+  const when = (t) => (t || "").replace("T", " ").slice(0, 16);
+  const link = (i, text) => `<a href="${esc(i.link || "#/agents")}">${text}</a>`;
+  const moved = (i) => i.kind === "thread"
+    ? `${link(i, `thread settled between ${esc((i.between || []).join(" and "))}`)}${
+      i.summary ? ` — ${esc(i.summary.title)}` : ""}`
+    : `<b>${esc(i.agent)}</b> ${i.status === "failed" ? "couldn't finish" : "finished"}: ${link(i,
+      esc(i.report?.title || i.request))}`;
+  const stuck = (i) => {
+    if (i.kind === "order") {
+      return `<b>${esc(i.agent)}</b> — order ${link(i, esc(i.order))}
+        <span class="agent-status-tag" data-status="${esc(i.state)}">${esc(i.state)}</span>${i.why ? ` — ${esc(i.why)}` : ""}`;
+    }
+    if (i.kind === "budget") {
+      return `<b>${esc(i.agent)}</b> ${link(i, i.level >= 100 ? "has used its monthly budget"
+        : "is past 80% of its monthly budget")} ($${Number(i.spent_usd).toFixed(2)} of $${Number(i.budget_usd).toFixed(2)})`;
+    }
+    return `<b>${esc(i.agent)}</b> — ${link(i, esc(i.request))}: ${esc(i.why)}`;
+  };
+  const needs = (i) => {
+    if (i.kind === "approval") return `<b>${esc(i.agent)}</b> asks to ${link(i, esc(i.what))}: ${esc(i.summary)}`;
+    if (i.kind === "proposal") {
+      return `<b>${esc(i.writer)}</b> proposes a post${i.target ? ` to ${esc(i.target)}` : ""} on ${link(i, esc(i.board))}`;
+    }
+    if (i.kind === "held_entry") return `<b>${esc(i.writer)}</b>'s entry on ${link(i, esc(i.board))} waits for your OK`;
+    return `a message from <b>${esc(i.from)}</b> to <b>${esc(i.to)}</b> ${link(i, "waits for your OK")}`;
+  };
+  // stuck and needs-you: the first few, and how many more there are in all
+  // (the counts are every item, listed or not)
+  const group = (title, items, line, total) => items.length ? `
+    <div class="digest-group"><div class="meta"><b>${title}</b></div>
+      ${items.slice(0, 8).map((i) => `<div class="meta digest-item">${line(i)}</div>`).join("")}
+      ${total > 8 ? `<div class="meta"><a href="#/agents">and ${total - 8} more on the Agents page →</a></div>` : ""}
+    </div>` : "";
+  // what moved comes a page at a time, oldest first: the whole page shows,
+  // and "I've looked" acknowledges just that page — the next look shows
+  // what came after it
+  const movedItems = d.moved || [];
+  const movedLater = Math.max(0, (c.moved || 0) - movedItems.length);
+  const movedGroup = movedItems.length ? `
+    <div class="digest-group"><div class="meta"><b>moved</b>${movedLater
+      ? ` <span class="meta">— the ${movedItems.length} oldest; ${movedLater} more after these</span>` : ""}</div>
+      ${movedItems.map((i) => `<div class="meta digest-item">${moved(i)}</div>`).join("")}
+    </div>` : "";
+  host.innerHTML = `
+    <div class="section-title">Your agents
+      <a class="meta desk-panel-link" href="#/agents">on the Agents page →</a></div>
+    <div class="digest-counts">
+      <span class="meta digest-count"><b>${c.moved || 0}</b> moved since ${esc(when(d.since))} UTC</span>
+      <span class="meta digest-count"><b>${c.stuck || 0}</b> stuck</span>
+      <span class="meta digest-count"><b>${c.needs_you || 0}</b> need you</span>
+    </div>
+    ${(d.stopped || []).length ? `<div class="meta">⏹ stopped: ${d.stopped.map(esc).join(", ")}</div>` : ""}
+    ${group("needs you", d.needs_you || [], needs, c.needs_you || 0)}
+    ${group("stuck", d.stuck || [], stuck, c.stuck || 0)}
+    ${movedGroup}
+    ${movedItems.length ? `<div class="tend-actions"><button class="btn btn-quiet desk-digest-seen">${movedLater
+      ? "I've looked — show the next" : "I've looked"}</button></div>` : ""}`;
+  const seen = host.querySelector(".desk-digest-seen");
+  if (seen) seen.onclick = async () => {
+    seen.disabled = true;
+    try {
+      await apiPost("/v1/agents/digest/seen", { as_of: d.as_of });
+      paintSupervisor(host);
+    } catch (e) { seen.disabled = false; toast(e.message); }
+  };
+}
+
 async function paintPluginWidgets(host) {
   if (!host) return;
   const widgets = window.__pluginUi?.desk || [];
@@ -1407,6 +1489,7 @@ export async function mount(container, helpers) {
     <div class="desk-grid">
       <div class="desk-main">
         <div class="desk-panel" id="desk-mail" hidden style="margin-bottom:var(--s4)"></div>
+        <div class="desk-panel" id="desk-agents" hidden style="margin-bottom:var(--s4)"></div>
         <div class="desk-panel" id="desk-orders" hidden style="margin-bottom:var(--s4)"></div>
         <div class="section-title">To-do list
           <span class="meta" style="font-weight:300; font-size:0.8em; opacity:0.85">— <b>#tags</b> (#urgent · #daily · #today · #template-name) and <b>@mentions</b> both work here <i>and</i> in notes</span></div>
@@ -1448,6 +1531,7 @@ export async function mount(container, helpers) {
     </div>`;
   paintPluginWidgets(container.querySelector("#desk-plugins"));
   paintMail(container.querySelector("#desk-mail"));
+  paintSupervisor(container.querySelector("#desk-agents"));
   paintOrders(container.querySelector("#desk-orders"));
   paintSharedRail(container.querySelector("#desk-shared"));
 

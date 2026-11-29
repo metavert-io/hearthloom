@@ -492,6 +492,17 @@ pub(crate) fn charter_lww(
     )?)
 }
 
+/// One agent's token totals per model in a month (`agent_usage_totals`):
+/// its tasks by `idx_agent_tasks_agent` (v80 — before it, every task was
+/// read for each agent the roster or the budget priced), the ledger by
+/// `idx_llm_usage_ts`/`idx_llm_usage_ref`. `?1` agent, `?2`..`?3` the span.
+pub(crate) const AGENT_USAGE_SQL: &str = "SELECT model, SUM(input_tokens), SUM(output_tokens),
+            SUM(cache_creation_tokens), SUM(cache_read_tokens)
+     FROM llm_usage
+     WHERE ts >= ?2 AND ts < ?3 AND purpose = 'agent'
+       AND ref_id IN (SELECT id FROM agent_tasks WHERE agent_id = ?1)
+     GROUP BY 1";
+
 fn string_list(value: &Value, key: &str) -> Result<Vec<String>> {
     match value {
         Value::Null => Ok(Vec::new()),
@@ -659,14 +670,7 @@ impl Store {
         to: &str,
     ) -> Result<Vec<(String, Usage)>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT model, SUM(input_tokens), SUM(output_tokens),
-                    SUM(cache_creation_tokens), SUM(cache_read_tokens)
-             FROM llm_usage
-             WHERE ts >= ?2 AND ts < ?3 AND purpose = 'agent'
-               AND ref_id IN (SELECT id FROM agent_tasks WHERE agent_id = ?1)
-             GROUP BY 1",
-        )?;
+        let mut stmt = conn.prepare(AGENT_USAGE_SQL)?;
         let rows = stmt
             .query_map(rusqlite::params![agent_id, from, to], |row| {
                 Ok((

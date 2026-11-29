@@ -1373,8 +1373,10 @@ impl Store {
 
     /// These labels read again from the record: each memory's, note's and
     /// board's as the record has it NOW (moved into the vault, given another
-    /// area, linked to another Project, a board's compartment), the rest as
-    /// they were. One the record no longer holds keeps its old label.
+    /// area, linked to another Project, a board's compartment), each
+    /// entity's life area as it is now (the rest of its label as it was),
+    /// the rest as they were. One the record no longer holds keeps its old
+    /// label.
     pub fn labels_read_again(&self, labels: &[ContentLabel]) -> Result<Vec<ContentLabel>> {
         let ids_of = |kinds: &[&str]| -> Vec<String> {
             labels
@@ -1385,12 +1387,20 @@ impl Store {
         };
         let episodes = self.episode_labels(&ids_of(&["episode"]))?;
         let notes = self.note_labels(&ids_of(&["note", BOARD_WORDS]))?;
+        let entities = self.entity_labels(&ids_of(&["entity"]))?;
         Ok(labels
             .iter()
             .map(|label| {
                 let fresh = match label.kind.as_str() {
                     "episode" => &episodes,
                     "note" | BOARD_WORDS => &notes,
+                    "entity" => {
+                        let mut label = label.clone();
+                        if let Some(now) = entities.iter().find(|f| f.id == label.id) {
+                            label.area = now.area.clone();
+                        }
+                        return label;
+                    }
                     _ => return label.clone(),
                 };
                 fresh
@@ -1909,6 +1919,62 @@ mod tests {
         let _in = crate::store::enter_compartments(filter);
         assert!(store.episode(&own).unwrap().is_some());
         assert!(store.episode(&chat).unwrap().is_none());
+    }
+
+    /// An entity's label read again takes its life area as it is now — one
+    /// moved into the vault reads private — and keeps the rest of the label
+    /// as it was carried.
+    #[test]
+    fn test_an_entity_label_read_again_takes_its_area_now() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = crate::paths::Home::at(tmp.path());
+        home.init().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let person = EntityRef {
+            entity_type: "Person".into(),
+            name: "Ada Quill".into(),
+            role: "about".into(),
+            attributes: vec![],
+        };
+        store
+            .apply_batch(
+                &home,
+                &IngestBatch {
+                    actor: "human:dashboard".into(),
+                    session_id: None,
+                    episodes: vec![draft("own-1", "memory", "work", vec![person])],
+                },
+            )
+            .unwrap();
+        let ada = store.entity_by_name("Ada Quill").unwrap().unwrap().id;
+        store
+            .set_entity_scope(&Actor::new("human:dashboard"), "Ada Quill", "work", false)
+            .unwrap();
+        let mut carried = store.entity_labels(std::slice::from_ref(&ada)).unwrap();
+        carried[0].outside = true;
+        assert_eq!(carried[0].area.as_deref(), Some("work"));
+        store
+            .set_entity_scope(
+                &Actor::new("human:dashboard"),
+                "Ada Quill",
+                "private",
+                false,
+            )
+            .unwrap();
+        let again = store.labels_read_again(&carried).unwrap();
+        assert_eq!(again[0].area.as_deref(), Some("private"));
+        assert!(again[0].outside, "the rest as it was carried");
+        // one the record doesn't hold keeps its old label
+        let gone = ContentLabel {
+            kind: "entity".into(),
+            id: Some("en_gone".into()),
+            area: Some("work".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            store.labels_read_again(&[gone]).unwrap()[0].area.as_deref(),
+            Some("work")
+        );
     }
 
     /// Compartments by area, by source and by Project, on the read

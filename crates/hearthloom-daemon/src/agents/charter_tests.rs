@@ -1134,7 +1134,7 @@ async fn test_a_moved_envelope_is_checked_where_it_lands() {
     let (src, _a) = state();
     let (dst, _b) = state();
     let bundle_of = |agent: &AgentRow| {
-        let mut bundle = carried_governance(&src, &agent.id);
+        let mut bundle = carried_governance(&src, &agent.id).unwrap();
         bundle["agent"] = json!(src.store.agent(&agent.id).unwrap().unwrap());
         bundle
     };
@@ -1461,7 +1461,7 @@ async fn test_a_moved_agents_charter_settles_by_its_own_stamp() {
     };
     let (jan, june) = ("2026-01-01T00:00:00Z", "2026-06-01T00:00:00Z");
     let bundle_of = |agent: &AgentRow| {
-        let mut bundle = carried_governance(&src, &agent.id);
+        let mut bundle = carried_governance(&src, &agent.id).unwrap();
         bundle["agent"] = json!(src.store.agent(&agent.id).unwrap().unwrap());
         bundle
     };
@@ -1836,11 +1836,25 @@ async fn test_an_agent_moves_only_to_a_node_that_keeps_its_envelope_and_charter(
     state
         .store
         .publish_node(
-            "nd_new",
-            "New",
+            "nd_opt_in",
+            "OptIn",
             "laptop",
             &json!({"agent_charters": true, "agent_memory_opt_in": true}),
             "0.5.102",
+        )
+        .unwrap();
+    // one that doesn't keep the stop switch (v80) would run a stopped agent
+    assert!(move_refusal(&state, &hand, Some("nd_opt_in"), "OptIn")
+        .unwrap()
+        .contains("stop switch"));
+    state
+        .store
+        .publish_node(
+            "nd_new",
+            "New",
+            "laptop",
+            &json!({"agent_charters": true, "agent_memory_opt_in": true, "agent_stop": true}),
+            "0.5.103",
         )
         .unwrap();
     assert!(move_refusal(&state, &hand, Some("nd_new"), "New").is_none());

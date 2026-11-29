@@ -109,7 +109,31 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v79**: v79 COORDINATION (`agent_messages` — one message: a
+  **currently v80**: v80 THE STOP SWITCH (`governance.stop` — the owner's
+  stop of an agent, JSON `{stopped, why, by}`, NULL = never stopped,
+  beside its policy, clearance and charter, synced and journaled with
+  them, LWW by ITS OWN stamp `governance.stop_at` (`supervision::stop_lww`,
+  the charter's stamp rules, a tie to the stop; a row without the field —
+  an older node's — leaves it as it is); `agent_tasks.moved_at` and
+  `agent_messages.moved_at` — when THIS node saw a run finish (done |
+  failed) or a message settle its thread (settles, sent), whole-second
+  UTC, set by trigger as the row ENTERS that state (written here or
+  synced) and never again (`supervision::MOVED_AT_DDL`; node-local — no
+  leg sends it, and `messages_apply`'s replace keeps the one held here);
+  the migration stamps rows that moved before it with their own event
+  times, the relay stamps' triggers set aside so nothing is resent;
+  indexes for the supervision views:
+  `idx_agent_tasks_agent` (agent, finished_at), `idx_agent_messages_status`,
+  `idx_agent_tasks_moved` (moved_at), the partial
+  `idx_agent_messages_settled` (moved_at, thread) and the
+  partial `idx_board_entries_waiting` (created_at, id) — the digest's
+  pages, each a seek from where the last stopped, their conditions
+  repeated by the queries that name them (`SETTLED_LATEST`,
+  `ENTRIES_WAITING`); columns and indexes made
+  only where missing, and those two made again over what an earlier build
+  of v80 made (`idx_agent_messages_settled` on sent_at, or (sent_at,
+  thread), `idx_board_entries_status`) — see SUPERVISION AND THE STOP
+  SWITCH), v79 COORDINATION (`agent_messages` — one message: a
   server-named sender `agent:<id>` | `owner` | `system:<what>`, one
   recipient (an agent id or `owner`), a thread, the body (bounded), the
   labels it carries, sent | held | refused (+ why) | trimmed, read and
@@ -656,7 +680,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   [--settles]`, `board [list|show [--before]|new --compartment|add [--section]|decide
   <entry> approve|refuse|posted|dismissed|trim [--before]]` (v79, cli
   coordinate.rs — the owner's side of coordination through the HTTP API;
-  `--json` everywhere), `repair mail|calendar
+  `--json` everywhere), `agents roster [--json]`, `agents stop <agent>
+  [--why …]|start <agent>` (v80, cli supervision.rs — the roster and a
+  stop need the owner, a start the vault open too), `repair mail|calendar
   --file <ics>…|chatgpt --export <path>|health --export <path>|copies|
   photo-days|list|undo <run> --yes` (v69, cli repair.rs — owner + vault
   open; a dry run unless `--apply`, refused while a node of yours doesn't
@@ -1858,7 +1884,13 @@ the design log 2026-07-14.
   OF ITS OWN (`own_session`: `setsid` — a new process group, named by its
   pid, with no controlling terminal), and that group is killed at EVERY end
   — a stop, the deadline, and a script that exited on its own leaving a
-  child with its output closed. Never give bubblewrap `--new-session`: it
+  child with its output closed — ALWAYS BEFORE ITS PROCESS IS WAITED ON:
+  the end is seen without reaping (`child_env::ended_unreaped`, `waitid`
+  with `WNOWAIT`), the group killed while the zombie still holds its pid
+  and so the group's id, and only then is it waited on; `kill_group`
+  signals nothing once the leader was reaped (`unreaped_child` — its pid
+  and the id are free then, and could name another process's group).
+  Never wait first and signal after. Never give bubblewrap `--new-session`: it
   puts the script in a group of its own, which `kill_group` misses
   (`--die-with-parent` kills only the script, never its children); the
   run's own session already keeps the terminal out of reach. The runner's
@@ -2077,6 +2109,141 @@ the design log 2026-07-14.
   `/v1/board-entries/*`) are the owner's (`require_owner`; talk + vault),
   on the ember deny list, in no key table. A new coordination path keeps
   all of this.
+- **SUPERVISION AND THE STOP SWITCH: A STOP ENDS EVERYTHING AND HOLDS
+  EVERYWHERE, IN THE SAME STORE OPERATION AS EACH START (v80, core
+  `store/supervision.rs`, daemon `agents/supervision.rs`).** Only the
+  owner stops an agent (`/v1/agents/stop`: `require_owner`, NEVER the
+  vault — a brake must not wait on an unlock) or starts it again
+  (`/v1/agents/start`: + `agents_vault_open`). `Store::agent_stop_set`, ONE
+  transaction: the stop stored, every task of the agent that hasn't ended
+  (proposed, queued, running) cancelled with `STOPPED_WHY` and the
+  approvals waiting on them denied, its standing orders paused
+  (`orders::pause_orders_in`, the move's pause). A running task's bridge
+  sees its status and kills its process GROUP — a procedure's and Claude
+  Code's alike: each run leads a session of its own
+  (`child_env::own_session`) and `child_env::kill_group` ends it and every
+  process it started, at every end of the run (a stop, its time limit, a
+  seat's stop, its own exit), always before the run's process is waited
+  on (see STANDING ORDERS: never a group whose leader was reaped) — and
+  the daemon takes back its callback tokens: those of the tasks the stop
+  ended, and on the host's tick every token a task of a stopped agent
+  holds there, whatever its row says now (`revoke_tokens_of_agents` — the
+  stopping node's cancelled copies often arrive with the stop, leaving
+  nothing open to end). A request to Hermes or OpenClaw lasts only while its task runs
+  (`agents::while_running`: dropped, its connection closed, once the task
+  is cancelled); a turn either harness already has runs on there — the
+  stop's answer (`not_ended`) and the card (`stopped.reach`,
+  `supervision::harness_reach`) say so, never that nothing runs. A new
+  bridge ends its run on a stop the same way, or says what it can't end. From then nothing
+  of it starts: `start_agent_task` cancels a task of a stopped agent in its
+  own store operation (one an older node queued too), `ORDER_STANDS`
+  carries the stop condition (`stopped_sql("g")` written out — a test
+  keeps them equal), `propose_with` never picks it and refuses a request
+  that names it, `dispatch` refuses it before any policy, `decide_approval`
+  refuses to approve its work, `tool_permission` refuses its calls,
+  `switch_on_here`/`run_now` refuse its orders, its key is REFUSED at the
+  door (`key_access` — never revoked), coordination's `call` refuses it,
+  and messages to it wait in its inbox (`waits_for_start`). A stop FAILS
+  CLOSED: anything but `{"stopped": false}` reads as stopped, in Rust
+  (`AgentStop::from_stored`) and SQL (`stopped_sql`) alike. It syncs on the
+  agents leg by its own stamp (`stop_lww`; a stop rides every page while
+  recent, as a charter does — `sends_again`), and the host ends what is
+  still open there on the runner's tick (`supervision::enforce` →
+  `agent_stop_enforce`) and pauses every order of it still on — one made
+  there that the stopping node never held, or one an older node switched
+  on. A start leaves the orders paused. The runner enforces stops on every
+  turn and never waits on anything slow first: what the host says of its
+  agents' envelopes is read in the background (`refresh_envelopes_soon`,
+  one at a time), never awaited by the turn (`runner_turn`). A MOVE CARRIES
+  THE STOP: the bundle holds `stop` + `stop_at` beside the clearance and
+  charter (`carried_governance`; a stop that can't be read refuses the
+  pack), and `install` settles it by `stop_lww` (`agent_stop_adopt`; one
+  carried with a stamp the node doesn't take stands in for none, under the
+  oldest stamp) BEFORE the agent lives there — so a stopped agent moved
+  before the agents leg brings the stop lands stopped (its key refused,
+  nothing of it started), and a start made since still wins. A node that doesn't publish `roles.agent_stop`
+  (`STOP_ROLE`) is never handed an agent (`move_refusal`); the roster and
+  the stop's answer say when one hosts it. THE ROSTER (`/v1/agents/roster`)
+  and THE DIGEST (`/v1/agents/digest`, `/digest/seen`) are the owner's
+  (`require_owner`; `/v1/agents` is on the ember deny list; in no key
+  table), built off the runtime in the request's read scope, with a few
+  reads for all agents and only index searches per agent
+  (`test_the_supervision_reads_search_indexes` — a new read there gets a
+  plan check); how an agent is set up (charter, spend, clearance, boards,
+  envelope) shows only with the viewer's vault open, as on the rest of the
+  Agents page, and every line goes through the vault (`episode_guard`,
+  `scope_guard`, `sensitive`; spend only with the vault open; a board
+  entry's line — a proposal's target is the agent's words — only when its
+  labels, READ AGAIN as the digest is read, hold nothing of the vault,
+  `shown_while_locked`) — never a count of what was left out. NO LIMIT
+  HIDES WHAT RUNS OR WHAT MOVED: a card lists every running task
+  (`agent_open_tasks`) and a page of the waiting ones with their full count
+  (`queued_total`), and a page of the approvals waiting on its agent with
+  theirs (`approvals_total`) — every card's from ONE walk of the pending
+  approvals (`pending_approvals_by_agent`, ranked per agent; never a read
+  per agent, which walked the whole backlog again for each —
+  `test_every_agents_approvals_are_read_in_one_walk_however_many_agents`);
+  the digest's counts are every item, listed or
+  not — approvals by `pending_approvals_page` (filtered for the viewer
+  BEFORE the limit, counted by a statement of its own; never
+  `pending_approvals`, which keeps the newest hundred), waiting board
+  entries by one count with the vault open. A run "past its limit" is held
+  to its own limit (`run_limit_secs`, the runner's backstop's rule: a
+  procedure's longest run, else its agent's time limit as the agent's HOST
+  holds it — configured here, or published by its host,
+  `roles.agent_limits`, left out of `GET /v1/nodes` while locked; unknown,
+  the longest any agent can have). WHAT MOVED IS DECIDED BY WHEN THIS NODE
+  SAW IT MOVE (`moved_at`, see the schema note — never the sending node's
+  finish or send time: a run finished elsewhere before the owner's last
+  look, synced after it, is news), and comes a PAGE at a time, oldest first (`moved_page` — a page
+  doesn't split a second, stamps having whole seconds, unless that second
+  holds more than a page: then it comes a page at a time too, its runs in
+  this node's row order, then its threads by name (`second_page`), and
+  the mark says how far into it — `<stamp>#<row>#<thread>`; never read
+  whole, nor passed by "I've looked" beyond what was shown — and only once
+  that second has ended: a run finishing later in it keeps its older row
+  and a thread's name is any, so they could sort behind such a mark; a
+  page of the second the digest is read in leaves the mark before it, and
+  `mark_seen` never takes a mark into the current second), and its
+  `as_of` is that page's mark, which "I've looked" sets (`mark_seen`; with
+  none given, the mark of the page a digest would show; never behind the
+  mark held — within a second, the longer stretch of each) — never "now"
+  past a page left unshown. A settled thread stands at its LATEST
+  settling message as this node saw them (`SETTLED_LATEST`: one thread, in
+  one second, for every read and count — never in a second and after it
+  too), with its summary AS IT STANDS: of those its settling messages name,
+  the one not replaced (a thread filed again under `#r<n>` leaves its
+  earlier settling messages naming the replaced summary) — never the
+  greatest id, a hash. Every read
+  for a page is bounded and seeks from where the last stopped, the first
+  page after a mark too (`test_a_page_of_a_crowded_second_costs_
+  the_same_however_many_share_it`). Its reads take only what the viewer
+  may see BEFORE their limit (`threads_settled` filters a summary out of
+  view in its statement), so hidden items never fill a page in place of
+  those after them; the waiting board entries are read a page at a time
+  to the end while the viewer's vault is locked (`board_entries_waiting`'s
+  cursor, a seek on `idx_board_entries_waiting` —
+  `test_a_page_of_waiting_entries_costs_the_same_however_many_wait`), each
+  checked, so entries left out never hide later ones nor go uncounted — a
+  page by a few statements (its entries' own columns, its boards by one
+  read — never a read per entry,
+  `test_waiting_entries_are_read_without_a_statement_per_entry`) and its
+  labels read again at once (`shown_while_locked`). An agent
+  hosted elsewhere shows its envelope AS ITS HOST LAST SAID: the host
+  reads its Claude Code agents' envelopes off the runtime, in the
+  background (start and heartbeat, `refresh_envelopes_soon` →
+  `refresh_envelopes`; the runner's turn never waits on it), keeps them
+  node-local and publishes
+  network, set, held-there and when in its node-list entry
+  (`roles.agent_envelopes`, out of the announce fingerprint) — never hosts,
+  paths or secrets; no word from the host reads as unknown, never as open
+  or held. It is how agents are set up, so `GET /v1/nodes` leaves it out
+  while the viewer's vault is locked. "Since you last looked" is node-local per
+  viewer (`viewer_name`, `supervision.seen.<viewer>` in
+  `consolidation_state`) — deliberately not synced: the viewers it is kept
+  for (keys, sessions) are node-local themselves. Sessions (Claude
+  Code sessions as agents, a later phase) join the roster as agents: a new
+  kind of agent keeps the stop's checks at every start and its key's door.
 - **Ask's outbound guard (0.5.67, hardened 0.5.71):** taint is recorded
   per ask (`ask_log.tainted`) and inherited by later turns; a friend's
   answer taints the ask too (0.5.77, `Flow::friend_taint` — another person

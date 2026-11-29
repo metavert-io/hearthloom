@@ -124,6 +124,9 @@ export function wireApprovals(host, apiPostFn, after) {
 async function load() {
   try {
     data = await api("/v1/agents");
+    // the roster (v80): one card per agent, wherever it lives — one request,
+    // shown locked too (how each is set up only with the vault open)
+    data.roster = await api("/v1/agents/roster").catch(() => null);
     // messages held for your OK (v79): like approvals, they need only you
     const held = await api("/v1/agents/messages?held=true&limit=50").catch(() => ({ messages: [] }));
     data.held_messages = held.messages || [];
@@ -146,19 +149,157 @@ async function load() {
   paint();
 }
 
+/* ————— the roster (v80): every agent at a glance, wherever it lives, and
+   the switch that stops one. Stopping needs only you (the vault may stay
+   shut): everything of it that hasn't ended ends — a running task's process
+   is stopped — its standing orders pause, and nothing of it runs until you
+   start it again (that needs the vault open). Its approvals sit on its card;
+   what's waiting for an agent no card shows stays in the list above. */
+const LIVE = { true: "live", false: "offline" };
+
+function rosterCard(a) {
+  const host = a.host || {};
+  const stopped = a.stopped;
+  const c = a.charter;
+  const cl = a.clearance;
+  const env = a.envelope;
+  const lines = [];
+  if (c) {
+    const spend = c.budget_usd != null
+      ? `budget $${Number(c.spent_usd || 0).toFixed(2)} of $${Number(c.budget_usd).toFixed(2)} this month${
+        Number(c.spent_subscription_usd || 0) > 0
+          ? ` ($${Number(c.spent_subscription_usd).toFixed(2)} estimated (subscription))` : ""}`
+      : "no budget";
+    lines.push(`${c.role ? `${esc(c.role)} · ` : ""}${esc(spend)} · ${c.ask_may_use ? "Ask may use it" : "Ask doesn't use it"}`);
+  }
+  if (cl) {
+    const talk = (cl.talk || []).length ? ` · may message ${esc((cl.talk || []).length)}` : "";
+    lines.push(`reads ${esc(MEMORY_LEVEL[cl.memory]?.[0] || cl.memory)}${
+      (cl.compartments || []).length ? ` (${esc(cl.compartments.join(", "))})` : ""}${talk}`);
+  }
+  if (env?.unknown) {
+    // hosted elsewhere, and its host hasn't said how it holds it
+    lines.push(`envelope: <b>not known here</b> — ${esc(env.why)}`);
+  } else if (env) {
+    const where = env.from_host ? `on ${esc(env.from_host)}` : "on this machine";
+    lines.push(`envelope: network ${esc(env.network)} — ${env.enforced ? `held by the sandbox ${where}`
+      : `<b>not enforced ${where}</b> (treated as open)`}${env.as_of
+      ? ` · as ${esc(env.from_host)} said ${esc(shortTime(env.as_of))} UTC${env.host_live ? "" : " (it's offline now)"}`
+      : ""}`);
+  }
+  if ((a.boards || []).length) {
+    lines.push(`boards: ${a.boards.map((b) => esc(b.name)).join(", ")}`);
+  }
+  const orders = (a.orders || []).map((o) => `
+    <div class="meta">order <b>${esc(o.name)}</b>
+      <span class="agent-status-tag" data-status="${esc(o.state)}">${esc(o.state)}</span>${
+      o.next_run ? ` · next ${esc(shortTime(o.next_run))} UTC` : ""}${o.why && o.state !== "ok" ? ` — ${esc(o.why)}` : ""}</div>`).join("");
+  const unlisted = Number(a.queued_total || 0) - (a.queued || []).length;
+  const tasks = [...(a.running || []), ...(a.queued || [])].map((t) => `
+    <div class="meta"><span class="agent-status-tag" data-status="${esc(t.status)}">${esc(t.status)}</span>
+      ${esc(t.request)}${t.waiting ? ` — ${esc(t.waiting)}` : ""}</div>`).join("")
+    + (unlisted > 0 ? `<div class="meta">and ${esc(unlisted)} more waiting (the newest are listed)</div>` : "");
+  const report = a.last_report
+    ? `<div class="meta">last report: <a href="${esc(a.last_report.link)}">${esc(a.last_report.title)}</a>
+        · ${esc(shortTime(a.last_report.at))} UTC</div>`
+    : `<div class="meta">no report yet</div>`;
+  return `
+  <div class="card roster-card${stopped ? " roster-stopped" : ""}" data-roster="${esc(a.id)}">
+    <div class="task-row" style="align-items:baseline; flex-wrap:wrap">
+      <b>${esc(a.name)}</b><span class="meta">${esc(a.harness_label)} on ${esc(host.node || "an unknown node")}</span>
+      <span class="agent-status-tag" data-status="${host.live ? "running" : "paused"}">${LIVE[!!host.live]}</span>
+      ${depthBadge(a.depth)}
+      ${a.unread ? `<span class="meta">✉ ${esc(a.unread)} unread</span>` : ""}
+      ${stopped
+        ? `<button class="btn roster-start">start it again</button>`
+        : `<button class="btn btn-quiet roster-stop">stop…</button>`}
+    </div>
+    ${stopped ? `<p class="meta roster-stop-why">⏹ <b>Stopped</b> ${esc(shortTime(stopped.at))} UTC — ${esc(stopped.why)}.
+      Nothing of it runs, its key reads nothing, and messages to it wait until you start it again; its standing
+      orders stay paused until you resume them.${stopped.reach ? ` ${esc(stopped.reach)}.` : ""}${host.knows_stop === false
+        ? ` <b>Its host, ${esc(host.node)}, runs an older Hearthloom that doesn't know the stop</b> — update it.` : ""}</p>` : ""}
+    ${lines.map((l) => `<div class="meta">${l}</div>`).join("")}
+    ${orders}${report}${tasks}
+    ${(a.approvals || []).length ? `<div class="roster-approvals">${approvalRows(a.approvals, { compact: true })}</div>` : ""}
+    ${Number(a.approvals_total || 0) > (a.approvals || []).length
+      ? `<div class="meta">and ${esc(Number(a.approvals_total) - (a.approvals || []).length)} more waiting for your OK (the newest are listed)</div>` : ""}
+    <p class="meta roster-note" hidden></p>
+  </div>`;
+}
+
+function rosterSection() {
+  const r = data.roster;
+  if (!r || !(r.agents || []).length) return "";
+  return `<div class="section-title" style="margin-top:var(--s5)">at a glance
+      <span class="meta" style="font-weight:400">— every agent, wherever it lives${r.locked
+        ? " (unlock the vault to see how each is set up)" : ""}</span></div>
+    ${r.agents.map(rosterCard).join("")}`;
+}
+
+function wireRoster(body) {
+  body.querySelectorAll("[data-roster]").forEach((card) => {
+    const id = card.dataset.roster;
+    const entry = (data.roster?.agents || []).find((a) => a.id === id) || {};
+    const noteEl = card.querySelector(".roster-note");
+    const note = (text) => { noteEl.hidden = false; noteEl.textContent = text; };
+    const stop = card.querySelector(".roster-stop");
+    if (stop) stop.onclick = async () => {
+      const busy = (entry.running || []).length + Number(entry.queued_total ?? (entry.queued || []).length);
+      const why = await confirmDanger({
+        title: `Stop ${entry.name}?`,
+        body: `${busy ? `Everything it's doing or has waiting ends now (${busy} task${busy === 1 ? "" : "s"}) — ${
+          entry.depth === "full" || !entry.depth
+            ? "a running task's process is stopped, with every process it started"
+            : `Hearthloom drops what it handed ${entry.harness_label}, though a turn already there may run on until ${
+              entry.harness_label} ends it`}, and nothing it already changed is undone. ` : ""}`
+          + "Its standing orders pause, Ask can't hand it work, its key reads nothing, and messages to it wait — "
+          + "until you start it again (that needs the vault open). Why, in a few words (optional):",
+        action: "stop it",
+        input: "why (optional)",
+      });
+      if (why === false) return;
+      stop.disabled = true;
+      try {
+        const r = await apiPost("/v1/agents/stop", { id, why: typeof why === "string" ? why : "" });
+        if (r.host_knows_stop === false) {
+          note("Stopped here. Its host runs an older Hearthloom that doesn't know the stop — update it.");
+        }
+      } catch (err) { stop.disabled = false; note(`✗ ${err.message}`); return; }
+      load();
+    };
+    const start = card.querySelector(".roster-start");
+    if (start) start.onclick = async () => {
+      start.disabled = true;
+      try {
+        await apiPost("/v1/agents/start", { id });
+      } catch (err) { start.disabled = false; note(`✗ ${err.message}`); return; }
+      load();
+    };
+  });
+}
+
 function paint() {
   const d = data;
   const body = view.querySelector("#agents-body");
-  const waiting = `<div class="section-title">waiting for your OK</div>
-    <div id="agents-approvals">${approvalRows(d.approvals || [], { compact: (d.held_messages || []).length > 0 })}
-      ${heldMessageRows(d.held_messages || [])}</div>`;
+  // an approval sits on its agent's card in the roster; what no card shows
+  // stays here, with the messages held for your OK
+  const onCards = new Set((d.roster?.agents || []).map((a) => a.id));
+  const loose = (d.approvals || []).filter((a) => !onCards.has(a.agent_id));
+  const rows = `${approvalRows(loose, { compact: true })}${heldMessageRows(d.held_messages || [])}`;
+  const waiting = rows.trim() || !onCards.size
+    ? `<div class="section-title">waiting for your OK</div>
+      <div id="agents-approvals">${rows.trim() ? rows : approvalRows([])}</div>`
+    : "";
   if (d.locked) {
     body.innerHTML = `${waiting}
+      ${rosterSection()}
       <div class="card" style="margin-top:var(--s5)"><b>🔒 Unlock the vault to see or change your agents</b>
         <p class="meta">How your agents are set up — what they can reach, and what they may do without
-        asking — is kept behind the vault (the 🔒 in the top bar). Approving what's waiting above doesn't need it.</p></div>`;
+        asking — is kept behind the vault (the 🔒 in the top bar). Approving what's waiting, and stopping an
+        agent, don't need it.</p></div>`;
     wireApprovals(body, apiPost, load);
     wireMessages(body);
+    wireRoster(body);
     return;
   }
   const elsewhere = (d.elsewhere || []).map((e) => `
@@ -171,6 +312,7 @@ function paint() {
       ${ordersSection(e)}
       <p class="meta agent-status" hidden></p></div>`).join("");
   body.innerHTML = `${waiting}
+    ${rosterSection()}
     <div class="section-title" style="margin-top:var(--s5)">your agents
       <span class="meta" style="font-weight:400">— on this machine, <b id="agent-node-name">${esc(d.node?.name || "")}</b>
       <button class="linkish" id="agent-node-rename">rename</button></span></div>
@@ -871,6 +1013,7 @@ function activity() {
 function wire(body) {
   wireApprovals(body, apiPost, load);
   wireMessages(body);
+  wireRoster(body);
   const note = (el, text) => { if (el) { el.hidden = false; el.textContent = text; } };
   const post = async (path, payload, noteEl) => {
     try { return await apiPost(path, payload); } catch (err) { note(noteEl, `✗ ${err.message}`); return null; }
@@ -1365,6 +1508,19 @@ export async function mount(target, helpers) {
       rewrites a board; a board reaches agents only through the board (the note routes show it to you alone, and
       its snapshots and trimmed log go to your vault). What one agent wrote counts as outside text for the next —
       an agent's own words from an earlier task too: reading it makes that agent's next actions ask you first.</p>
+    <p class="subhead">"At a glance" shows every agent you have, on whichever of your machines it lives: whether that
+      machine is live, its standing orders and their next runs, its last report, what it's running and what waits
+      for your OK, and its unread messages — and, with the vault open, its charter and spend, clearance, boards and
+      envelope (for an agent on another machine, as that machine last said, and when). "Stop…" is the brake, and
+      needs only you, not the vault: everything the agent is doing or has waiting ends at once (a running task's
+      process is stopped with every process it started; nothing it already changed is undone), its standing orders
+      pause, and until you start it again Ask can't hand it work, its key reads nothing and messages to it wait.
+      Hermes and OpenClaw run a turn they were handed on their own: Hearthloom drops its request and refuses
+      whatever they ask or report afterwards, but only they can end a turn already under way. The stop reaches every
+      one of your machines with the next sync, and the one that hosts the agent ends what runs there and pauses its
+      orders. Starting it again needs the vault open; its orders stay paused until you resume them. The Desk's "your
+      agents" card sums up what moved since you last looked (a page at a time, oldest first — "I've looked" moves
+      past that page only), what's stuck, and what needs you.</p>
     <div id="agents-body"><div class="loading"><span class="spinner"></span> …</div></div>`;
   await load();
 }

@@ -17,6 +17,7 @@ mod ops;
 mod orders;
 mod registry;
 mod repair;
+mod supervision;
 
 use std::path::PathBuf;
 
@@ -859,6 +860,29 @@ enum MailRulesCmd {
 
 #[derive(Subcommand)]
 enum AgentsCmd {
+    /// Every agent you have, wherever it lives: its host and whether it's
+    /// live, whether it's stopped, its standing orders, its last report,
+    /// what it's running and what waits for your OK, its unread messages.
+    /// With the vault unlocked, also its charter and spend, clearance,
+    /// boards and envelope.
+    Roster,
+    /// Stop an agent: every task of it that hasn't ended ends (a running
+    /// one's process is stopped), its standing orders pause, and nothing of
+    /// it runs — Ask can't hand it work, its key reads nothing, messages
+    /// to it wait — until you start it again. Needs only you, not the vault.
+    Stop {
+        /// The agent's id or name.
+        agent: String,
+        /// Why, in your words (shown on its card).
+        #[arg(long)]
+        why: Option<String>,
+    },
+    /// Start a stopped agent again. Its standing orders stay paused until
+    /// you resume them. Needs the vault unlocked.
+    Start {
+        /// The agent's id or name.
+        agent: String,
+    },
     /// The Claude accounts this machine's Claude Code agents run on: your
     /// usual sign-in, plus any extra account you pool. Caps keep agents to
     /// a share of each account's 5-hour and weekly limits.
@@ -2358,6 +2382,24 @@ async fn main() -> Result<()> {
             };
             let client = Client::with_url(home, url.clone())?;
             repair::run(&client, op, as_json, allow_older_nodes).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Roster,
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            supervision::roster(&client, as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Stop { agent, why },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            supervision::stop(&client, &agent, why, as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Start { agent },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            supervision::start(&client, &agent, as_json).await?;
         }
         Cmd::Agents {
             command: AgentsCmd::Accounts { command },

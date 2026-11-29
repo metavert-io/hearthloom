@@ -340,11 +340,12 @@ fn row_to_agent(row: &rusqlite::Row) -> rusqlite::Result<AgentRow> {
 
 const AGENT_COLS: &str =
     "id, name, harness, config, secret_name, key_id, enabled, created_at, updated_at";
-const TASK_COLS: &str = "id, ask_id, agent_id, request, brief, classes, tainted, sensitive, status,
+pub(super) const TASK_COLS: &str =
+    "id, ask_id, agent_id, request, brief, classes, tainted, sensitive, status,
      result, error, node, actions, created_at, updated_at, inputs, outputs, taint_labels,
      brief_limited, brief_labels, preset, chain_from, output_labels, order_id, order_slot";
 
-fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow> {
+pub(super) fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow> {
     Ok(AgentTaskRow {
         id: row.get(0)?,
         ask_id: row.get(1)?,
@@ -1108,6 +1109,21 @@ impl Store {
             if moving {
                 return Ok(TaskStart::NotHere);
             }
+            // ITS AGENT IS STOPPED (v80, store/supervision.rs): nothing of it
+            // starts, here or anywhere — cancelled, saying why, in this same
+            // store operation, so no start passes a stop. One that arrived
+            // queued from a node that doesn't know the stop lands here.
+            if super::supervision::stopped_in(&conn, agent)? {
+                let why = super::supervision::STOPPED_WHY;
+                conn.execute(
+                    "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?3,
+                         finished_at = ?3
+                     WHERE id = ?1 AND status = 'queued'",
+                    rusqlite::params![id, why, now],
+                )?;
+                super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+                return Ok(TaskStart::Cancelled(why));
+            }
         }
         if let Some(order) = &order {
             let held: Option<(String, bool, Option<String>, Option<String>)> = conn
@@ -1442,66 +1458,88 @@ impl Store {
             .collect())
     }
 
+    /// A PAGE OF THE PENDING APPROVALS THE VIEWER MAY SEE, AND HOW MANY THERE
+    /// ARE IN ALL, of every task: those of a task born of a vault-open ask
+    /// only with `include_sensitive`, left out BEFORE the limit (never
+    /// filtered after it, so hidden ones never stand in for those after
+    /// them), the newest `limit` listed and every one counted. For the
+    /// digest, whose counts are every item (`pending_approvals` keeps its
+    /// newest hundred, then filters); the roster's cards, agent by agent,
+    /// read `pending_approvals_by_agent`.
+    pub fn pending_approvals_page(
+        &self,
+        include_sensitive: bool,
+        limit: usize,
+    ) -> Result<(Vec<Value>, usize)> {
+        // a bool, never the caller's text, goes into the statement
+        let seen = if include_sensitive {
+            ""
+        } else {
+            " AND COALESCE(t.sensitive, 0) = 0"
+        };
+        let clause = format!("a.status = 'pending'{seen}");
+        let rows = self.approvals_where(&clause, &[], limit)?;
+        let total: i64 = self.lock().query_row(
+            &format!(
+                "SELECT COUNT(*) FROM agent_approvals a LEFT JOIN agent_tasks t ON t.id = a.task_id
+                 WHERE {clause}"
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((rows, total.max(0) as usize))
+    }
+
     pub fn task_approvals(&self, task_id: &str) -> Result<Vec<Value>> {
         self.approvals_where("a.task_id = ?1", &[task_id], 500)
+    }
+
+    /// THE PENDING APPROVALS THE VIEWER MAY SEE, AGENT BY AGENT — the
+    /// roster's read for every card at once: each agent's newest
+    /// `per_agent` and how many it has in all (`pending_approvals_page`'s
+    /// rule for a task of a vault-open ask), from ONE walk of the pending
+    /// approvals (`approvals_by_agent_sql`) — never a read per agent, each
+    /// of which walked the whole backlog again. An approval whose task isn't
+    /// here belongs to no agent's card.
+    pub fn pending_approvals_by_agent(
+        &self,
+        include_sensitive: bool,
+        per_agent: usize,
+    ) -> Result<std::collections::HashMap<String, (Vec<Value>, usize)>> {
+        // a bool, never the caller's text, goes into the statement
+        let seen = if include_sensitive {
+            ""
+        } else {
+            " AND COALESCE(t.sensitive, 0) = 0"
+        };
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&approvals_by_agent_sql(seen))?;
+        let rows = stmt.query_map([per_agent as i64], |row| {
+            Ok((row_to_approval(row)?, row.get::<_, i64>("total")?))
+        })?;
+        let mut out: std::collections::HashMap<String, (Vec<Value>, usize)> =
+            std::collections::HashMap::new();
+        for row in rows {
+            let (approval, total) = row?;
+            let Some(agent) = approval["agent_id"].as_str().map(String::from) else {
+                continue;
+            };
+            out.entry(agent)
+                .or_insert_with(|| (Vec::new(), total.max(0) as usize))
+                .0
+                .push(approval);
+        }
+        Ok(out)
     }
 
     fn approvals_where(&self, clause: &str, params: &[&str], limit: usize) -> Result<Vec<Value>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT a.id, a.task_id, a.kind, a.class, a.summary, a.detail, a.status, a.decided_by,
-                    a.decided_at, a.created_at, t.request, t.sensitive, t.agent_id, t.brief
+            "SELECT {APPROVAL_COLS}
              FROM agent_approvals a LEFT JOIN agent_tasks t ON t.id = a.task_id
              WHERE {clause} ORDER BY a.created_at DESC LIMIT {limit}"
         ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
-            let detail = row
-                .get::<_, Option<String>>(5)?
-                .and_then(|d| serde_json::from_str::<Value>(&d).ok());
-            let request = row.get::<_, Option<String>>(10)?;
-            let brief = row.get::<_, Option<String>>(13)?;
-            let kind = row.get::<_, String>(2)?;
-            let status = row.get::<_, String>(6)?;
-            // What the owner reads before deciding (a PENDING approval's
-            // card): the whole input, and for a dispatch the task and what
-            // the agent will be told — every character they couldn't see
-            // shown as a mark (unseen.rs), and counted only where shown.
-            // A decided one is history: its input stays short.
-            let pending = status == "pending";
-            let dispatch = kind == "dispatch";
-            let hidden = if pending {
-                detail.as_ref().map_or(0, |d| hidden_in(&d["input"]))
-                    + if dispatch {
-                        request.as_deref().map_or(0, unseen::count)
-                            + brief.as_deref().map_or(0, unseen::count)
-                    } else {
-                        0
-                    }
-            } else {
-                0
-            };
-            let input_shown = detail.as_ref().filter(|_| pending).and_then(shown_input);
-            let detail = detail.map(|d| if pending { d } else { history_detail(d) });
-            Ok(json!({
-                "id": row.get::<_, String>(0)?,
-                "task_id": row.get::<_, String>(1)?,
-                "kind": kind,
-                "class": row.get::<_, Option<String>>(3)?,
-                "summary": unseen::reveal(&row.get::<_, String>(4)?),
-                "input_shown": input_shown,
-                "input_clipped": detail.as_ref().and_then(|d| d["input_chars"].as_u64()),
-                "hidden": hidden,
-                "detail": detail,
-                "status": status,
-                "decided_by": row.get::<_, Option<String>>(7)?,
-                "decided_at": row.get::<_, Option<String>>(8)?,
-                "created_at": row.get::<_, String>(9)?,
-                "request": request.as_deref().map(unseen::reveal),
-                "brief": brief.as_deref().map(unseen::reveal),
-                "sensitive": row.get::<_, Option<i64>>(11)?.unwrap_or(0) != 0,
-                "agent_id": row.get::<_, Option<String>>(12)?,
-            }))
-        })?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), row_to_approval)?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(Into::into)
     }
@@ -1793,13 +1831,25 @@ impl Store {
         let id_of = |row: &Value| row.get("id").and_then(|v| v.as_str()).map(String::from);
         let mut sent: std::collections::HashSet<String> =
             governance.iter().filter_map(id_of).collect();
+        // So does a STOP (v80, store/supervision.rs), by the same rule on its
+        // own stamp: a node that couldn't take it yet must not keep running
+        // the agent once its cursor is past the page that carried it.
         for row in rows_of(
-            "SELECT * FROM governance WHERE charter IS NOT NULL AND charter_at > ?1
+            "SELECT * FROM governance
+             WHERE (charter IS NOT NULL AND charter_at > ?1)
+                OR (stop IS NOT NULL AND stop_at > ?1)
              ORDER BY id",
             &super::charters::sends_again_after(),
         )? {
-            let at = row.get("charter_at").and_then(|v| v.as_str()).unwrap_or("");
-            if super::charters::sends_again(at) && id_of(&row).is_some_and(|id| sent.insert(id)) {
+            let stamp = |c: &str| {
+                row.get(c)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string()
+            };
+            let again = super::charters::sends_again(&stamp("charter_at"))
+                || super::charters::sends_again(&stamp("stop_at"));
+            if again && id_of(&row).is_some_and(|id| sent.insert(id)) {
                 governance.push(row);
             }
         }
@@ -1810,8 +1860,8 @@ impl Store {
     }
 
     /// Last-writer-wins by `updated_at`, per row — except an agent's
-    /// clearance and charter, each by its own stamp (`clearance_at`,
-    /// `charter_at`). A decided approval is never reopened by a stale
+    /// clearance, charter and stop, each by its own stamp (`clearance_at`,
+    /// `charter_at`, `stop_at`). A decided approval is never reopened by a stale
     /// pending copy (its stamp is newer).
     pub fn agents_sync_apply(&self, batch: &Value) -> Result<usize> {
         const TABLES: &[(&str, &str, &[&str])] = &[
@@ -1997,6 +2047,12 @@ impl Store {
                         (id, text("charter"), text("charter_at"))
                     {
                         applied += super::charters::charter_lww(&tx, id, raw, at)?;
+                    }
+                    // the stop (v80): by its own stamp too. A sender that
+                    // sends none — a node from before the stop — leaves it
+                    // as it is: its row never starts a stopped agent again.
+                    if let (Some(id), Some(raw), Some(at)) = (id, text("stop"), text("stop_at")) {
+                        applied += super::supervision::stop_lww(&tx, id, raw, at)?;
                     }
                 }
             }
@@ -2199,6 +2255,86 @@ fn shown_input(detail: &Value) -> Option<Value> {
         Value::Object(map) => Value::Array(map.iter().map(|(k, v)| field(k, v)).collect()),
         other => json!([field("", other)]),
     })
+}
+
+/// An approval's columns as `row_to_approval` reads them (`a` the approval,
+/// `t` its task).
+const APPROVAL_COLS: &str =
+    "a.id, a.task_id, a.kind, a.class, a.summary, a.detail, a.status, a.decided_by,
+     a.decided_at, a.created_at, t.request, t.sensitive, t.agent_id, t.brief";
+
+/// The pending approvals of every agent, its newest `?1` (ordered by
+/// agent, then newest first), each with `total`, how many its agent has —
+/// `seen` the caller's filter on `t` (a vault-open ask's tasks). ONE walk
+/// of the pending approvals (`idx_agent_approvals_status`, each task by its
+/// key), ranked by their ids alone — never their detail, which can be long
+/// — in one sort (both numbers over one window), then each listed one read
+/// whole by its key.
+pub(crate) fn approvals_by_agent_sql(seen: &str) -> String {
+    format!(
+        "SELECT {APPROVAL_COLS}, ranked.total AS total
+         FROM (SELECT a.id AS id,
+                      ROW_NUMBER() OVER w AS n,
+                      COUNT(*) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING
+                                       AND UNBOUNDED FOLLOWING) AS total
+                 FROM agent_approvals a JOIN agent_tasks t ON t.id = a.task_id
+                WHERE a.status = 'pending'{seen}
+               WINDOW w AS (PARTITION BY t.agent_id ORDER BY a.created_at DESC)) ranked
+         JOIN agent_approvals a ON a.id = ranked.id
+         LEFT JOIN agent_tasks t ON t.id = a.task_id
+         WHERE ranked.n <= ?1
+         ORDER BY t.agent_id, a.created_at DESC"
+    )
+}
+
+/// An approval as its card shows it (`APPROVAL_COLS`, in that order).
+fn row_to_approval(row: &rusqlite::Row) -> rusqlite::Result<Value> {
+    let detail = row
+        .get::<_, Option<String>>(5)?
+        .and_then(|d| serde_json::from_str::<Value>(&d).ok());
+    let request = row.get::<_, Option<String>>(10)?;
+    let brief = row.get::<_, Option<String>>(13)?;
+    let kind = row.get::<_, String>(2)?;
+    let status = row.get::<_, String>(6)?;
+    // What the owner reads before deciding (a PENDING approval's card): the
+    // whole input, and for a dispatch the task and what the agent will be
+    // told — every character they couldn't see shown as a mark (unseen.rs),
+    // and counted only where shown. A decided one is history: its input
+    // stays short.
+    let pending = status == "pending";
+    let dispatch = kind == "dispatch";
+    let hidden = if pending {
+        detail.as_ref().map_or(0, |d| hidden_in(&d["input"]))
+            + if dispatch {
+                request.as_deref().map_or(0, unseen::count)
+                    + brief.as_deref().map_or(0, unseen::count)
+            } else {
+                0
+            }
+    } else {
+        0
+    };
+    let input_shown = detail.as_ref().filter(|_| pending).and_then(shown_input);
+    let detail = detail.map(|d| if pending { d } else { history_detail(d) });
+    Ok(json!({
+        "id": row.get::<_, String>(0)?,
+        "task_id": row.get::<_, String>(1)?,
+        "kind": kind,
+        "class": row.get::<_, Option<String>>(3)?,
+        "summary": unseen::reveal(&row.get::<_, String>(4)?),
+        "input_shown": input_shown,
+        "input_clipped": detail.as_ref().and_then(|d| d["input_chars"].as_u64()),
+        "hidden": hidden,
+        "detail": detail,
+        "status": status,
+        "decided_by": row.get::<_, Option<String>>(7)?,
+        "decided_at": row.get::<_, Option<String>>(8)?,
+        "created_at": row.get::<_, String>(9)?,
+        "request": request.as_deref().map(unseen::reveal),
+        "brief": brief.as_deref().map(unseen::reveal),
+        "sensitive": row.get::<_, Option<i64>>(11)?.unwrap_or(0) != 0,
+        "agent_id": row.get::<_, Option<String>>(12)?,
+    }))
 }
 
 /// Unseen characters anywhere in a JSON value's strings.

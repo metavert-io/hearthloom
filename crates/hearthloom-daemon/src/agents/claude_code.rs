@@ -463,7 +463,8 @@ pub async fn run(
     // adds the account's Claude Code home, or the key for the fallback;
     // the envelope adds the run secrets it names, and nothing else; a
     // fetch's temp folder is its scratch folder.
-    let mut child = tokio::process::Command::new(&claude)
+    let mut command = tokio::process::Command::new(&claude);
+    command
         .env_clear()
         .envs(crate::child_env::inherited())
         .envs(plan.secrets.iter().cloned())
@@ -474,9 +475,16 @@ pub async fn run(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    // NOTHING THE RUN STARTS OUTLIVES IT: Claude Code leads a session of
+    // its own, and the commands it runs share its process group, which is
+    // killed at every end — a stop, its time limit, a seat's stop, and its
+    // own exit (what a command left running in the background goes too)
+    crate::child_env::own_session(&mut command);
+    let mut child = command
         .spawn()
         .with_context(|| format!("starting {}", claude.display()))?;
+    let pid = child.id();
     let stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
     let watch = std::sync::Arc::new(std::sync::Mutex::new(Watch::default()));
@@ -507,24 +515,47 @@ pub async fn run(
         err
     });
     let started = std::time::Instant::now();
+    // the run and everything it started
+    let end = |child: &mut tokio::process::Child| {
+        crate::child_env::kill_group(pid);
+        child.start_kill()
+    };
     let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break Some(status);
+        // ended? asked WITHOUT waiting on it: until it is waited on, its pid
+        // — and its group's id — stay its own
+        let ended = match crate::child_env::ended_unreaped(pid) {
+            Ok(ended) => ended,
+            Err(e) => {
+                let _ = end(&mut child);
+                let _ = child.wait().await;
+                return Err(e.into());
+            }
+        };
+        if ended {
+            // it ended on its own: what it left running in its group goes
+            // with it (and so can't hold its output open below) — signalled
+            // BEFORE it is waited on, never after (`kill_group`)
+            crate::child_env::kill_group(pid);
+            break Some(child.wait().await?);
         }
         if started.elapsed() > timeout {
-            let _ = child.kill().await;
+            let _ = end(&mut child);
+            let _ = child.wait().await;
             break None;
         }
-        // stopped from the UI → stop the process
+        // stopped from the UI (or its agent stopped) → stop the process and
+        // every process it started
         if !matches!(state.store.agent_task(&task.id), Ok(Some(t)) if t.status == "running") {
-            let _ = child.kill().await;
+            let _ = end(&mut child);
+            let _ = child.wait().await;
             let _ = std::fs::remove_file(&config_path);
             return Err(anyhow!("stopped"));
         }
         let stop = watch.lock().unwrap_or_else(|p| p.into_inner()).stop.take();
         match stop {
             Some(Stop::ApiKey(source)) => {
-                let _ = child.kill().await;
+                let _ = end(&mut child);
+                let _ = child.wait().await;
                 let _ = std::fs::remove_file(&config_path);
                 return Err(anyhow!(
                     "Claude Code was about to bill an API key ({source}) instead of {}; \
@@ -533,7 +564,8 @@ pub async fn run(
                 ));
             }
             Some(Stop::Cap) => {
-                let _ = child.kill().await;
+                let _ = end(&mut child);
+                let _ = child.wait().await;
                 let _ = std::fs::remove_file(&config_path);
                 let account = seat.account.clone().expect("a cap stop has an account");
                 let now = chrono::Utc::now().timestamp();
@@ -559,6 +591,8 @@ pub async fn run(
         }
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
     };
+    // its group was ended before it was waited on, whichever way it ended:
+    // never signalled again now that its pid is free
     let _ = std::fs::remove_file(&config_path);
     let out = reader.await.unwrap_or_default();
     let err = errs.await.unwrap_or_default();

@@ -180,6 +180,32 @@ reaches a model. A draft is written on the machine that watches Gmail and
 saved in Gmail's Drafts folder over its IMAP connection — no Google
 sign-in — and is never sent. `--json` everywhere.
 
+### `agents roster`, `agents stop`, `agents start` — every agent, and the brake
+
+```
+hearthloom agents roster                         # every agent, wherever it lives
+hearthloom agents roster --json                  # the object the Agents page reads
+hearthloom agents stop research-agent --why "checking its spend"
+hearthloom agents start research-agent           # needs the vault unlocked
+```
+
+The roster shows each agent's host and whether it is live, whether it is
+stopped and why, its standing orders (state, next run), its last report,
+everything it's running, the newest of what waits (and how many wait in
+all), what waits for your OK, and its unread messages; with the vault
+unlocked also its charter and this month's spend, clearance, boards and
+envelope — for an agent on another machine, as that machine last said.
+`stop` needs only you, not the vault: everything the agent is doing or has
+waiting ends (a running task's process is stopped with every process it
+started — nothing it already changed is undone), its standing orders
+pause, and until `start` Ask can't hand it work, its key reads nothing and
+messages to it wait. For a Hermes or OpenClaw agent, `stop` also says what
+it couldn't end: a turn the harness already had may run on there until the
+harness ends it. The stop reaches your other machines with the next sync.
+`start` needs the vault unlocked and leaves the standing
+orders paused (`hearthloom orders resume <order>`). A name works where only
+one agent has it; otherwise give the id.
+
 ### `agents accounts` — the Claude accounts agents run on
 
 ```

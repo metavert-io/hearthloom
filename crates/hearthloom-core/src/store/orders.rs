@@ -282,13 +282,18 @@ pub struct OrderTask<'a> {
     pub consumed: &'a [String],
 }
 
-/// THE ORDER STANDS FOR A NODE: on, its agent's, its host that node, and
-/// the agent directory there naming that node as the agent's live host.
-/// `?1` order, `?2` agent, `?3` node.
-const ORDER_STANDS: &str = "SELECT 1 FROM orders o WHERE o.id = ?1 AND o.agent_id = ?2
+/// THE ORDER STANDS FOR A NODE: on, its agent's, its host that node, the
+/// agent directory there naming that node as the agent's live host, and its
+/// agent not stopped (v80 — `supervision::stopped_sql("g")` written out, a
+/// test keeps the two the same; read in the same transaction as the run it
+/// makes). `?1` order, `?2` agent, `?3` node.
+pub(crate) const ORDER_STANDS: &str = "SELECT 1 FROM orders o WHERE o.id = ?1 AND o.agent_id = ?2
        AND o.enabled = 1 AND o.host = ?3
        AND EXISTS (SELECT 1 FROM agent_directory d
-                   WHERE d.agent_id = o.agent_id AND d.node_id = ?3 AND d.removed = 0)";
+                   WHERE d.agent_id = o.agent_id AND d.node_id = ?3 AND d.removed = 0)
+       AND NOT EXISTS (SELECT 1 FROM governance g WHERE g.id = o.agent_id
+                   AND g.stop IS NOT NULL
+                   AND (json_valid(g.stop) = 0 OR json_type(g.stop, '$.stopped') IS NOT 'false'))";
 
 /// AN ORDER'S GENERATION, of the order row `o`: where and since when it was
 /// last switched on (`<host>@<resumed_at>`). Each run keeps the one it was
@@ -393,6 +398,51 @@ fn cancel_unstarted(
         }
     }
     Ok(cancelled)
+}
+
+/// Switch every order of an agent off — each journaled, its stamp moved
+/// past its own, so the pause reaches every node — and cancel the runs of
+/// its orders that haven't started. Call inside the caller's transaction
+/// (`pause_agent_orders`, and the stop switch — store/supervision.rs). The
+/// number of orders paused.
+pub(crate) fn pause_orders_in(
+    conn: &rusqlite::Connection,
+    actor: &Actor,
+    agent_id: &str,
+    why: &str,
+) -> Result<usize> {
+    let on: Vec<(String, String)> = {
+        let mut stmt =
+            conn.prepare("SELECT id, updated_at FROM orders WHERE agent_id = ?1 AND enabled = 1")?;
+        let rows = stmt.query_map([agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for (id, updated_at) in &on {
+        let at = super::repair::stamp_after(updated_at);
+        conn.execute(
+            "UPDATE orders SET enabled = 0, updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![id, at],
+        )?;
+        super::journal_row(conn, actor, "order", "orders", id, "update")?;
+        record_mutation(
+            conn,
+            actor,
+            "order_paused",
+            &format!("order_paused:{id}:{at}"),
+            &json!({"id": id, "why": why}),
+        )?;
+    }
+    let all: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT id FROM orders WHERE agent_id = ?1
+             UNION SELECT DISTINCT order_id FROM agent_tasks
+             WHERE agent_id = ?1 AND order_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([agent_id], |r| r.get(0))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    cancel_unstarted(conn, actor, &all, why)?;
+    Ok(on.len())
 }
 
 impl Store {
@@ -629,39 +679,9 @@ impl Store {
                 ));
             }
         }
-        let on: Vec<(String, String)> = {
-            let mut stmt = tx
-                .prepare("SELECT id, updated_at FROM orders WHERE agent_id = ?1 AND enabled = 1")?;
-            let rows = stmt.query_map([agent_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
-        for (id, updated_at) in &on {
-            let at = super::repair::stamp_after(updated_at);
-            tx.execute(
-                "UPDATE orders SET enabled = 0, updated_at = ?2 WHERE id = ?1",
-                rusqlite::params![id, at],
-            )?;
-            super::journal_row(&tx, actor, "order", "orders", id, "update")?;
-            record_mutation(
-                &tx,
-                actor,
-                "order_paused",
-                &format!("order_paused:{id}:{at}"),
-                &json!({"id": id, "why": why}),
-            )?;
-        }
-        let all: Vec<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM orders WHERE agent_id = ?1
-                 UNION SELECT DISTINCT order_id FROM agent_tasks
-                 WHERE agent_id = ?1 AND order_id IS NOT NULL",
-            )?;
-            let rows = stmt.query_map([agent_id], |r| r.get(0))?;
-            rows.collect::<std::result::Result<_, _>>()?
-        };
-        cancel_unstarted(&tx, actor, &all, why)?;
+        let paused = pause_orders_in(&tx, actor, agent_id, why)?;
         tx.commit()?;
-        Ok(on.len())
+        Ok(paused)
     }
 
     /* ————— its runs ————— */

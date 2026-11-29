@@ -240,11 +240,12 @@ impl MessageRow {
     }
 }
 
-const MESSAGE_COLS: &str = "id, thread, sender, sender_name, recipient, recipient_name, body, \
+pub(super) const MESSAGE_COLS: &str =
+    "id, thread, sender, sender_name, recipient, recipient_name, body, \
      labels, status, reason, task_id, settles, summary_episode, sent_at, read_at, acked_at, \
      updated_at";
 
-fn row_to_message(row: &rusqlite::Row) -> rusqlite::Result<MessageRow> {
+pub(super) fn row_to_message(row: &rusqlite::Row) -> rusqlite::Result<MessageRow> {
     Ok(MessageRow {
         id: row.get(0)?,
         thread: row.get(1)?,
@@ -344,10 +345,11 @@ impl BoardEntryRow {
     }
 }
 
-const ENTRY_COLS: &str = "id, board_id, writer, writer_name, kind, section, target, body, labels, \
+pub(super) const ENTRY_COLS: &str =
+    "id, board_id, writer, writer_name, kind, section, target, body, labels, \
      status, reason, outcome, task_id, created_at, updated_at";
 
-fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<BoardEntryRow> {
+pub(super) fn row_to_entry(row: &rusqlite::Row) -> rusqlite::Result<BoardEntryRow> {
     Ok(BoardEntryRow {
         id: row.get(0)?,
         board_id: row.get(1)?,
@@ -385,10 +387,10 @@ pub struct NewBoardEntry {
     pub task_id: Option<String>,
 }
 
-const BOARD_COLS: &str =
+pub(super) const BOARD_COLS: &str =
     "id, board, title, compartment, scope, status, path, created_at, updated_at";
 
-fn row_to_board(row: &rusqlite::Row) -> rusqlite::Result<BoardRow> {
+pub(super) fn row_to_board(row: &rusqlite::Row) -> rusqlite::Result<BoardRow> {
     Ok(BoardRow {
         id: row.get(0)?,
         name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
@@ -841,10 +843,14 @@ impl Store {
                 }
                 row = merge_for_good(&row, mine);
             }
+            // the row is replaced: when this node saw it settle its thread
+            // (`moved_at`, node-local — supervision.rs `MOVED_AT_DDL`) is
+            // kept as held here, read before the old row goes
             tx.execute(
                 &format!(
-                    "INSERT OR REPLACE INTO agent_messages ({MESSAGE_COLS})
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"
+                    "INSERT OR REPLACE INTO agent_messages ({MESSAGE_COLS}, moved_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                             (SELECT moved_at FROM agent_messages WHERE id = ?1))"
                 ),
                 rusqlite::params_from_iter((0..17).map(|i| sql_value(&row[i]))),
             )?;

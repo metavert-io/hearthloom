@@ -1364,6 +1364,87 @@ reader ──inbox / board──▶ labels read again ─▶ flow_check ─▶ s
   `propose_post` is a marked entry the owner acts on; Hearthloom posts
   nothing.
 
+### Agents: supervision — the roster, the digest and the stop switch
+
+The owner's view over every agent, and the brake (v80; core
+`store/supervision.rs` stores, daemon `agents/supervision.rs` acts).
+
+- **The stop** is part of the agent's governance row (`governance.stop`,
+  JSON `{stopped, why, by}`), beside its policy, clearance and charter,
+  synced on the agents leg and journaled with them, last-writer-wins by
+  its own stamp (`stop_at`; a tie goes to the stop; a row with no stop —
+  an older node's — leaves it as it is). Only the owner throws it, and
+  never needs the vault for a stop; a start needs the vault open.
+
+```
+owner ──/v1/agents/stop──▶ agent_stop_set (one transaction)
+                            ├─ stop stored (own stamp)
+                            ├─ every unfinished task ─▶ cancelled ─▶ its bridge kills the run's
+                            │                      process group (procedures, Claude Code) or
+                            │                      drops its request (Hermes, OpenClaw)
+                            ├─ approvals waiting on them ─▶ denied
+                            └─ standing orders ─▶ paused (journaled)
+then, everywhere the stop is known:
+  start_agent_task ─▶ cancelled      ORDER_STANDS ─▶ no run
+  Ask / dispatch   ─▶ refused        its key ─▶ refused at the door (not revoked)
+  approvals        ─▶ refused        messages to it ─▶ wait in its inbox
+the host, on its next tick after the agents leg ─▶ supervision::enforce
+                            (open tasks cancelled, orders still on paused,
+                             every callback token of its runs taken back)
+a move ─▶ the bundle carries the stop with its stamp ─▶ installed stopped
+```
+
+  Each run of a procedure or of Claude Code leads a process session of its
+  own, so a stop ends everything it started — its group signalled while
+  the run's process is ended but not yet waited on, never after (its pid,
+  and the group's id, are free then). The runner enforces stops on every
+  turn and never waits on the envelope refresh, which runs in the
+  background. Hermes and OpenClaw run a
+  turn they were handed on their own: the stop drops Hearthloom's request
+  and refuses what they route back or report, and says that a turn
+  already there may run on. A node that doesn't publish `roles.agent_stop`
+  is never handed an agent (the move rule); the roster says when one hosts
+  an agent. Starting it again leaves its orders paused until the owner
+  resumes them.
+- **The roster** (`GET /v1/agents/roster`, the Agents page's "at a
+  glance", `hearthloom agents roster`): one card per agent wherever it
+  lives — harness, host and whether it is live, the stop and why, its
+  standing orders' states and next runs, its last report, every running
+  task and a page of the waiting ones with their full count, a page of its
+  pending approvals with theirs, its unread messages; with the viewer's vault open also its
+  charter and spend, clearance, boards and envelope. An agent's envelope
+  is read where it lives: each node reads those of the Claude Code agents
+  it hosts off the runtime and publishes a summary (network, set, held
+  there, when) in its node-list entry, which other nodes' rosters show as
+  that host last said (and the node list itself, `GET /v1/nodes`, only
+  with the viewer's vault open). A few reads serve every agent; per agent
+  only index searches.
+- **The digest** (`GET /v1/agents/digest`, the Desk's "your agents"):
+  counts of every item, then items — what moved since the viewer last
+  looked (finished runs with their reports, settled threads — a thread
+  settled more than once at its latest settlement, with its summary as it
+  stands; decided by when THIS node saw each run finish or thread settle,
+  `moved_at`, set once by trigger as the row enters that state, written
+  here or synced — never the sending node's event time, so what syncs in
+  late is still news; a page at a
+  time, oldest first — a second holding more than a page comes a page at
+  a time too, and the mark says how far into it, once that second has
+  ended (what moves in it later could sort behind such a mark) — and "I've looked" moves
+  the mark past that page only), what's stuck (failing or waiting orders, runs waiting or overdue
+  — each by its own limit, a procedure's or its agent's as its host holds
+  it, published in the node list —,
+  budgets near their limit), what needs the owner (approvals, proposed
+  posts and held entries on boards, held sends). "Last looked" is
+  node-local per viewer. Every line passes the vault: a locked viewer sees
+  no private memory, no task of a vault-open ask, no vaulted board, no
+  board entry carrying what the vault now holds, and no spend, and nothing
+  is counted for what it can't see; what it can't see is never read in
+  place of what it can (hidden threads and approvals are left out before a
+  read's limit, waiting entries are read to the end while locked, a page
+  at a time by a few statements; with the vault open they are counted by
+  one). Each page is a bounded read that
+  seeks from where the last one stopped, never the whole backlog again.
+
 ### Trust in content
 
 Agent-proposed memories go to `quarantine` and wait for the user; once
@@ -1584,6 +1665,9 @@ history are in `CLAUDE.md` and the design log.
 - Agents talk only through Hearthloom: the server names every sender, a
   talk list bounds whom an agent may message, every send is decided, and
   reading another agent's words taints like reading the record.
+- The owner's stop holds wherever the agent could start: every task start,
+  every order run, every hand-off and its key's door check it, and a stop
+  that can't be read is a stop.
 - Enforcement lives in the store and the tool layer, not in a prompt.
 
 **Cognition**
