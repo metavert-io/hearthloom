@@ -261,6 +261,7 @@ or a peer's request.
   finished; one another machine made before it heard of the first is
   cancelled instead of starting. An edit made from an order as it was
   before a pause or another change reached it is refused — look again.
+  An order still on for a machine its agent has left is resumed where the agent lives (no pause first), and a procedure's "run now" works only there.
 - **Triggers** (new memories of a source, a notification from a named
   origin whose key starts with a prefix, or an event this node publishes
   on its bus) fire at most once in their interval and hand the run only
@@ -280,7 +281,7 @@ or a peer's request.
   it another trigger or none.
 - **Pausing or deleting ends what hasn't started**: a run still waiting
   (for its budget, an account, or your OK) is cancelled when its order is
-  paused or deleted. A resume starts fresh: no slot from before it runs,
+  paused or deleted, and the OK it waited for is withdrawn. A resume starts fresh: no slot from before it runs,
   and no run made before it — or on another machine — starts, whatever
   the machines' clocks say.
 - **Moving the agent pauses its orders**: the move first marks the agent

@@ -1773,7 +1773,7 @@ the design log 2026-07-14.
   read again where and when it is handed on (`labels_read_again`, as
   dispatch does: they were recorded where the fetch ran, and a label's
   Projects are that node's ids), quoted inside
-  defused `<fetched>` tags, and is then TAINTED by it — `decide` and the
+  defused `<fetched>` tags (`chained_brief` fits `TASK_BRIEF_CHARS` whole, so the closing tag is never cut), handed on ONCE (`claim_chained_task`: one store operation), and is then TAINTED by it — `decide` and the
   taint rule are NOT relaxed; trusting labelled chains is a later,
   separately reviewed change. EVERY node of the owner's seen in the last
   30 days must publish `roles.agent_presets` (`chain::presets_unknown_to`,
@@ -1809,7 +1809,7 @@ the design log 2026-07-14.
   it was last SWITCHED ON on (made on, resumed, given to another agent —
   `checked_input` → `switch_on_here`: only where the agent lives and the
   agent directory names this node; the store records `host` and
-  `resumed_at`, the clock). A run is made (`create_order_task`) and started
+  `resumed_at`, the clock; a resume where the agent lives moves an order still on for another node here). A run is made (`create_order_task`) and started
   (`Store::start_agent_task`) only while the order STANDS for that node —
   on, its agent's, `host` = the node, the directory there naming it live
   (`ORDER_STANDS`) — checked IN THE SAME STORE OPERATION as the write, so
@@ -1819,9 +1819,9 @@ the design log 2026-07-14.
   an agent task with `order_id` + `order_slot` and the id
   `order_task_id(order, slot)`, made only if absent — never a random id.
   Only the host fires (`orders::tick`, `Host::Here` + `host`); elsewhere it
-  waits and a quiet host is escalated. SWITCHING AN ORDER OFF (pause,
+  waits and a quiet host is escalated. A procedure's run is decided only where its agent is kept (`fire` refuses a directory copy: the envelope is node-local). SWITCHING AN ORDER OFF (pause,
   delete, another agent, a move) cancels its runs that haven't started
-  (`cancel_unstarted`), and a resume starts fresh: no slot before
+  (`cancel_unstarted`, denying the approvals they wait on, each stamped past its own), and a resume starts fresh: no slot before
   `resumed_at` runs, and a run keeps the GENERATION it was made in
   (`agent_tasks.order_gen` = `ORDER_GEN`, `<host>@<resumed_at>`, read in
   the transaction that makes it; every switch-on stamps its node's clock,

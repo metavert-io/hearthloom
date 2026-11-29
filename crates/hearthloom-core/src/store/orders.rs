@@ -126,7 +126,8 @@ pub struct OrderIn {
     pub needs: Vec<String>,
     pub enabled: bool,
     /// The node switching it on (this node, where its agent lives): taken
-    /// only when this write switches it on.
+    /// only when this write switches it on — from off, onto another agent,
+    /// or, while it is on, onto this node from another.
     pub host: Option<String>,
     /// An edit: the order as it was read when the edit was made. The edit is
     /// refused when the order holds anything else by the time it is written
@@ -368,7 +369,12 @@ fn record_since(conn: &rusqlite::Connection, id: &str, host: &str, since: &str) 
 }
 
 /// Cancel the runs of these orders that haven't started (made, or waiting
-/// in the queue), journaled. Call with the store lock held.
+/// in the queue), journaled, and deny the approvals waiting on them — a run
+/// that can never start leaves no "waiting for your OK" behind, whose
+/// approve would fail and whose "don't" would write over why it ended. Each
+/// is stamped past its own stamp (stamps have whole seconds, and the agents
+/// leg keeps only a newer row), so the close reaches every node. Call with
+/// the store lock held.
 fn cancel_unstarted(
     conn: &rusqlite::Connection,
     actor: &Actor,
@@ -395,6 +401,31 @@ fn cancel_unstarted(
             )?;
             super::journal_row(conn, actor, "agent_task", "agent_tasks", &id, "update")?;
             cancelled += 1;
+            let waiting: Vec<(String, String)> = {
+                let mut stmt = conn.prepare(
+                    "SELECT id, updated_at FROM agent_approvals
+                     WHERE task_id = ?1 AND status = 'pending'",
+                )?;
+                let rows = stmt.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<std::result::Result<_, _>>()?
+            };
+            for (approval, stamped) in waiting {
+                let at = super::repair::stamp_after(&stamped);
+                conn.execute(
+                    "UPDATE agent_approvals SET status = 'denied', decided_by = ?2,
+                         decided_at = ?3, updated_at = ?3
+                     WHERE id = ?1 AND status = 'pending'",
+                    rusqlite::params![approval, actor.actor, at],
+                )?;
+                super::journal_row(
+                    conn,
+                    actor,
+                    "agent_approval",
+                    "agent_approvals",
+                    &approval,
+                    "update",
+                )?;
+            }
         }
     }
     Ok(cancelled)
@@ -531,10 +562,11 @@ impl Store {
 
     /// Replace an order's fields (its id and creation stay). The stamp
     /// moves past the one it replaces, so the edit wins on every node. An
-    /// edit that switches it ON (from off, or onto another agent) takes
-    /// `input.host` and starts fresh from now; one that switches it OFF
-    /// (or gives it to another agent) cancels its runs that haven't
-    /// started. Any other edit keeps where and since when it runs.
+    /// edit that switches it ON (from off, onto another agent, or — on
+    /// already — onto another host) takes `input.host` and starts fresh
+    /// from now; one that switches it OFF (or gives it to another agent,
+    /// or another host) cancels its runs that haven't started. Any other
+    /// edit keeps where and since when it runs.
     ///
     /// ONE TRANSACTION: the order is read, compared with what the edit was
     /// made from (`input.based_on`, the whole row — a peer's change can keep
@@ -561,7 +593,17 @@ impl Store {
             ));
         }
         let other_agent = held.agent_id != input.agent_id;
-        let switching_on = input.enabled && (!held.enabled || other_agent);
+        // on already, but for another node: switched on where `input.host`
+        // names (the daemon names a host only for a switch-on — here, a
+        // resume where its agent lives), as a generation of its own
+        let rehosted = input.enabled
+            && held.enabled
+            && !other_agent
+            && input
+                .host
+                .as_deref()
+                .is_some_and(|h| held.host.as_deref() != Some(h));
+        let switching_on = input.enabled && (!held.enabled || other_agent || rehosted);
         let switching_off = held.enabled && (!input.enabled || other_agent);
         let at = super::repair::stamp_after(&held.updated_at);
         let host = if switching_on {
@@ -600,9 +642,11 @@ impl Store {
                 resumed_at,
             ],
         )?;
-        if switching_off {
+        if switching_off || rehosted {
             let why = if other_agent {
                 "its standing order now belongs to another agent"
+            } else if rehosted {
+                "its standing order was resumed on another node"
             } else {
                 "its standing order was paused"
             };

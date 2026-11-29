@@ -536,7 +536,7 @@ function orderRow(o) {
         ? `at <code>${esc(p.commit.slice(0, 12))}</code>` : "— no commit approved yet"}</div>` : ""}
       <div class="tend-actions">
         <button class="btn btn-quiet order-run">run now</button>
-        <button class="btn btn-quiet order-toggle">${ord.enabled ? "pause" : "resume"}</button>
+        <button class="btn btn-quiet order-toggle">${o.resume_here ? "resume here" : ord.enabled ? "pause" : "resume"}</button>
         ${p ? `<button class="btn btn-quiet order-review">review its procedure…</button>
           <button class="btn btn-quiet order-inputs">its inputs changed</button>` : ""}
         <button class="btn btn-quiet order-delete">delete…</button>
@@ -1432,9 +1432,12 @@ function wireOrders(body, post, note) {
       if (card) after(card.task?.status === "proposed" ? "a run was made — it waits for your OK above"
         : card.task?.status === "refused" ? `refused: ${card.task.error || "your rules don't allow it"}` : "a run was made");
     };
+    // on, but for another node while its agent lives here: resumed here,
+    // it moves here (never a pause first)
+    const pausing = order.order.enabled && !order.resume_here;
     row.querySelector(".order-toggle").onclick = async () => {
-      if (await post(at(order.order.enabled ? "/pause" : "/resume"), {}, rowNote)) {
-        after(order.order.enabled ? "paused" : "resumed — its latest slot runs once");
+      if (await post(at(pausing ? "/pause" : "/resume"), {}, rowNote)) {
+        after(pausing ? "paused" : "resumed — its latest slot runs once");
       }
     };
     const inputs = row.querySelector(".order-inputs");

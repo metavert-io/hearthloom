@@ -1383,7 +1383,7 @@ async function renderAgents() {
   setNav("agents");
   view.innerHTML = `<div class="loading"><span class="spinner"></span> finding your agents…</div>`;
   const { mount } = await import("/assets/agents.js");
-  await mount(view, { api, apiPost, confirmDanger });
+  await mount(view, { api, apiPost, apiDelete, confirmDanger });
 }
 
 async function renderSpend() {

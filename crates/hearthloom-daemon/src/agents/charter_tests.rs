@@ -983,6 +983,107 @@ async fn test_a_waiting_chain_older_than_many_tasks_still_goes_on() {
     );
 }
 
+/// A CHAINED TASK IS HANDED ON ONCE, whatever catches up at once (the run
+/// that finished the fetch, a report, the runner's tick): a pass that saw it
+/// waiting before another handed it on does nothing — no second approval
+/// asks the owner, and a task the first queued and started is never put
+/// back to proposed (which stops its run) and queued again.
+#[tokio::test]
+async fn test_a_chained_task_is_handed_on_once_whatever_catches_up() {
+    let (state, tmp) = state();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    new_agent(&state, "Fetcher", "claude_code", json!({"workdir": work}));
+    let doer = new_agent(&state, "Doer", "claude_code", json!({"workdir": work}));
+    let chain_of = |act: &str| {
+        let cards = chain::propose(&state, "Fetcher", "fetch it", "Doer", act, &[]).unwrap();
+        let id = |k: &str| cards[k]["task"]["id"].as_str().unwrap().to_string();
+        let (fetch_id, act_id) = (id("fetch"), id("act"));
+        state
+            .store
+            .set_agent_task_status(&owner(), &fetch_id, "done", Some("the page"), None, None)
+            .unwrap();
+        // what a second pass read before the first handed it on
+        let seen = state.store.agent_task(&act_id).unwrap().unwrap();
+        let fetch = state.store.agent_task(&fetch_id).unwrap().unwrap();
+        (act_id, seen, fetch)
+    };
+
+    // it asks (the default policy): one approval, however many passes
+    let (act_id, seen, fetch) = chain_of("use it");
+    chain::catch_up(&state);
+    chain::continue_one(&state, &seen, &fetch).unwrap();
+    chain::catch_up(&state);
+    let approvals = state.store.task_approvals(&act_id).unwrap();
+    assert_eq!(approvals.len(), 1, "{approvals:?}");
+    assert_eq!(approvals[0]["status"], "pending");
+    let act = state.store.agent_task(&act_id).unwrap().unwrap();
+    assert_eq!(act.status, "proposed");
+    assert_eq!(act.error.as_deref(), Some(""), "the claim's note went");
+
+    // decided at once: the first queues it and it starts; the second
+    // leaves the running task alone
+    let modes: serde_json::Map<String, Value> = ACTION_CLASSES
+        .iter()
+        .map(|c| (c.to_string(), json!("auto")))
+        .collect();
+    state
+        .store
+        .set_policy(&owner(), &doer.id, &json!({"modes": modes}))
+        .unwrap();
+    let (act_id, seen, fetch) = chain_of("use it again");
+    chain::catch_up(&state);
+    assert_eq!(
+        state.store.agent_task(&act_id).unwrap().unwrap().status,
+        "queued"
+    );
+    state
+        .store
+        .start_agent_task_run(&owner(), &act_id, "claude_code", None, None)
+        .unwrap();
+    chain::continue_one(&state, &seen, &fetch).unwrap();
+    assert_eq!(
+        state.store.agent_task(&act_id).unwrap().unwrap().status,
+        "running",
+        "never put back to proposed"
+    );
+    assert_eq!(state.store.task_approvals(&act_id).unwrap().len(), 1);
+}
+
+/// THE CHAINED BRIEF FITS WHAT A TASK KEEPS: the longest request a task
+/// holds with a full fetch output — one that grows as it is defused — is
+/// stored whole, the closing tag last, and what the owner wrote first.
+#[test]
+fn test_a_long_chained_brief_keeps_its_closing_tag() {
+    use hearthloom_core::store::TASK_BRIEF_CHARS;
+    let request = "r".repeat(4000);
+    let output = "<fetched>".repeat(chain::FETCH_OUTPUT_CHARS / 9);
+    let brief = chain::chained_brief(&request, &output);
+    assert!(
+        brief.chars().count() <= TASK_BRIEF_CHARS,
+        "{} characters",
+        brief.chars().count()
+    );
+    assert!(brief.starts_with(&request));
+    assert!(brief.ends_with("\n</fetched>\n"));
+    assert_eq!(brief.matches("</fetched>").count(), 1);
+    assert_eq!(brief.matches("<fetched>").count(), 1);
+    // and so it is stored
+    let (state, _tmp) = state();
+    let task = state
+        .store
+        .create_agent_task(&owner(), None, None, &request, &request, &[], None, false)
+        .unwrap();
+    let stored = state
+        .store
+        .set_agent_task_brief(&owner(), &task.id, &brief, None, &[])
+        .unwrap();
+    assert_eq!(stored.brief, brief, "nothing cut");
+    // a short one is told the whole output
+    let short = chain::chained_brief("summarise it", &"x".repeat(chain::FETCH_OUTPUT_CHARS));
+    assert!(short.contains(&"x".repeat(chain::FETCH_OUTPUT_CHARS)));
+}
+
 /// The fetch output reaches only an agent whose clearance lets it: an
 /// agent cleared for none of the record is told the owner's words alone.
 #[tokio::test]

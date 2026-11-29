@@ -65,6 +65,20 @@ pub const HARNESSES: &[&str] = &["claude_code", "hermes", "openclaw", "internal"
 
 pub const MODES: &[&str] = &["auto", "ask", "never"];
 
+/// The most of a task's brief a task keeps, in characters (made, or given
+/// a new one). A brief built to carry fenced text (the daemon's
+/// `chain::chained_brief`) fits itself within it, so its closing tag is
+/// never the part cut off.
+pub const TASK_BRIEF_CHARS: usize = 8000;
+
+/// The note a chained task carries while one pass hands its fetch on
+/// (`Store::claim_chained_task`).
+pub const CHAIN_CLAIMED: &str = "waiting: handing on what its fetch task brought back";
+
+/// How long a chained task's claim holds: far longer than handing a fetch
+/// on takes. One older is the claim of a pass that stopped part way.
+const CHAIN_CLAIM_SECS: i64 = 300;
+
 /// Named starting points for the policy matrix.
 pub const PRESETS: &[(&str, &[(&str, &str)])] = &[
     ("cautious", &[]),
@@ -802,7 +816,7 @@ impl Store {
                 ask_id,
                 agent_id,
                 request.chars().take(4000).collect::<String>(),
-                brief.chars().take(8000).collect::<String>(),
+                brief.chars().take(TASK_BRIEF_CHARS).collect::<String>(),
                 json!(classes).to_string(),
                 tainted,
                 sensitive as i64,
@@ -836,7 +850,7 @@ impl Store {
              WHERE id = ?1",
             rusqlite::params![
                 id,
-                brief.chars().take(8000).collect::<String>(),
+                brief.chars().take(TASK_BRIEF_CHARS).collect::<String>(),
                 brief_limited,
                 serde_json::to_string(&brief_labels_kept(brief_labels))?,
                 now_utc(),
@@ -893,6 +907,50 @@ impl Store {
         let rows = stmt.query_map([fetch_id], row_to_task)?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(Into::into)
+    }
+
+    /// CLAIM A CHAINED TASK TO HAND ITS FETCH ON, in one store operation —
+    /// the run that finished the fetch, a report and the runner's tick can
+    /// each catch up at once, and of passes that all saw it waiting only the
+    /// one that claims it goes on: none decides it a second time, nor puts a
+    /// task another queued or started back to proposed. Claimed only while
+    /// it still waits (proposed, taking from a fetch, no dispatch decision —
+    /// every decision leaves an approval) and no other pass holds it: the
+    /// claim (`CHAIN_CLAIMED`, its note) stays until the decision is made
+    /// (`clear_agent_task_note`), and one older than `CHAIN_CLAIM_SECS` —
+    /// its pass stopped part way — is claimed again. True when this call
+    /// claimed it.
+    pub fn claim_chained_task(&self, actor: &Actor, id: &str) -> Result<bool> {
+        let now = now_utc();
+        let stale = (chrono::Utc::now() - chrono::Duration::seconds(CHAIN_CLAIM_SECS))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let conn = self.lock();
+        let claimed = conn.execute(
+            "UPDATE agent_tasks SET error = ?2, updated_at = ?3
+             WHERE id = ?1 AND status = 'proposed' AND chain_from IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM agent_approvals a WHERE a.task_id = ?1)
+               AND (error IS NOT ?2 OR updated_at < ?4)",
+            rusqlite::params![id, CHAIN_CLAIMED, now, stale],
+        )?;
+        if claimed > 0 {
+            super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+        }
+        Ok(claimed > 0)
+    }
+
+    /// Take a note off a task when it still carries that one (a chained
+    /// task's claim, once it is decided): any other — a refusal's reason,
+    /// the runner's — stays. Journaled; the stamp moves.
+    pub fn clear_agent_task_note(&self, actor: &Actor, id: &str, note: &str) -> Result<()> {
+        let conn = self.lock();
+        let cleared = conn.execute(
+            "UPDATE agent_tasks SET error = '', updated_at = ?3 WHERE id = ?1 AND error = ?2",
+            rusqlite::params![id, note, now_utc()],
+        )?;
+        if cleared > 0 {
+            super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+        }
+        Ok(())
     }
 
     /// Chained tasks still waiting for their fetch (`proposed`, with a task
@@ -2427,6 +2485,91 @@ mod tests {
     }
     fn actor() -> Actor {
         Actor::new("human:test")
+    }
+
+    /// A CHAINED TASK IS CLAIMED ONCE: a second claim while the first holds
+    /// is refused; once it is decided (an approval) none is taken; a claim
+    /// a pass left part way is taken again only once it is stale; and a
+    /// task that isn't waiting — queued, or not chained — is never claimed.
+    #[test]
+    fn test_a_chained_task_is_claimed_once_until_its_claim_goes_stale() {
+        let s = store();
+        let made = |chained: bool| {
+            let t = s
+                .create_agent_task(
+                    &actor(),
+                    None,
+                    Some("ag_doer"),
+                    "use it",
+                    "use it",
+                    &[],
+                    None,
+                    false,
+                )
+                .unwrap();
+            if chained {
+                s.set_agent_task_chain(&actor(), &t.id, None, Some("at_fetch"))
+                    .unwrap();
+            }
+            t.id
+        };
+        let id = made(true);
+        assert!(s.claim_chained_task(&actor(), &id).unwrap());
+        assert_eq!(
+            s.agent_task(&id).unwrap().unwrap().error.as_deref(),
+            Some(CHAIN_CLAIMED)
+        );
+        assert!(!s.claim_chained_task(&actor(), &id).unwrap(), "held");
+        // the pass that held it stopped part way: stale, it is claimed again
+        s.lock()
+            .execute(
+                "UPDATE agent_tasks SET updated_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        assert!(s.claim_chained_task(&actor(), &id).unwrap(), "stale");
+        // decided: never claimed again, the claim's note cleared
+        s.add_approval(
+            &id,
+            "dispatch",
+            None,
+            "Doer → use it",
+            &json!({}),
+            "pending",
+            None,
+        )
+        .unwrap();
+        s.clear_agent_task_note(&actor(), &id, CHAIN_CLAIMED)
+            .unwrap();
+        assert_eq!(
+            s.agent_task(&id).unwrap().unwrap().error.as_deref(),
+            Some("")
+        );
+        assert!(!s.claim_chained_task(&actor(), &id).unwrap(), "decided");
+        // another note stays
+        let refused = made(true);
+        s.set_agent_task_status(
+            &actor(),
+            &refused,
+            "refused",
+            None,
+            Some("not allowed"),
+            None,
+        )
+        .unwrap();
+        s.clear_agent_task_note(&actor(), &refused, CHAIN_CLAIMED)
+            .unwrap();
+        assert_eq!(
+            s.agent_task(&refused).unwrap().unwrap().error.as_deref(),
+            Some("not allowed")
+        );
+        assert!(!s.claim_chained_task(&actor(), &refused).unwrap(), "ended");
+        // queued, or not chained: not waiting
+        let queued = made(true);
+        s.set_agent_task_status(&actor(), &queued, "queued", None, None, None)
+            .unwrap();
+        assert!(!s.claim_chained_task(&actor(), &queued).unwrap());
+        assert!(!s.claim_chained_task(&actor(), &made(false)).unwrap());
     }
 
     /// The request path's key lookup searches an index, never the table.
