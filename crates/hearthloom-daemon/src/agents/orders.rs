@@ -1901,6 +1901,8 @@ pub fn view(state: &AppState, order: &OrderRow, now: DateTime<Utc>) -> Value {
 
 /// `view`, where agents live read from the pass's one look (`Hosts`).
 fn view_with(state: &AppState, order: &OrderRow, now: DateTime<Utc>, hosts: &Hosts) -> Value {
+    #[cfg(test)]
+    super::work_for_test("order view");
     let host = hosts.of(state, &order.agent_id);
     let (agent, node, here) = match &host {
         Host::Here(a) | Host::Disabled(a) => (Some(a.clone()), super::node_name(state), true),
@@ -1966,6 +1968,18 @@ pub fn list_view(state: &AppState) -> Result<Value> {
         .filter(|o| matches!(o["state"].as_str(), Some("failing" | "waiting")))
         .count();
     Ok(json!({"orders": orders, "attention": attention, "topics": TRIGGER_TOPICS}))
+}
+
+/// One agent's orders as the owner sees them (`view`) — only its own are
+/// read and viewed, never every order then filtered (Ask's `agent` handle).
+pub fn agent_view(state: &AppState, agent_id: &str, hosts: &Hosts) -> Result<Vec<Value>> {
+    let now = Utc::now();
+    Ok(state
+        .store
+        .orders_of_agent(agent_id)?
+        .iter()
+        .map(|o| view_with(state, o, now, hosts))
+        .collect())
 }
 
 /// One order in full: its view, its recent runs, and — where its agent

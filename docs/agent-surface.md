@@ -620,6 +620,63 @@ All of these are the owner's (`require_owner`), on the ember deny list,
 and in no key's table: no agent, ember, friend, peer or scoped key reaches
 them.
 
+## Ask as coordinator
+
+Ask (the dashboard's Ask panel, `hearthloom query`) can find your agents,
+see what they're doing, hand them work, and draft a plan across several of
+them that you keep on a board. It does this with three read handles of its
+own — not MCP tools; no agent or key reaches them:
+
+| Handle | What it shows |
+| --- | --- |
+| `agents {query?, state?, after?}` | Find: each agent's harness, the node it runs on and whether that node is live, whether it is stopped, its role and strengths, whether Ask may hand it work, running and waiting counts, its last report (title, time, memory id). `query` narrows by words in name, role and strengths; `state` by `usable`, `stopped`, `running`, `waiting`, `idle` or `off`. A result holds as many agents as fit; its last line is then the call for the rest (`after`). A line too long for one (a charter at its limits) is cut there, ending with the `agent` call that shows all of it. |
+| `agent {name, section?, from?}` | Describe one agent: its state and what waits for you (tasks to start, actions to allow, messages held, board entries held or proposed — every one counted), charter, clearance dial (memory level and how many compartments — never which), running and waiting tasks, standing orders and their states, recent reports by memory id, who it may message and its boards. A result holds as much as fits; its last line is then the call for the rest (`section`, `from`), and a line too long for one goes on over the next. |
+| `board {name?, before?, entry?, from?}` | Read: with no name, your boards; with a name, its own text and its newest entries, each with who wrote it (`before` pages back). A page holds as many of the newest entries as fit in one result, each cut with the way to read it whole, and always the way back to earlier ones; `entry` (an entry's id) and `from` (a character to go on from) read a long entry, or the board's own text, whole. |
+
+The rules they keep:
+
+- **Only your own questions.** A question asked with a key that isn't
+  yours (a scoped key allowed to ask) gets an error from all three.
+- **What your Agents page shows you, under your vault.** With the vault
+  locked: no report or task of a vault-open ask, no private board, no
+  board entry carrying what the vault now holds (it shows as withheld), and
+  nothing of how an agent is set up — except the role and strengths of an
+  agent Ask may use, which its prompt already carries. Never a count of
+  what was left out.
+- **"Ask may use" is one rule** — the agent isn't stopped, its charter's
+  switch is on, it is switched on — shared by Ask's prompt, the hand-off
+  (`delegate`) and these handles. A stopped agent is described as stopped
+  and never offered; a hand-off naming it is refused, saying so.
+- **Agents' words taint.** Names, roles, requests and orders are yours; a
+  report or an agent's board entry is that agent's words. Reading one taints
+  the ask exactly as reading mail does: a hand-off after it waits for your
+  OK, and friend handles stay closed. A board read is labelled with the
+  board, so a brief drawn from it reaches only an agent whose clearance
+  names that board.
+
+**Running work** stays `delegate`: through `propose_with` and `decide`, its
+brief under the agent's clearance, as before.
+
+**A plan across agents.** Ask may answer with an `action` block of type
+`plan`:
+
+```action
+{"type": "plan", "title": "Ship the release", "board": "release-board",
+ "steps": [{"agent": "research-agent", "do": "collect what changed",
+            "reports": "a list on the board"}]}
+```
+
+The answer shows a button; clicking it opens a form where you pick a board
+(or make one), read and edit the plan's text, and see whether each agent it
+names is yours, is stopped, and can read that board. Only **post as my
+entry** writes anything: the plan lands as your entry on that board,
+through your own board routes. A new board is made once: a plan longer
+than one entry (8,000 characters) is refused before anything is written,
+and if the post fails after the board was made, the form switches to that
+board, so trying again posts on it. Ask never writes on a board or messages an
+agent. The agents then report progress as their own entries on the board;
+to start a step now, ask Ask to hand it on.
+
 ## What's watchable today
 
 The Integrations page's **agent access** card aggregates the existing

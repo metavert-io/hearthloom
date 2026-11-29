@@ -458,6 +458,17 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// One agent's orders (`idx_orders_agent`), in `orders`' order.
+    pub fn orders_of_agent(&self, agent_id: &str) -> Result<Vec<OrderRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ORDER_COLS} FROM orders WHERE agent_id = ?1 ORDER BY created_at, id"
+        ))?;
+        let rows = stmt.query_map([agent_id], row_to_order)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
     pub fn order(&self, id: &str) -> Result<Option<OrderRow>> {
         let conn = self.lock();
         conn.query_row(

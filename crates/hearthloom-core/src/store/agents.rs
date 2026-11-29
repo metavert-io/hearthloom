@@ -1471,12 +1471,7 @@ impl Store {
         include_sensitive: bool,
         limit: usize,
     ) -> Result<(Vec<Value>, usize)> {
-        // a bool, never the caller's text, goes into the statement
-        let seen = if include_sensitive {
-            ""
-        } else {
-            " AND COALESCE(t.sensitive, 0) = 0"
-        };
+        let seen = pending_seen(include_sensitive);
         let clause = format!("a.status = 'pending'{seen}");
         let rows = self.approvals_where(&clause, &[], limit)?;
         let total: i64 = self.lock().query_row(
@@ -1506,12 +1501,7 @@ impl Store {
         include_sensitive: bool,
         per_agent: usize,
     ) -> Result<std::collections::HashMap<String, (Vec<Value>, usize)>> {
-        // a bool, never the caller's text, goes into the statement
-        let seen = if include_sensitive {
-            ""
-        } else {
-            " AND COALESCE(t.sensitive, 0) = 0"
-        };
+        let seen = pending_seen(include_sensitive);
         let conn = self.lock();
         let mut stmt = conn.prepare(&approvals_by_agent_sql(seen))?;
         let rows = stmt.query_map([per_agent as i64], |row| {
@@ -1530,6 +1520,27 @@ impl Store {
                 .push(approval);
         }
         Ok(out)
+    }
+
+    /// HOW MANY APPROVALS OF ONE AGENT'S TASKS WAIT FOR THE VIEWER'S OK, by
+    /// kind: (tasks to start, actions to allow) — every one counted, none
+    /// listed (Ask's `agent` handle). The viewer's rule for a task of a
+    /// vault-open ask (`pending_seen`, as the roster's and the digest's
+    /// reads) applies BEFORE the count — never the newest hundred
+    /// `pending_approvals` keeps, filtered after. One statement, searching
+    /// the agent's tasks by their index.
+    pub fn pending_approval_counts(
+        &self,
+        agent_id: &str,
+        include_sensitive: bool,
+    ) -> Result<(usize, usize)> {
+        let conn = self.lock();
+        let (starts, all): (i64, i64) = conn.query_row(
+            &pending_counts_of_agent_sql(pending_seen(include_sensitive)),
+            [agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((starts.max(0) as usize, (all - starts).max(0) as usize))
     }
 
     fn approvals_where(&self, clause: &str, params: &[&str], limit: usize) -> Result<Vec<Value>> {
@@ -2270,6 +2281,29 @@ const APPROVAL_COLS: &str =
 /// key), ranked by their ids alone — never their detail, which can be long
 /// — in one sort (both numbers over one window), then each listed one read
 /// whole by its key.
+/// Which pending approvals a viewer may see: those of a task born of a
+/// vault-open ask only with `include_sensitive` (the viewer's vault open).
+/// THE ONE RULE for every read of what waits for the owner — the digest's
+/// page, the roster's cards and Ask's counts. A bool, never the caller's
+/// text, goes into the statement.
+fn pending_seen(include_sensitive: bool) -> &'static str {
+    if include_sensitive {
+        ""
+    } else {
+        " AND COALESCE(t.sensitive, 0) = 0"
+    }
+}
+
+/// One agent's pending approvals the viewer may see (`seen`), counted:
+/// (tasks to start, all of them).
+pub(crate) fn pending_counts_of_agent_sql(seen: &str) -> String {
+    format!(
+        "SELECT COALESCE(SUM(a.kind = 'dispatch'), 0), COUNT(*)
+         FROM agent_tasks t JOIN agent_approvals a ON a.task_id = t.id
+         WHERE t.agent_id = ?1 AND a.status = 'pending'{seen}"
+    )
+}
+
 pub(crate) fn approvals_by_agent_sql(seen: &str) -> String {
     format!(
         "SELECT {APPROVAL_COLS}, ranked.total AS total

@@ -26,6 +26,7 @@ pub mod claude_code;
 pub mod claude_pool;
 pub mod clearance;
 pub mod coordination;
+pub mod coordinator;
 pub mod envelope;
 pub mod hermes;
 pub mod openclaw;
@@ -711,6 +712,8 @@ pub fn hosted_here(state: &AppState, agent_id: &str) -> bool {
 /// Every agent Ask can hand work to: this node's own, then the ones the
 /// directory says live on other nodes.
 pub fn all_agents(state: &AppState) -> Vec<(AgentRow, String)> {
+    #[cfg(test)]
+    work_for_test("agent list");
     let here = node_name(state);
     let mut out: Vec<(AgentRow, String)> = state
         .store
@@ -725,6 +728,25 @@ pub fn all_agents(state: &AppState) -> Vec<(AgentRow, String)> {
         }
     }
     out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times each costly read ran on this thread.
+    static WORK: std::cell::RefCell<std::collections::BTreeMap<&'static str, usize>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Tests: count one costly read on this thread (`work_taken_for_test`).
+#[cfg(test)]
+pub(crate) fn work_for_test(what: &'static str) {
+    WORK.with(|w| *w.borrow_mut().entry(what).or_default() += 1);
+}
+
+/// Tests: the costly reads counted on this thread since the last look.
+#[cfg(test)]
+pub(crate) fn work_taken_for_test() -> std::collections::BTreeMap<&'static str, usize> {
+    WORK.with(|w| std::mem::take(&mut *w.borrow_mut()))
 }
 
 /// Wake the runner (e.g. a task cleared to run arrived by peer sync).
@@ -1168,24 +1190,20 @@ pub fn propose_with(
     // synced with the governance; fails closed): enforced here, where the
     // task is made — never in Ask's prompt.
     // A STOPPED AGENT TAKES NOTHING (v80, supervision.rs): never chosen,
-    // and a request that names it is refused, saying so
+    // and a request that names it is refused, saying so. ONE RULE
+    // (`ask_may_not_use`) for this, Ask's prompt and its roster handles
     let usable: Vec<AgentRow> = agents
         .iter()
-        .filter(|a| state.store.ask_may_use(&a.id) && !state.store.agent_stopped(&a.id))
+        .filter(|a| ask_may_not_use(state, a).is_none())
         .cloned()
         .collect();
     if let Some(off) = named_but_not_usable(&agents, &usable, wanted_agent) {
-        let reason = if state.store.agent_stopped(&off.id) {
-            format!(
-                "{} is stopped; start it again on the Agents page to hand it work",
-                off.name
-            )
-        } else {
+        let reason = ask_may_not_use(state, &off).unwrap_or_else(|| {
             format!(
                 "Ask isn't allowed to use {}; change it on the Agents page",
                 off.name
             )
-        };
+        });
         return refuse_for_ask(
             state, &actor, ask_id, sensitive, request, classes, tainted, reads, &off, &reason,
         );
@@ -1243,15 +1261,45 @@ pub(crate) fn hand_over(
     task_card(state, &task)
 }
 
-/// The enabled agent the owner's words named that Ask may not use — when
-/// no agent Ask may use has that name.
+/// WHY ASK MAY NOT HAND THIS AGENT WORK, if it may not — THE ONE RULE for
+/// `propose_with` (where it is enforced), the agents Ask's prompt lists
+/// (`rlm::agents_prompt_section`) and what its roster handles say ("Ask
+/// may use", `coordinator.rs`), so the three always agree: the owner
+/// stopped it (v80), its charter's "Ask may use" is off (v75; fails
+/// closed), or it is switched off.
+pub fn ask_may_not_use(state: &AppState, agent: &AgentRow) -> Option<String> {
+    if state.store.agent_stopped(&agent.id) {
+        return Some(format!(
+            "{} is stopped; start it again on the Agents page to hand it work",
+            agent.name
+        ));
+    }
+    if !state.store.ask_may_use(&agent.id) {
+        return Some(format!(
+            "Ask isn't allowed to use {}; change it on the Agents page",
+            agent.name
+        ));
+    }
+    if !agent.enabled {
+        return Some(format!(
+            "{} is switched off; switch it on on the Agents page to hand it work",
+            agent.name
+        ));
+    }
+    None
+}
+
+/// The agent the owner's words named that Ask may not use — stopped, not
+/// allowed, or switched off (`ask_may_not_use`) — when no agent Ask may use
+/// has that name: the hand-off is refused, saying why, never given to
+/// another agent.
 fn named_but_not_usable(
     agents: &[AgentRow],
     usable: &[AgentRow],
     wanted: Option<&str>,
 ) -> Option<AgentRow> {
     let name = wanted.map(str::trim).filter(|n| !n.is_empty())?;
-    let named = |a: &&AgentRow| a.enabled && a.name.eq_ignore_ascii_case(name);
+    let named = |a: &&AgentRow| a.name.eq_ignore_ascii_case(name);
     if usable.iter().any(|a| named(&a)) {
         return None;
     }

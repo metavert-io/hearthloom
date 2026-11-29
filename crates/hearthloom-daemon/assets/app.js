@@ -2,6 +2,9 @@
 // one vendored library, loaded only on the constellation view).
 
 import { handOver, openLinks, openExternal } from "/assets/ember-shell.js";
+import {
+  NEW_BOARD, agentChecker, planBoardChoice, planClean, planSteps, planText, postPlan,
+} from "/assets/plan.js";
 
 const API = "";
 const SOURCE_HUES = {
@@ -179,6 +182,14 @@ async function bindCharts(root, charts, askId) {
         };
         return;
       }
+      // "plan": a multi-agent plan Ask drafted. The click only opens a
+      // form — pick or make a board, read and edit the text — and only
+      // "post as my entry" writes it, as YOUR entry on that board, through
+      // the owner's board routes. Ask never writes on a board itself.
+      if (spec.type === "plan") {
+        bindPlan(el, spec);
+        return;
+      }
       // "keep": file this whole answer back into the record as a
       // finding (citations preserved). The click is the human gate.
       if (spec.type === "keep") {
@@ -215,6 +226,112 @@ async function bindCharts(root, charts, askId) {
     }
     el.innerHTML = buildChartSVG(item) || "";
   });
+}
+
+/* ————— a plan Ask drafted → the owner's own entry on a board ————— */
+// The text, the board picked, the agents' notes and the post live in
+// plan.js (tested in Node); the form is here.
+function bindPlan(el, spec) {
+  const n = planSteps(spec).length;
+  el.innerHTML = `<button class="btn ask-action-btn">📋 put this plan on a board (${n} step${n === 1 ? "" : "s"})</button>
+    <span class="meta"> — nothing is posted unless you do</span>`;
+  el.querySelector(".ask-action-btn").onclick = () => openPlanForm(el, spec);
+}
+async function openPlanForm(el, spec) {
+  el.innerHTML = `<div class="ask-plan">
+      <div class="meta">Ask drafted this from what it read — read it before you post. Once posted it is
+        <b>your</b> entry, and the agents that read the board take it as your words.</div>
+      <textarea class="ask-plan-text" rows="8" aria-label="the plan"></textarea>
+      <div class="ask-plan-agents meta"></div>
+      <label class="meta">board <select class="ask-plan-board"></select></label>
+      <div class="ask-plan-new" hidden>
+        <input class="ask-plan-name" placeholder="new board's name (lowercase, - and _)">
+        <input class="ask-plan-title" placeholder="title (optional)">
+        <select class="ask-plan-compartment" aria-label="what it belongs to"></select>
+      </div>
+      <div class="ask-plan-row">
+        <button class="btn ask-plan-post">post as my entry</button>
+        <button class="btn ask-plan-cancel">cancel</button>
+        <span class="meta ask-plan-say"></span>
+      </div>
+    </div>`;
+  const q = (s) => el.querySelector(s);
+  const form = q(".ask-plan");
+  // cancelled (or the panel redrawn) while a request was out: nothing to update
+  const alive = () => el.contains(form);
+  const say = (t) => { if (alive()) q(".ask-plan-say").textContent = t; };
+  q(".ask-plan-text").value = planText(spec);
+  q(".ask-plan-cancel").onclick = () => bindPlan(el, spec);
+  const [listed, roster] = await Promise.all([
+    api("/v1/boards").catch((err) => { say(`✗ ${err.message}`); return {}; }),
+    api("/v1/agents/roster").catch(() => ({ agents: [] })),
+  ]);
+  if (!alive()) return;
+  // the board Ask named, if it is one agents can write on; never a new
+  // board under a name a board has already (an archived one too)
+  const choice = planBoardChoice((listed.boards || []).map((b) => b.board), spec.board);
+  q(".ask-plan-board").innerHTML = [
+    ...choice.boards.map((b) => `<option value="${esc(b.name)}"${b.name === choice.pick ? " selected" : ""}>${esc(b.title || b.name)} (${esc(b.name)})</option>`),
+    `<option value="${NEW_BOARD}"${choice.pick === NEW_BOARD ? " selected" : ""}>＋ a new board…</option>`,
+  ].join("");
+  if (choice.note) say(choice.note);
+  const ch = listed.compartment_choices || {};
+  q(".ask-plan-compartment").innerHTML = [
+    ...(ch.areas || []).map((a) => `<option value="area:${esc(a)}">area: ${esc(a)}</option>`),
+    ...(ch.projects || []).map((p) => `<option value="project:${esc(p.name)}">project: ${esc(p.name)}</option>`),
+    ...(ch.sources || []).map((s) => `<option value="source:${esc(s)}">source: ${esc(s)}</option>`),
+  ].join("");
+  if (choice.name) q(".ask-plan-name").value = choice.name;
+  // each agent the plan names: is it yours, is it stopped, can it read the
+  // board picked (its clearance names it — the board's `readers`)? Shown
+  // for the board picked now, while this form is still in place; untold
+  // when the board can't be read
+  const checkAgents = agentChecker({
+    named: [...new Set(planSteps(spec).map((s) => planClean(s.agent, 60)).filter(Boolean))],
+    cards: roster.agents || [],
+    alive,
+    picked: () => q(".ask-plan-board").value,
+    fetchBoard: (board) => api(`/v1/boards/${encodeURIComponent(board)}`),
+    show: (notes) => {
+      q(".ask-plan-agents").innerHTML = notes
+        .map(({ name, note }) => `<div>${esc(name)}: ${esc(note)}</div>`).join("");
+    },
+  });
+  const picked = () => {
+    q(".ask-plan-new").hidden = q(".ask-plan-board").value !== NEW_BOARD;
+    checkAgents();
+  };
+  q(".ask-plan-board").onchange = picked;
+  picked();
+  q(".ask-plan-post").onclick = async () => {
+    const post = q(".ask-plan-post");
+    post.disabled = true;
+    say("");
+    try {
+      const board = await postPlan({
+        text: q(".ask-plan-text").value,
+        board: q(".ask-plan-board").value,
+        name: q(".ask-plan-name").value,
+        title: q(".ask-plan-title").value,
+        compartment: q(".ask-plan-compartment").value,
+      }, {
+        apiPost,
+        // the new board exists now: pick it, so trying again posts on it
+        made: (b) => {
+          if (!alive()) return;
+          const pick = q(".ask-plan-board");
+          pick.querySelector(`option[value="${NEW_BOARD}"]`).insertAdjacentHTML("beforebegin",
+            `<option value="${esc(b.name)}">${esc(b.title || b.name)} (${esc(b.name)})</option>`);
+          pick.value = b.name;
+          picked();
+        },
+      });
+      el.innerHTML = `<span class="meta">✓ posted on the board ${esc(board)} as your entry — your agents' progress shows there as their own entries</span>`;
+    } catch (err) {
+      post.disabled = false;
+      say(`✗ ${err.message}`);
+    }
+  };
 }
 
 /* ————— how it got here (provenance, 0.5.78) ————— */

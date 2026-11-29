@@ -706,6 +706,29 @@ pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> V
                 "Hearthloom's own records (usage, sharing)",
                 locked,
             )),
+            // a board Ask read (agents/coordinator.rs): the board itself by
+            // its note id, below (`note_labels`: what it holds reaches only
+            // a reader cleared for it); each entry an agent wrote that the
+            // result listed carries its own labels — its writer's words and
+            // clearance, the boards and outside text it carried — read from
+            // the record. The owner's entries carry nothing but their words.
+            "board" => {
+                for id in super::coordinator::entry_ids(result) {
+                    match state.store.board_entry(&id) {
+                        Ok(Some(entry)) if !entry.by_owner() => other.extend(
+                            entry
+                                .carried_labels()
+                                .into_iter()
+                                .filter(|l| l.kind != hearthloom_core::store::OWNER_WORDS),
+                        ),
+                        Ok(_) => {}
+                        Err(_) => other.push(ContentLabel::unlabeled(
+                            "a board entry whose labels couldn't be read",
+                            locked,
+                        )),
+                    }
+                }
+            }
             _ => {}
         }
         episodes.extend(crate::rlm::episode_ids_in(result));

@@ -258,6 +258,14 @@ pub(crate) fn boards_hidden() -> bool {
     BOARDS_HIDDEN.with(|b| b.get())
 }
 
+/// Do reads on this thread serve a key that ISN'T the owner's (the mark
+/// `ReadScope::not_the_owner` sets — the same that hides boards)? Ask's
+/// roster handles (daemon `agents/coordinator.rs`) show the owner's agents
+/// only to the owner's own asks.
+pub fn not_the_owners_request() -> bool {
+    boards_hidden()
+}
+
 /// Restores the previous viewer when dropped.
 pub struct ViewerGuard {
     previous: Option<String>,
