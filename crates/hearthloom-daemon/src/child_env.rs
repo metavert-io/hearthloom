@@ -47,6 +47,92 @@ pub fn inherited() -> Vec<(String, String)> {
     )
 }
 
+/// Why `run_within` gave no output.
+#[derive(Debug, PartialEq)]
+pub enum Unfinished {
+    /// It didn't finish in time: it was killed and is never waited on.
+    Stalled,
+    /// It couldn't be started, or waited on.
+    Failed(String),
+}
+
+impl std::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unfinished::Stalled => f.write_str("didn't finish in time"),
+            Unfinished::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
+/// RUN A PROGRAM TO ITS END WITHIN `wait` — never on a thread that can be
+/// held: something it reads may be a mount that stopped answering (a
+/// stalled NFS export, a dead FUSE daemon), and a process stuck there
+/// can't even be killed. Its output is read on threads of their own; one
+/// still running at the deadline is killed and never waited on (the
+/// `virtual_source::mount_alive` pattern). Callers clear its environment
+/// (`.env_clear().envs(inherited())`) and bound what it prints.
+pub fn run_within(
+    mut command: std::process::Command,
+    stdin: Option<Vec<u8>>,
+    wait: std::time::Duration,
+) -> Result<std::process::Output, Unfinished> {
+    use std::io::{Read, Write};
+    let mut child = command
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| Unfinished::Failed(format!("couldn't start ({e})")))?;
+    if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        // written on its own thread: the program answers while it reads
+        std::thread::spawn(move || {
+            let _ = pipe.write_all(&input);
+        });
+    }
+    fn reader<R: Read + Send + 'static>(stream: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Some(mut stream) = stream {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stream.read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+        }
+        rx
+    }
+    let (out, err) = (reader(child.stdout.take()), reader(child.stderr.take()));
+    let deadline = std::time::Instant::now() + wait;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                return Err(Unfinished::Stalled);
+            }
+            Err(e) => {
+                let _ = child.kill();
+                return Err(Unfinished::Failed(e.to_string()));
+            }
+        }
+    };
+    // what it left behind may still hold its output open: read only a
+    // moment past its end
+    let rest = std::time::Duration::from_secs(2);
+    Ok(std::process::Output {
+        status,
+        stdout: out.recv_timeout(rest).unwrap_or_default(),
+        stderr: err.recv_timeout(rest).unwrap_or_default(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,6 +172,10 @@ mod tests {
                 include_str!("agents/claude_pool.rs"),
             ),
             ("mail_triage.rs", include_str!("mail_triage.rs")),
+            // a standing order's procedure, and the git it is read with
+            ("agents/procedure.rs", include_str!("agents/procedure.rs")),
+            // the read of a working folder's settings
+            ("agents/envelope.rs", include_str!("agents/envelope.rs")),
         ] {
             let starts = src.matches("Command::new(").count();
             let clears = src.matches(".env_clear()").count();

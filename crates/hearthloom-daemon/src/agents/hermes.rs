@@ -118,6 +118,8 @@ mod tests {
             preset: None,
             chain_from: None,
             output_labels: vec![],
+            order_id: None,
+            order_slot: None,
         };
         let body = request_body(&agent, &task);
         assert_eq!(body["model"], "hermes-agent");

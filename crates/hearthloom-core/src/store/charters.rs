@@ -961,11 +961,18 @@ mod tests {
                 .unwrap();
             store.delete_agent(&owner, &elsewhere.id).unwrap();
             elsewhere.config = json!({});
-            // back to v74
+            // back to v74 (v78's orders first)
             store
                 .lock()
                 .execute_batch(
-                    "ALTER TABLE governance DROP COLUMN charter;
+                    "DROP INDEX idx_agent_tasks_order;
+                     ALTER TABLE agent_tasks DROP COLUMN order_id;
+                     ALTER TABLE agent_tasks DROP COLUMN order_slot;
+                     ALTER TABLE agent_tasks DROP COLUMN clearance_at;
+                     ALTER TABLE agent_tasks DROP COLUMN order_gen;
+                     DROP TABLE orders;
+                     DROP TABLE order_consumed;
+                     ALTER TABLE governance DROP COLUMN charter;
                      ALTER TABLE governance DROP COLUMN charter_at;
                      ALTER TABLE agent_tasks DROP COLUMN preset;
                      ALTER TABLE agent_tasks DROP COLUMN chain_from;
@@ -1271,12 +1278,20 @@ mod tests {
         assert!(s.ask_may_use(&agent.id));
     }
 
-    /// Set a store back to the build before charters (v74).
+    /// Set a store back to the build before charters (v74; v78's orders
+    /// first).
     fn back_to_v74(store: &Store) {
         store
             .lock()
             .execute_batch(
-                "ALTER TABLE governance DROP COLUMN charter;
+                "DROP INDEX idx_agent_tasks_order;
+                 ALTER TABLE agent_tasks DROP COLUMN order_id;
+                 ALTER TABLE agent_tasks DROP COLUMN order_slot;
+                 ALTER TABLE agent_tasks DROP COLUMN clearance_at;
+                 ALTER TABLE agent_tasks DROP COLUMN order_gen;
+                 DROP TABLE orders;
+                 DROP TABLE order_consumed;
+                 ALTER TABLE governance DROP COLUMN charter;
                  ALTER TABLE governance DROP COLUMN charter_at;
                  ALTER TABLE agent_tasks DROP COLUMN preset;
                  ALTER TABLE agent_tasks DROP COLUMN chain_from;

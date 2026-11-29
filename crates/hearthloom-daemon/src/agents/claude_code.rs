@@ -123,6 +123,9 @@ pub fn run_plan(state: &AppState, agent: &AgentRow, task: &AgentTaskRow) -> Resu
         super::envelope::fetch_reads(&mut settings, state.home.root(), &cwd);
         super::envelope::fetch_temp(&mut settings, &cwd)
     } else {
+        // another run's folder (a procedure runs its approved commit from
+        // one) is never this run's to write
+        super::envelope::deny_run_folders(&mut settings, &super::envelope::run_folders(state));
         Vec::new()
     };
     Ok(RunPlan {

@@ -28,6 +28,10 @@ pub mod clearance;
 pub mod envelope;
 pub mod hermes;
 pub mod openclaw;
+#[cfg(test)]
+mod order_tests;
+pub mod orders;
+pub mod procedure;
 
 pub use clearance::{may_read_memory, AskReads};
 
@@ -653,13 +657,25 @@ impl Announce {
 
 /// Publish every agent this node hosts into the synced directory (and
 /// carry an area limit set before clearances existed into its clearance).
+/// Only where the directory names this node for it (or nothing yet): an
+/// agent this node packed for a move — its entry says it is leaving, or
+/// names the node that took it — is never named here again by a restart or
+/// a rename (`publish_agent_here`).
 pub fn publish_all(state: &AppState) {
     let (id, name) = (node_id(state), node_name(state));
     for agent in state.store.agents().unwrap_or_default() {
         clearance::adopt_legacy_areas(state, &agent);
-        let _ = state.store.publish_agent(&agent, &id, &name, false);
+        let _ = state
+            .store
+            .publish_agent_here(&agent, &id, &name, false, false);
     }
     clearance::enforce(state);
+}
+
+/// Does the agent directory, as this node holds it, name this node as the
+/// agent's host?
+pub fn hosted_here(state: &AppState, agent_id: &str) -> bool {
+    state.store.agent_host_node(agent_id).ok().flatten() == Some(node_id(state))
 }
 
 /// Every agent Ask can hand work to: this node's own, then the ones the
@@ -871,6 +887,17 @@ pub fn task_card(state: &AppState, task: &AgentTaskRow) -> Result<Value> {
         "depth": depth,
         "approvals": state.store.task_approvals(&task.id)?,
     });
+    // a run of a standing order names it; a procedure run says what it
+    // runs and whether its envelope held when it was decided
+    if let Some(order_id) = &task.order_id {
+        let name = state.store.order(order_id)?.map(|o| o.name);
+        card["order"] = json!({"id": order_id, "name": name, "slot": task.order_slot});
+        if let Some(agent) = agent {
+            if task.preset.as_deref() == Some(hearthloom_core::store::PRESET_PROCEDURE) {
+                card["procedure"] = procedure_card(state, agent, task);
+            }
+        }
+    }
     // what the owner reads of the task: hidden characters shown as marks
     for field in ["request", "brief"] {
         if let Some(text) = card["task"][field].as_str() {
@@ -916,6 +943,28 @@ pub fn task_card(state: &AppState, task: &AgentTaskRow) -> Result<Value> {
         }
     }
     Ok(card)
+}
+
+/// What a procedure run runs, and whether its envelope held when it was
+/// decided (the task's classes say so: `other` = unenforced), with what
+/// doesn't hold here now — for its card and its dispatch approval.
+fn procedure_card(state: &AppState, agent: &AgentRow, task: &AgentTaskRow) -> Value {
+    let unenforced = task.classes.iter().any(|c| c == "other");
+    let order = task
+        .order_id
+        .as_deref()
+        .and_then(|id| state.store.order(id).ok().flatten());
+    let procedure = order.as_ref().and_then(procedure::Procedure::of);
+    let notes = match state.store.agent(&agent.id) {
+        Ok(Some(here)) => procedure::hold(&envelope::Envelope::of(&here)).notes,
+        _ => Vec::new(),
+    };
+    json!({
+        "path": procedure.as_ref().map(|p| p.path.clone()),
+        "commit": procedure.as_ref().and_then(|p| p.commit.clone()),
+        "enforced": !unenforced,
+        "notes": notes,
+    })
 }
 
 fn notify_approval(state: &AppState, approval_id: &str, sensitive: bool, summary: &str) {
@@ -1045,7 +1094,22 @@ pub fn propose_with(
     let Some(agent) = agent else {
         return task_card(state, &task); // guidance, nothing dispatched
     };
-    dispatch(state, &actor, &agent, &task, sensitive)?;
+    hand_over(state, &actor, &agent, &task, sensitive)
+}
+
+/// THE HAND-OVER: a task made for its agent goes to the dispatch decision
+/// (`dispatch` → `decide_all`), and its card comes back. Ask's delegates
+/// (`propose_with`) and standing orders' runs (`orders::fire`) both come
+/// through here — an order's run is decided exactly as Ask's would be,
+/// "Ask may use" aside (the owner made the order).
+pub(crate) fn hand_over(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    sensitive: bool,
+) -> Result<Value> {
+    dispatch(state, actor, agent, task, sensitive)?;
     let task = state
         .store
         .agent_task(&task.id)?
@@ -1173,6 +1237,14 @@ pub(crate) fn dispatch(
     }
     if let Some(from) = &task.chain_from {
         detail["chain_from"] = json!(from);
+    }
+    if let Some(order) = &task.order_id {
+        detail["order"] = json!(order);
+    }
+    // a procedure run says what it runs and whether its envelope holds
+    // (unenforced: decided as `other`, which asks by default)
+    if task.preset.as_deref() == Some(hearthloom_core::store::PRESET_PROCEDURE) {
+        detail["procedure"] = procedure_card(state, agent, task);
     }
     match decision {
         Decision::Never(reason) => {
@@ -1635,9 +1707,90 @@ pub fn preamble(agent: &AgentRow) -> String {
     )
 }
 
+/// Where an agent's report lands: IN ITS COMPARTMENT — the first life area
+/// its clearance names, and linked to every Project it names — so an agent
+/// cleared for a compartment writes into it (and can read its own reports
+/// there); otherwise `personal`. A task born of a vault-open ask lands in
+/// the vault, as before. A clearance that names only sources leaves the
+/// report in `personal` (a report's source is always `agent`): it is in
+/// that agent's compartment all the same, because every compartment
+/// clearance holds the agent's OWN reports — recorded with one of its
+/// tasks as their origin (`CompartmentFilter::with_own_reports`), never
+/// another agent's — of runs started under the clearance it holds now (its
+/// stamp and value, `clearance_identity`): a report written under a wider
+/// clearance is not kept once it narrows.
+///
+/// FILED BY THE CLEARANCE THE RUN STARTED UNDER, never the one held at the
+/// end: what the run read was cleared under the clearance it started with
+/// (`agent_tasks.clearance_at`), so a report filed under a clearance changed
+/// since — narrowed to another area while the run went on — would put what
+/// it read where that area's agents read it (by its area, past the
+/// own-reports rule). Only that value is known here, and only while the
+/// agent still holds it (`agent_task_clearance_unchanged`); a run whose
+/// clearance changed while it ran, or whose start clearance can't be told,
+/// files its report in the vault, which no agent reaches at any level — the
+/// owner reads it with the vault open. The vault here is a place no agent
+/// reads, not a label on what the text holds: the vault never reaches an
+/// agent, so a run not born of a vault-open ask quotes nothing private, and
+/// its task card shows its output to the owner as every such card does.
+pub fn report_place(state: &AppState, task: &AgentTaskRow) -> (String, Vec<String>) {
+    if task.sensitive {
+        return ("private".into(), Vec::new());
+    }
+    let Ok(Some(clearance)) = state.store.agent_task_clearance_unchanged(&task.id) else {
+        return ("private".into(), Vec::new());
+    };
+    if clearance.memory != hearthloom_core::store::MemoryLevel::Compartments {
+        return ("personal".into(), Vec::new());
+    }
+    let area = clearance
+        .compartments
+        .iter()
+        .find_map(|c| c.strip_prefix("area:"))
+        .filter(|a| *a != "private")
+        .unwrap_or("personal")
+        .to_string();
+    let projects = clearance
+        .compartments
+        .iter()
+        .filter_map(|c| c.strip_prefix("project:"))
+        .map(String::from)
+        .collect();
+    (area, projects)
+}
+
 /// Record the outcome in the record (attributed, undoable via the journal
-/// and the episode itself) and tell the owner.
-fn record_outcome(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, ok: bool, text: &str) {
+/// and the episode itself) and tell the owner. A REPORT IS THE AGENT'S
+/// MEMORY, never the owner's words: source `agent`, trust `agent`, written
+/// by `agent:<name>`, its origin naming the task (whose labels say what
+/// the run carried), in the agent's compartment (`report_place`). Returns
+/// the memory's id.
+fn record_outcome(
+    state: &AppState,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    ok: bool,
+    text: &str,
+) -> String {
+    let order = task
+        .order_id
+        .as_deref()
+        .and_then(|id| state.store.order(id).ok().flatten());
+    let order_line = match (&order, &task.order_slot) {
+        (Some(o), slot) => format!(
+            "order: {} ({})\n",
+            hearthloom_core::one_line(&o.name),
+            slot.as_deref().unwrap_or("")
+        ),
+        (None, Some(slot)) => format!("order: (deleted) ({slot})\n"),
+        _ => String::new(),
+    };
+    let how = if task.preset.as_deref() == Some(hearthloom_core::store::PRESET_PROCEDURE) {
+        "its procedure, run by Hearthloom"
+    } else {
+        agent.harness.as_str()
+    };
+    let (scope, projects) = report_place(state, task);
     let draft = hearthloom_core::EpisodeDraft {
         source: "agent".into(),
         source_ref: format!("task:{}", task.id),
@@ -1645,13 +1798,15 @@ fn record_outcome(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, ok: b
         title: format!(
             "{}: {}",
             agent.name,
-            task.request.chars().take(90).collect::<String>()
+            order
+                .as_ref()
+                .map(|o| o.name.clone())
+                .unwrap_or_else(|| task.request.chars().take(90).collect::<String>())
         ),
         body: format!(
-            "asked: {}\nagent: {} ({})\noutcome: {}\n\n{}",
+            "asked: {}\nagent: {} ({how})\n{order_line}outcome: {}\n\n{}",
             task.request,
             agent.name,
-            agent.harness,
             if ok { "done" } else { "failed" },
             text
         ),
@@ -1661,15 +1816,16 @@ fn record_outcome(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, ok: b
         )
         .unwrap_or_else(|_| hearthloom_core::EventTime::unknown()),
         trust: "agent".into(),
-        scope: Some(
-            if task.sensitive {
-                "private"
-            } else {
-                "personal"
-            }
-            .into(),
-        ),
-        entities: vec![],
+        scope: Some(scope),
+        entities: projects
+            .into_iter()
+            .map(|name| hearthloom_core::EntityRef {
+                entity_type: "Project".into(),
+                name,
+                attributes: vec![],
+                role: "subject".into(),
+            })
+            .collect(),
         edges: vec![],
     };
     let _ = state.store.apply_batch(
@@ -1680,31 +1836,38 @@ fn record_outcome(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, ok: b
             episodes: vec![draft],
         },
     );
-    let _ = state.store.set_origin_task(
-        &hearthloom_core::ids::episode_id("agent", &format!("task:{}", task.id)),
-        &task.id,
-    );
-    let title = if task.sensitive {
-        format!("{} finished a task", agent.name)
-    } else {
-        format!(
+    let episode = hearthloom_core::ids::episode_id("agent", &format!("task:{}", task.id));
+    let _ = state.store.set_origin_task(&episode, &task.id);
+    let title = match &order {
+        // a standing order's failure is escalated (orders.rs), once a day
+        Some(_) if !ok => None,
+        Some(o) => Some(format!(
+            "{} ran the standing order \"{}\"",
+            agent.name,
+            hearthloom_core::one_line(&o.name)
+        )),
+        None if task.sensitive => Some(format!("{} finished a task", agent.name)),
+        None => Some(format!(
             "{} {}: {}",
             agent.name,
             if ok { "finished" } else { "couldn't finish" },
             task.request.chars().take(80).collect::<String>()
-        )
+        )),
     };
-    let _ = state.store.notify(
-        &Actor::new("system:governance"),
-        "system:governance",
-        if ok { "info" } else { "warn" },
-        &title,
-        "Open the Ask conversation or ☰ → Agents for the details.",
-        Some(("#/agents", Some("see it"))),
-        Some(&format!("agent-done:{}", task.id)),
-    );
-    crate::bus::touch(state, "notification.created");
+    if let Some(title) = title {
+        let _ = state.store.notify(
+            &Actor::new("system:governance"),
+            "system:governance",
+            if ok { "info" } else { "warn" },
+            &title,
+            "Open the Ask conversation or ☰ → Agents for the details.",
+            Some(("#/agents", Some("see it"))),
+            Some(&format!("agent-done:{}", task.id)),
+        );
+        crate::bus::touch(state, "notification.created");
+    }
     crate::bus::touch(state, "operational.changed");
+    episode
 }
 
 /// Let Ask hand this agent work (its charter's switch), for tests whose
@@ -1758,9 +1921,12 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
             return;
         }
     }
+    // a standing order's procedure: the daemon runs the approved script,
+    // no model, no harness (procedure.rs)
+    let procedure_run = task.preset.as_deref() == Some(hearthloom_core::store::PRESET_PROCEDURE);
     // Claude Code runs on an account of the pool; when none can take it,
     // the task waits in the queue (the loop asks again every 10 seconds)
-    let seat = if agent.harness == "claude_code" {
+    let seat = if agent.harness == "claude_code" && !procedure_run {
         match claude_pool::pick(&state, agent.config["model"].as_str()) {
             Ok(seat) => Some(seat),
             Err(waiting) => {
@@ -1785,31 +1951,52 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
         .error
         .as_deref()
         .is_some_and(|e| e.starts_with("waiting"));
-    // the task keeps the harness this run starts on, whatever the agent is
-    // set to later (core store/owned.rs)
-    if state
+    // THE START, one store operation (`start_agent_task`): only a task still
+    // queued starts — two starts of one task run it once — and a standing
+    // order's run only while its order stands HERE (on, hosted here, the
+    // directory naming this node, made since it was last switched on);
+    // otherwise it is cancelled, saying why. A pause or a move's pause
+    // can't pass it. The task keeps the harness this run starts on — a
+    // procedure runs on none but the daemon, which stops it at its time
+    // limit — whatever the agent is set to later (core store/owned.rs).
+    let runs_on = if procedure_run {
+        hearthloom_core::store::PRESET_PROCEDURE
+    } else {
+        agent.harness.as_str()
+    };
+    match state
         .store
-        .start_agent_task_run(
-            &actor,
-            &task.id,
-            &agent.harness,
-            clear.then_some(""),
-            Some(&node),
-        )
-        .is_err()
+        .start_agent_task(&actor, &task.id, &node_id(&state), &node, clear, runs_on)
     {
-        return;
+        Ok(hearthloom_core::store::TaskStart::Started(_)) => {}
+        Ok(hearthloom_core::store::TaskStart::Cancelled(_)) => {
+            crate::bus::touch(&state, "operational.changed");
+            return;
+        }
+        _ => return,
     }
     taint_if_unseen(&state, &agent, &task.id);
     let token = issue_token(&task.id);
+    let mut failure: Option<procedure::Failure> = None;
     let outcome = match (agent.harness.as_str(), &seat) {
+        _ if procedure_run => match procedure::run(&state, &agent, &task).await {
+            Ok(report) => Ok(match &report.json {
+                Some(_) => format!("```json\n{}\n```", report.text),
+                None => report.text,
+            }),
+            Err(f) => {
+                let text = f.describe();
+                failure = Some(f);
+                Err(anyhow!(text))
+            }
+        },
         ("claude_code", Some(seat)) => claude_code::run(&state, &agent, &task, &token, seat).await,
         ("hermes", _) => hermes::run(&state, &agent, &task).await,
         ("openclaw", _) => openclaw::run(&state, &agent, &task, &token).await,
         (other, _) => Err(anyhow!("no bridge for {other:?} yet")),
     };
     // OpenClaw reports back later; its task stays running until then.
-    if agent.harness == "openclaw" && outcome.is_ok() {
+    if agent.harness == "openclaw" && outcome.is_ok() && !procedure_run {
         return;
     }
     revoke_tokens(&task.id);
@@ -1866,6 +2053,15 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     };
     let (status, result, error) = match &outcome {
         Ok(text) => ("done", Some(text.as_str()), None),
+        // a procedure whose approved commit can't be read didn't run:
+        // refused, and the order waits for the owner (no agent is woken)
+        Err(err)
+            if failure
+                .as_ref()
+                .is_some_and(|f| matches!(f.kind, procedure::FailureKind::Unavailable(_))) =>
+        {
+            ("refused", None, Some(format!("{err:#}")))
+        }
         Err(err) => ("failed", None, Some(format!("{err:#}"))),
     };
     // a fetch task's output is data with labels, set before it reads as
@@ -1885,16 +2081,33 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
         state
             .store
             .set_agent_task_status(&actor, &task.id, status, result, error.as_deref(), None);
-    record_outcome(
-        &state,
-        &agent,
-        &task,
-        outcome.is_ok(),
-        &outcome
-            .as_ref()
-            .map(String::clone)
-            .unwrap_or_else(|e| format!("{e:#}")),
-    );
+    // a failed procedure's report carries the last lines of its stderr
+    // (its run secrets' values taken out — procedure::scrub)
+    let text = match (&outcome, &failure) {
+        (Ok(text), _) => text.clone(),
+        (Err(e), Some(f)) if !f.stderr_tail.trim().is_empty() => format!(
+            "{e:#}\n\nThe last lines of its error output:\n{}",
+            procedure::last_lines(&f.stderr_tail, 40)
+        ),
+        (Err(e), _) => format!("{e:#}"),
+    };
+    let episode = record_outcome(&state, &agent, &task, outcome.is_ok(), &text);
+    if task.order_id.is_some() {
+        let task = state
+            .store
+            .agent_task(&task.id)
+            .ok()
+            .flatten()
+            .unwrap_or(task.clone());
+        orders::after_run(
+            &state,
+            &agent,
+            &task,
+            outcome.is_ok(),
+            failure.as_ref(),
+            &episode,
+        );
+    }
     chain::catch_up(&state);
 }
 
@@ -1943,17 +2156,23 @@ pub fn report(state: &AppState, task_id: &str, ok: bool, text: &str) -> Result<A
         None,
     )?;
     revoke_tokens(task_id);
-    record_outcome(state, &agent, &task, ok, &text);
+    let episode = record_outcome(state, &agent, &task, ok, &text);
+    if task.order_id.is_some() {
+        orders::after_run(state, &agent, &task, ok, None, &episode);
+    }
     chain::catch_up(state);
     Ok(task)
 }
 
 /// The runner: takes tasks cleared to run for agents configured on THIS
 /// node (a task approved on the other node arrives by sync), and fails
-/// tasks that ran far past their agent's timeout.
+/// tasks that ran far past their time limit (their agent's; a procedure's,
+/// the longest one can last — `procedure::LONGEST_RUN_SECS`).
 pub async fn run_loop(state: AppState) {
     publish_all(&state);
     publish_self(&state);
+    // standing orders' topic triggers hear this node's bus
+    tokio::spawn(orders::listen(state.clone()));
     let mut announced = std::time::Instant::now();
     loop {
         tokio::select! {
@@ -1969,12 +2188,18 @@ pub async fn run_loop(state: AppState) {
         // a fetch that finished (here, or elsewhere and synced) hands its
         // output on to the task waiting for it
         chain::catch_up(&state);
+        // standing orders: fire what is due here, escalate what waits
+        // (off the runtime, at most every 20 seconds, one at a time)
+        orders::tick_soon(&state);
         let Ok(agents) = state.store.agents() else {
             continue;
         };
+        // only the agents the directory names this node for: one this node
+        // packed for a move (whose answer may have been lost — the other
+        // node may hold it now) starts nothing here
         let ids: Vec<String> = agents
             .iter()
-            .filter(|a| a.enabled)
+            .filter(|a| a.enabled && hosted_here(&state, &a.id))
             .map(|a| a.id.clone())
             .collect();
         if ids.is_empty() {
@@ -1990,15 +2215,15 @@ pub async fn run_loop(state: AppState) {
                 }
             }
         }
-        expire_overdue(&state, &agents);
+        expire_overdue(&state, &agents, chrono::Utc::now());
     }
 }
 
-fn expire_overdue(state: &AppState, agents: &[AgentRow]) {
+/// Fail the running tasks that went far past their time limit by `now`.
+fn expire_overdue(state: &AppState, agents: &[AgentRow], now: chrono::DateTime<chrono::Utc>) {
     let Ok(tasks) = state.store.agent_tasks(200, true) else {
         return;
     };
-    let now = chrono::Utc::now();
     for task in tasks.iter().filter(|t| t.status == "running") {
         let Some(agent) = agents
             .iter()
@@ -2006,15 +2231,21 @@ fn expire_overdue(state: &AppState, agents: &[AgentRow]) {
         else {
             continue;
         };
-        let limit = agent.config["timeout_secs"]
-            .as_i64()
-            .unwrap_or(1800)
-            .clamp(60, 86_400)
-            + 300;
+        // a procedure runs by its own time limit (procedure.rs stops it
+        // there), never its agent's: the backstop waits out the longest a
+        // procedure's run can last
+        let limit = if task.preset.as_deref() == Some(hearthloom_core::store::PRESET_PROCEDURE) {
+            procedure::LONGEST_RUN_SECS as i64
+        } else {
+            agent.config["timeout_secs"]
+                .as_i64()
+                .unwrap_or(1800)
+                .clamp(60, 86_400)
+        } + 300;
         let started = chrono::DateTime::parse_from_rfc3339(&task.updated_at)
             .map(|t| t.with_timezone(&chrono::Utc));
         if started.is_ok_and(|t| (now - t).num_seconds() > limit) {
-            let _ = state.store.set_agent_task_status(
+            let ended = state.store.set_agent_task_status(
                 &Actor::new("system:governance"),
                 &task.id,
                 "failed",
@@ -2023,6 +2254,12 @@ fn expire_overdue(state: &AppState, agents: &[AgentRow]) {
                 None,
             );
             revoke_tokens(&task.id);
+            // a standing order's run that never came back is escalated
+            if let Ok(ended) = ended.as_ref() {
+                if ended.order_id.is_some() {
+                    orders::after_run(state, agent, ended, false, None, "");
+                }
+            }
         }
     }
 }
@@ -2038,13 +2275,279 @@ are node-local — so the receiver mints its own with the same areas. */
 /// knows them, so the receiver never mints its key under the default, nor
 /// runs it without its charter (its read commands, its budget's pause),
 /// while the synced ones are still on their way.
+///
+/// A MOVE PAUSES THE AGENT'S STANDING ORDERS, here and before anything
+/// leaves. This node first records the bundle as out (`MovesOut`,
+/// node-local) and its directory entry says it is leaving
+/// (`publish_agent_here`, only over its own entry), so no task of it — a
+/// standing order's run or any other — starts here past it
+/// (`start_agent_task` reads that record in the same store operation as
+/// the start; never the directory alone, which a live copy of this node's
+/// entry a peer sends back under the same stamp would turn live again).
+/// Then `pause_agent_orders` switches every order of it off
+/// (journaled, so the pause reaches every node) and cancels their runs that
+/// haven't started, in one store operation that also refuses while a task
+/// of it runs (a run in flight finishes here first; the agent then stays,
+/// `keep_after_refusal`) — a start can't slip in between the check and the
+/// move. From here this node names itself again only by taking the agent
+/// back, or when the other node definitely refused it and no other bundle
+/// of it this node handed out may still land there (`keep_after_refusal`).
+/// The orders run again
+/// only once the owner resumes them on the node the agent lands on — which
+/// records that node as their host — so no answer, a lost one, two moves at
+/// once or a refusal can leave an order running on two nodes. What its
+/// orders' triggers consumed travels too, so nothing is handed on twice.
+/// Each bundle carries a `move_id`, kept here among the agent's bundles
+/// still out (`MovesOut`) until the agent is taken back (forgetting it
+/// once it landed elsewhere keeps them, and with them the barrier), and
+/// names the stay it ends (`after`, `Stays`): of the bundles one stay hands
+/// out, a node takes the agent from one only — any other is refused there.
+/// And while one is out, every other bundle of it goes to the SAME node (its
+/// public key, `MovesOut::may_go_to`): a node that never took the agent from
+/// this stay would take a late bundle of it after the agent had moved on.
 pub fn pack(state: &AppState, agent: &AgentRow, recipient_public_b64: &str) -> Result<Value> {
     let secrets = json!({"TOKEN": secret(&agent.id, "TOKEN"), "HOOK": secret(&agent.id, "HOOK")});
     let sealed = crate::peerkey::seal_to(recipient_public_b64, secrets.to_string().as_bytes())?;
+    let move_id = format!("mv_{}", uuid::Uuid::new_v4().simple());
+    let marked = {
+        // out before it says leaving, under the moves' lock: a refusal of
+        // another bundle of it never names this node again past this one
+        let _turn = moves_turn();
+        MovesOut::may_go_to(state, agent, recipient_public_b64)?;
+        MovesOut::add(state, agent, &move_id, recipient_public_b64)?;
+        state
+            .store
+            .publish_agent_here(agent, &node_id(state), &node_name(state), true, false)
+    };
+    if let Err(err) = marked {
+        // nothing left: it stays (its record of this bundle taken off)
+        keep_after_refusal(state, agent, &move_id);
+        return Err(err);
+    }
+    crate::bus::touch(state, "operational.changed");
+    // OUT FIRST, THEN NOTHING RUNNING: from the moment this bundle is
+    // recorded out no task of it starts here (`start_agent_task` reads that
+    // node-local record as it starts one — a live copy of this node's entry
+    // a peer sends back can't undo it, as it can the entry saying leaving),
+    // so the pause's check that none runs can't be passed by a start in
+    // between. Refused (one runs), nothing left: it stays, as a definite
+    // refusal of its move would leave it.
+    if let Err(err) = state.store.pause_agent_orders(
+        &Actor::new("system:agents-move"),
+        &agent.id,
+        true,
+        "its agent is moving to another node",
+    ) {
+        keep_after_refusal(state, agent, &move_id);
+        return Err(err);
+    }
+    let consumed = match state.store.order_consumed_export(&agent.id) {
+        Ok(consumed) => consumed,
+        Err(err) => {
+            // nothing left here: it stays, its orders paused
+            keep_after_refusal(state, agent, &move_id);
+            return Err(err);
+        }
+    };
     let mut bundle = carried_governance(state, &agent.id);
     bundle["agent"] = json!(agent);
     bundle["sealed_secrets"] = json!(sealed);
+    bundle["order_consumed"] = json!(consumed);
+    bundle["move_id"] = json!(move_id);
+    bundle["after"] = json!(Stays::here(state, &agent.id));
     Ok(bundle)
+}
+
+/// THE STAYS OF AN AGENT ON THIS NODE (node-local, `consolidation_state`,
+/// which doesn't sync). A stay is named by the move that began it (its
+/// bundle's `move_id`; `ORIGIN` for the stay of an agent made here, or held
+/// here since before stays were named), and every bundle names the stay it
+/// ends (`after`). Two bundles handed out in one stay both name it, and
+/// only one of them may land: once this node has taken the agent from a
+/// stay (`taken`), any other bundle of that stay is out of date — the agent
+/// may have moved on since, even back to the node that packed it, which
+/// then forgot the bundles it had out (`settle_adopted` clears `MovesOut`).
+/// `unpack` refuses
+/// such a bundle. Every stay taken is kept (one short name per move into
+/// this node): one dropped would let a late bundle of it land again.
+/// A stay is recorded as taken only in the transaction that names this
+/// node the agent's host (`settle_adopted`), so a stop before that leaves
+/// nothing recorded, and a bundle of the same stay can still land.
+struct Stays;
+
+impl Stays {
+    /// The stay of an agent made here, or held here since before stays
+    /// were named.
+    const ORIGIN: &'static str = "origin";
+
+    fn here_key(agent_id: &str) -> String {
+        format!("agents.move.stay.{agent_id}")
+    }
+
+    fn taken_key(agent_id: &str) -> String {
+        format!("agents.move.taken.{agent_id}")
+    }
+
+    /// The stay the agent is in here.
+    fn here(state: &AppState, agent_id: &str) -> String {
+        state
+            .store
+            .consolidation_state(&Self::here_key(agent_id))
+            .ok()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| Self::ORIGIN.to_string())
+    }
+
+    /// The stays this node took the agent from. One that can't be read
+    /// is an error (the caller refuses: it can't tell).
+    fn taken(state: &AppState, agent_id: &str) -> Result<Vec<String>> {
+        Ok(
+            match state
+                .store
+                .consolidation_state(&Self::taken_key(agent_id))?
+            {
+                Some(raw) => serde_json::from_str(&raw)?,
+                None => Vec::new(),
+            },
+        )
+    }
+
+    /// May the agent be taken from the stay `after`? Not when this node has
+    /// already taken it from that stay. Call while holding `installs_turn`,
+    /// so a second bundle of the stay waits for the first install and then
+    /// finds it taken.
+    fn check(state: &AppState, agent: &AgentRow, after: &str) -> Result<()> {
+        let taken = Self::taken(state, &agent.id)
+            .map_err(|e| anyhow!("this node can't tell where {} has been ({e})", agent.name))?;
+        if taken.iter().any(|t| t == after) {
+            return Err(anyhow!(
+                "this move of {} is out of date: this node already took it from the same \
+                 place, and it may have moved on since — move it again from where it is now",
+                agent.name
+            ));
+        }
+        Ok(())
+    }
+
+    /// The stay a move `move_id` begins here (a bundle from an older node,
+    /// with none, gets a name of its own).
+    fn named(move_id: Option<&str>) -> String {
+        move_id
+            .filter(|m| !m.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("mv_{}", uuid::Uuid::new_v4().simple()))
+    }
+}
+
+/// One install of a moved agent at a time on this node (`unpack`).
+static INSTALLS: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: stop an install (a panic, as a crash would) right after the
+    /// agent's row is written here.
+    pub(crate) static STOP_AFTER_ADOPTION: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Turns at this node's record of an agent's bundles still out and its
+/// directory entry (`pack`, `keep_after_refusal`, `unpack`, `forget`).
+static MOVES: Mutex<()> = Mutex::new(());
+
+fn moves_turn() -> std::sync::MutexGuard<'static, ()> {
+    MOVES.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// THE BUNDLES OF AN AGENT THIS NODE HANDED OUT that may still land on the
+/// other node (node-local, `consolidation_state`, which doesn't sync): each
+/// `pack` adds its `move_id`; a definite refusal of one takes that one off;
+/// only taking the agent back (`unpack`) clears them — forgetting it once
+/// it landed elsewhere doesn't, so no task of it starts here in between
+/// (`start_agent_task`). A refusal
+/// of one bundle says nothing of another — a pull's answer lost on its way
+/// can still be installed there — so this node names itself the agent's
+/// host again only once none is out. While any is out, the node they go to
+/// is recorded (`to_key`, its public key), and no bundle goes to another.
+struct MovesOut;
+
+impl MovesOut {
+    /// Read by the store too: while one is out, no task of the agent starts
+    /// here (`start_agent_task`).
+    fn key(agent_id: &str) -> String {
+        format!("{}{agent_id}", hearthloom_core::store::MOVES_OUT_KEY)
+    }
+
+    fn to_key(agent_id: &str) -> String {
+        format!("agents.move.out_to.{agent_id}")
+    }
+
+    /// May a bundle of the agent go to `recipient`? Only when none is out,
+    /// or those out went to the same node. Call under the moves' lock.
+    fn may_go_to(state: &AppState, agent: &AgentRow, recipient: &str) -> Result<()> {
+        if Self::held(state, &agent.id)?.is_empty() {
+            return Ok(());
+        }
+        let to = state.store.consolidation_state(&Self::to_key(&agent.id))?;
+        if to.as_deref() == Some(recipient) {
+            return Ok(());
+        }
+        Err(anyhow!(
+            "a move of {} to another node is still under way, and it may land there — move it \
+             again from that node, or once it is back here",
+            agent.name
+        ))
+    }
+
+    /// What is out. One that can't be read counts as something out.
+    fn held(state: &AppState, agent_id: &str) -> Result<Vec<String>> {
+        Ok(
+            match state.store.consolidation_state(&Self::key(agent_id))? {
+                Some(raw) => serde_json::from_str(&raw)?,
+                None => Vec::new(),
+            },
+        )
+    }
+
+    fn save(state: &AppState, agent_id: &str, out: &[String]) -> Result<()> {
+        state
+            .store
+            .set_consolidation_state(&Self::key(agent_id), &serde_json::to_string(out)?)
+    }
+
+    /// A bundle `move_id` goes to `recipient`. Call under the moves' lock.
+    fn add(state: &AppState, agent: &AgentRow, move_id: &str, recipient: &str) -> Result<()> {
+        Self::may_go_to(state, agent, recipient)?;
+        let mut out = Self::held(state, &agent.id)?;
+        out.push(move_id.to_string());
+        state
+            .store
+            .set_consolidation_state(&Self::to_key(&agent.id), recipient)?;
+        Self::save(state, &agent.id, &out)
+    }
+}
+
+/// The other node definitely refused the move that carried `move_id` (it
+/// answered with a refusal: its `unpack` undoes a half-done adoption). That
+/// bundle is no longer out; when no other bundle of the agent is, this node
+/// names itself its host again, over its own leaving entry, and says true.
+/// While another is out (a pull's, whose answer may still be installed
+/// there) it stays leaving: it may be there now. Its orders stay paused
+/// until the owner resumes them.
+pub fn keep_after_refusal(state: &AppState, agent: &AgentRow, move_id: &str) -> bool {
+    let _turn = moves_turn();
+    let Ok(mut out) = MovesOut::held(state, &agent.id) else {
+        return false;
+    };
+    out.retain(|m| m != move_id);
+    if MovesOut::save(state, &agent.id, &out).is_err() || !out.is_empty() {
+        return false;
+    }
+    matches!(state.store.agent(&agent.id), Ok(Some(_)))
+        && state
+            .store
+            .publish_agent_here(agent, &node_id(state), &node_name(state), false, true)
+            .unwrap_or(false)
 }
 
 /// The clearance and charter a move carries: as stored here, each with its
@@ -2117,10 +2620,23 @@ fn checked_envelope(state: &AppState, agent: &mut AgentRow) -> Result<()> {
 /// installed; should a later step fail, the install is undone. Either way
 /// an error leaves the agent where it was (its old host keeps it, since
 /// only a success lets that host forget it), never on both nodes.
+/// A bundle from a stay this node already took the agent from is out of
+/// date and refused (`Stays`); one from an older node names no stay.
+/// Installs take turns here, and the stay is recorded as taken only with
+/// the entry naming this node its host: a stop part-way leaves it untaken.
 pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
     let mut agent: AgentRow = serde_json::from_value(bundle["agent"].clone())
         .map_err(|e| anyhow!("that agent bundle is malformed: {e}"))?;
     checked_envelope(state, &mut agent)?;
+    let _installing = INSTALLS.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(after) = bundle["after"].as_str().filter(|a| !a.is_empty()) {
+        Stays::check(state, &agent, after)?;
+    }
+    install(state, bundle, agent)
+}
+
+/// The rest of `unpack`, once the bundle's stay is claimed.
+fn install(state: &AppState, bundle: &Value, agent: AgentRow) -> Result<AgentRow> {
     let actor = Actor::new("system:agents-move");
     let opened: Option<Value> = match bundle["sealed_secrets"].as_str() {
         Some(sealed) => Some(serde_json::from_slice(&crate::peerkey::open_local(
@@ -2148,24 +2664,64 @@ pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
             .store
             .agent_charter_adopt(&actor, &agent.id, &raw, &at)?;
     }
+    // BEFORE the agent lives here: its standing orders as this node holds
+    // them are paused too (and their runs that haven't started cancelled) —
+    // the node it left paused them, and that pause may still be on its way;
+    // they run here only once the owner resumes them here — and what their
+    // triggers consumed there is kept, so nothing is handed on twice
+    state.store.pause_agent_orders(
+        &actor,
+        &agent.id,
+        false,
+        "its agent moved to this node — resume the order to run it here",
+    )?;
+    state
+        .store
+        .order_consumed_adopt(&bundle["order_consumed"])?;
     let here_before = state.store.agent(&agent.id)?.is_some();
     let installed = state.store.adopt_agent(&actor, &agent)?;
-    let finished = finish_unpack(state, &actor, &agent, installed, opened.as_ref());
-    if finished.is_err() && !here_before {
-        if let Ok(Some(current)) = state.store.agent(&agent.id) {
-            let _ = forget(state, &current);
+    #[cfg(test)]
+    if STOP_AFTER_ADOPTION.with(|s| s.get()) {
+        panic!("stopped after the adoption");
+    }
+    // from here it lives here: a step that fails undoes that, so an error
+    // answer always means this node didn't take it (the node it leaves then
+    // names itself its host again — `keep_after_refusal`) — unless its row
+    // was here before this bundle came, which a failed install never takes
+    // away
+    match settle_adopted(
+        state,
+        bundle,
+        &agent,
+        installed.clone(),
+        &actor,
+        opened.as_ref(),
+    ) {
+        Ok(installed) => Ok(installed),
+        Err(err) => {
+            if !here_before {
+                // as it is now (a key minted before the failure is revoked too)
+                let held = state
+                    .store
+                    .agent(&installed.id)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(installed);
+                let _ = forget(state, &held);
+            }
+            Err(err)
         }
     }
-    finished
 }
 
-/// The rest of `unpack`, once the agent is installed: its secrets, its key,
-/// the directory.
-fn finish_unpack(
+/// The rest of `unpack`, once the agent's row is here: its secrets (opened
+/// before it was installed), its key, the directory.
+fn settle_adopted(
     state: &AppState,
-    actor: &Actor,
+    bundle: &Value,
     agent: &AgentRow,
     installed: AgentRow,
+    actor: &Actor,
     opened: Option<&Value>,
 ) -> Result<AgentRow> {
     if let Some(opened) = opened {
@@ -2185,9 +2741,36 @@ fn finish_unpack(
         mint_agent_key(state, &installed, actor)?;
     }
     let installed = state.store.agent(&installed.id)?.unwrap_or(installed);
-    state
-        .store
-        .publish_agent(&installed, &node_id(state), &node_name(state), false)?;
+    {
+        // taken back: what this node handed out of it before is settled —
+        // a bundle of an earlier stay that still arrives somewhere is
+        // refused there (`Stays`) — and a new stay begins here. The stay it
+        // ends is recorded as taken in the same transaction as the entry
+        // naming this node its host
+        let _turn = moves_turn();
+        let mut taken = Stays::taken(state, &installed.id)?;
+        if let Some(after) = bundle["after"].as_str().filter(|a| !a.is_empty()) {
+            if !taken.iter().any(|t| t == after) {
+                taken.push(after.to_string());
+            }
+        }
+        state.store.publish_agent_recording(
+            &installed,
+            &node_id(state),
+            &node_name(state),
+            &[
+                (MovesOut::key(&installed.id), "[]".to_string()),
+                (
+                    Stays::taken_key(&installed.id),
+                    serde_json::to_string(&taken)?,
+                ),
+                (
+                    Stays::here_key(&installed.id),
+                    Stays::named(bundle["move_id"].as_str()),
+                ),
+            ],
+        )?;
+    }
     kick();
     Ok(installed)
 }
@@ -2196,7 +2779,11 @@ fn finish_unpack(
 /// configuration. The directory row is left for the new host to update,
 /// and its governance row stays (`release_agent`): a clearance or charter
 /// changed here after the move was packed still reaches the new host by
-/// sync.
+/// sync. Its record of the bundles out stays too (`MovesOut`): it is what
+/// keeps a task of it queued here from starting — a runner that read the
+/// task before the move, and a directory entry naming this node live
+/// again (a peer's copy under the same stamp) while the new host's hasn't
+/// arrived — until the agent is taken back (`settle_adopted` clears it).
 pub fn forget(state: &AppState, agent: &AgentRow) -> Result<()> {
     let actor = Actor::new("system:agents-move");
     if let Some(key) = &agent.key_id {
@@ -2211,6 +2798,7 @@ pub fn forget(state: &AppState, agent: &AgentRow) -> Result<()> {
         let blank: Vec<(&str, &str)> = vars.iter().map(|v| (v.as_str(), "")).collect();
         let _ = hearthloom_core::secrets::set_env_vars(state.home.root(), &blank);
     }
+    let _turn = moves_turn();
     state.store.release_agent(&actor, &agent.id)?;
     Ok(())
 }

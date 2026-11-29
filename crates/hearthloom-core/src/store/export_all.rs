@@ -48,6 +48,13 @@ pub const TABLE_CLASSES: &[(&str, TableClass)] = &[
     ("governance", TableClass::Exported),
     ("agent_tasks", TableClass::Exported),
     ("agent_approvals", TableClass::Exported),
+    // v78: standing orders — the owner's words (objective, what to
+    // report), schedules, triggers and the procedure commits they approved:
+    // operational primary state.
+    ("orders", TableClass::Exported),
+    // v78: what each order's trigger consumed — kept where the order's
+    // agent lives so nothing is handed on twice; restored with it.
+    ("order_consumed", TableClass::Exported),
     (
         "nodes",
         TableClass::Excluded("each node republishes its own row; a restore is a new node"),

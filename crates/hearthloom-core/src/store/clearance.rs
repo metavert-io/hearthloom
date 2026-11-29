@@ -339,6 +339,20 @@ pub struct ContentLabel {
     /// content of the record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub what: Option<String>,
+    /// The agent whose report this memory is: source `agent`, its recorded
+    /// origin naming one of that agent's tasks (only the daemon records a
+    /// task, `record_outcome`). None for anything else. An agent's own
+    /// reports are in its compartment (`CompartmentFilter::admits`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_of: Option<String>,
+    /// Which clearance the run that wrote that report started under, on the
+    /// node that started it (`agent_tasks.clearance_at`, its stamp and a
+    /// hash of its value — `clearance_identity`): its
+    /// own reports count only from runs started under the clearance the
+    /// agent holds now — never by when the run started (a node that hadn't
+    /// heard of a narrowing starts runs under the old clearance after it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_clearance_at: Option<String>,
 }
 
 impl ContentLabel {
@@ -559,6 +573,47 @@ pub(super) fn keep_hosted_agents_clearance(conn: &rusqlite::Connection) -> Resul
     Ok(kept)
 }
 
+/// WHICH CLEARANCE a run started under (`agent_tasks.clearance_at`) and
+/// which one an agent holds now (`with_own_reports`): its stamp and a hash
+/// of its VALUE, `<stamp>#<16 hex>` — the clearance as this build reads it
+/// (`Clearance::read_stored`), in canonical form (`canonical_clearance`).
+/// Stamps have whole seconds, and two nodes can store different clearances
+/// under one stamp (`clearance_lww` keeps the greater text on a tie), so
+/// the stamp alone can't tell them apart; two texts of one value (keys in
+/// another order, a list in another order) are one clearance. Empty when
+/// there is no stamp, or the text doesn't read as a clearance (it names
+/// none, so it admits no report).
+pub fn clearance_identity(raw: &str, at: &str) -> String {
+    if at.is_empty() {
+        return String::new();
+    }
+    match Clearance::read_stored(raw) {
+        Some(c) => format!(
+            "{at}#{}",
+            &crate::ids::content_hash(canonical_clearance(&c).as_bytes())[..16]
+        ),
+        None => String::new(),
+    }
+}
+
+/// A clearance's value as one text: its lists sorted and each name once,
+/// its fields in their fixed order.
+fn canonical_clearance(c: &Clearance) -> String {
+    let set = |items: &[String]| {
+        let mut items = items.to_vec();
+        items.sort();
+        items.dedup();
+        items
+    };
+    let canonical = Clearance {
+        memory: c.memory,
+        compartments: set(&c.compartments),
+        talk: set(&c.talk),
+        boards: set(&c.boards),
+    };
+    serde_json::to_string(&canonical).unwrap_or_default()
+}
+
 /// THE CLEARANCE'S OWN LAST-WRITER-WINS: store `raw`, stamped `at`, when
 /// it is newer than the clearance held (none held, a later stamp, or —
 /// on an equal stamp — the greater stored form, so two nodes that changed
@@ -698,6 +753,55 @@ impl Store {
             Some(raw) => Clearance::from_stored(&raw),
             None => Clearance::nothing(),
         })
+    }
+
+    /// THE CLEARANCE A TASK'S RUN STARTED UNDER, while its agent still holds
+    /// it: the run recorded which one as it started (`agent_tasks.
+    /// clearance_at`, `clearance_identity` — none when none was stored), and
+    /// that is the one held now. None when it changed since (narrowed,
+    /// widened, replaced under the same stamp) or can't be told — what the
+    /// run read was cleared under a clearance whose value is no longer
+    /// known here. Where a run's report is filed rests on it.
+    pub fn agent_task_clearance_unchanged(&self, task_id: &str) -> Result<Option<Clearance>> {
+        let conn = self.lock();
+        let Some((agent, under)) = conn
+            .query_row(
+                "SELECT agent_id, clearance_at FROM agent_tasks WHERE id = ?1",
+                [task_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let Some(agent) = agent else {
+            return Ok(None);
+        };
+        let (raw, at): (Option<String>, Option<String>) = conn
+            .query_row(
+                "SELECT clearance, clearance_at FROM governance WHERE id = ?1",
+                [&agent],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None));
+        let now = match (&raw, &at) {
+            (Some(raw), Some(at)) => Some(clearance_identity(raw, at)),
+            _ => None,
+        }
+        .filter(|identity| !identity.is_empty());
+        if now != under.filter(|u| !u.is_empty()) {
+            return Ok(None);
+        }
+        Ok(Some(match raw {
+            Some(raw) => Clearance::from_stored(&raw),
+            None => Clearance::nothing(),
+        }))
     }
 
     /// Is this agent's stored clearance one that this build can read and
@@ -840,8 +944,20 @@ impl Store {
     /// An agent's clearance with its compartments resolved here.
     pub fn resolve_clearance(&self, agent_id: &str) -> Result<ResolvedClearance> {
         let clearance = self.agent_clearance(agent_id)?;
+        // its compartments hold its own reports too (`with_own_reports`) —
+        // of runs started under this clearance, its stamp and its value
+        // (`clearance_identity`; no stamp: none)
         let filter = match clearance.memory {
-            MemoryLevel::Compartments => Some(self.compartment_filter(&clearance.compartments)?),
+            MemoryLevel::Compartments => {
+                let since = self
+                    .agent_clearance_stored(agent_id)?
+                    .map(|(raw, at)| clearance_identity(&raw, &at))
+                    .unwrap_or_default();
+                Some(
+                    self.compartment_filter(&clearance.compartments)?
+                        .with_own_reports(agent_id, &since),
+                )
+            }
             _ => None,
         };
         Ok(ResolvedClearance {
@@ -903,6 +1019,9 @@ impl Store {
                     outside,
                     locked: false,
                     what: None,
+                    // filled below, from the recorded origin
+                    report_of: None,
+                    report_clearance_at: None,
                 });
             }
             out
@@ -928,6 +1047,31 @@ impl Store {
         }
         for label in &mut labels {
             label.projects.sort();
+        }
+        // whose report each one is: an `agent` memory whose recorded origin
+        // names a task of that agent
+        let mut stmt = conn.prepare(&format!(
+            "SELECT o.episode_id, t.agent_id, t.clearance_at FROM episode_origin o
+             JOIN agent_tasks t ON t.id = o.task
+             JOIN episodes e ON e.id = o.episode_id /* all-episodes: provenance of memories a reader was already shown */
+             WHERE o.episode_id IN ({marks}) AND e.source = 'agent' AND t.agent_id IS NOT NULL"
+        ))?;
+        let reports = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        for report in reports {
+            let (episode, agent, under) = report?;
+            if let Some(label) = labels
+                .iter_mut()
+                .find(|l| l.id.as_deref() == Some(episode.as_str()))
+            {
+                label.report_of = Some(agent);
+                label.report_clearance_at = under;
+            }
         }
         Ok(labels)
     }

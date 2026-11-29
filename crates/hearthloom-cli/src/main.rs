@@ -13,6 +13,7 @@ mod eval;
 mod mail;
 mod mine;
 mod ops;
+mod orders;
 mod registry;
 mod repair;
 
@@ -67,6 +68,14 @@ enum Cmd {
     Agents {
         #[command(subcommand)]
         command: AgentsCmd,
+    },
+    /// Standing orders: work an agent does on a schedule or a trigger
+    /// without being asked each time — or, kept as a procedure, a script
+    /// Hearthloom runs only at the commit you approved. Every run is
+    /// governed like any agent task. Changes need the vault unlocked.
+    Orders {
+        #[command(subcommand)]
+        command: Option<OrdersCmd>,
     },
     /// Sign in to a node and keep a CLI key (keychain-stored).
     Auth {
@@ -437,6 +446,160 @@ enum RepairCmd {
     Undo {
         run: String,
         /// Undo it.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// What an order is (`add`) or what changes (`edit`).
+#[derive(clap::Args, Default)]
+struct OrderFlags {
+    /// The agent that carries it out (its id or name).
+    #[arg(long)]
+    agent: Option<String>,
+    /// A short name, like daily-digest.
+    #[arg(long)]
+    name: Option<String>,
+    /// What the order is for, in your words.
+    #[arg(long)]
+    objective: Option<String>,
+    /// What to report when a run finishes.
+    #[arg(long)]
+    report: Option<String>,
+    /// Every day at HH:MM (in --tz; this machine's zone by default).
+    #[arg(long)]
+    daily: Option<String>,
+    /// Every week: DAY@HH:MM, like mon@09:00.
+    #[arg(long)]
+    weekly: Option<String>,
+    /// Every N hours (1–168).
+    #[arg(long = "every-hours")]
+    every_hours: Option<u32>,
+    /// The time zone of --daily/--weekly, like Europe/Paris or UTC.
+    #[arg(long)]
+    tz: Option<String>,
+    /// (edit) Drop its schedule.
+    #[arg(long = "no-schedule")]
+    no_schedule: bool,
+    /// Start a run when new memories of this source arrive.
+    #[arg(long = "on-episode")]
+    on_episode: Option<String>,
+    /// …only memories of this kind.
+    #[arg(long = "episode-kind")]
+    episode_kind: Option<String>,
+    /// Start a run on a notification from this origin (like plugin:scanner).
+    #[arg(long = "on-notification")]
+    on_notification: Option<String>,
+    /// …only one whose key starts with this.
+    #[arg(long = "key-prefix")]
+    key_prefix: Option<String>,
+    /// Start a run on a bus topic this node publishes (like mail.matched).
+    #[arg(long = "on-topic")]
+    on_topic: Option<String>,
+    /// A trigger fires at most once in this many minutes (default 60).
+    #[arg(long = "at-most-every")]
+    at_most_every: Option<u32>,
+    /// (edit) Drop its trigger.
+    #[arg(long = "no-trigger")]
+    no_trigger: bool,
+    /// Keep it as a procedure: this executable script in the agent's
+    /// working folder (approve a commit of it before it runs).
+    #[arg(long)]
+    procedure: Option<String>,
+    /// A procedure run's time limit in seconds (default 300).
+    #[arg(long)]
+    timeout: Option<u64>,
+    /// (edit) Stop keeping it as a procedure.
+    #[arg(long = "no-procedure")]
+    no_procedure: bool,
+    /// Comma-separated kinds of action an agent run needs (default read).
+    #[arg(long)]
+    needs: Option<String>,
+    /// (add) Make it paused.
+    #[arg(long)]
+    paused: bool,
+}
+
+impl OrderFlags {
+    fn spec(self: Box<Self>) -> orders::Spec {
+        orders::Spec {
+            agent: self.agent,
+            name: self.name,
+            objective: self.objective,
+            report: self.report,
+            daily: self.daily,
+            weekly: self.weekly,
+            every_hours: self.every_hours,
+            tz: self.tz,
+            no_schedule: self.no_schedule,
+            on_episode: self.on_episode,
+            episode_kind: self.episode_kind,
+            on_notification: self.on_notification,
+            key_prefix: self.key_prefix,
+            on_topic: self.on_topic,
+            at_most_every: self.at_most_every,
+            no_trigger: self.no_trigger,
+            procedure: self.procedure,
+            timeout: self.timeout,
+            no_procedure: self.no_procedure,
+            needs: self.needs,
+            paused: self.paused,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum OrdersCmd {
+    /// Every order: its state, last run and next run (the default).
+    List,
+    /// One order in full: its runs, and its procedure's status.
+    Show {
+        order: String,
+    },
+    /// Make an order (the vault must be unlocked).
+    Add {
+        #[command(flatten)]
+        flags: Box<OrderFlags>,
+    },
+    /// Change an order: only what the flags name.
+    Edit {
+        order: String,
+        #[command(flatten)]
+        flags: Box<OrderFlags>,
+    },
+    /// Stop it running (it keeps its place; resume picks up the latest slot).
+    Pause {
+        order: String,
+    },
+    Resume {
+        order: String,
+    },
+    /// One run now, decided like any other.
+    #[command(name = "run-now")]
+    RunNow {
+        order: String,
+    },
+    /// Show what the procedure's new commit changes (files and lines), and
+    /// with --yes approve it — until then a changed procedure doesn't run.
+    #[command(name = "approve-procedure")]
+    ApproveProcedure {
+        order: String,
+        /// The commit you reviewed (default: the folder's current one).
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Say what the procedure works on changed: its agent is asked to
+    /// check it (and fix it on a branch, for your approval).
+    #[command(name = "inputs-changed")]
+    InputsChanged {
+        order: String,
+    },
+    /// Delete an order on every node (its runs stay, as history).
+    #[command(alias = "remove")]
+    Rm {
+        order: String,
         #[arg(long)]
         yes: bool,
     },
@@ -2000,6 +2163,24 @@ async fn main() -> Result<()> {
             let client = Client::with_url(home, url.clone())?;
             mine::run(&client, op, as_json).await?;
         }
+        Cmd::Orders { command } => {
+            let op = match command.unwrap_or(OrdersCmd::List) {
+                OrdersCmd::List => orders::Op::List,
+                OrdersCmd::Show { order } => orders::Op::Show(order),
+                OrdersCmd::Add { flags } => orders::Op::Add(flags.spec()),
+                OrdersCmd::Edit { order, flags } => orders::Op::Edit(order, flags.spec()),
+                OrdersCmd::Pause { order } => orders::Op::Pause(order),
+                OrdersCmd::Resume { order } => orders::Op::Resume(order),
+                OrdersCmd::RunNow { order } => orders::Op::RunNow(order),
+                OrdersCmd::ApproveProcedure { order, commit, yes } => {
+                    orders::Op::Approve { order, commit, yes }
+                }
+                OrdersCmd::InputsChanged { order } => orders::Op::InputsChanged(order),
+                OrdersCmd::Rm { order, yes } => orders::Op::Remove { order, yes },
+            };
+            let client = Client::with_url(home, url.clone())?;
+            orders::run(&client, op, as_json).await?;
+        }
         Cmd::Repair {
             command,
             allow_older_nodes,
@@ -2926,6 +3107,66 @@ mod tests {
         }
         assert!(parse(&["mine", "remove"]).is_err());
         assert!(parse(&["mine", "remove", "a", "b", "c"]).is_err());
+    }
+
+    #[test]
+    fn test_orders_list_by_default_and_take_their_flags() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(["hearthloom"].iter().chain(args)).map(|c| (c.command, c.json))
+        };
+        let Ok((Cmd::Orders { command: None }, false)) = parse(&["orders"]) else {
+            panic!("bare `orders` lists");
+        };
+        let Ok((
+            Cmd::Orders {
+                command: Some(OrdersCmd::Add { flags }),
+            },
+            true,
+        )) = parse(&[
+            "orders",
+            "add",
+            "--agent",
+            "Keeper",
+            "--name",
+            "fetch-listings",
+            "--objective",
+            "Collect the new listings.",
+            "--every-hours",
+            "6",
+            "--procedure",
+            "bin/listings.sh",
+            "--json",
+        ])
+        else {
+            panic!("not an add");
+        };
+        let spec = flags.spec();
+        assert_eq!(spec.every_hours, Some(6));
+        assert_eq!(spec.procedure.as_deref(), Some("bin/listings.sh"));
+        let Ok((
+            Cmd::Orders {
+                command: Some(OrdersCmd::ApproveProcedure { order, commit, yes }),
+            },
+            _,
+        )) = parse(&["orders", "approve-procedure", "or_1", "--commit", "abc123"])
+        else {
+            panic!("not an approval");
+        };
+        assert_eq!(
+            (order.as_str(), commit.as_deref(), yes),
+            ("or_1", Some("abc123"), false)
+        );
+        for args in [
+            &["orders", "run-now", "or_1"][..],
+            &["orders", "pause", "or_1"],
+            &["orders", "resume", "or_1"],
+            &["orders", "rm", "or_1", "--yes"],
+            &["orders", "show", "daily-digest"],
+            &["orders", "edit", "or_1", "--no-trigger"],
+            &["orders", "inputs-changed", "or_1"],
+        ] {
+            assert!(parse(args).is_ok(), "{args:?}");
+        }
     }
 
     #[test]

@@ -109,7 +109,23 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v77**: v77 A NEW AGENT STARTS WITH NO MEMORY — no column; an
+  **currently v78**: v78 standing orders (`orders` — an agent, the owner's
+  objective and what to report, a schedule and/or a trigger, an optional
+  procedure (script path + the commit the owner approved), `needs`,
+  enabled, `host` + `resumed_at` (the one node it runs on, and since when);
+  mirrored + journaled + tombstoned like tasks, LWW by `updated_at`, which
+  only the owner's edits and a move's pause move; `order_consumed` — what
+  each order's trigger runs were started with, node-local, carried by a
+  move; `agent_tasks.order_id` + `order_slot` (`<kind>@<RFC 3339 UTC>`)
+  name an order's run, whose task id is derived from them, and
+  `agent_tasks.order_gen` the order's generation it was made in (its host
+  and `resumed_at`);
+  `agent_tasks.clearance_at` — the agent's clearance a run started under,
+  its stamp and a hash of its value; a run also keeps the harness it
+  started on, `procedure` for a procedure — see STANDING ORDERS; made only
+  where missing: a build of it from before the renumbering stored it as
+  v75, a later one as v77),
+  v77 A NEW AGENT STARTS WITH NO MEMORY — no column; an
   agent with no clearance stored now reads as `none` (it read as `all`),
   a new agent has `none` stored when it is made, under the oldest stamp,
   in the same transaction (`clearance::start_with_no_memory`), and the
@@ -615,7 +631,10 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   …] [--boards …]` (v74, cli clearance.rs — owner + vault open), `agents
   charter|envelope|secret|chain` (v75, cli charters.rs — owner + vault
   open, `chain` owner only; a secret's value comes from stdin, never
-  argv), `repair mail|calendar
+  argv), `orders list|show|add|edit|pause|resume|run-now|approve-procedure|
+  inputs-changed|rm` (v78, cli orders.rs — reads owner, changes owner +
+  vault open; `approve-procedure` shows the new commit's files and line
+  counts unless `--yes`, `rm` asks for `--yes`), `repair mail|calendar
   --file <ics>…|chatgpt --export <path>|health --export <path>|copies|
   photo-days|list|undo <run> --yes` (v69, cli repair.rs — owner + vault
   open; a dry run unless `--apply`, refused while a node of yours doesn't
@@ -1025,10 +1044,12 @@ the design log 2026-07-14.
   unfinished one — its agent deleted mid-run, its node gone — runs until
   `LONGEST_AGENT_RUN_SECS` past its latest stamp, the longest agent
   timeout plus the runner's grace, only when the run started on Claude
-  Code (`agent_tasks.harness`, kept as the run starts —
-  `start_agent_task_run`, the one way the runner starts a run — never
-  the agent's setting now, which the owner can change while a job is
-  still out), which the daemon kills at its time limit; a Hermes or
+  Code or is a standing order's procedure (`agent_tasks.harness`, kept as
+  the run starts — `start_agent_task`, the one way the runner starts a
+  run, which keeps it as `start_agent_task_run` does; `procedure` for a
+  procedure the daemon runs — never the agent's setting now, which the
+  owner can change while a job is still out), which the daemon kills at
+  its time limit; a Hermes or
   OpenClaw run, a task started again on another harness, or one started
   before harnesses were kept (none recorded), runs on until it is
   closed — Hearthloom doesn't stop those; an amend, rebase or cherry-pick keeps the author date
@@ -1299,7 +1320,23 @@ the design log 2026-07-14.
   and a name it doesn't hold admits nothing — admitted as a UNION; so
   only the owner renames a Project (`entity_rename` → `require_owner`
   for one, failing closed): a key that freed a cleared name and gave it
-  to another Project would move the clearance) |
+  to another Project would move the clearance; the agent's OWN reports —
+  source `agent`, origin naming one of its tasks, `ContentLabel::
+  report_of` — are in every compartment clearance it holds,
+  `CompartmentFilter::with_own_reports`, both twins, never a nameable
+  compartment and never alone: a clearance that admits nothing here still
+  admits nothing; only reports of runs STARTED UNDER the clearance it
+  holds now — each run records WHICH clearance when it starts, its stamp
+  and a hash of its VALUE (`clearance_identity`: the clearance as this
+  build reads it, lists sorted, in canonical form — two texts of one value
+  are one clearance, a text that isn't one names none; in
+  `agent_tasks.clearance_at` / `ContentLabel::report_clearance_at`),
+  admitted when equal to the one held now or stamped later; never by when
+  the run started (a host that hadn't heard of a narrowing starts runs
+  under the old clearance after it), nor by the stamp alone (two nodes
+  can store different clearances under one second's stamp, and the tie
+  replaces one without moving it) — so a report written under a wider
+  clearance stays out once the owner narrows it) |
   `none` (no key at all;
   still orchestrated, told only the owner's words); `talk` (agents it may
   message) and `boards` (boards it may use), empty, for later phases.
@@ -1528,10 +1565,30 @@ the design log 2026-07-14.
   outside the working folder and the write paths — links resolved, a link
   to nowhere counts as outside, folders still to be made (the path's or
   an allowed root's) judged by the nearest that exists — is `other` +
-  `files`. What the platform
+  `files`; one aimed into ANOTHER RUN'S OWN FOLDER (`envelope::
+  run_folders`: a procedure runs its approved files from one), or where
+  that can't be told, is refused before any policy, and every sandbox
+  denies those folders too (`deny_run_folders`; a procedure's profile and
+  binds allow only its own again). Where a write tool's path lands is
+  walked IN A CHILD PROCESS given two seconds (`envelope::written_at`,
+  once per call; a walk that doesn't finish can't be told, remembered
+  30 s): the path is the tool's choice and can pass through a mount that
+  never answers (`dead/../x` goes through `dead`) — never walk it on a
+  thread of the daemon. So is every ROOT it is compared with
+  (`envelope::root_at`: the working folder, the write paths, the run
+  folders — any can be on such a mount). The walk names a folder that
+  exists as the disk does (`realpath`; `cd -P`/`pwd -P` keep the spelling
+  given, so on a case-insensitive disk `agents/SCRATCH` would pass for a
+  folder other than `agents/scratch`); no `realpath`: can't be told. What the platform
   can't hold is UNENFORCED (`enforcement_with`: sandbox off, unavailable —
   Linux without bwrap+socat — or widened by the folder's own
-  `.claude/settings.json`): under `none`/`allowlist` EVERY command but a
+  `.claude/settings.json`, which is read in a child process given two
+  seconds (`child_env::run_within`, the `mount_alive` pattern: never on a
+  thread of the daemon) — `.claude` can be a mount that never answers — without
+  following a link: anything but a plain file in a real `.claude` folder,
+  over 1 MB, or a read that doesn't finish (remembered 30 s) counts as
+  widened, `envelope::folder_settings`):
+  under `none`/`allowlist` EVERY command but a
   read command is `web` — `reaches_network` only spots well-known programs, so absence
   from it is never evidence; the page says so. A RUNNING TASK IS JUDGED BY
   WHAT ITS PROCESS WAS STARTED WITH: the bridge records the run's envelope
@@ -1587,6 +1644,211 @@ the design log 2026-07-14.
   version there already changes with it).
   A new path that runs an agent goes through `run_plan`; a new way to
   classify a tool call goes through `envelope::judge`.
+- **STANDING ORDERS: ONE RUN PER SLOT, ON ONE NODE, GOVERNED LIKE ANY
+  TASK; A MOVE PAUSES THEM; A PROCEDURE RUNS THE APPROVED COMMIT FROM GIT (v78, core
+  `store/orders.rs`, daemon `agents/orders.rs` + `agents/procedure.rs`).**
+  Only the owner with the vault open makes, changes or deletes an order
+  (`/v1/orders*`: reads `require_owner`, changes + `agents_vault_open`; on
+  the ember deny list, in no key table). An edit is read, compared and
+  written in ONE transaction (`order_update`) and refused when the order
+  changed since the look it was made from (`OrderIn::based_on`, the WHOLE
+  row `checked_input` read — never its stamp alone: the mirror settles a
+  same-stamp tie to the greater copy, so a peer's change can keep it): a
+  pause, a move's pause or a peer's change landing in between is never
+  written over. The scheduler never writes the
+  order row (its LWW stamp is the owner's, and a move's pause): its anchor
+  is read from the runs. AN ORDER RUNS ON ONE NODE, ITS `host`: the node
+  it was last SWITCHED ON on (made on, resumed, given to another agent —
+  `checked_input` → `switch_on_here`: only where the agent lives and the
+  agent directory names this node; the store records `host` and
+  `resumed_at`, the clock). A run is made (`create_order_task`) and started
+  (`Store::start_agent_task`) only while the order STANDS for that node —
+  on, its agent's, `host` = the node, the directory there naming it live
+  (`ORDER_STANDS`) — checked IN THE SAME STORE OPERATION as the write, so
+  a pause can never be passed; never fire or start a run another way.
+  Every version of the row names one host, so no answer, a lost one, two
+  moves at once or a refusal can't make two nodes fire one order. A RUN is
+  an agent task with `order_id` + `order_slot` and the id
+  `order_task_id(order, slot)`, made only if absent — never a random id.
+  Only the host fires (`orders::tick`, `Host::Here` + `host`); elsewhere it
+  waits and a quiet host is escalated. SWITCHING AN ORDER OFF (pause,
+  delete, another agent, a move) cancels its runs that haven't started
+  (`cancel_unstarted`), and a resume starts fresh: no slot before
+  `resumed_at` runs, and a run keeps the GENERATION it was made in
+  (`agent_tasks.order_gen` = `ORDER_GEN`, `<host>@<resumed_at>`, read in
+  the transaction that makes it; every switch-on stamps its node's clock,
+  past every `resumed_at` that host gave the order before — node-local,
+  `since_on` — so A, B, then A again in one second never names A's first
+  generation again; never past ANOTHER host's stamp: its clock can be
+  ahead, and `resumed_at` is where the schedule counts from) — one made in
+  another is cancelled at start and never counts as open. Never compare a run's `created_at` with `resumed_at`: the old
+  host's clock can be ahead, and stamps have whole seconds. A MOVE PAUSES THE AGENT'S ORDERS:
+  `agents::pack` (push and pull alike) FIRST records the bundle out
+  (`MovesOut`, node-local, `store::MOVES_OUT_KEY`) and marks this node's
+  directory entry leaving (`publish_agent_here`, only over its own) — from
+  then no task of the agent starts here, a standing order's run or any
+  other (`start_agent_task` reads that record in the same store operation
+  as the start, `NotHere`, left queued; never the directory alone: a peer
+  can send back a live copy of this node's entry under the leaving entry's
+  stamp, and the directory's tie goes to the live entry — an ordinary task
+  whose agent the directory says lives elsewhere or is leaving is
+  `NotHere` too) — THEN calls
+  `pause_agent_orders` — every order of it off, journaled, its stamp moved,
+  its unstarted runs cancelled, refused while a task of it runs (a run in
+  flight finishes there, before the move; the agent then stays,
+  `keep_after_refusal`) — so no start slips in between the check and the
+  move. Never check before marking; `unpack` pauses them too
+  before the agent lives there. They run again only once the owner resumes
+  them on the node it landed on. A move carries no runs, no positions and
+  no hold: never add a cross-node hold, release or hand-over protocol for
+  orders. The directory decides where things run: a node names itself an
+  agent's host only by making it or taking it (`unpack`), or after a
+  definite refusal of its move while no other bundle of it is out
+  (`keep_after_refusal`: each `pack` records its `move_id` node-locally,
+  `MovesOut`, cleared only by taking the agent back — never by forgetting
+  it once it landed elsewhere: it is what keeps a task of it queued there
+  from starting while the directory still names that node — a
+  pull's lost answer can still be installed there, so a refused push
+  never names this node again while one is out; and while one is out,
+  every other bundle goes to the SAME node, by its public key —
+  `MovesOut::may_go_to` — since a node that never took the agent from that
+  stay would take a late bundle of it). Each bundle names the
+  STAY it ends (`after`: the move that brought the agent to the node that
+  packed it, `origin` for one made there — `Stays`, node-local, every stay
+  kept), and `unpack` refuses a bundle of a stay it already took the agent
+  from: of the bundles one stay hands out, one lands — a late one, after
+  the agent came back and its `MovesOut` was cleared, is refused. Installs
+  take turns, and a stay is recorded as taken only in the transaction
+  that names the node host (`publish_agent_recording`): a node that stops
+  part-way took nothing, and a fresh bundle of that stay lands — never by a
+  restart, a rename or an edit (`publish_all`/save use
+  `publish_agent_here`, never over another node's entry or its own leaving
+  one); a tie of stamps settles to the live entry, then the greater node
+  id (`agents_sync_apply`); and the runner starts tasks only of agents the
+  directory names here. Only the LATEST slot at or before now past the
+  anchor is due (`Schedule::due`): a missed slot runs once. NO RUN STACKS
+  BEHIND AN OPEN ONE, of any kind (scheduled, trigger, now, inputs, fix):
+  ONE RULE (`open_runs_sql` — made, waiting or running in the order's
+  generation, or running in any) read in the transaction that makes a run
+  (`create_order_task` makes none while one is open) and in the one that
+  starts it (`start_agent_task` cancels a run whose order has another open
+  — one another node made from its older view arrives queued); the callers'
+  own looks (`run_now`, `inputs_changed`, the scheduler) only word the
+  refusal. Every run goes through `agents::hand_over` →
+  `dispatch` (policy, taint rule, daily limit); "Ask may use" is the one
+  thing that doesn't apply. Its brief is the owner's words; a trigger adds
+  IDS ONLY, each admitted by `flow_check` for the agent (a trigger whose
+  memories it may not read never fires), and the runner re-checks the
+  labels at start. WHAT A TRIGGER CONSUMED IS THE ORDER'S
+  (`order_consumed`: `episode:<id>` / `notice:<id>@<ts>`, written in the
+  same transaction as the run — a memory kept for good (an episode trigger
+  looks at every memory that arrives, however old), a notification
+  `CONSUMED_DAYS` (none older is looked at) — carried by a move in
+  the bundle — node-local by design: only the host fires it) and every look
+  leaves it out, however many runs ago; a notification raised again is a
+  new event. WHAT EVERY RUN RAISES ITSELF NEVER STARTS ONE: every agent
+  run's end notifies (origins `system:governance`, `system:orders`) and
+  publishes `operational.changed` and `notification.created`, so no trigger
+  names them (`RAISED_BY_RUNS_ORIGINS`/`_TOPICS`: refused by
+  `Trigger::check`, out of `TRIGGER_TOPICS`; one saved before never fires
+  and its order says why, and `checked_input` keeps it unchecked only for
+  an edit that doesn't name it and leaves the order off — so a pause always
+  goes through, and it is never switched on with it) — a run would start itself, or two orders each
+  other, for ever. The node-local mark (`orders::TriggerMark`) is only where to
+  look next — since when (`resumed_at`: a resume starts it afresh), the
+  episode rowid looked at, the topic last seen — saved once the run is
+  made; with none it watches from when the order was switched on
+  (`episodes_rowid_before` walks back in batches, the lock let go between
+  them). It NEVER MOVES PAST A MEMORY THE LOOK WASN'T SHOWN: the store's
+  look stops at the last id it returns when its limit cut the list
+  (`episodes_after_rowid`), and a look with more to hand on than one run
+  takes stops before the first it left. A REPORT is the agent's memory (`record_outcome`: trust `agent`,
+  writer `agent:<name>`, origin task, `output_labels` on the task, filed
+  by `report_place` in the agent's compartment; every compartment
+  clearance holds the agent's own reports of runs started under it as it
+  is now — `agent_tasks.clearance_at`, `with_own_reports`, both twins) —
+  never the owner's words. A REPORT IS FILED BY THE CLEARANCE ITS RUN
+  STARTED UNDER, never the one held at its end: only while the agent still
+  holds that one (`agent_task_clearance_unchanged`) is the report placed by
+  it; a run whose clearance changed while it ran, or can't be told, files
+  its report in the vault (no agent reaches it at any level) — placed by
+  the narrower one, its area would let that area's agents read what the
+  run read under the wider. ONE START PER TASK: `start_agent_task` moves
+  only a queued task to running, keeping the harness the run starts on
+  (`agent_tasks.harness`; `procedure` for a procedure). Only STARTED runs
+  set `started_at`, the window "this source is mine" reads; never give an
+  order or a waiting run one. A PROCEDURE RUNS THE APPROVED COMMIT, READ FROM GIT, NEVER THE
+  WORKING TREE (`procedure::export`): each run fetches that one commit
+  from the folder's repository into a fresh object store in its own run
+  folder (`git fetch --depth=1`, protocol v2 — the receiving side hashes
+  every object, so an object rewritten in the folder's store under the
+  approved id fails the fetch), with replacement objects and grafts off
+  (`GIT_NO_REPLACE_OBJECTS`, `--no-replace-objects`,
+  `core.useReplaceRefs=false`, `GIT_GRAFT_FILE`), and writes its files raw
+  (`ls-tree` + `cat-file --batch`: never `git archive` or a checkout, which
+  apply filters the folder's config names) — no path out of the tree, no
+  link out of it (each link's whole chain followed through the commit's
+  own links, never on disk — `resolve_in_commit`: `d/up -> ..` lets
+  another link that reads as inside climb out — and going on only through
+  the commit's own folders and links, spelled as it spells them: on a
+  case-insensitive disk `D/UP` is the link `d/up`; a link's folder is
+  reached through no link on disk, and what was written is read back —
+  two names that are one name on the disk refuse the commit), no
+  submodule, at most 20,000 files and 256 MB — then runs the script from
+  there. ITS FILES AND FOLDERS ARE READ-ONLY for the run, to it too
+  (`procedure::seal`; written read-only, read back after sealing; the run
+  writes in its temp folder and the working folder; `remove_run_dir`
+  unseals through descriptors, stopping at a link, never following one a
+  leftover process swapped in): a write tool decided on a path whose link
+  is swapped later is refused by the system when it runs — which root
+  passes, so A PROCEDURE NEVER RUNS WHERE THE DAEMON RUNS AS ROOT
+  (`procedure::runs_as_root`, the run refused and escalated; the agents it
+  starts run as root too). Its run folder is its own for
+  the whole run: no other run's write tool or sandboxed command reaches it
+  (see the envelope's write tools); a process
+  that runs outside every sandbox can write anything the account can, the
+  daemon's own files included, and only the decision that let it run
+  stands in its way (an unenforced procedure is `other`, an unsandboxed
+  command is judged as unheld — both ask by default). Planning a run reads
+  nothing in the working folder (bubblewrap's `--ro-bind-try` finds its
+  settings) and probes the envelope's write paths with `mount_alive`, off
+  the runtime. Every git call has a deadline
+  (`child_env::run_within`) after `mount_alive`. An edit in the folder
+  changes nothing that runs, so nothing guards the working tree; a commit
+  that can't be read refuses the run (`UNAVAILABLE_PREFIX`, escalation
+  `commit`) until the owner approves one (`orders::approve`: a commit id
+  holding the script as an executable; `diff_summary` shows files and line
+  counts, never content). Its process starts
+  `.env_clear().envs(child_env::inherited())` + only the envelope's run
+  secrets, in its run folder (`HEARTHLOOM_WORKDIR` names the working
+  folder, writable), with a temp folder of its own, a time limit that
+  covers its output too (the pipes are read only until the deadline) and
+  bounded output. NOTHING IT STARTS OUTLIVES ITS RUN: it starts a SESSION
+  OF ITS OWN (`own_session`: `setsid` — a new process group, named by its
+  pid, with no controlling terminal), and that group is killed at EVERY end
+  — a stop, the deadline, and a script that exited on its own leaving a
+  child with its output closed. Never give bubblewrap `--new-session`: it
+  puts the script in a group of its own, which `kill_group` misses
+  (`--die-with-parent` kills only the script, never its children); the
+  run's own session already keeps the terminal out of reach. The runner's
+  backstop (`expire_overdue`) fails a procedure still marked running only
+  past `procedure::LONGEST_RUN_SECS`, never by its agent's time limit. Its
+  envelope
+  is held by `sandbox-exec`/bubblewrap only when the sandbox is on and
+  possible and the network is `none` or `open`; ANYTHING ELSE IS
+  UNENFORCED and decided as `other` (`procedure::classes`), shown on the
+  order and its card, and a run whose envelope holds less at start than
+  when it was decided doesn't start. Its output is outside text unless
+  the run was HELD to no network (network `none` AND enforced: decided as
+  `files` alone — `procedure_output_label`), with secret values scrubbed.
+  A failure wakes the
+  agent (`orders::propose_fix`: same slot, kind `fix`, stderr's last lines
+  in a defused `<procedure-output>` fence only if `flow_check` admits the
+  failure's report memory, cut to fit `ORDER_BRIEF_CHARS` so the fence and
+  the ask survive, tainted when the output is outside text).
+  Escalations raise once per `order:<id>:<kind>:<day>` (origin
+  `system:orders`, `notification_exists` first — re-raising would mark it
+  unread). A new kind of run, trigger or escalation keeps all of this.
 - **Ask's outbound guard (0.5.67, hardened 0.5.71):** taint is recorded
   per ask (`ask_log.tainted`) and inherited by later turns; a friend's
   answer taints the ask too (0.5.77, `Flow::friend_taint` — another person
