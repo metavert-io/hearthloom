@@ -935,10 +935,13 @@ impl Store {
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let conn = self.lock();
         let claimed = conn.execute(
-            "UPDATE agent_tasks SET error = ?2, updated_at = ?3
-             WHERE id = ?1 AND status = 'proposed' AND chain_from IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM agent_approvals a WHERE a.task_id = ?1)
-               AND (error IS NOT ?2 OR updated_at < ?4)",
+            &format!(
+                "UPDATE agent_tasks SET error = ?2, updated_at = {}
+                 WHERE id = ?1 AND status = 'proposed' AND chain_from IS NOT NULL
+                   AND NOT EXISTS (SELECT 1 FROM agent_approvals a WHERE a.task_id = ?1)
+                   AND (error IS NOT ?2 OR updated_at < ?4)",
+                task_stamp_sql(3)
+            ),
             rusqlite::params![id, CHAIN_CLAIMED, now, stale],
         )?;
         if claimed > 0 {
@@ -953,7 +956,10 @@ impl Store {
     pub fn clear_agent_task_note(&self, actor: &Actor, id: &str, note: &str) -> Result<()> {
         let conn = self.lock();
         let cleared = conn.execute(
-            "UPDATE agent_tasks SET error = '', updated_at = ?3 WHERE id = ?1 AND error = ?2",
+            &format!(
+                "UPDATE agent_tasks SET error = '', updated_at = {} WHERE id = ?1 AND error = ?2",
+                task_stamp_sql(3)
+            ),
             rusqlite::params![id, note, now_utc()],
         )?;
         if cleared > 0 {
