@@ -6,6 +6,82 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## 0.5.101 — 2026-11-29
+
+Agent orchestration, plus a round of import, mail and privacy hardening.
+A node's database moves from schema v66 to v81 when it first starts. An
+agent with an envelope, a fetch task or a chain moves to another node only
+once that node runs 0.5.101 too.
+
+### Added
+- **Agent orchestration.** Your agents can work side by side, supervised
+  in one place (README → "Agent orchestration"; `docs/agent-surface.md`).
+  - **A clearance for each agent:** what it may read of your memory
+    (everything but the vault, chosen life areas, sources and Projects, or
+    nothing), who it may message and which boards it may use. Content
+    carries labels, and one flow check keeps anything from going where its
+    labels don't allow. New agents start with no memory access; agents you
+    already had keep what they could read.
+  - **Charters:** a role, what the agent is good at, a monthly budget with
+    alerts at 80% and 100% (holding new tasks at 100% is optional), and
+    whether Ask may hand it work. Runs on a Claude subscription count
+    toward the budget at what the same tokens would cost through the API.
+  - **Envelopes for Claude Code agents:** the working folder, other
+    folders it may write, the network (none, an allowlist or open), named
+    secrets and a sandbox, enforced by the run's own settings. A working
+    folder's own hooks are turned off in every run. A fetch task reads
+    only its own scratch folder and what its envelope allows.
+  - **Standing orders and procedures:** work an agent does on a schedule
+    or a trigger, on its own machine, decided by the same rules as
+    anything Ask hands over. Reports are filed as the agent's memories,
+    never as your words. A procedure runs a script from the agent's git
+    repository with no model call, always the commit you approved.
+  - **Messages, talk lists and boards,** through one small tool set
+    (`inbox`, `send`, `board`) that only an agent's own key sees. Reading
+    another agent's words counts as reading text you didn't write.
+  - **Supervision:** the roster, the Desk's "your agents" card, and a stop
+    switch that cancels an agent's unfinished tasks, declines its waiting
+    approvals and pauses its orders, on every node.
+  - **Ask as coordinator:** Ask can find your agents, see what they're
+    doing, hand them work and draft a plan across several of them on a
+    board.
+  - Commands: `hearthloom agents clearance|charter|envelope|roster|stop|start`,
+    `hearthloom orders …`, `hearthloom inbox|send|board`.
+- **"This source is mine."** Name the git repositories and Substack
+  publications that are yours, and their words count as yours again.
+- **Owner repairs** (`hearthloom repair …`) correct memories earlier
+  versions stored wrongly: mail left encoded, events holding their alarm's
+  text, mixed-branch ChatGPT transcripts, health days with mixed units,
+  growing-source days and inflated photo days. Every run can be undone, and
+  runs sync to your other nodes.
+
+### Changed
+- **Days and sessions that grow keep their fullest copy.** Chrome days,
+  iMessage chat-days and Claude Code sessions are read once they've
+  settled, and a later, fuller read takes the earlier one's place on every
+  node.
+- **Mail is stored decoded.** Gmail connections have deadlines, so they
+  can't stall a node; a network blip is no longer taken for a wrong
+  password; and mail whose labels change later (starred, say) is picked up.
+- **Calendars import recurring events** and skip an event they can't read
+  instead of failing the file. Time zones resolve from IANA or Windows
+  names. Health data is added up in one unit per metric.
+- **Imports:** ChatGPT exports keep media in each conversation's own
+  folder and honour "do not remember" on every route. Two imports of one
+  kind can't run at once.
+
+### Security
+- Git commits and Substack posts count as other people's words until you
+  say the source is yours.
+- Saved credentials are dropped from git remote addresses.
+- Archives unpack in-process with the same checks on every platform: only
+  plain files and folders inside the target, within the disk space left.
+- Raw SQL (`/v1/sql`, and Ask's `sql` and `map`) reads only tables
+  classified for it, enforced by SQLite's authorizer.
+- Raw files and notes are read only from inside the home folder.
+- A restore refuses SQLite side files (`-wal`, `-shm`, `-journal`).
+- SQLite updated (rusqlite 0.41.1), clearing RUSTSEC-2026-0459.
+
 ## 0.5.100 — 2026-11-10
 
 ### Changed
