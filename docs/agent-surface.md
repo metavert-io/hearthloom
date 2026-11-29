@@ -189,8 +189,13 @@ changing files, plus using websites if it
 could reach a host the envelope doesn't allow. A file edit aimed outside
 the working folder and the folders allowed (a folder allowed that doesn't
 exist yet counts as it will be once made) is judged as "anything else"
-too. Where the machine can't hold part of the envelope (the sandbox off,
-or unavailable — Linux needs bubblewrap and socat), that part counts as
+too, and one aimed at the working folder's own Claude Code settings is
+refused, by any name. With an allowlist, WebFetch reaches only the hosts
+listed and WebSearch is refused; with no network both are — and a
+narrower network holds for them in a run already going. Where the machine can't hold part of the envelope (the sandbox off,
+or unavailable — Linux needs bubblewrap and socat — or widened by the
+working folder's own Claude Code settings, its hooks and variables
+included), that part counts as
 open — with the network limited, every command but a read command then
 counts as using websites — and the Agents page says so. A
 run is judged by the envelope it was started with: changing the envelope

@@ -1662,8 +1662,8 @@ the design log 2026-07-14.
   `checked_envelope`; one that can't hold there refuses the move, never
   stored as sent nor dropped, which would be the open default; unreadable =
   `strictest`, so one that doesn't read as an `Envelope` — a field of the
-  wrong type or null, which `check` would take as absent — refuses the
-  move too). A MOVE GOES ONLY TO A NODE THAT KEEPS THE ENVELOPE AND
+  wrong type, which `check` refuses, or null, which it takes as absent —
+  refuses the move too). A MOVE GOES ONLY TO A NODE THAT KEEPS THE ENVELOPE AND
   CHARTER (`agents::move_refusal`): the receiver's node id — from
   `/v1/peer/pubkey` when this node sends, from the release request's
   `node_id` when it asks — must publish `roles.agent_charters` in the
@@ -1690,6 +1690,10 @@ the design log 2026-07-14.
   an allow rule (it would skip the permission tool) — and the env is
   `child_env::inherited()` + exactly the named secrets (`run_env`); the
   governance MCP strips `dangerouslyDisableSandbox` from what it allows.
+  WEBFETCH AND WEBSEARCH (no sandbox holds them) are judged by the envelope
+  AS IT IS NOW, refused before any policy (`web_tool_outside`, in `judge`):
+  under `allowlist` a fetch only from a host it lists, never a search;
+  under `none` neither — so a network narrowed mid-run holds for them.
   BASH IS JUDGED BY WHAT IT COULD CROSS (`envelope::judge`, used by
   `decide_tool`): plain words only (core `plain_command_words`) — one of
   the charter's read commands crossing nothing is `read`, matched as the
@@ -1700,14 +1704,17 @@ the design log 2026-07-14.
   `files`, + `web` if it could reach a host the envelope doesn't allow, +
   `other` if it asks to leave the sandbox, decided by `decide_all`
   (strictest) — so nothing is looser than plain `files` unless the owner
-  named it. A WRITE TOOL (`Write`, `Edit`…; no sandbox holds them) aimed
+  named it. A WRITE TOOL (`Write`, `Edit`…; no sandbox holds them — EVERY
+  path a call names judged, `path` and each `…_path`, `named_paths`) aimed
   outside the working folder and the write paths — links resolved, a link
   to nowhere counts as outside, folders still to be made (the path's or
   an allowed root's) judged by the nearest that exists — is `other` +
   `files`; one aimed into ANOTHER RUN'S OWN FOLDER (`envelope::
   run_folders`: a procedure runs its approved files from one), or where
-  that can't be told, is refused before any policy, and every sandbox
-  denies those folders too (`deny_run_folders`; a procedure's profile and
+  that can't be told, is refused before any policy — as is one landing on
+  the working folder's own `.claude/settings{,.local}.json` (where they
+  land, any case, or a hard link: `on_own_settings`) — and every sandbox
+  denies those folders too (`deny_run_folders`, as written and resolved; a procedure's profile and
   binds allow only its own again). Where a write tool's path lands is
   walked IN A CHILD PROCESS given two seconds (`envelope::written_at`,
   once per call; a walk that doesn't finish can't be told, remembered
@@ -1721,7 +1728,9 @@ the design log 2026-07-14.
   folder other than `agents/scratch`); no `realpath`: can't be told. What the platform
   can't hold is UNENFORCED (`enforcement_with`: sandbox off, unavailable —
   Linux without bwrap+socat — or widened by the folder's own
-  `.claude/settings.json`, which is read in a child process given two
+  `.claude/settings.json` (hooks and the other commands Claude Code runs
+  itself, `env`, and the sandbox's socket, port and proxy settings
+  count too — `folder_widens`), which is read in a child process given two
   seconds (`child_env::run_within`, the `mount_alive` pattern: never on a
   thread of the daemon) — `.claude` can be a mount that never answers — without
   following a link: anything but a plain file in a real `.claude` folder,
@@ -1923,7 +1932,11 @@ the design log 2026-07-14.
   every object, so an object rewritten in the folder's store under the
   approved id fails the fetch), with replacement objects and grafts off
   (`GIT_NO_REPLACE_OBJECTS`, `--no-replace-objects`,
-  `core.useReplaceRefs=false`, `GIT_GRAFT_FILE`), and writes its files raw
+  `core.useReplaceRefs=false`, `GIT_GRAFT_FILE`) — and EVERY git in the
+  folder with no lazy fetch and no transport (`procedure::confine`:
+  `GIT_NO_LAZY_FETCH`, `GIT_ALLOW_PROTOCOL`, `file` only for this fetch,
+  whose upload-pack gets none; no credential helper, askpass or ssh
+  command: a promisor remote the folder names would run its own) — and writes its files raw
   (`ls-tree` + `cat-file --batch`: never `git archive` or a checkout, which
   apply filters the folder's config names) — no path out of the tree, no
   link out of it (each link's whole chain followed through the commit's

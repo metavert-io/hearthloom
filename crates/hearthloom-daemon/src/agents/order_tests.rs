@@ -1728,6 +1728,89 @@ async fn test_replacement_refs_and_rewritten_objects_never_change_what_runs() {
     envelope::pretend_sandbox_for_test(None);
 }
 
+/// NOTHING THE FOLDER'S REPOSITORY CONFIGURES RUNS: its `.git/config` is
+/// the agent's and its procedure's to write, and git runs here unsandboxed
+/// as the daemon's user. A repository made a partial clone, whose promisor
+/// remote's upload-pack — or ssh command — would leave a mark, with HEAD
+/// at a commit its store lacks (so reading it fetches lazily): the owner's
+/// look at the order, an approval, and a run whose approved script's object
+/// is gone from the folder's store run none of it.
+#[tokio::test]
+async fn test_a_folders_git_config_never_runs_a_command() {
+    let (state, tmp) = state();
+    envelope::pretend_sandbox_for_test(Some(false));
+    let work = tmp.path().join("work");
+    let approved = repo(&work, "echo approved");
+    let script_blob = git(&work, &["rev-parse", &format!("{approved}:run.sh")]);
+    let keeper = new_agent(&state, "Keeper", json!({"workdir": work}));
+    set_envelope(
+        &state,
+        &keeper,
+        json!({"network": "none", "sandbox": false}),
+    );
+    let keeper = state.store.agent(&keeper.id).unwrap().unwrap();
+    auto(&state, &keeper, &["files", "web", "other"]);
+    let order = procedure_order(&state, &keeper, &approved);
+    let remote = tmp.path().join("promisor");
+    std::fs::create_dir_all(&remote).unwrap();
+    let marks = tmp.path().join("marks");
+    std::fs::create_dir_all(&marks).unwrap();
+    let mark = |name: &str| format!("touch '{}'; false #", marks.join(name).display());
+    for (key, value) in [
+        ("core.repositoryformatversion", "1".to_string()),
+        ("extensions.partialclone", "away".to_string()),
+        ("remote.away.promisor", "true".to_string()),
+        ("remote.away.url", remote.display().to_string()),
+        ("remote.away.uploadpack", mark("upload-pack")),
+        ("core.sshCommand", mark("ssh")),
+    ] {
+        git(&work, &["config", key, &value]);
+    }
+    let missing = "1".repeat(40);
+    let nothing_ran = |when: &str| {
+        let ran: Vec<_> = std::fs::read_dir(&marks)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        assert!(ran.is_empty(), "{when}: {ran:?} ran");
+    };
+    let point_head_at = |commit: &str| {
+        std::fs::write(work.join(".git/HEAD"), format!("{commit}\n")).unwrap();
+    };
+    for url in [
+        remote.display().to_string(),
+        "ssh://git.invalid/away".to_string(),
+    ] {
+        git(&work, &["config", "remote.away.url", &url]);
+        point_head_at(&missing);
+        let order_now = state.store.order(&order.id).unwrap().unwrap();
+        let status = procedure::status(&state, &order_now).unwrap();
+        assert_eq!(status["head"], Value::Null, "{status}");
+        nothing_ran(&format!("the order's view ({url})"));
+        assert!(orders::approve(&state, &order_now, &missing).is_err());
+        nothing_ran(&format!("an approval ({url})"));
+        assert!(procedure::diff_summary(&work, Some(&approved), &missing).is_err());
+        nothing_ran(&format!("a review ({url})"));
+    }
+    // the approved script's object gone from the folder's store: the run
+    // reads the commit over `file` alone, its server allowed no transport
+    git(
+        &work,
+        &["config", "remote.away.url", &remote.display().to_string()],
+    );
+    point_head_at(&approved);
+    let object = work
+        .join(".git/objects")
+        .join(&script_blob[..2])
+        .join(&script_blob[2..]);
+    std::fs::remove_file(object).unwrap();
+    let refused = run_at(&state, &keeper, &order, "2026-11-15T10:00:00Z").await;
+    assert_eq!(refused.status, "refused", "{:?}", refused.result);
+    nothing_ran("a run");
+    envelope::pretend_sandbox_for_test(None);
+}
+
 /// THE DEADLINE COVERS THE OUTPUT: a script that leaves a background child
 /// holding its output open and exits finishes with the script (the child
 /// goes with it); one whose child left its process group can't hold the
