@@ -1434,7 +1434,12 @@ the design log 2026-07-14.
   HOOK}); policy/tasks/approvals sync (/v1/sync/agents, LWW; a write that
   changes a task's state stamps it forward, past its own stamp —
   `agents.rs::task_stamp_sql` — and a tool call's count or note never
-  past the clock, `task_touch_sql`; never a bare `now_utc()`). Harness
+  past the clock, `task_touch_sql`; never a bare `now_utc()`; AN ENDED
+  TASK STAYS ENDED — `TASK_ENDED`: a peer's copy never takes one back to
+  proposed/queued/running however new its stamp, and an open task takes
+  a peer's end whatever its stamp, as a state change here, keeping its
+  own counts — `agents_sync_apply`; between two ends the newer wins).
+  Harness
   callbacks (`/mcp/governance`, `/v1/agents/tasks/{id}/report`,
   `/v1/agents/hook/{agent}`) bypass API-key auth in the middleware and
   check their OWN tokens (per-task in memory, or the sealed hook token).
