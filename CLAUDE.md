@@ -109,7 +109,45 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v74**: v74 agent clearance and content labels
+  **currently v77**: v77 A NEW AGENT STARTS WITH NO MEMORY — no column; an
+  agent with no clearance stored now reads as `none` (it read as `all`),
+  a new agent has `none` stored when it is made, under the oldest stamp,
+  in the same transaction (`clearance::start_with_no_memory`), and the
+  migration stored what every agent THIS NODE HOSTS could read (`all`, or
+  its legacy key areas as compartments — `keep_hosted_agents_clearance`),
+  under the oldest stamp — never an agent known only from the directory,
+  whose host decides (the `ask_may_use` rule of v75); see AGENT CLEARANCE.
+  A file at v76 that already holds a clearance under the oldest stamp
+  skips it (`clearance::started_with_no_memory`): an earlier build of
+  these changes numbered it v76 and ran it, and running it again would
+  widen an agent moved there since without one — so keep the check.
+  v76 `governance.charter_at` — a charter's own LWW
+  stamp, as the clearance's `clearance_at` (`charter_lww` on the agents
+  leg; a policy edit's `updated_at` never moves a charter, and a charter
+  change never touches `updated_at`; only a real whole-second UTC stamp no
+  more than a day past the node's clock, whatever stamp it holds,
+  `charters::takes_stamp`, is ever taken from a peer or a bundle). Added
+  only where missing (development builds stored the charters with it, at
+  v75 — or at v74, as an earlier one numbered them); a charter stored
+  without one gets one — the grandfathered default the oldest stamp, one
+  the owner set under a build that kept none its `updated_at`. v75 agent
+  charters and the fetch envelope
+  (`governance.charter` — role, strengths, monthly budget, the commands
+  that count as reading, `ask_may_use`; synced and journaled with the
+  policy row, NULL = none, which Ask may not use; the migration set
+  `ask_may_use` on for every agent THIS NODE HOSTS — never one it knows
+  only from the directory: a node upgrading after the host can't tell
+  whether the agent was made since, so the host's own migration decides —
+  that charter and any row it added at the oldest stamp so they never
+  outrank a newer word; `agent_tasks.preset` —
+  NULL or `fetch`; `agent_tasks.chain_from` — the fetch task an acting
+  task takes its input from; `agent_tasks.output_labels` — the labels of
+  what a task brought back; see CHARTERS AND ENVELOPES; each column is
+  added only when it's missing, and `ask_may_use` is switched on only by
+  the open that adds `governance.charter`: a file an earlier build of
+  these changes made, which numbered them v74, already has them, and an
+  agent made since then started without Ask — so keep both checks),
+  v74 agent clearance and content labels
   (`governance.clearance` — an agent's clearance beside its policy
   override, synced on /v1/sync/agents and journaled with it, NULL = the
   default; `governance.clearance_at` — its own LWW stamp; `agent_tasks.taint_labels` + `ask_log.taint_labels` — the
@@ -574,7 +612,10 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   `ember enable|disable|config`, `mine list|add|remove` ("this source is
   mine", v68 — `add` needs the vault unlocked), `agents clearance
   [<agent>] [--memory all|compartments|none] [--compartments …] [--talk
-  …] [--boards …]` (v74, cli clearance.rs — owner + vault open), `repair mail|calendar
+  …] [--boards …]` (v74, cli clearance.rs — owner + vault open), `agents
+  charter|envelope|secret|chain` (v75, cli charters.rs — owner + vault
+  open, `chain` owner only; a secret's value comes from stdin, never
+  argv), `repair mail|calendar
   --file <ics>…|chatgpt --export <path>|health --export <path>|copies|
   photo-days|list|undo <run> --yes` (v69, cli repair.rs — owner + vault
   open; a dry run unless `--apply`, refused while a node of yours doesn't
@@ -1250,7 +1291,7 @@ the design log 2026-07-14.
   agents leg; a policy edit's `updated_at` never moves a clearance, and a
   clearance change never touches `updated_at`, so neither can undo the
   other on a peer): `memory` =
-  `all` (no compartment limit — the default, today's reach) |
+  `all` (no compartment limit — what agents could read before) |
   `compartments` (a list: `area:<life area>`, `source:<name>`,
   `project:<Project NAME>` — names, because entity ids are minted per
   node and a clearance syncs and moves; each node resolves the name to its
@@ -1262,6 +1303,20 @@ the design log 2026-07-14.
   `none` (no key at all;
   still orchestrated, told only the owner's words); `talk` (agents it may
   message) and `boards` (boards it may use), empty, for later phases.
+  A NEW AGENT STARTS WITH `none` (v77): `Store::save_agent` stores it with
+  the agent, in one transaction, under the oldest stamp
+  (`start_with_no_memory` — so any clearance the owner sets anywhere wins,
+  and older nodes, which read a missing clearance as `all`, receive it);
+  a missing clearance reads as `none` (`MemoryLevel`'s default,
+  `agent_clearance`) and `key_access` refuses its key (never revoking —
+  `agent_cleared_for_none` stays false for it). The v77 migration kept
+  what every agent the node HOSTED read, under the oldest stamp, never one
+  known only from the directory (its host decides — so a late-upgrading
+  node never widens an agent made since). A move goes only to a node that
+  publishes `roles.agent_memory_opt_in` (`agents::MEMORY_OPT_IN_ROLE`, in
+  `move_refusal` beside `roles.agent_charters`); one moved here from an
+  older node without a clearance reads none. The Agents page and `hearthloom
+  agents clearance` say a new agent starts with none and how to raise it.
   THE VAULT NEVER REACHES AN AGENT, at any level. Only the owner with the
   vault open changes a clearance (`/v1/agents/clearance`: `require_owner`
   + `agents_vault_open`; never an agent's key, an ember, a friend or a
@@ -1273,7 +1328,8 @@ the design log 2026-07-14.
   the move began; and the node it left keeps the agent's governance row
   when it forgets it — `release_agent`, never `delete_agent` — since a
   narrowing made there after the bundle was packed reaches the new host
-  only on that row)). A CONTENT LABEL (`ContentLabel`) is
+  only on that row; the charter travels and settles the same way, by its
+  own stamp — see CHARTERS AND ENVELOPES)). A CONTENT LABEL (`ContentLabel`) is
   computed from the record when asked, never stored per row: compartments
   (area, source, linked Projects), writer (`episode_origin`, a note's
   writer) and whether outside text reached it (`not_owners_words_sql` +
@@ -1328,7 +1384,26 @@ the design log 2026-07-14.
   never the first N), and `flow_check` refuses record content with no id
   (`unlabeled`: a raw query, graph names — a traverse, or a day's view
   that shows entities or edges — a clipped result) on
-  `Channel::Brief` at any clearance.
+  `Channel::Brief` at any clearance. NO ASK BRIEF AFTER A MAIL OR MOUNT
+  READ: anything Ask read through a virtual-source handle (`vsearch`,
+  `vfetch`, `vquery` — archived mail, the `gmail` source, HearthFS and
+  other mounts, a numeric sidecar, here or through a lookup) is labelled
+  `read_in_place` (`ContentLabel::read_in_place`, from `transcript_reads`)
+  and `flow_check` refuses it on `Channel::Brief` at EVERY clearance, `all`
+  included — it is read in place and its privacy judged only as it is
+  read, so a privacy rule added before dispatch couldn't reach a brief
+  quoting it. The brief is then the owner's words plus the memories the
+  agent may open, and `brief_limited` says why (`cut_back`). A step read
+  nothing only when the run recorded it failed (the transcript step's
+  `failed`, from the call's outcome) — never by its text: a mounted file
+  or a friend's answer can begin "TOOL ERROR", and a step recorded before
+  `failed` existed counts as a read. A virtual-source lookup that FAILED
+  still counts as a read, label and taint (`rlm::reads_in_place`): its
+  error reaches the model and the source can write it (a sidecar's view
+  naming a missing table, another node's error). The `outside`
+  label "a mounted source (…)" a v74–v76 build wrote for the same reads
+  counts too (`is_read_in_place`), so an older node's task is cut back at
+  dispatch.
   A Project compartment widens to another Project only through the
   owner's own attach (`compartments::owner_attached`: the latest attach
   or detach of the pair in the mutations log — under any member of either
@@ -1351,6 +1426,167 @@ the design log 2026-07-14.
   an `all` one. A new path that hands an agent content calls `flow_check`;
   never add a second rule beside it. The taint rule and `decide` are
   unchanged; tasks and asks also record `taint_labels`.
+- **CHARTERS AND ENVELOPES: A CODING AGENT IS GOVERNED BY THE ENVIRONMENT
+  IT RUNS IN (v75, core `store/charters.rs`, daemon `agents/envelope.rs`,
+  `agents/chain.rs`).** A CHARTER sits beside the policy and clearance in
+  `governance` (synced and journaled with them, but LWW by ITS OWN stamp,
+  `governance.charter_at` (v76) — `charters::charter_lww` on the agents leg, ties
+  to the greater stored form as the clearance's, a sender with no stamp
+  changes nothing; a policy edit's `updated_at` never moves a charter and
+  a charter change never touches `updated_at`, or one node's older copy
+  would come back over a newer one — "Ask may use" switched on again; a
+  move carries it with its stamp and `unpack` settles it by the same rule,
+  `agent_charter_adopt`, never stamped by arrival; a stamp that isn't a
+  real whole-second UTC time in the one form nodes write, or lies more
+  than a day past the node's clock (`takes_stamp` — never judged by the
+  stamp held: stamps taken one after another would climb past any limit,
+  and a node that missed one in between would refuse the owner's next
+  change, which the leg never sends again), is never taken — one carried
+  without one only stands in for none — and one held that isn't a real
+  time or lies more than two days ahead (`valid_stamp`, judged in Rust,
+  never by its shape in SQL) loses to any taken and is never stamped
+  past, or a stamp that sorted high would refuse the owner's next change
+  on every other node; the owner's change over a stamp taken at the limit
+  is stamped a second past it, which every node takes once its clock is
+  within a day of it — a row whose charter stamp counts and is no more
+  than a day behind the node's clock rides every agents page outside the
+  cursor (`charters::sends_again`, in `agents_sync_export`), since a node
+  that couldn't take it yet has moved its cursor past the page that
+  carried it; only an agent-shaped id
+  (`agent_id_shaped`, the one rule) holds one, and Ask uses no other;
+  `Charter::merged`
+  changes only the keys named; one that can't be read lets Ask use
+  nothing and names no read command). A charter is set only for an agent
+  whose host publishes `roles.agent_charters` (`agents::CHARTERS_ROLE`,
+  `host_announces`; the charter route refuses otherwise): an older host
+  drops it, and its migration would later grandfather the agent over it.
+  Charter fields: role, strengths, `budget_usd`
+  (budget.rs `check_agents` alerts at 80%/100% on the agent's priced runs,
+  never stating the amount; `pause_at_budget`, default off, holds its
+  queued tasks in `run_one`; a SUBSCRIPTION RUN COUNTS: the ledger keeps
+  it at $0 as `subscription:<model>` — the Spend page and the node's own
+  budget (`budget::check`) still count it so — but `budget::agent_spend`
+  prices the same tokens for `<model>` by the same table (`http::priced`,
+  then `pricing_for`) for the agent's budget, kept apart as the estimate
+  the Agents page shows as "estimated (subscription)"; only what the run
+  reported is used — never an endpoint or a credential),
+  `read_commands`, `ask_may_use`. Only the
+  owner with the vault open changes a charter, an envelope or a run secret
+  (`/v1/agents/{charter,envelope,secrets}`: `require_owner` +
+  `agents_vault_open`; `/v1/agents` is on the ember deny list).
+  "ASK MAY USE" IS ENFORCED WHERE THE TASK IS MADE: `propose_with` picks
+  only among agents whose switch is on and refuses a delegate naming
+  another (`refuse_for_ask`: a refused task, a denied dispatch approval,
+  the card's reason) — never only in Ask's prompt, which lists just those
+  agents with their charters (`rlm::agents_prompt_section`, built once per
+  ask so the cached block stays byte-stable). The ENVELOPE is node-local
+  (`config.envelope`, written only through `set_agent_envelope` after
+  `Envelope::check`; a save keeps it, a move carries it and the node it
+  lands on checks it again against ITS data home — `unpack`'s
+  `checked_envelope`; one that can't hold there refuses the move, never
+  stored as sent nor dropped, which would be the open default; unreadable =
+  `strictest`, so one that doesn't read as an `Envelope` — a field of the
+  wrong type or null, which `check` would take as absent — refuses the
+  move too). A MOVE GOES ONLY TO A NODE THAT KEEPS THE ENVELOPE AND
+  CHARTER (`agents::move_refusal`): the receiver's node id — from
+  `/v1/peer/pubkey` when this node sends, from the release request's
+  `node_id` when it asks — must publish `roles.agent_charters` in the
+  synced node list; an older build sends no id and would drop both (the
+  agent unconfined there, and its later migration grandfathering Ask).
+  It must also publish `roles.agent_memory_opt_in` (v77): an older build
+  reads a missing clearance as `all`, and its later migration would keep
+  that.
+  `unpack` opens the sealed secrets and settles the clearance and charter
+  BEFORE it installs the agent, and undoes the install if a later step
+  fails, so a failed move never leaves the agent on both nodes. Envelope
+  fields: network none|allowlist|open, write paths (never the data
+  home, nor a path that leads into it or holds it through a link —
+  `touches_data_home`, checked on save, and again when a run starts
+  (`run_plan`: one that has come to lead there is never handed to the
+  sandbox) and by `judge` — `Envelope::without_paths_into` — since a link
+  can be made later), run secrets by name (`HEARTHLOOM_RUN_SECRET_<NAME>` → `<NAME>`;
+  names that steer programs refused), sandbox. THE BRIDGE ENFORCES IT
+  with Claude Code's own settings (`run_settings` via `--settings`, beside
+  the unchanged `--setting-sources project --strict-mcp-config
+  --permission-prompt-tool …`): `autoAllowBashIfSandboxed: false` (it was
+  true before Claude Code 2.1.324 — a sandboxed command would skip
+  Hearthloom), `allowUnsandboxedCommands: false`, deny rules only — NEVER
+  an allow rule (it would skip the permission tool) — and the env is
+  `child_env::inherited()` + exactly the named secrets (`run_env`); the
+  governance MCP strips `dangerouslyDisableSandbox` from what it allows.
+  BASH IS JUDGED BY WHAT IT COULD CROSS (`envelope::judge`, used by
+  `decide_tool`): plain words only (core `plain_command_words`) — one of
+  the charter's read commands crossing nothing is `read`, matched as the
+  WHOLE command word for word (`read_command_match`; never a prefix: a
+  word past an entry can make it write — `git log --output=F`, `uniq in
+  out`, `git branch x`, `sed -n 'w F'` — and only the program knows
+  which); anything else
+  `files`, + `web` if it could reach a host the envelope doesn't allow, +
+  `other` if it asks to leave the sandbox, decided by `decide_all`
+  (strictest) — so nothing is looser than plain `files` unless the owner
+  named it. A WRITE TOOL (`Write`, `Edit`…; no sandbox holds them) aimed
+  outside the working folder and the write paths — links resolved, a link
+  to nowhere counts as outside, folders still to be made (the path's or
+  an allowed root's) judged by the nearest that exists — is `other` +
+  `files`. What the platform
+  can't hold is UNENFORCED (`enforcement_with`: sandbox off, unavailable —
+  Linux without bwrap+socat — or widened by the folder's own
+  `.claude/settings.json`): under `none`/`allowlist` EVERY command but a
+  read command is `web` — `reaches_network` only spots well-known programs, so absence
+  from it is never evidence; the page says so. A RUNNING TASK IS JUDGED BY
+  WHAT ITS PROCESS WAS STARTED WITH: the bridge records the run's envelope
+  and enforcement (`envelope::launch`, in memory, forgotten when the run
+  ends) and `for_run` counts a call as held only where the run was held
+  AND the envelope now would be, within no more than it allows now; no
+  record = nothing held. Never judge a running process by the envelope as
+  it is now alone. THE FETCH ENVELOPE (`preset = fetch`): network as set,
+  no secrets, no record key, the sandbox always on, writes only in
+  `<home>/agents/scratch/<task>` (a write tool aimed elsewhere is refused
+  before any policy; Claude Code's sandbox also leaves its per-user temp
+  folder writable, so the run gets `TMPDIR` and `CLAUDE_CODE_TMPDIR` set
+  to the scratch folder and its settings deny the system's shared temp
+  folders — `envelope::fetch_temp`), and READS only its scratch folder of
+  what Hearthloom holds — the data home holds the record, every other
+  run's MCP config with its agent's record key, and other fetches' scratch
+  folders — and none of the account's files: its settings set
+  `blockReadsOutsideWorkingDirectories` (Claude Code's read block, which
+  also keeps sandboxed commands from the home folder and the other roots
+  of user files, `~/.git-credentials` included, save the working and
+  temp folders; it doesn't reach them when the start folder's path holds
+  `*`, `?` or `[` — as written or where its links lead, the folder the
+  process runs in — so `run_plan` never starts a fetch there,
+  `envelope::glob_in_path`) and the
+  sandbox's `denyRead` = the data home, `allowRead` = the scratch folder
+  (`envelope::fetch_reads`), and `judge` refuses before any policy every
+  call that names a path outside it (`file_path`/`notebook_path`/`path`,
+  links resolved) or an absolute/`..` file pattern (`fetch_reaches_out`);
+  `run_plan` refuses to start one where the sandbox
+  can't hold it, and a fetch's command is refused while nothing holds it
+  (or it asks to leave the sandbox); its output is DATA with `output_labels`
+  (outside text + what its brief carried). One acting task may take it
+  (`chain::propose`, owner only) only through `flow_check` — on the labels
+  read again where and when it is handed on (`labels_read_again`, as
+  dispatch does: they were recorded where the fetch ran, and a label's
+  Projects are that node's ids), quoted inside
+  defused `<fetched>` tags, and is then TAINTED by it — `decide` and the
+  taint rule are NOT relaxed; trusting labelled chains is a later,
+  separately reviewed change. EVERY node of the owner's seen in the last
+  30 days must publish `roles.agent_presets` (`chain::presets_unknown_to`,
+  over `agents::nodes_lacking`) — the agents' hosts AND the hub a task
+  passes through: an older hub keeps only the columns its build knows, so
+  the fetch task would reach its host with no preset and run with its
+  agent's secrets and record key. The node this one syncs through counts
+  however long ago it was last seen (a hub before 0.5.74 announced itself
+  only at start): each sync cycle asks it which node it is
+  (`agents::check_relay`, `/v1/peer/pubkey`'s `node_id`, noted per paired
+  address), and one not asked yet, or that gives no id, counts as lacking
+  the role (`relay_lacking`). A chain is refused while one doesn't; a
+  fetch or chained task already queued waits ("waiting: for nodes to
+  upgrade", `run_one`) and never runs without its preset. A new node-list
+  role is a plain boolean, and stays out of `announce_fingerprint` (the
+  version there already changes with it).
+  A new path that runs an agent goes through `run_plan`; a new way to
+  classify a tool call goes through `envelope::judge`.
 - **Ask's outbound guard (0.5.67, hardened 0.5.71):** taint is recorded
   per ask (`ask_log.tainted`) and inherited by later turns; a friend's
   answer taints the ask too (0.5.77, `Flow::friend_taint` — another person
@@ -2125,7 +2361,9 @@ the design log 2026-07-14.
   upgrades; the run row then reaches it and the catch-up settles it,
   labels and retirement included. So every node publishes `roles.repairs`
   = true (`agents::publish_self`, `repair::REPAIRS_ROLE`), the dry run
-  names nodes seen in the last 30 days without it (`older_nodes`), and
+  names nodes seen in the last 30 days without it, and the node this one
+  syncs through whenever it was last seen (`older_nodes`, over
+  `agents::nodes_lacking`), and
   applying is refused (409) while one exists unless the request says
   `allow_older_nodes` (CLI `--allow-older-nodes`).
   **Sources with a revision rule of their own get no `#repair:` copy**: a

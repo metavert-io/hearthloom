@@ -13,6 +13,7 @@ mod auth;
 mod brain_fs;
 mod browse;
 mod cascades;
+mod charters;
 mod clearance;
 mod compartments;
 mod connections;
@@ -66,7 +67,7 @@ mod verdicts;
 
 pub use agents::{
     decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, Policy, ACTION_CLASSES,
-    HARNESSES, MAX_BRIEF_LABELS, PRESETS,
+    ENVELOPE_KEY, HARNESSES, MAX_BRIEF_LABELS, PRESETS, PRESET_FETCH,
 };
 pub use api_keys::{
     Access, ApiKeyClaims, ApiKeyRow, GrantVerdict, KeyGrants, API_KEY_SCOPES, REQUEST_WINDOW_SECS,
@@ -80,9 +81,10 @@ pub use browse::{
     SourceRow, VirtualSourceDef,
 };
 pub use cascades::{CascadeContext, CascadeSeed};
+pub use charters::{check_read_command, plain_command_words, read_command_match, Charter};
 pub use clearance::{
     flow_check, Channel, Clearance, ContentLabel, MemoryLevel, ReadAccess, ResolvedClearance,
-    OWNER_WORDS,
+    OWNER_WORDS, READ_IN_PLACE,
 };
 pub use compartments::{
     check_compartments, enter_area_filter, enter_compartments, Compartment, CompartmentFilter,
@@ -317,7 +319,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 74;
+const SCHEMA_VERSION: i64 = 77;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -667,6 +669,24 @@ fn register_sqlite_vec() {
             sqlite_vec::sqlite3_vec_init as *const (),
         )));
     });
+}
+
+/// A migration's added columns, each `(table, column, declaration)` added
+/// only when the table lacks it: a file an earlier build of the same change
+/// made, or one whose `user_version` was put back, already has them, and
+/// `ALTER TABLE … ADD COLUMN` on a column that exists fails the open.
+fn add_missing_columns(conn: &Connection, columns: &[(&str, &str, &str)]) -> Result<()> {
+    for (table, column, decl) in columns {
+        let has: bool = conn.query_row(
+            &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"),
+            [column],
+            |r| r.get(0),
+        )?;
+        if !has {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+        }
+    }
+    Ok(())
 }
 
 impl Store {
@@ -2534,28 +2554,126 @@ impl Store {
             // made (it numbered it v73) already has them, as does one
             // rewound to an earlier version and opened again.
             conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_agents_key_id ON agents(key_id);")?;
-            const V74_COLUMNS: &[(&str, &str, &str)] = &[
-                ("governance", "clearance", "TEXT"),
-                ("governance", "clearance_at", "TEXT"),
-                ("agent_tasks", "taint_labels", "TEXT NOT NULL DEFAULT '[]'"),
-                ("agent_tasks", "brief_limited", "TEXT"),
-                ("agent_tasks", "brief_labels", "TEXT NOT NULL DEFAULT '[]'"),
-                ("ask_log", "taint_labels", "TEXT"),
-                ("ask_log", "asked_by", "TEXT"),
-            ];
-            for (table, column, decl) in V74_COLUMNS {
-                let has: bool = conn.query_row(
-                    &format!(
-                        "SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = ?1"
-                    ),
-                    [column],
-                    |r| r.get(0),
+            add_missing_columns(
+                &conn,
+                &[
+                    ("governance", "clearance", "TEXT"),
+                    ("governance", "clearance_at", "TEXT"),
+                    ("agent_tasks", "taint_labels", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("agent_tasks", "brief_limited", "TEXT"),
+                    ("agent_tasks", "brief_labels", "TEXT NOT NULL DEFAULT '[]'"),
+                    ("ask_log", "taint_labels", "TEXT"),
+                    ("ask_log", "asked_by", "TEXT"),
+                ],
+            )?;
+        }
+        if version < 75 {
+            // v75: agent CHARTERS and the fetch envelope (store/charters.rs).
+            // `governance.charter` — an agent's charter (role, strengths,
+            // monthly budget, the commands that count as reading, whether
+            // Ask may use it), JSON beside its policy and clearance; NULL =
+            // none, which Ask may not use. Synced and journaled with the
+            // policy row, under a stamp of its own (v76, below).
+            // `agent_tasks.preset` — the envelope a task runs
+            // under (NULL = its agent's own, `fetch` = network as set, no
+            // secrets, writes only in a scratch folder); `chain_from` — the
+            // fetch task whose output this task takes as an input;
+            // `output_labels` — the labels of what a task brought back (its
+            // result, as data: outside text), checked before a chained task
+            // is told it.
+            //
+            // Every agent this node HOSTS keeps Ask's reach (so nothing
+            // changes silently where it runs); one made from now on starts
+            // without it. Never an agent known here only from the synced
+            // directory: when this node upgrades after its host, the agent
+            // may have been made since the host had charters, and only the
+            // host's own migration can tell. A row this adds carries the
+            // oldest stamp there is, so it never overrules a newer word from
+            // another node (LWW); a row already there keeps its policy stamp.
+            //
+            // Each column is added only when it's missing, and Ask's reach
+            // is handed out only by the open that adds `governance.charter`:
+            // a file an earlier build of this change made (it numbered it
+            // v74) already has the columns, and an agent made there since
+            // started without Ask — switching it on now would widen, unasked,
+            // what Ask may hand work to.
+            let had_charter: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('governance')
+                 WHERE name = 'charter'",
+                [],
+                |r| r.get(0),
+            )?;
+            add_missing_columns(
+                &conn,
+                &[
+                    ("governance", "charter", "TEXT"),
+                    ("agent_tasks", "preset", "TEXT"),
+                    ("agent_tasks", "chain_from", "TEXT"),
+                    ("agent_tasks", "output_labels", "TEXT NOT NULL DEFAULT '[]'"),
+                ],
+            )?;
+            if !had_charter {
+                conn.execute_batch(
+                    "UPDATE governance SET charter = '{\"ask_may_use\":true}'
+                      WHERE charter IS NULL AND id != 'global'
+                        AND id IN (SELECT id FROM agents);
+                     INSERT OR IGNORE INTO governance (id, policy, updated_at, charter)
+                      SELECT id, '{}', '1970-01-01T00:00:00Z', '{\"ask_may_use\":true}'
+                      FROM agents WHERE id != 'global';",
                 )?;
-                if !has {
-                    conn.execute_batch(&format!(
-                        "ALTER TABLE {table} ADD COLUMN {column} {decl};"
-                    ))?;
-                }
+            }
+        }
+        if version < 76 {
+            // v76: `governance.charter_at` — a charter's own stamp (as the
+            // clearance has `clearance_at`): a charter change wins or loses
+            // against another charter change by its own time, never by a
+            // policy edit's `updated_at`, and a charter change never moves
+            // `updated_at` (store/charters.rs `charter_lww`). Added only
+            // where it is missing: development builds stored the charters
+            // with it (at v75, or at v74 as an earlier one numbered them).
+            // A charter stored without one gets one: the default the v75
+            // migration grandfathered carries the oldest stamp (it never
+            // outranks a real setting), and one the owner set under an
+            // earlier build — which moved `updated_at` with it — that time.
+            let has_charter_at = conn
+                .prepare("SELECT 1 FROM pragma_table_info('governance') WHERE name = 'charter_at'")?
+                .exists([])?;
+            if !has_charter_at {
+                conn.execute_batch("ALTER TABLE governance ADD COLUMN charter_at TEXT;")?;
+            }
+            conn.execute(
+                &format!(
+                    "UPDATE governance SET charter_at = CASE
+                         WHEN charter = '{{\"ask_may_use\":true}}' THEN ?1
+                         WHEN updated_at GLOB '{shape}' THEN updated_at
+                         ELSE ?1 END
+                     WHERE charter IS NOT NULL AND charter_at IS NULL",
+                    shape = charters::STAMP_GLOB
+                ),
+                [charters::OLDEST_STAMP],
+            )?;
+        }
+        if version < 77 {
+            // v77: A NEW AGENT STARTS WITH NO MEMORY. An agent with no
+            // clearance stored now reads as `none` (it read as `all`), and
+            // one made from now on has `none` stored when it is made
+            // (store/clearance.rs `start_with_no_memory`). No column: every
+            // agent this node HOSTS that has none stored keeps what it reads
+            // today, now stored (`all`, or its legacy key areas as
+            // compartments) under the oldest stamp, so it never outranks a
+            // clearance the owner set elsewhere. Never an agent known here
+            // only from the synced directory — the host's own migration
+            // decides, as v75 did for "Ask may use".
+            //
+            // An earlier build of this change numbered it v76, so a file at
+            // v76 may have had it already: every agent hosted then has a
+            // clearance stored, and one moved here since without one reads
+            // none — running it again would make that one `all`. Such a file
+            // holds a clearance under the oldest stamp, which only this
+            // change writes (`clearance::started_with_no_memory`); a file at
+            // v76 without one, and every earlier one, has it run.
+            if version < 76 || !clearance::started_with_no_memory(&conn)? {
+                clearance::keep_hosted_agents_clearance(&conn)?;
             }
         }
         if version < SCHEMA_VERSION {
@@ -3566,8 +3684,8 @@ mod tests {
     /// A v73 database an earlier build of v73 made, without
     /// `agent_tasks.harness` or the agent-run indexes, or with the long-run
     /// index on when runs finished alone, gets them when it is opened: a
-    /// task's run then starts and ends there. (It has none of v74's
-    /// columns either, which the same open adds.)
+    /// task's run then starts and ends there. (It has none of v74's, v75's
+    /// or v76's columns either, which the same open adds.)
     #[test]
     fn test_an_earlier_v73_database_gets_the_agent_task_additions() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3589,7 +3707,12 @@ mod tests {
                  ALTER TABLE agent_tasks DROP COLUMN brief_limited;
                  ALTER TABLE agent_tasks DROP COLUMN brief_labels;
                  ALTER TABLE ask_log DROP COLUMN taint_labels;
-                 ALTER TABLE ask_log DROP COLUMN asked_by;",
+                 ALTER TABLE ask_log DROP COLUMN asked_by;
+                 ALTER TABLE governance DROP COLUMN charter;
+                 ALTER TABLE governance DROP COLUMN charter_at;
+                 ALTER TABLE agent_tasks DROP COLUMN preset;
+                 ALTER TABLE agent_tasks DROP COLUMN chain_from;
+                 ALTER TABLE agent_tasks DROP COLUMN output_labels;",
             )
             .unwrap();
             conn.pragma_update(None, "user_version", 73).unwrap();
@@ -3660,6 +3783,28 @@ mod tests {
             )
             .unwrap();
         assert!(key_index, "v74's index is made on a v73 file");
+        let v75_columns: i64 = store
+            .lock()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM pragma_table_info('governance')
+                             WHERE name = 'charter')
+                      + (SELECT COUNT(*) FROM pragma_table_info('agent_tasks')
+                             WHERE name IN ('preset', 'chain_from', 'output_labels'))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v75_columns, 4, "v75's columns are added to a v73 file");
+        let v76_column: bool = store
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('governance')
+                 WHERE name = 'charter_at'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(v76_column, "v76's column is added to a v73 file");
         let version: i64 = store
             .lock()
             .query_row("PRAGMA user_version", [], |r| r.get(0))

@@ -234,37 +234,11 @@ impl Plan {
 /// as one more memory beside the original.
 pub const REPAIRS_ROLE: &str = "repairs";
 
-/// A node not seen for this long doesn't hold up a repair.
-const NODE_RECENT_DAYS: i64 = 30;
-
-/// The other nodes seen since `cutoff` that don't publish
-/// [`REPAIRS_ROLE`], each as `name (version)`.
-pub(crate) fn older_nodes_from(me: &str, nodes: &[Value], cutoff: &str) -> Vec<String> {
-    nodes
-        .iter()
-        .filter(|n| n["node_id"].as_str().is_some_and(|id| id != me))
-        .filter(|n| n["last_seen"].as_str().is_some_and(|t| t > cutoff))
-        .filter(|n| n["roles"][REPAIRS_ROLE] != json!(true))
-        .map(|n| {
-            format!(
-                "{} ({})",
-                n["name"].as_str().unwrap_or("a node"),
-                n["version"].as_str().unwrap_or("an older version")
-            )
-        })
-        .collect()
-}
-
-/// This person's other nodes, seen in the last 30 days, that don't know
-/// owner repairs yet.
+/// This person's other nodes, seen in the last 30 days, and the node this
+/// one syncs through however long ago it was seen, that don't know owner
+/// repairs yet (`agents::nodes_lacking`).
 pub fn older_nodes(state: &AppState) -> Vec<String> {
-    let cutoff = (chrono::Utc::now() - chrono::Duration::days(NODE_RECENT_DAYS))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    older_nodes_from(
-        &crate::agents::node_id(state),
-        &state.store.nodes().unwrap_or_default(),
-        &cutoff,
-    )
+    crate::agents::nodes_lacking(state, REPAIRS_ROLE)
 }
 
 /// What a run means on those nodes, and what to do about it.
@@ -2542,7 +2516,7 @@ Content-Transfer-Encoding: {encoding}\n\
             node("odd", "2026-11-10T00:00:00Z", json!({"repairs": "yes"})),
         ];
         assert_eq!(
-            older_nodes_from("me", &nodes, "2026-10-15T00:00:00Z"),
+            crate::agents::nodes_lacking_from("me", &nodes, "2026-10-15T00:00:00Z", REPAIRS_ROLE),
             ["old (0.5.99)", "odd (0.5.99)"]
         );
     }

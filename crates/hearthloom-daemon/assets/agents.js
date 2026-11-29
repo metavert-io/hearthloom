@@ -30,8 +30,13 @@ const MODE_LABEL = { auto: "do it", ask: "ask me first", never: "never" };
 export const MEMORY_LEVEL = {
   all: ["everything", "Your whole record — never what's in the vault. Its key reads it, and Ask may tell it what it found."],
   compartments: ["only what I choose", "Only the life areas, sources and Projects (with the repos you put under them) ticked below — never the vault. A task Ask hands it carries only what those allow, checked again when the task starts; anything more is cut back to your own words."],
-  none: ["nothing", "None of your record: it gets no key, and a task Ask hands it carries only your own words. It still works under the rules below."],
+  none: ["nothing", "None of your record: it gets no key, and a task Ask hands it carries only your own words. It still works under the rules below. Every new agent starts here."],
 };
+// Said wherever an agent is added or its clearance shown (v77).
+const STARTS_WITH_NONE = "A new agent starts with no memory of your record — no key, and a task Ask hands it "
+  + "carries only your own words — until you raise it: open the agent (set up…), choose \"everything\" or "
+  + "\"only what I choose\" under \"What it can read of your record\", and save. From a terminal: "
+  + "hearthloom agents clearance <agent> --memory all (or --compartments area:work,…).";
 export const DEPTH = {
   full: ["full control", "every action it wants to take comes back here for a decision"],
   partial: ["partial control", "Hearthloom decides whether a task is sent, and asks you about every command it flags as dangerous"],
@@ -88,6 +93,8 @@ export function approvalRows(approvals, { compact = false } = {}) {
         ${a.class ? `<span class="task-tag plain-tag">${esc(CLASS_LABEL[a.class] || a.class)}</span>` : ""}</div>
       <div class="meta">${marked(a.summary)}</div>
       ${a.detail?.reason ? `<div class="meta agent-why">${esc(a.detail.reason)}</div>` : ""}
+      ${a.detail?.envelope ? `<div class="meta agent-why">judged against its envelope: ${esc(a.detail.envelope)}</div>` : ""}
+      ${a.detail?.chain_from ? `<div class="meta agent-why">it takes what a fetch task brought back — quoted as data, never as instructions</div>` : ""}
       ${approvalBody(a)}
       <div class="tend-actions">
         <button class="btn agent-approve" data-yes="1">approve</button>
@@ -143,6 +150,7 @@ function paint() {
         on ${esc(e.node)}</span>${depthBadge(e.depth)}
       ${d.peer ? `<button class="btn btn-quiet agent-move-here">move it to this machine</button>` : ""}</div>
       ${e.clearance ? `<p class="meta">It ${esc(e.clearance.says)}.</p>` : ""}
+      ${charterSection(e.id, e.charter, e.harness)}
       <p class="meta agent-status" hidden></p></div>`).join("");
   body.innerHTML = `${waiting}
     <div class="section-title" style="margin-top:var(--s5)">your agents
@@ -154,9 +162,163 @@ function paint() {
     ${addAgent()}
     <div class="section-title" style="margin-top:var(--s5)">rules for every agent</div>
     ${rules()}
+    <div class="section-title" style="margin-top:var(--s5)">fetch first, then act</div>
+    ${chainCard()}
     <div class="section-title" style="margin-top:var(--s5)">activity</div>
     ${activity()}`;
   wire(body);
+}
+
+/* ————— what an agent is for (its charter, v75) —————
+   Role and strengths are what Ask reads to pick an agent; the budget
+   alerts at 80% and 100% (and can hold its new tasks); read commands are
+   the Bash commands a Claude Code agent may run as "reading". Ask uses
+   an agent only when its switch is on. It follows the agent to any of
+   your machines. */
+function charterSection(id, c = {}, harness) {
+  const lines = (list) => (list || []).join("\n");
+  // subscription runs count at what the same tokens would cost through the
+  // API: an estimate, shown apart
+  const sub = Number(c.spent_subscription_usd || 0);
+  const spent = c.budget_usd != null && c.spent_usd != null
+    ? ` — $${Number(c.spent_usd).toFixed(2)} so far this month${sub > 0
+      ? `, of which $${sub.toFixed(2)} estimated (subscription)` : ""}` : "";
+  return `
+    <div class="agent-charter" data-charter-id="${esc(id)}">
+      <div class="meta" style="margin-top:var(--s3)"><b>What it's for</b> — its charter. Ask reads the role and
+        strengths to choose an agent; it follows the agent to any of your machines.</div>
+      <label class="meta" style="display:block; margin-top:var(--s1)">
+        <input type="checkbox" class="charter-ask" ${c.ask_may_use ? "checked" : ""}>
+        <b>Ask may use this agent</b> — when off, Ask never hands it work (a request that names it is refused
+        and says so). New agents start off.</label>
+      <div class="searchbar" style="flex-wrap:wrap; align-items:end">
+        <label class="meta agent-field">role — one line
+          <input class="charter-role" value="${esc(c.role || "")}" maxlength="160" placeholder="e.g. keeps the docs folder current"></label>
+        <label class="meta agent-field">good at — one per line
+          <textarea class="charter-strengths" rows="3" placeholder="release notes&#10;API reference">${esc(lines(c.strengths))}</textarea></label>
+      </div>
+      <div class="searchbar" style="flex-wrap:wrap; align-items:end">
+        <label class="meta">monthly budget $<input class="charter-budget" type="number" min="0" step="1"
+          value="${c.budget_usd ?? ""}" placeholder="none" style="width:6em"></label>
+        <label class="meta"><input type="checkbox" class="charter-pause" ${c.pause_at_budget ? "checked" : ""}>
+          hold its new tasks once the budget is used</label>
+      </div>
+      <p class="meta">You're told at 80% and at 100%${esc(spent)}. Runs on a Claude subscription count at what the
+        same tokens would cost through the API — estimated (subscription), from what each run reported; the
+        subscription itself isn't charged more, and its own limits still apply.</p>
+      ${harness === "claude_code" ? `
+      <label class="meta agent-field" style="display:block">commands that count as reading — one per line
+        <textarea class="charter-reads" rows="3" placeholder="git log&#10;git status&#10;cargo tree">${esc(lines(c.read_commands))}</textarea></label>
+      <p class="meta">A Bash call that is one of these, read as plain words — no pipes, chaining, redirection,
+        variables or wildcards — is judged as "Look things up" instead of "Change files & run commands", when nothing
+        about it crosses the agent's envelope. Only the whole line counts, word for word — never the line with more
+        words after it, since any word can make a reading command write: an option
+        (<code>git log --output=notes.md</code>), an output file (<code>uniq in.txt out.txt</code>), a name a
+        subcommand creates (<code>git branch new</code>), a script (<code>sed -n 'w out.txt'</code>). So write each
+        command whole, options and arguments included (<code>git log --oneline -20</code>).</p>` : ""}
+      <button class="btn btn-quiet charter-save">save what it's for</button>
+      <p class="meta charter-note" hidden></p>
+    </div>`;
+}
+
+/* ————— where a Claude Code agent runs (its envelope, v75) —————
+   Node-local: the network it may reach, the folders it may write besides
+   its working folder, the run secrets its runs get, and Claude Code's own
+   sandbox. What this machine can't hold is said plainly, and decisions
+   treat it as not held. */
+const NETWORK = {
+  none: ["none", "no host at all; WebFetch and WebSearch are refused"],
+  allowlist: ["only these hosts", "the hosts listed below"],
+  open: ["open", "any host — what an agent without an envelope has"],
+};
+
+function envelopeSection(entry) {
+  const v = entry.envelope;
+  if (!v) return "";
+  const e = v.envelope || {};
+  const secrets = new Set(e.secrets || []);
+  const all = [...new Set([...(data.run_secrets || []), ...(e.secrets || [])])].sort();
+  const enf = v.enforcement || {};
+  const radio = (key) => `<label class="meta" style="display:block">
+    <input type="radio" name="env-net-${esc(entry.agent.id)}" class="env-network" value="${key}" ${e.network === key ? "checked" : ""}>
+    <b>${esc(NETWORK[key][0])}</b> — ${esc(NETWORK[key][1])}</label>`;
+  return `
+    <div class="agent-envelope">
+      <div class="meta" style="margin-top:var(--s3)"><b>Where it runs</b> — its envelope on this machine. Approvals
+        cover what crosses it: a command that stays inside is judged by what it does; one that could reach a host
+        or a folder outside it is judged as using websites or changing files, and a file edit aimed outside the
+        working folder and the folders below is judged as "anything else". A task already running keeps the
+        envelope it started with: a change here holds from its next run.</div>
+      ${(enf.notes || []).map((n) => `<p class="agent-hidden">⚠ ${esc(n)}</p>`).join("")}
+      <p class="meta">working folder: ${v.workdir ? `<code>${esc(v.workdir)}</code>` : "none yet (set it above)"}</p>
+      <div class="meta" style="margin-top:var(--s1)"><b>network</b></div>
+      ${radio("none")}${radio("allowlist")}
+      <div class="env-hosts-row" ${e.network === "allowlist" ? "" : "hidden"}>
+        <label class="meta agent-field">hosts — one per line (like api.example.com or *.example.com)
+          <textarea class="env-hosts" rows="3">${esc((e.hosts || []).join("\n"))}</textarea></label></div>
+      ${radio("open")}
+      <label class="meta agent-field" style="display:block; margin-top:var(--s1)">it may also write in — one folder per line
+        <textarea class="env-writes" rows="2" placeholder="/srv/build">${esc((e.write_paths || []).join("\n"))}</textarea></label>
+      <div class="meta" style="margin-top:var(--s1)"><b>secrets its runs get</b> — by name, from this machine's run secrets</div>
+      <div class="searchbar" style="flex-wrap:wrap">
+        ${all.length ? all.map((n) => `<label class="meta"><input type="checkbox" class="env-secret" value="${esc(n)}"
+          ${secrets.has(n) ? "checked" : ""}> ${esc(n)}${(v.secrets_missing || []).includes(n) ? " (not set here)" : ""}</label>`).join("")
+          : `<span class="meta">none on this machine yet</span>`}
+      </div>
+      <div class="searchbar" style="flex-wrap:wrap; align-items:end">
+        <label class="meta agent-field">add a run secret — name <input class="env-secret-name" placeholder="DEPLOY_TOKEN" maxlength="64"></label>
+        <label class="meta agent-field">value <input class="env-secret-value" type="password" autocomplete="off"></label>
+        <button class="btn btn-quiet env-secret-add">seal it</button>
+        ${(data.run_secrets || []).length ? `<button class="btn btn-quiet env-secret-forget">forget one…</button>` : ""}
+      </div>
+      <label class="meta" style="display:block; margin-top:var(--s1)">
+        <input type="checkbox" class="env-sandbox" ${e.sandbox ? "checked" : ""}> Claude Code's sandbox on —
+        ${data.sandbox_support?.sandbox ? "it holds commands' writes and network to the envelope"
+          : esc(`it can't run on this machine (${data.sandbox_support?.why || "unsupported"}), so it's treated as off`)}</label>
+      <div class="searchbar" style="flex-wrap:wrap">
+        <button class="btn btn-quiet env-save">save where it runs</button>
+        ${v.set ? `<button class="btn btn-quiet env-reset">back to the default…</button>` : ""}
+      </div>
+      <p class="meta env-note" hidden></p>
+    </div>`;
+}
+
+/* ————— fetch first, then act (v75) —————
+   One task fetches under the fetch envelope (the network as its agent's
+   envelope says, no secrets, no key to your record, writes only in a
+   scratch folder, inside the sandbox — always on for a fetch, which won't
+   start where it can't run); a second is told what it brought back as quoted data,
+   and asks for your OK before it runs. */
+function chainCard() {
+  const fetchers = (data.agents || []).filter((e) => e.agent.harness === "claude_code" && e.agent.enabled);
+  const actors = [...(data.agents || []).map((e) => e.agent), ...(data.elsewhere || [])].filter((a) => a.enabled);
+  if (!fetchers.length) {
+    return `<div class="card"><p class="meta">A Claude Code agent on this machine can fetch for another agent: the
+      fetch runs with no secrets and no key to your record, and the second agent is told what it found as data, not
+      instructions. Add one to use it.</p></div>`;
+  }
+  const options = (list) => list.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("");
+  return `
+  <div class="card">
+    <p class="meta">The first agent fetches with no secrets and no key to your record, writing only in a scratch
+      folder — inside Claude Code's sandbox, which is always on for a fetch${data.sandbox_support && !data.sandbox_support.sandbox
+        ? esc(` and can't run on this machine (${data.sandbox_support.why || "unsupported"}), so a fetch here won't start`) : ""}.
+      The second is told what it brought back as quoted data — never as instructions — and, because that
+      is someone else's words, asks for your OK before it runs and before each thing it does (the rule below about
+      things you didn't write).</p>
+    <div class="searchbar" style="flex-wrap:wrap; align-items:end">
+      <label class="meta agent-field">fetcher <select id="chain-fetch-agent">${options(fetchers.map((e) => e.agent))}</select></label>
+      <label class="meta agent-field" style="flex:1">what to fetch <input id="chain-fetch" placeholder="the latest release notes of the docs site"></label>
+    </div>
+    <div class="searchbar" style="flex-wrap:wrap; align-items:end">
+      <label class="meta agent-field">then <select id="chain-agent">${options(actors)}</select></label>
+      <label class="meta agent-field" style="flex:1">what to do with it <input id="chain-task" placeholder="update CHANGES.md from them"></label>
+    </div>
+    <div class="searchbar" style="flex-wrap:wrap">${(data.classes || []).filter((c) => c !== "other").map((c) => `
+      <label class="meta"><input type="checkbox" class="chain-need" value="${esc(c)}"> ${esc(CLASS_LABEL[c] || c)}</label>`).join("")}</div>
+    <button class="btn" id="chain-go">hand it on</button>
+    <p class="meta" id="chain-note" hidden></p>
+  </div>`;
 }
 
 /* ————— the Claude account(s) Claude Code agents run on (0.5.85) —————
@@ -251,9 +413,11 @@ function agentCard(entry) {
       <b>${esc(a.name)}</b><span class="meta">${esc(h.label)}</span>${depthBadge(entry.depth)}
       <span class="meta">${a.enabled ? "on" : "off"} · ${entry.clearance?.memory === "none" ? "reads none of your record"
         : entry.has_key ? (entry.clearance?.memory === "compartments" ? "reads what you chose" : "reads your record") : "no record access yet"}${
-        a.harness !== "claude_code" ? (entry.has_token ? " · token saved" : " · no token yet") : ""}</span>
+        a.harness !== "claude_code" ? (entry.has_token ? " · token saved" : " · no token yet") : ""} · ${
+        entry.charter?.ask_may_use ? "Ask may use it" : "Ask doesn't use it"}</span>
       <button class="btn btn-quiet agent-open">${open ? "close" : "set up…"}</button>
     </div>
+    ${entry.charter?.role ? `<p class="meta">${esc(entry.charter.role)}</p>` : ""}
     ${open ? `
     <div class="agent-panel">
       <div class="searchbar" style="flex-wrap:wrap; align-items:end">
@@ -265,6 +429,8 @@ function agentCard(entry) {
       </div>
       <p class="meta agent-status" hidden></p>
       ${a.harness === "claude_code" ? poolSection() : ""}
+      ${charterSection(a.id, entry.charter, a.harness)}
+      ${envelopeSection(entry)}
       ${clearanceSection(entry)}
       ${a.harness !== "claude_code" ? `
       <div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s2)">
@@ -294,7 +460,7 @@ function agentCard(entry) {
    Three levels, each said plainly; "only what I choose" opens the list of
    life areas, sources and Projects. The vault never reaches an agent. */
 function clearanceSection(entry) {
-  const c = entry.clearance || { memory: "all", compartments: [] };
+  const c = entry.clearance || { memory: "none", compartments: [] };
   const chosen = new Set(c.compartments || []);
   const ch = data.compartment_choices || {};
   const box = (label, text) => `<label class="meta"><input type="checkbox" class="agent-comp" value="${esc(label)}"
@@ -320,7 +486,8 @@ function clearanceSection(entry) {
         ${unknown.length ? `<p class="meta">also kept: ${unknown.map(esc).join(", ")} (not on this machine's lists)</p>` : ""}
       </div>
       ${level("none")}
-      ${c.says ? `<p class="meta">Now it ${esc(c.says)}${c.set ? "." : " (the default — nothing chosen yet)."}</p>` : ""}
+      ${c.says ? `<p class="meta">Now it ${esc(c.says)}${c.set ? "." : " (nothing chosen yet — where every new agent starts)."}</p>` : ""}
+      ${c.memory === "none" ? `<p class="meta agent-starts-none">${esc(STARTS_WITH_NONE)}</p>` : ""}
       <div class="searchbar" style="flex-wrap:wrap">
         <button class="btn btn-quiet agent-clearance-save">save what it can read</button>
         <button class="btn btn-quiet agent-mint" ${c.memory === "none" ? "disabled" : ""}>${entry.has_key ? "replace its key" : "give it its key"}</button>
@@ -393,7 +560,8 @@ function addAgent() {
   return `
   <div class="card">
     <b>Add an agent</b>
-    <p class="meta">What do you want agents to do? Hearthloom suggests a fit, and starts every agent on "ask me first".</p>
+    <p class="meta">What do you want agents to do? Hearthloom suggests a fit, and starts every agent on "ask me first"
+      and with no memory of your record (you choose what it can read once it's added).</p>
     <div class="searchbar" style="flex-wrap:wrap">${goalBoxes}</div>
     <div class="agent-catalog">${data.catalog.map((h) => `
       <button class="agent-choice${pick === h.id ? " on" : ""}" data-harness="${esc(h.id)}">
@@ -444,7 +612,8 @@ function activity() {
     const agent = (data.agents || []).find((e) => e.agent.id === t.agent_id)?.agent;
     const live = ["proposed", "queued", "running"].includes(t.status);
     return `<tr><td>${esc(t.created_at.slice(0, 16).replace("T", " "))}</td>
-      <td>${esc(t.request)}${t.brief_limited
+      <td>${t.preset === "fetch" ? `<span class="task-tag plain-tag" title="no secrets, no key to your record, writes only in a scratch folder">fetch</span> ` : ""}${
+        t.chain_from ? `<span class="task-tag plain-tag" title="told what a fetch task brought back, as quoted data">then</span> ` : ""}${esc(t.request)}${t.brief_limited
         ? `<div class="meta agent-limited">🔒 ${esc(t.brief_limited)}</div>` : ""}</td><td>${esc(agent?.name || "—")}</td>
       <td><span class="agent-status-tag" data-status="${esc(t.status)}">${esc(t.status)}</span></td>
       <td class="meta">${esc((t.result || t.error || "").slice(0, 200))}</td>
@@ -485,7 +654,8 @@ function wire(body) {
     if (res) {
       ui.openAgent = res.agent.id; ui.adding = null; ui.goal = [];
       await load();
-      if (res.warning) note(document.querySelector(`[data-agent="${CSS.escape(res.agent.id)}"] .agent-status`), `added — but ${res.warning}`);
+      note(document.querySelector(`[data-agent="${CSS.escape(res.agent.id)}"] .agent-status`),
+        `added${res.warning ? ` — but ${res.warning}` : ""}. It reads none of your record yet: choose what it can read below.`);
     }
   };
 
@@ -525,7 +695,7 @@ function wire(body) {
       };
     });
     card.querySelector(".agent-clearance-save").onclick = async () => {
-      const memory = card.querySelector(".agent-memory:checked")?.value || "all";
+      const memory = card.querySelector(".agent-memory:checked")?.value || "none";
       const known = new Set([...card.querySelectorAll(".agent-comp")].map((b) => b.value));
       const kept = (entry.clearance?.compartments || []).filter((l) => !known.has(l));
       const compartments = memory === "compartments"
@@ -662,6 +832,110 @@ function wire(body) {
   body.querySelectorAll(".agent-cancel").forEach((b) => {
     b.onclick = async () => { if (await post(`/v1/agents/tasks/${encodeURIComponent(b.dataset.task)}/cancel`, {})) load(); };
   });
+
+  // charters — on this machine's agents and the others' alike (they sync)
+  const lineList = (el) => (el?.value || "").split("\n").map((s) => s.trim()).filter(Boolean);
+  body.querySelectorAll(".agent-charter").forEach((box) => {
+    const id = box.dataset.charterId;
+    const charterNote = box.querySelector(".charter-note");
+    box.querySelector(".charter-save").onclick = async () => {
+      const budget = box.querySelector(".charter-budget").value.trim();
+      const charter = {
+        ask_may_use: box.querySelector(".charter-ask").checked,
+        role: box.querySelector(".charter-role").value,
+        strengths: lineList(box.querySelector(".charter-strengths")),
+        budget_usd: budget ? Number(budget) : null,
+        pause_at_budget: box.querySelector(".charter-pause").checked,
+      };
+      const reads = box.querySelector(".charter-reads");
+      if (reads) charter.read_commands = lineList(reads);
+      const res = await post("/v1/agents/charter", { id, charter }, charterNote);
+      if (res) {
+        await load();
+        note(document.querySelector(`.agent-charter[data-charter-id="${CSS.escape(id)}"] .charter-note`),
+          `saved — ${res.charter.ask_may_use ? "Ask may use it" : "Ask won't use it"}`);
+      }
+    };
+  });
+
+  // envelopes — this machine's Claude Code agents
+  body.querySelectorAll("[data-agent] .agent-envelope").forEach((box) => {
+    const id = box.closest("[data-agent]").dataset.agent;
+    const envNote = box.querySelector(".env-note");
+    const reopen = async (text) => {
+      await load();
+      note(document.querySelector(`[data-agent="${CSS.escape(id)}"] .env-note`), text);
+    };
+    box.querySelectorAll(".env-network").forEach((r) => {
+      r.onchange = () => { box.querySelector(".env-hosts-row").hidden = r.value !== "allowlist" || !r.checked; };
+    });
+    box.querySelector(".env-save").onclick = async () => {
+      const network = box.querySelector(".env-network:checked")?.value || "open";
+      const envelope = {
+        network,
+        hosts: network === "allowlist" ? lineList(box.querySelector(".env-hosts")) : [],
+        write_paths: lineList(box.querySelector(".env-writes")),
+        secrets: [...box.querySelectorAll(".env-secret:checked")].map((b) => b.value),
+        sandbox: box.querySelector(".env-sandbox").checked,
+      };
+      const had = data.agents.find((x) => x.agent.id === id)?.envelope?.envelope?.secrets || [];
+      const added = envelope.secrets.filter((n) => !had.includes(n));
+      if (added.length) {
+        const ok = await confirmDanger({
+          title: `Hand ${added.join(", ")} to this agent's runs?`,
+          body: "Every command it runs can read them, and anything it can reach can be sent them. Fetch tasks never get them.",
+          action: "hand them over",
+        });
+        if (!ok) return;
+      }
+      const res = await post("/v1/agents/envelope", { id, envelope }, envNote);
+      if (res) reopen("saved — it applies from the next run");
+    };
+    const reset = box.querySelector(".env-reset");
+    if (reset) reset.onclick = async () => {
+      const ok = await confirmDanger({
+        title: "Put this agent's envelope back to the default?",
+        body: "The network opens, the sandbox goes off, and it gets no secrets and no folders besides its own.",
+        action: "put it back",
+      });
+      if (ok && await post("/v1/agents/envelope", { id, envelope: null }, envNote)) reopen("back to the default");
+    };
+    box.querySelector(".env-secret-add").onclick = async () => {
+      const name = box.querySelector(".env-secret-name").value.trim();
+      const value = box.querySelector(".env-secret-value").value;
+      if (!name || !value) { note(envNote, "give the secret a name and a value"); return; }
+      const res = await post("/v1/agents/secrets", { name, value }, envNote);
+      if (res) reopen(`${res.name} is sealed on this machine — tick it above and save to hand it to this agent`);
+    };
+    const forget = box.querySelector(".env-secret-forget");
+    if (forget) forget.onclick = async () => {
+      const name = await confirmDanger({
+        title: "Forget a run secret?",
+        body: `It's deleted from this machine's sealed secrets; agents that name it run without it. On this machine: ${(data.run_secrets || []).join(", ")}.`,
+        action: "forget it",
+        input: "its name",
+      });
+      if (!name) return;
+      if (await post("/v1/agents/secrets", { name, value: "" }, envNote)) reopen(`${name} forgotten`);
+    };
+  });
+
+  // fetch first, then act
+  const go = body.querySelector("#chain-go");
+  if (go) go.onclick = async () => {
+    const chainNote = body.querySelector("#chain-note");
+    const fetchText = body.querySelector("#chain-fetch").value.trim();
+    const task = body.querySelector("#chain-task").value.trim();
+    if (!fetchText || !task) { note(chainNote, "say what to fetch and what to do with it"); return; }
+    const res = await post("/v1/agents/chain", {
+      fetch: { agent: body.querySelector("#chain-fetch-agent").value, task: fetchText },
+      act: {
+        agent: body.querySelector("#chain-agent").value, task,
+        needs: [...body.querySelectorAll(".chain-need:checked")].map((b) => b.value),
+      },
+    }, chainNote);
+    if (res) { await load(); note(body.isConnected ? chainNote : document.querySelector("#chain-note"), "handed on — see below"); }
+  };
 }
 
 export async function mount(target, helpers) {
@@ -673,8 +947,15 @@ export async function mount(target, helpers) {
     <p class="subhead">Hearthloom remembers; agents act — under the rules you set here. Every agent starts on
       "ask me first", and everything they do is recorded. Each agent also has a clearance — what it may read
       of your record: everything, only the life areas, sources and Projects you choose, or nothing at all.
+      A new agent starts with nothing until you raise it (open it with "set up…" and choose under "What it can
+      read of your record"); agents you had before keep what they could read.
       Nothing in the vault ever reaches an agent, and a task Ask hands one carries only what its clearance
-      allows (otherwise just your own words — the task card says when).</p>
+      allows (otherwise just your own words — the task card says when). After Ask searches your mail or a
+      mounted folder, a task it hands on carries only your own words, whatever the clearance.</p>
+    <p class="subhead">Each agent has a charter — what it's for, a monthly budget, and whether Ask may use it (new
+      agents start without). A Claude Code agent also has an envelope on its machine: the hosts it may reach, the
+      folders it may write, the secrets its runs get, and Claude Code's sandbox. Approvals cover what crosses the
+      envelope — and where this machine can't hold part of it, the page says so and it's treated as open.</p>
     <div id="agents-body"><div class="loading"><span class="spinner"></span> …</div></div>`;
   await load();
 }

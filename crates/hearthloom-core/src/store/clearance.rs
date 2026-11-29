@@ -10,6 +10,12 @@
 //!   journaled with the policy row. THE VAULT NEVER REACHES AN AGENT, at
 //!   any level: an agent's key can't unlock, and the flow check refuses
 //!   private content whatever the clearance.
+//! - A NEW AGENT STARTS WITH NO MEMORY (v77): `none` is stored when it is
+//!   made (`start_with_no_memory`, the oldest stamp, so any clearance the
+//!   owner sets wins), and an agent with no clearance stored reads as
+//!   none. The agents a node hosted when it upgraded keep what they read
+//!   then (`keep_hosted_agents_clearance`) — never one it knew only from
+//!   the directory, whose host decides (the "Ask may use" rule, v75).
 //! - A LABEL on content moving toward an agent (`ContentLabel`): the
 //!   compartment(s) it came from (area, source, Projects), who wrote it
 //!   (the recorded writer — `episode_origin`, a note's writer), and
@@ -44,17 +50,35 @@ pub const OWNER_WORDS: &str = "owner_words";
 /// query, graph names, a result cut short): it can't be read again later.
 const UNLABELED: &str = "unlabeled";
 
+/// The kind of label what Ask read through a VIRTUAL-SOURCE handle carries
+/// (`vsearch`, `vfetch`, `vquery` — archived mail, the `gmail` source,
+/// HearthFS and other mounts, a numeric sidecar, on this node or another):
+/// read in place, never through ingest, so its privacy is judged only as it
+/// is read (`virtual_source::*_for_viewer`) and a privacy rule added later
+/// can't be checked against it again. No brief carries it, whatever the
+/// clearance.
+pub const READ_IN_PLACE: &str = "read_in_place";
+
+/// What an earlier build (v74–v76) wrote as the description of a
+/// virtual-source read, on a label of kind `outside`: such a label, kept on
+/// a task an older node made, is read again as `READ_IN_PLACE`
+/// (`labels_read_again`).
+const LEGACY_IN_PLACE_PREFIX: &str = "a mounted source (";
+
 /// How much of the record an agent may read.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MemoryLevel {
-    /// No compartment limit (never the vault). Today's behaviour, so the
-    /// default for an agent nobody has set a clearance for.
-    #[default]
+    /// No compartment limit (never the vault).
     All,
     /// Only what its compartments admit.
     Compartments,
-    /// Nothing: no key, and briefs carry only the owner's own words.
+    /// Nothing: no key, and briefs carry only the owner's own words. The
+    /// default (v77): where a new agent starts until the owner raises it,
+    /// and what an agent with no clearance stored reads as. Agents a node
+    /// hosted when it upgraded keep what they had (`keep_hosted_agents_
+    /// clearance`).
+    #[default]
     None,
 }
 
@@ -93,11 +117,22 @@ fn board_shaped(id: &str) -> bool {
 }
 
 impl Clearance {
-    /// No memory, no one to talk to, no boards — what a stored clearance
-    /// that can't be read means.
+    /// No memory, no one to talk to, no boards — where a new agent starts,
+    /// what an agent with no clearance stored reads as, and what a stored
+    /// clearance that can't be read means.
     pub fn nothing() -> Self {
         Clearance {
             memory: MemoryLevel::None,
+            ..Default::default()
+        }
+    }
+
+    /// The whole record but the vault, no one to talk to, no boards — what
+    /// an agent could read before clearances existed, and what an agent a
+    /// node hosted when it upgraded to v77 keeps when none was set.
+    pub fn all() -> Self {
+        Clearance {
+            memory: MemoryLevel::All,
             ..Default::default()
         }
     }
@@ -272,10 +307,11 @@ pub enum Channel<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContentLabel {
     /// `episode` | `note` | `entity` | `owner_words` | `outside` (read from outside
-    /// the record: a web page, another tool, a friend's Hearthloom, a
-    /// mount) | `unlabeled` (record content with no id to label, e.g. a
-    /// raw query) | `ask` (what Ask's model wrote). Later: `message`,
-    /// `board`.
+    /// the record: a web page, another tool, a friend's Hearthloom) |
+    /// `read_in_place` (read through a virtual-source handle: archived
+    /// mail, the `gmail` source, a mount — never in a brief) | `unlabeled`
+    /// (record content with no id to label, e.g. a raw query) | `ask` (what
+    /// Ask's model wrote). Later: `message`, `board`.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -327,6 +363,31 @@ impl ContentLabel {
             what: Some(clip(what)),
             ..Default::default()
         }
+    }
+
+    /// What Ask read through a virtual-source handle (`source` is the name
+    /// it was read under): outside text, area unknown, and never in a brief
+    /// (`READ_IN_PLACE`).
+    pub fn read_in_place(source: &str, locked: bool) -> Self {
+        ContentLabel {
+            kind: READ_IN_PLACE.into(),
+            outside: true,
+            locked,
+            what: Some(clip(&format!("mail or files read in place ({source})"))),
+            ..Default::default()
+        }
+    }
+
+    /// Is this what Ask read through a virtual-source handle — this
+    /// build's label, or the one an earlier build wrote for it?
+    pub fn is_read_in_place(&self) -> bool {
+        self.kind == READ_IN_PLACE
+            || (self.kind == "outside"
+                && self.id.is_none()
+                && self
+                    .what
+                    .as_deref()
+                    .is_some_and(|w| w.starts_with(LEGACY_IN_PLACE_PREFIX)))
     }
 
     /// Record content read with no id to label it (fail closed: its area
@@ -388,19 +449,114 @@ fn clip(s: &str) -> String {
     one_line.chars().take(160).collect()
 }
 
-/// The `updated_at` of a governance row made only to hold a clearance:
-/// earlier than any real policy change, so the empty policy it carries
-/// never replaces a peer's override on the agents leg.
+/// The `updated_at` of a governance row made only to hold a clearance or a
+/// charter: earlier than any real policy change, so the empty policy it
+/// carries never replaces a peer's override on the agents leg.
 const NO_POLICY_STAMP: &str = "1970-01-01T00:00:00Z";
 
-/// Make sure the agent has a governance row to hold a clearance (an empty
-/// override, stamped `NO_POLICY_STAMP`), leaving an existing one as it is.
-fn governance_row_for_clearance(conn: &rusqlite::Connection, agent_id: &str) -> Result<()> {
+/// Make sure the agent has a governance row to hold a clearance or a
+/// charter (an empty override, stamped `NO_POLICY_STAMP`), leaving an
+/// existing one as it is.
+pub(super) fn governance_row_for(conn: &rusqlite::Connection, agent_id: &str) -> Result<()> {
     conn.execute(
         "INSERT OR IGNORE INTO governance (id, policy, updated_at) VALUES (?1, '{}', ?2)",
         rusqlite::params![agent_id, NO_POLICY_STAMP],
     )?;
     Ok(())
+}
+
+/// The stamp of a clearance no one chose: the one a new agent starts with
+/// (`start_with_no_memory`) and the one an agent hosted at the upgrade
+/// keeps (`keep_hosted_agents_clearance`). The oldest there is, so either
+/// loses to any clearance the owner sets, on any node (`clearance_lww`).
+const DEFAULT_CLEARANCE_STAMP: &str = "1970-01-01T00:00:00Z";
+
+/// A NEW AGENT STARTS WITH NO MEMORY (v77): store `none` as its clearance,
+/// under the oldest stamp, in the same transaction that makes the agent.
+/// Stored, not left unset, so the row the agents leg and a move carry says
+/// so to every node — an older one reads an unset clearance as `all`, and
+/// the v77 migration of a node that later hosts the agent keeps an unset
+/// one as `all` — while any clearance the owner sets, anywhere, wins over
+/// it. Leaves a clearance already held as it is.
+pub(super) fn start_with_no_memory(conn: &rusqlite::Connection, agent_id: &str) -> Result<()> {
+    governance_row_for(conn, agent_id)?;
+    conn.execute(
+        "UPDATE governance SET clearance = ?2, clearance_at = ?3
+         WHERE id = ?1 AND clearance IS NULL",
+        rusqlite::params![
+            agent_id,
+            serde_json::to_string(&Clearance::nothing())?,
+            DEFAULT_CLEARANCE_STAMP
+        ],
+    )?;
+    Ok(())
+}
+
+/// Has a build that starts new agents with no memory opened this file
+/// already? It holds a clearance under `DEFAULT_CLEARANCE_STAMP`, which
+/// only `start_with_no_memory` and `keep_hosted_agents_clearance` write
+/// (or a node running them sent, on the agents leg or in a move) — every
+/// other clearance set here, the owner's or a legacy area limit adopted, is
+/// stamped after the one it replaces (`agent_clearance_set`). An earlier
+/// build of this change numbered its migration v76, so a file at v76 that
+/// holds one has had it (the v77 migration).
+pub(super) fn started_with_no_memory(conn: &rusqlite::Connection) -> Result<bool> {
+    Ok(conn
+        .prepare(
+            "SELECT 1 FROM governance
+             WHERE clearance IS NOT NULL AND clearance_at = ?1 LIMIT 1",
+        )?
+        .exists([DEFAULT_CLEARANCE_STAMP])?)
+}
+
+/// The v77 migration: every agent this node HOSTS that has no clearance
+/// stored keeps what it reads today, now stored — `all`, or, for one whose
+/// key was limited to life areas before clearances existed (`config.
+/// areas`), those areas as compartments (what `adopt_legacy_areas` makes
+/// of them; areas that can't be read leave it `all`, its key still holding
+/// them). Never an agent known here only from the synced directory: a node
+/// upgrading after the agent's host can't tell whether it was made since,
+/// under the new default — the host's own migration decides, as for "Ask
+/// may use" (v75). Stored under the oldest stamp, so it never outranks a
+/// clearance the owner set on another node. The number kept.
+pub(super) fn keep_hosted_agents_clearance(conn: &rusqlite::Connection) -> Result<usize> {
+    let hosted: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT a.id, a.config FROM agents a
+             LEFT JOIN governance g ON g.id = a.id
+             WHERE a.id != 'global' AND g.clearance IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    let mut kept = 0;
+    for (id, config) in hosted {
+        if !agent_id_shaped(&id) {
+            continue;
+        }
+        let areas: Vec<String> = serde_json::from_str::<Value>(&config)
+            .ok()
+            .and_then(|c| c.get("areas").cloned())
+            .and_then(|a| serde_json::from_value(a).ok())
+            .unwrap_or_default();
+        let clearance = if areas.is_empty() {
+            Clearance::all()
+        } else {
+            Clearance::check(&json!({"memory": "compartments", "compartments": areas}))
+                .unwrap_or_else(|_| Clearance::all())
+        };
+        governance_row_for(conn, &id)?;
+        kept += conn.execute(
+            "UPDATE governance SET clearance = ?2, clearance_at = ?3
+             WHERE id = ?1 AND clearance IS NULL",
+            rusqlite::params![
+                id,
+                serde_json::to_string(&clearance)?,
+                DEFAULT_CLEARANCE_STAMP
+            ],
+        )?;
+    }
+    Ok(kept)
 }
 
 /// THE CLEARANCE'S OWN LAST-WRITER-WINS: store `raw`, stamped `at`, when
@@ -440,7 +596,12 @@ pub(crate) fn clearance_lww(
 ///   query, graph names, a result cut short in the trace), whatever the
 ///   clearance: a brief is checked again right before it is handed over,
 ///   from what the record says then, and such content can't be read
-///   again — moved into the vault while the task waited, it would still go.
+///   again — moved into the vault while the task waited, it would still go;
+/// - nor anything read through a virtual-source handle (`READ_IN_PLACE`:
+///   archived mail, the `gmail` source, mounts), whatever the clearance —
+///   `all` included: it is read in place and its privacy judged only as it
+///   is read, so a privacy rule added before dispatch couldn't reach a
+///   brief quoting it.
 pub fn flow_check(
     labels: &[ContentLabel],
     to: &ResolvedClearance,
@@ -474,6 +635,13 @@ pub fn flow_check(
         if matches!(via, Channel::Brief) && label.kind == UNLABELED {
             return Err(format!(
                 "{} can't be checked again before the task runs",
+                label.describe()
+            ));
+        }
+        if matches!(via, Channel::Brief) && label.is_read_in_place() {
+            return Err(format!(
+                "{} — whether it is private is decided only as it is read, so it can't be \
+                 checked again before the task runs",
                 label.describe()
             ));
         }
@@ -512,8 +680,11 @@ pub fn flow_check(
 }
 
 impl Store {
-    /// An agent's clearance: the stored one, or the default (`all` — what
-    /// an agent could read before clearances existed) when none is set.
+    /// An agent's clearance: the stored one, or the default when none is
+    /// set — `none` (v77): a new agent starts with no memory, and an agent
+    /// known here only from the directory whose host hasn't said otherwise
+    /// reads as none here (fail closed; the host's own clearance arrives on
+    /// the agents leg).
     pub fn agent_clearance(&self, agent_id: &str) -> Result<Clearance> {
         let conn = self.lock();
         let raw: Option<Option<String>> = conn
@@ -525,15 +696,15 @@ impl Store {
             .optional()?;
         Ok(match raw.flatten() {
             Some(raw) => Clearance::from_stored(&raw),
-            None => Clearance::default(),
+            None => Clearance::nothing(),
         })
     }
 
     /// Is this agent's stored clearance one that this build can read and
-    /// that clears it for none of the record? False for no clearance (the
-    /// default, `all`) and for one that can't be read — reads refuse that
-    /// one anyway (`agent_clearance` fails closed), but nothing that can't
-    /// be undone, like taking its key away, rests on it.
+    /// that clears it for none of the record? False for no clearance stored
+    /// and for one that can't be read — reads refuse both anyway
+    /// (`agent_clearance` reads them as none), but nothing that can't be
+    /// undone, like taking its key away, rests on what isn't stored.
     pub fn agent_cleared_for_none(&self, agent_id: &str) -> Result<bool> {
         let conn = self.lock();
         let raw: Option<String> = conn
@@ -550,7 +721,7 @@ impl Store {
     }
 
     /// Whether a clearance was ever stored for this agent (false = it
-    /// reads as the default).
+    /// reads as the default, none).
     pub fn agent_clearance_is_set(&self, agent_id: &str) -> Result<bool> {
         let conn = self.lock();
         Ok(conn
@@ -618,7 +789,7 @@ impl Store {
             .optional()?
             .flatten();
         let at = super::repair::stamp_after(previous.as_deref().unwrap_or(""));
-        governance_row_for_clearance(&conn, agent_id)?;
+        governance_row_for(&conn, agent_id)?;
         conn.execute(
             "UPDATE governance SET clearance = ?2, clearance_at = ?3 WHERE id = ?1",
             rusqlite::params![agent_id, serde_json::to_string(&stored)?, at],
@@ -651,7 +822,7 @@ impl Store {
             return Err(anyhow!("a clearance belongs to one agent"));
         }
         let conn = self.lock();
-        governance_row_for_clearance(&conn, agent_id)?;
+        governance_row_for(&conn, agent_id)?;
         if clearance_lww(&conn, agent_id, raw, at)? == 0 {
             return Ok(false);
         }
@@ -950,7 +1121,7 @@ mod tests {
         assert!(flow_check(std::slice::from_ref(&work), &none, Channel::Read).is_err());
 
         // all: everything but the vault; unknown areas only when read locked
-        let all = resolved(Clearance::default(), None);
+        let all = resolved(Clearance::all(), None);
         assert!(flow_check(
             &[work.clone(), ContentLabel::ask_wrote(true)],
             &all,
@@ -987,6 +1158,48 @@ mod tests {
         assert!(flow_check(&[episode("private", "git")], &comp, Channel::Read).is_err());
     }
 
+    /// What was read through a virtual-source handle never goes in a
+    /// brief, at any clearance — `all` with the vault locked included —
+    /// and nor does what an earlier build labelled the same reads; other
+    /// outside text is left to the clearance.
+    #[test]
+    fn test_no_brief_carries_what_was_read_in_place() {
+        let mail = ContentLabel::read_in_place("gmail", true);
+        let legacy = ContentLabel::outside("a mounted source (gmail)", true);
+        let web = ContentLabel::outside("a web page (https://example.com/a)", true);
+        assert!(mail.is_read_in_place() && mail.outside && legacy.is_read_in_place());
+        assert!(!web.is_read_in_place());
+        let comp = resolved(
+            Clearance {
+                memory: MemoryLevel::Compartments,
+                compartments: vec!["area:work".into()],
+                ..Default::default()
+            },
+            Some(CompartmentFilter::areas_only(&["work".into()])),
+        );
+        for to in [
+            resolved(Clearance::all(), None),
+            comp,
+            resolved(Clearance::nothing(), None),
+        ] {
+            for label in [&mail, &legacy] {
+                let refused = flow_check(
+                    &[ContentLabel::owner_words("pay it"), label.clone()],
+                    &to,
+                    Channel::Brief,
+                )
+                .unwrap_err();
+                assert!(
+                    to.clearance.memory == MemoryLevel::None
+                        || refused.contains("decided only as it is read"),
+                    "{refused}"
+                );
+            }
+        }
+        let all = resolved(Clearance::all(), None);
+        assert!(flow_check(std::slice::from_ref(&web), &all, Channel::Brief).is_ok());
+    }
+
     #[test]
     fn test_flow_check_messages_and_boards() {
         // the extension points a later phase builds on
@@ -1001,10 +1214,10 @@ mod tests {
         };
         let silent = ResolvedClearance {
             agent_id: "ag_other".into(),
-            clearance: Clearance::default(),
+            clearance: Clearance::all(),
             filter: None,
         };
-        let to = resolved(Clearance::default(), None);
+        let to = resolved(Clearance::all(), None);
         let words = [ContentLabel::owner_words("hi")];
         assert!(flow_check(&words, &to, Channel::Message { sender: &sender }).is_ok());
         assert!(flow_check(&words, &to, Channel::Message { sender: &silent }).is_err());
@@ -1617,8 +1830,9 @@ mod tests {
                 },
             )
             .unwrap();
-        assert_eq!(a.agent_clearance(&agent.id).unwrap(), Clearance::default());
-        assert!(!a.agent_clearance_is_set(&agent.id).unwrap());
+        // a new agent starts with no memory, stored (v77)
+        assert_eq!(a.agent_clearance(&agent.id).unwrap(), Clearance::nothing());
+        assert!(a.agent_clearance_is_set(&agent.id).unwrap());
         assert!(a
             .agent_clearance_set(&owner, "ag_nobody", &Clearance::nothing())
             .is_err());
@@ -1741,6 +1955,209 @@ mod tests {
         b.agents_sync_apply(&a.agents_sync_export("").unwrap())
             .unwrap();
         assert_eq!(b.agent_clearance(&agent.id).unwrap(), none);
+    }
+
+    /// v77: a new agent starts with no memory, stored with it; the agents a
+    /// node hosts when it upgrades keep what they read (the whole record,
+    /// or their legacy key areas), under the oldest stamp; an agent known
+    /// there only from the directory is left to its host — so a node that
+    /// upgrades late never widens an agent made since, and the host's word
+    /// and the owner's later choice reach every node.
+    #[test]
+    fn test_new_agents_start_with_no_memory_and_hosted_ones_keep_theirs() {
+        let owner = Actor::new("human:dashboard");
+        let made = |store: &Store, name: &str, config: Value| {
+            store
+                .save_agent(
+                    &owner,
+                    None,
+                    &super::super::agents::AgentIn {
+                        name: name.into(),
+                        harness: "claude_code".into(),
+                        config,
+                        enabled: None,
+                    },
+                )
+                .unwrap()
+        };
+        let stamp = |store: &Store, id: &str| -> Option<String> {
+            store
+                .lock()
+                .query_row(
+                    "SELECT clearance_at FROM governance WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+
+        // the host, already upgraded, makes an agent: none, stored, under
+        // the oldest stamp
+        let host = Store::open_in_memory().unwrap();
+        let fresh = made(&host, "Fresh", json!({}));
+        assert_eq!(
+            host.agent_clearance(&fresh.id).unwrap(),
+            Clearance::nothing()
+        );
+        assert!(host.agent_clearance_is_set(&fresh.id).unwrap());
+        assert_eq!(
+            stamp(&host, &fresh.id).as_deref(),
+            Some(DEFAULT_CLEARANCE_STAMP)
+        );
+        host.publish_agent(&fresh, "nd_host", "Host", false)
+            .unwrap();
+
+        // a node still on v76: hosts two agents from before (neither with a
+        // clearance stored), one the owner already chose for, and knows
+        // the new one only from the directory, its governance row holding
+        // no clearance (a policy the owner set there before it arrived)
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hearthloom.db");
+        let (plain, legacy, chosen) = {
+            let late = Store::open(&path).unwrap();
+            let plain = made(&late, "Plain", json!({}));
+            let legacy = made(&late, "Legacy", json!({"areas": ["work"]}));
+            let chosen = made(&late, "Chosen", json!({}));
+            let substack = Clearance::check(&json!({
+                "memory": "compartments", "compartments": ["source:substack"]
+            }))
+            .unwrap();
+            late.agent_clearance_set(&owner, &chosen.id, &substack)
+                .unwrap();
+            late.agents_sync_apply(&json!({"directory": [{
+                "agent_id": fresh.id, "node_id": "nd_host", "node_name": "Host",
+                "name": "Fresh", "harness": "claude_code", "enabled": 1, "removed": 0,
+                "updated_at": crate::time::now_utc()}]}))
+                .unwrap();
+            let conn = late.lock();
+            conn.execute(
+                "INSERT INTO governance (id, policy, updated_at) VALUES (?1, '{}', ?2)",
+                rusqlite::params![fresh.id, "2026-01-01T00:00:00Z"],
+            )
+            .unwrap();
+            // as v76 stored them: no clearance for what nobody chose
+            for id in [&plain.id, &legacy.id] {
+                conn.execute(
+                    "UPDATE governance SET clearance = NULL, clearance_at = NULL WHERE id = ?1",
+                    [id],
+                )
+                .unwrap();
+            }
+            conn.execute_batch("PRAGMA user_version = 76;").unwrap();
+            drop(conn);
+            (plain, legacy, chosen)
+        };
+        let late = Store::open(&path).unwrap();
+        assert_eq!(late.agent_clearance(&plain.id).unwrap(), Clearance::all());
+        assert_eq!(
+            late.agent_clearance(&legacy.id).unwrap(),
+            Clearance::check(&json!({"memory": "compartments", "compartments": ["area:work"]}))
+                .unwrap(),
+            "a key limited to areas before clearances keeps them"
+        );
+        for id in [&plain.id, &legacy.id] {
+            assert_eq!(stamp(&late, id).as_deref(), Some(DEFAULT_CLEARANCE_STAMP));
+        }
+        assert_eq!(
+            late.agent_clearance(&chosen.id).unwrap().compartments,
+            vec!["source:substack"],
+            "what the owner chose stays"
+        );
+        assert!(
+            !late.agent_clearance_is_set(&fresh.id).unwrap(),
+            "an agent known only from the directory: its host decides"
+        );
+        assert_eq!(
+            late.agent_clearance(&fresh.id).unwrap(),
+            Clearance::nothing()
+        );
+        // made after the upgrade: none
+        let newer = made(&late, "Newer", json!({"areas": ["work"]}));
+        assert_eq!(
+            late.agent_clearance(&newer.id).unwrap(),
+            Clearance::nothing()
+        );
+
+        // the late node's rows never widen the new agent at its host; the
+        // host's stored none reaches the late node
+        late.publish_agent(&plain, "nd_late", "Late", false)
+            .unwrap();
+        host.agents_sync_apply(&late.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(
+            host.agent_clearance(&fresh.id).unwrap(),
+            Clearance::nothing()
+        );
+        late.agents_sync_apply(&host.agents_sync_export("").unwrap())
+            .unwrap();
+        assert!(late.agent_clearance_is_set(&fresh.id).unwrap());
+        assert_eq!(
+            late.agent_clearance(&fresh.id).unwrap(),
+            Clearance::nothing()
+        );
+        // the kept defaults travel too, and the owner's choice made anywhere
+        // wins over them and over a new agent's none
+        assert_eq!(host.agent_clearance(&plain.id).unwrap(), Clearance::all());
+        let raised = host
+            .agent_clearance_set(&owner, &fresh.id, &Clearance::all())
+            .unwrap();
+        let lowered = host
+            .agent_clearance_set(&owner, &plain.id, &Clearance::nothing())
+            .unwrap();
+        late.agents_sync_apply(&host.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(late.agent_clearance(&fresh.id).unwrap(), raised);
+        assert_eq!(late.agent_clearance(&plain.id).unwrap(), lowered);
+    }
+
+    /// A file an earlier build of this change opened is at v76 (it numbered
+    /// the migration so) and has had it: an agent with no clearance stored
+    /// there — one moved in from an older node — still reads none when this
+    /// build opens the file, never `all`.
+    #[test]
+    fn test_a_file_the_earlier_numbering_migrated_is_not_widened() {
+        let owner = Actor::new("human:dashboard");
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hearthloom.db");
+        let (made, moved) = {
+            let store = Store::open(&path).unwrap();
+            let save = |name: &str| {
+                store
+                    .save_agent(
+                        &owner,
+                        None,
+                        &super::super::agents::AgentIn {
+                            name: name.into(),
+                            harness: "claude_code".into(),
+                            config: json!({}),
+                            enabled: None,
+                        },
+                    )
+                    .unwrap()
+            };
+            let made = save("Made");
+            let moved = save("Moved");
+            let conn = store.lock();
+            // as a move from an older node left it: no clearance stored
+            conn.execute(
+                "UPDATE governance SET clearance = NULL, clearance_at = NULL WHERE id = ?1",
+                [&moved.id],
+            )
+            .unwrap();
+            conn.execute_batch("PRAGMA user_version = 76;").unwrap();
+            drop(conn);
+            (made, moved)
+        };
+        let store = Store::open(&path).unwrap();
+        assert_eq!(
+            store.agent_clearance(&made.id).unwrap(),
+            Clearance::nothing()
+        );
+        assert!(!store.agent_clearance_is_set(&moved.id).unwrap());
+        assert_eq!(
+            store.agent_clearance(&moved.id).unwrap(),
+            Clearance::nothing()
+        );
     }
 
     #[test]

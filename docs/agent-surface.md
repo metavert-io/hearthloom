@@ -91,9 +91,21 @@ and moving the agent to another node keeps whichever is newer):
 
 | memory | its key reads | a task Ask hands it carries |
 |---|---|---|
-| `all` (default) | the whole record but the vault | Ask's brief, when nothing behind it was in the vault and all of it can be checked again before the task runs (else as below) |
+| `all` | the whole record but the vault | Ask's brief, when nothing behind it was in the vault and all of it can be checked again before the task runs (else as below) |
 | `compartments` | what its compartments admit | the owner's words, plus references to the memories it may read |
-| `none` | nothing — it gets no key | the owner's words only |
+| `none` (where a new agent starts) | nothing — it gets no key | the owner's words only |
+
+**A new agent starts with `none`** (schema v77): no key, and a task Ask
+hands it carries only the owner's words, until the owner raises it — on
+the Agents page (open the agent, choose under "What it can read of your
+record") or with `hearthloom agents clearance <agent> --memory all` (or
+`--compartments …`). Agents a machine ran when it upgraded to v77 keep
+what they could read (the whole record, or the life areas their key was
+limited to); a machine upgrading later decides only for the agents it
+runs, never for ones it knows only from another machine, so it never
+widens an agent made since. An agent moves only to a machine that runs a
+version that knows this; one moved from a machine still on an older
+version, without a clearance, arrives reading none.
 
 The agent's key is bound to the agent, so a change applies to its next
 request — no new key needed (a key can't carry areas of its own beside
@@ -107,7 +119,15 @@ Ask's own brief therefore only goes when everything behind it can be read
 again then: an ask that used a raw query, walked the graph's names, or
 recalled a day whose view named people, places or relations (no memory
 behind those names to check), or read more than a task keeps track
-of, hands on the owner's words and memory references instead.
+of, hands on the owner's words and memory references instead. So does an
+ask that searched or read mail or a mounted folder — archived mail, the
+live `gmail` source, a HearthFS mount, a health sidecar (`vsearch`,
+`vfetch`, `vquery`, in this turn or an earlier one of the conversation,
+even a lookup that failed: its error can quote the source) —
+whatever the agent's clearance, `all` included: those are read in place,
+and whether a message is private is decided only as it is read, so a
+privacy rule added before the task starts couldn't be checked against
+Ask's brief. The task card says so.
 Only a question the owner asked hands work to an agent: an ask made with
 another key (a scoped key with the Ask grant) makes no task, and its
 question is never passed on as the owner's words. Neither is a question
@@ -118,6 +138,90 @@ someone else's words.
 are part of the clearance and empty by default; a later version uses
 them. Only the owner, with the vault unlocked, changes a clearance — never
 an agent's key, an ember, a friend or another node's request.
+
+## Charters, envelopes and fetch tasks (schema v75)
+
+Each agent also has a **charter** (☰ → Agents, or `hearthloom agents
+charter`), synced and journaled beside its policy and clearance: a
+one-line role, what it's good at, a monthly budget (an alert at 80% and
+100%; "hold its new tasks at 100%" is off by default; a run on a Claude
+subscription counts at what the same tokens would cost through the API —
+the price table's figure for its model, from what the run reported,
+shown as "estimated (subscription)" — while the Spend page and the
+machine's own budget still count it as $0), the commands that
+count as reading for a Claude Code agent, and **whether Ask may use it**.
+Ask hands work only to agents with that switch on — a request that names
+another is refused with a task card saying so — and its prompt lists only
+those, with their roles and strengths, so it can pick one by what it is
+for. Agents that existed before schema v75 kept Ask's reach on the machine
+that runs them (a machine upgrading later doesn't decide for agents that
+live elsewhere: it can't tell whether they were made since); new ones
+start without it. Like the clearance, only the owner with the vault
+unlocked changes a charter, and the latest charter change wins
+everywhere, judged by when the charter itself was changed: a policy edit
+on another node never brings back an older charter (or switches Ask's use
+back on), and moving the agent keeps whichever charter is newer. A
+charter can be set only once the machine the agent lives on runs a
+version that keeps charters — update it first.
+
+A Claude Code agent runs inside an **envelope** on its own machine
+(`hearthloom agents envelope`): the network (`none`, an `allowlist` of
+hosts, or `open`), the folders it may write besides its working folder,
+which of the machine's run secrets its runs get (`hearthloom agents secret
+set <NAME>`; none by default), and whether Claude Code's sandbox is on.
+Hearthloom hands Claude Code the envelope as a settings file of its own
+for each run (the sandbox never auto-allows a command, and a command can't
+ask to leave it) and an environment holding only the named secrets.
+Approvals then cover what crosses the envelope: a `Bash` call is read as
+plain words — no pipes, chaining, redirection or substitution — and one of
+the charter's read commands that crosses nothing is judged as reading
+(only the entry exactly, word for word: any word after it can make a
+reading command write — an option like `--output=FILE`, an output file
+like `uniq in.txt out.txt`, a name like `git branch new`, a script like
+`sed -n 'w FILE'` — so write each command whole); anything else as
+changing files, plus using websites if it
+could reach a host the envelope doesn't allow. A file edit aimed outside
+the working folder and the folders allowed (a folder allowed that doesn't
+exist yet counts as it will be once made) is judged as "anything else"
+too. Where the machine can't hold part of the envelope (the sandbox off,
+or unavailable — Linux needs bubblewrap and socat), that part counts as
+open — with the network limited, every command but a read command then
+counts as using websites — and the Agents page says so. A
+run is judged by the envelope it was started with: changing the envelope
+mid-run never makes a running task look more confined than it is. A folder
+allowed never holds Hearthloom's own data, directly or through a link —
+checked when you save it and again each time a run starts, so a folder
+swapped for a link since is left out of what the run may write. The
+envelope moves with the agent, and the machine it moves to checks it
+again: one that names a folder holding that machine's own Hearthloom
+data, or that can't be read, stops the move (the agent stays where it
+is) rather than landing as written or with no envelope at all. An agent
+moves only to a machine whose Hearthloom keeps envelopes and charters —
+an older one would run it without them — and a move that fails part-way
+leaves the agent where it was, never on both machines.
+
+A **fetch task** (`hearthloom agents chain`) runs under the fetch
+envelope: the network as set, no secrets, no key to the record, writing
+only in a scratch folder of its own, inside Claude Code's sandbox — a
+fetch doesn't start on a machine where the sandbox can't run. Its temp
+folder is that scratch folder too, and the system's shared temp folders
+are closed to it. Of Hearthloom's data it can read only that scratch
+folder — not your record, not another run's files (which hold that
+agent's key) — whether through Claude Code's file tools or a command, and
+its commands can't read your home folder's files (credentials such as
+`~/.git-credentials` included); it won't start where Claude Code can't
+hold that (a data folder whose path holds `*`, `?` or `[`, or that is a
+link to such a folder).
+Fetch tasks need every one of your machines seen in the last 30 days to
+run a version that knows them, and the hub they sync through however
+long ago it was last seen; until then a chain is refused, and one already
+queued waits. What it brings back is kept on the
+task as outside text, with labels; one acting task may then be told it —
+quoted as data, never as instructions — only if its clearance lets those
+labels through, as the record reads when the output is handed on (a
+memory that went into the vault since keeps it out), and, having read
+someone else's words, it asks before it
+runs and before each action.
 
 ## What's watchable today
 

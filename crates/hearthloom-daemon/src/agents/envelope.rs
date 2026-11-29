@@ -1,0 +1,1699 @@
+//! CAPABILITY ENVELOPES (v75). A Claude Code agent is governed by the
+//! ENVIRONMENT it runs in, not by tool names: one `Bash` call can browse,
+//! spend or send, so approvals cover what crosses the environment's
+//! boundary. Each Claude Code agent has a node-local envelope (in its
+//! config, `ENVELOPE_KEY`; it travels when the agent moves, so a move never
+//! widens it):
+//!
+//! - the working folder (`config.workdir`, read only through
+//!   `agents::workdir`) and the further paths it may write (`write_paths`);
+//! - network: `none`, `allowlist` (`hosts`) or `open`;
+//! - which of the node's run secrets reach the run, by name (`secrets`,
+//!   default none) — each sealed in .env.sealed as
+//!   `HEARTHLOOM_RUN_SECRET_<NAME>` and handed to the run as `<NAME>`;
+//! - whether Claude Code's own sandbox is on (`sandbox`).
+//!
+//! ENFORCED IN THE BRIDGE with Claude Code's own mechanisms: a per-run
+//! settings file passed with `--settings` (`run_settings`: the sandbox,
+//! its writable paths and allowed hosts, `autoAllowBashIfSandboxed: false`
+//! so a sandboxed command still asks Hearthloom, `allowUnsandboxedCommands:
+//! false`, deny rules for WebFetch/WebSearch when the network is `none`),
+//! beside the existing `--setting-sources project --strict-mcp-config
+//! --permission-prompt-tool …`; and the run's environment built from
+//! `child_env::inherited()` plus only the named secrets (`run_env`).
+//!
+//! JUDGED BY THE ENVELOPE (`judge`): a `Bash` call is read as plain words
+//! (core `plain_command_words`: no metacharacters, pipes, chaining or
+//! substitution). One that stays inside the envelope and is one of the
+//! charter's read commands, the whole command word for word, is `read` (a
+//! word past an entry could make it write — an option, an output file, a
+//! subcommand's operand — so an entry is never a prefix); anything else is
+//! `files` (it may write), plus
+//! `web` when it could reach a host the envelope doesn't allow, plus `other`
+//! when it asks to leave the sandbox. The decision is the strictest over
+//! those classes (`decide_all`), so nothing is judged more loosely than
+//! plain `files` unless the owner named it as reading. A write tool
+//! (`Write`, `Edit`…) — which no sandbox holds — aimed outside the working
+//! folder and the paths allowed is decided as `other` too.
+//!
+//! WHAT THE PLATFORM CAN'T HOLD IS UNENFORCED (`enforcement`): with the
+//! sandbox off, unavailable here (Linux without bubblewrap and socat; any
+//! other OS), or widened by the working folder's own Claude Code settings,
+//! writes and the network are treated as not held — under `none`/
+//! `allowlist` every command but a read command is judged `web` (Hearthloom can't tell
+//! which programs stay off the network). The Agents page says so in plain
+//! words (`view`).
+//!
+//! A RUN IS JUDGED BY WHAT IT WAS STARTED WITH (`launch`, `for_run`): the
+//! bridge records the envelope and what held when it started the process,
+//! and a call counts as held only where that run was held AND the envelope
+//! as it is now would be, within no more than it allows now. An envelope
+//! changed mid-run never makes a running process look more confined than
+//! it is; a run with no record holds nothing.
+//!
+//! THE FETCH ENVELOPE (`PRESET_FETCH`): a task that brings outside text in
+//! runs with the network as configured, NO secrets, no record key, and
+//! writes only in a scratch folder of its own (its working folder): the
+//! sandbox is always on for it, a fetch doesn't start where the sandbox
+//! can't hold (`run_plan`), a command it runs while nothing holds is
+//! refused, and a write tool aimed anywhere else is refused. Claude Code's
+//! temp folder, which its sandbox leaves writable, is moved into the
+//! scratch folder and the system's shared temp folders are denied
+//! (`fetch_temp`). Of what Hearthloom holds it READS only its scratch
+//! folder, which lies inside the data home beside the record and every
+//! other run's MCP config (`fetch_reads` in its settings; `judge` refuses
+//! any call naming a path outside it).
+//!
+//! A WRITABLE PATH never holds the data home, nor leads into it through a
+//! link (`touches_data_home`) — checked when the envelope is saved or
+//! arrives, and again when a run starts (`run_plan`: one that has come to
+//! lead there is never handed to the sandbox) and by `judge`, since a link
+//! can be made later (`without_paths_into`).
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Result};
+use hearthloom_core::store::{
+    plain_command_words, read_command_match, AgentRow, AgentTaskRow, ENVELOPE_KEY, PRESET_FETCH,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::AppState;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Network {
+    /// No host at all.
+    None,
+    /// Only the hosts listed.
+    Allowlist,
+    /// Any host — what an agent without an envelope has always had.
+    #[default]
+    Open,
+}
+
+/// One agent's envelope. The default is what a Claude Code agent had
+/// before envelopes existed: the network open, the sandbox off, no
+/// further writable paths and no secrets.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Envelope {
+    #[serde(default)]
+    pub network: Network,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    #[serde(default)]
+    pub write_paths: Vec<String>,
+    #[serde(default)]
+    pub secrets: Vec<String>,
+    #[serde(default)]
+    pub sandbox: bool,
+}
+
+const MAX_HOSTS: usize = 50;
+const MAX_WRITE_PATHS: usize = 20;
+const MAX_SECRETS: usize = 20;
+
+/// Where a run secret is sealed: `HEARTHLOOM_RUN_SECRET_<NAME>`.
+const RUN_SECRET_PREFIX: &str = "HEARTHLOOM_RUN_SECRET_";
+
+/// Names a run secret may not take: they steer the programs the run
+/// starts (the loader, the shell, git, proxies), or Claude Code itself (an
+/// Anthropic key would be billed instead of the owner's plan — the pool's
+/// rule), or are what every run already inherits.
+const RESERVED_PREFIXES: &[&str] = &[
+    "HEARTHLOOM_",
+    "CLAUDE",
+    "ANTHROPIC_",
+    "LD_",
+    "DYLD_",
+    "NODE_",
+    "LC_",
+    "BASH_",
+    "GIT_",
+    "SSH_",
+];
+const RESERVED_NAMES: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TMPDIR",
+    "TERM",
+    "TZ",
+    "LANG",
+    "ENV",
+    "IFS",
+    "CDPATH",
+    "PROMPT_COMMAND",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PERL5OPT",
+    "PERL5LIB",
+    "RUBYOPT",
+    "JAVA_TOOL_OPTIONS",
+];
+
+/// A run secret's name, checked: upper-case letters, digits and `_`,
+/// starting with a letter, never one that steers a program.
+pub fn check_secret_name(raw: &str) -> Result<String> {
+    let name = raw.trim();
+    let shaped = (1..=64).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_uppercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    if !shaped {
+        return Err(anyhow!(
+            "{name:?}: a secret's name is upper-case letters, digits and _ (like DEPLOY_TOKEN)"
+        ));
+    }
+    if RESERVED_NAMES.contains(&name) || RESERVED_PREFIXES.iter().any(|p| name.starts_with(p)) {
+        return Err(anyhow!(
+            "{name:?} would steer the programs the run starts — choose another name"
+        ));
+    }
+    Ok(name.to_string())
+}
+
+/// The sealed variable a run secret lives in.
+pub fn run_secret_var(name: &str) -> String {
+    format!("{RUN_SECRET_PREFIX}{name}")
+}
+
+/// The run secrets this node holds (names only — never a value).
+pub fn run_secret_names() -> Vec<String> {
+    let mut names: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let k = k.into_string().ok()?;
+            let name = k.strip_prefix(RUN_SECRET_PREFIX)?.to_string();
+            (!v.is_empty()).then_some(name)
+        })
+        .filter(|n| check_secret_name(n).is_ok())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Seal a run secret (an empty value forgets it). The value never comes
+/// back out of the daemon except into a run that names it.
+pub fn set_run_secret(state: &AppState, name: &str, value: &str) -> Result<()> {
+    let name = check_secret_name(name)?;
+    if value.contains('\n') || value.contains('\r') || value.len() > 8192 {
+        return Err(anyhow!("a secret is one line of up to 8192 characters"));
+    }
+    hearthloom_core::secrets::set_env_vars(
+        state.home.root(),
+        &[(&run_secret_var(&name), value.trim())],
+    )
+}
+
+fn check_host(raw: &str) -> Result<String> {
+    let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let bare = host.strip_prefix("*.").unwrap_or(&host);
+    let shaped = !bare.is_empty()
+        && host.len() <= 253
+        && bare.contains('.')
+        && bare
+            .split('.')
+            .all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-'))
+        && bare
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-');
+    if !shaped {
+        return Err(anyhow!(
+            "{raw:?} isn't a host name (like api.example.com or *.example.com — no scheme, port or path)"
+        ));
+    }
+    if bare.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(anyhow!("{raw:?}: name hosts, not addresses"));
+    }
+    Ok(host)
+}
+
+/// Does `path` — as written, or where it lands on disk, links resolved
+/// (`resolved`) — hold the Hearthloom data folder or lie inside it? One
+/// whose landing can't be told (a link to nowhere, a part that can't be
+/// read) counts as holding it (fail closed).
+fn touches_data_home(path: &Path, data_home: &Path) -> bool {
+    let homes = [
+        Some(data_home.to_path_buf()),
+        data_home.canonicalize().ok(),
+        resolved(data_home),
+    ];
+    let Some(real) = resolved(path) else {
+        return true;
+    };
+    [path.to_path_buf(), real].iter().any(|p| {
+        homes
+            .iter()
+            .flatten()
+            .any(|home| p.starts_with(home) || home.starts_with(p))
+    })
+}
+
+/// A writable path, checked: absolute (or `~/…`), no `.` or `..` parts,
+/// never the whole disk or home folder, and never the Hearthloom data
+/// folder nor one that holds it (the daemon is its sole writer) — as
+/// written, or through a link to it.
+fn check_write_path(raw: &str, data_home: &Path) -> Result<String> {
+    let path = super::expand_home(raw);
+    if !path.is_absolute() {
+        return Err(anyhow!(
+            "{raw:?}: give a full path (or one starting with ~/)"
+        ));
+    }
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(anyhow!("{raw:?}: no . or .. in a writable path"));
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    if path.parent().is_none() || home.as_deref() == Some(path.as_path()) {
+        return Err(anyhow!("{raw:?} is too wide — name a folder inside it"));
+    }
+    if touches_data_home(&path, data_home) {
+        return Err(anyhow!(
+            "{raw:?} holds Hearthloom's own data, which only Hearthloom writes (or leads \
+             somewhere Hearthloom can't tell)"
+        ));
+    }
+    Ok(path.display().to_string())
+}
+
+impl Envelope {
+    /// The envelope an agent runs under: its stored one, or the default
+    /// when none is set. One that can't be read is the strictest there is
+    /// (no network, no secrets, no further writes, the sandbox on).
+    pub fn of(agent: &AgentRow) -> Envelope {
+        match agent.config.get(ENVELOPE_KEY) {
+            None | Some(Value::Null) => Envelope::default(),
+            Some(raw) => serde_json::from_value::<Envelope>(raw.clone())
+                .ok()
+                .map(|mut e| {
+                    e.secrets.retain(|s| check_secret_name(s).is_ok());
+                    e.hosts.retain(|h| check_host(h).is_ok());
+                    e
+                })
+                .unwrap_or_else(Envelope::strictest),
+        }
+    }
+
+    pub fn strictest() -> Envelope {
+        Envelope {
+            network: Network::None,
+            sandbox: true,
+            ..Default::default()
+        }
+    }
+
+    /// The owner's input, checked strictly: an unknown key, mode, host,
+    /// path or secret name is refused by name.
+    pub fn check(raw: &Value, data_home: &Path) -> Result<Envelope> {
+        let obj = raw
+            .as_object()
+            .ok_or_else(|| anyhow!("an envelope is an object"))?;
+        if let Some(other) = obj.keys().find(|k| {
+            !["network", "hosts", "write_paths", "secrets", "sandbox"].contains(&k.as_str())
+        }) {
+            return Err(anyhow!("an envelope has no {other:?}"));
+        }
+        let network = match raw.get("network").and_then(|n| n.as_str()) {
+            Some("none") => Network::None,
+            Some("allowlist") => Network::Allowlist,
+            Some("open") | None => Network::Open,
+            Some(other) => {
+                return Err(anyhow!(
+                    "network must be none, allowlist or open (not {other:?})"
+                ))
+            }
+        };
+        let list = |key: &str, max: usize| -> Result<Vec<String>> {
+            let items: Vec<String> = match raw.get(key) {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(items)) if items.len() <= max => items
+                    .iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .ok_or_else(|| anyhow!("{key} must be a list of text"))
+                    })
+                    .collect::<Result<_>>()?,
+                Some(Value::Array(_)) => return Err(anyhow!("at most {max} {key}")),
+                Some(_) => return Err(anyhow!("{key} must be a list")),
+            };
+            Ok(items.into_iter().filter(|s| !s.trim().is_empty()).collect())
+        };
+        let mut hosts = list("hosts", MAX_HOSTS)?
+            .iter()
+            .map(|h| check_host(h))
+            .collect::<Result<Vec<_>>>()?;
+        hosts.sort();
+        hosts.dedup();
+        match network {
+            Network::Allowlist if hosts.is_empty() => {
+                return Err(anyhow!("an allowlist names at least one host"))
+            }
+            Network::None | Network::Open if !hosts.is_empty() => {
+                return Err(anyhow!("hosts are only for network: allowlist"))
+            }
+            _ => {}
+        }
+        let mut write_paths = list("write_paths", MAX_WRITE_PATHS)?
+            .iter()
+            .map(|p| check_write_path(p, data_home))
+            .collect::<Result<Vec<_>>>()?;
+        write_paths.dedup();
+        let mut secrets = list("secrets", MAX_SECRETS)?
+            .iter()
+            .map(|s| check_secret_name(s))
+            .collect::<Result<Vec<_>>>()?;
+        secrets.sort();
+        secrets.dedup();
+        let sandbox = match raw.get("sandbox") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(anyhow!("sandbox is true or false")),
+        };
+        Ok(Envelope {
+            network,
+            hosts,
+            write_paths,
+            secrets,
+            sandbox,
+        })
+    }
+
+    /// The envelope a task runs under: the agent's own, or for a fetch
+    /// task the network as set and nothing else — no secrets, no further
+    /// writable paths (it writes only in its scratch folder), and the
+    /// sandbox on whatever the agent's own says: it is what holds the
+    /// fetch's commands to that folder.
+    pub fn for_task(&self, task: &AgentTaskRow) -> Envelope {
+        if is_fetch(task) {
+            Envelope {
+                network: self.network,
+                hosts: self.hosts.clone(),
+                write_paths: Vec::new(),
+                secrets: Vec::new(),
+                sandbox: true,
+            }
+        } else {
+            self.clone()
+        }
+    }
+
+    /// The envelope without the writable paths that now lead into the data
+    /// home (`touches_data_home`: a folder swapped for a link since it was
+    /// checked): what a run is started with — the sandbox is never handed
+    /// one — and what its calls are judged by.
+    pub fn without_paths_into(mut self, data_home: &Path) -> Envelope {
+        self.write_paths
+            .retain(|p| !touches_data_home(&super::expand_home(p), data_home));
+        self
+    }
+}
+
+pub fn is_fetch(task: &AgentTaskRow) -> bool {
+    task.preset.as_deref() == Some(PRESET_FETCH)
+}
+
+/// Whether Claude Code's sandbox can run on this machine, and why not.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Support {
+    pub sandbox: bool,
+    pub why: Option<String>,
+}
+
+fn on_path(program: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SUPPORT_FOR_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests on any platform: say whether the sandbox can run (None: ask the
+/// machine). Per thread — a `#[tokio::test]` runs on one.
+#[cfg(test)]
+pub(crate) fn pretend_sandbox_for_test(can: Option<bool>) {
+    SUPPORT_FOR_TEST.with(|s| s.set(can));
+}
+
+pub fn sandbox_support() -> Support {
+    #[cfg(test)]
+    if let Some(can) = SUPPORT_FOR_TEST.with(|s| s.get()) {
+        return Support {
+            sandbox: can,
+            why: (!can).then(|| "this test machine has none".to_string()),
+        };
+    }
+    if cfg!(target_os = "macos") {
+        if Path::new("/usr/bin/sandbox-exec").is_file() {
+            return Support {
+                sandbox: true,
+                why: None,
+            };
+        }
+        return Support {
+            sandbox: false,
+            why: Some("macOS's sandbox-exec is missing on this Mac".into()),
+        };
+    }
+    if cfg!(target_os = "linux") {
+        let missing: Vec<&str> = ["bwrap", "socat"]
+            .into_iter()
+            .filter(|p| !on_path(p))
+            .collect();
+        if missing.is_empty() {
+            return Support {
+                sandbox: true,
+                why: None,
+            };
+        }
+        return Support {
+            sandbox: false,
+            why: Some(format!(
+                "this Linux machine lacks {} (install bubblewrap and socat)",
+                missing.join(" and ")
+            )),
+        };
+    }
+    Support {
+        sandbox: false,
+        why: Some("Claude Code's sandbox runs only on macOS and Linux".into()),
+    }
+}
+
+/// What a working folder's own Claude Code settings (`.claude/
+/// settings.json`, loaded by `--setting-sources project`) add that widens
+/// the sandbox or skips Hearthloom, if anything. List settings combine
+/// across sources, so the run's own settings can't take these back.
+pub fn folder_widens(cwd: &Path) -> Option<String> {
+    let path = cwd.join(".claude").join("settings.json");
+    let text = std::fs::read_to_string(&path).ok()?;
+    let Ok(v) = serde_json::from_str::<Value>(&text) else {
+        return Some("its .claude/settings.json, which Hearthloom can't read".into());
+    };
+    let listed = |p: &str| {
+        v.pointer(p)
+            .and_then(|x| x.as_array())
+            .is_some_and(|a| !a.is_empty())
+    };
+    let mut found: Vec<&str> = Vec::new();
+    if listed("/sandbox/excludedCommands") {
+        found.push("commands that run outside the sandbox");
+    }
+    if listed("/sandbox/filesystem/allowWrite") || listed("/permissions/additionalDirectories") {
+        found.push("more writable folders");
+    }
+    if listed("/sandbox/network/allowedDomains") {
+        found.push("more hosts");
+    }
+    if listed("/permissions/allow") {
+        found.push("actions allowed without asking (those never reach Hearthloom)");
+    }
+    (!found.is_empty()).then(|| format!("its .claude/settings.json adds {}", found.join(", ")))
+}
+
+/// What of an envelope actually holds on this machine, for this run.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Enforcement {
+    /// Claude Code's sandbox will run.
+    pub sandbox: bool,
+    /// Commands can't write outside the working folder and the paths
+    /// allowed (and Claude Code's own temp folder, which a fetch's run
+    /// keeps inside its scratch folder — `fetch_temp`).
+    pub writes: bool,
+    /// Commands can't reach a host the envelope doesn't allow.
+    pub network: bool,
+    /// WebFetch and WebSearch are refused outright (network `none`).
+    pub web_tools_denied: bool,
+    /// Plain sentences about what doesn't hold, for the Agents page.
+    pub notes: Vec<String>,
+}
+
+/// Pure: the envelope, the platform, and the folder's own settings.
+pub fn enforcement_with(env: &Envelope, support: &Support, folder: Option<&str>) -> Enforcement {
+    let sandbox = env.sandbox && support.sandbox;
+    let held = sandbox && folder.is_none();
+    let mut notes = Vec::new();
+    let reach = if env.network == Network::Open {
+        "write anywhere this account can"
+    } else {
+        "write anywhere this account can and reach any host"
+    };
+    if !env.sandbox {
+        notes.push(format!(
+            "The sandbox is off: nothing stops a command from crossing the envelope, so every \
+             command is judged as if it could {reach}."
+        ));
+    } else if !support.sandbox {
+        notes.push(format!(
+            "The sandbox can't run here — {} — so it is treated as off: every command is judged \
+             as if it could {reach}.",
+            support.why.as_deref().unwrap_or("this platform has none")
+        ));
+    } else if let Some(folder) = folder {
+        notes.push(format!(
+            "The working folder's own Claude Code settings widen the sandbox ({folder}), so it \
+             is treated as not holding."
+        ));
+    }
+    if !held && env.network != Network::Open {
+        notes.push(
+            "Every command but one of its read commands, written whole, is judged as web: \
+             nothing holds it to the hosts allowed, and Hearthloom can't tell which programs \
+             stay off the network."
+                .into(),
+        );
+    }
+    if env.network == Network::None {
+        notes.push("WebFetch and WebSearch are refused outright.".into());
+    }
+    Enforcement {
+        sandbox,
+        writes: held,
+        network: held && env.network != Network::Open,
+        web_tools_denied: env.network == Network::None,
+        notes,
+    }
+}
+
+pub fn enforcement(env: &Envelope, cwd: Option<&Path>) -> Enforcement {
+    let folder = cwd.and_then(folder_widens);
+    enforcement_with(env, &sandbox_support(), folder.as_deref())
+}
+
+/// What a running task's process was started with: the envelope its
+/// settings file carried, what held then, and its folder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Launched {
+    pub envelope: Envelope,
+    pub enforcement: Enforcement,
+    pub cwd: PathBuf,
+}
+
+fn launched_runs() -> &'static std::sync::Mutex<std::collections::HashMap<String, Launched>> {
+    static RUNS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Launched>>,
+    > = std::sync::OnceLock::new();
+    RUNS.get_or_init(Default::default)
+}
+
+/// Forgets a run's record when the run ends, however it ends.
+pub struct LaunchRecord(String);
+
+impl Drop for LaunchRecord {
+    fn drop(&mut self) {
+        launched_runs()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.0);
+    }
+}
+
+/// Record how a task's process is started (the bridge, right before it
+/// starts it). Kept in memory only: a run outlives no restart of the daemon
+/// (its governance token doesn't either).
+pub fn launch(task_id: &str, launched: Launched) -> LaunchRecord {
+    launched_runs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(task_id.to_string(), launched);
+    LaunchRecord(task_id.to_string())
+}
+
+pub fn launched(task_id: &str) -> Option<Launched> {
+    launched_runs()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(task_id)
+        .cloned()
+}
+
+/// Every host `then` lets a command reach is one `now` allows.
+fn hosts_within(then: &Envelope, now: &Envelope) -> bool {
+    match (then.network, now.network) {
+        (Network::None, _) | (_, Network::Open) => true,
+        (Network::Allowlist, Network::Allowlist) => {
+            then.hosts.iter().all(|h| now.hosts.contains(h))
+        }
+        _ => false,
+    }
+}
+
+/// What holds for a RUNNING task's commands, judged against the envelope
+/// as it is now (`now`, `now_enf`, `now_cwd`): held only where the process
+/// was started held, the envelope now would be held too, and what the
+/// process may write or reach is within what the envelope now allows. No
+/// record of how it was started: nothing holds.
+pub fn for_run(
+    launched: Option<&Launched>,
+    now: &Envelope,
+    now_enf: &Enforcement,
+    now_cwd: Option<&Path>,
+) -> Enforcement {
+    let mut notes = now_enf.notes.clone();
+    let Some(l) = launched else {
+        notes
+            .push("Hearthloom has no record of how this run was started, so nothing holds.".into());
+        return Enforcement {
+            sandbox: false,
+            writes: false,
+            network: false,
+            web_tools_denied: false,
+            notes,
+        };
+    };
+    // `writes` is what held when it started: the sandbox, unwidened
+    let held_then = l.enforcement.writes;
+    let same_writes = now_cwd == Some(l.cwd.as_path())
+        && l.envelope
+            .write_paths
+            .iter()
+            .all(|p| now.write_paths.contains(p));
+    let writes = held_then && now_enf.writes && same_writes;
+    let network = held_then && now_enf.network && hosts_within(&l.envelope, now);
+    if (now_enf.writes && !writes) || (now_enf.network && !network) {
+        notes.push(
+            "This run started under an envelope that holds less than the one set now; it is \
+             judged by what its process has."
+                .into(),
+        );
+    }
+    Enforcement {
+        sandbox: l.enforcement.sandbox && now_enf.sandbox,
+        writes,
+        network,
+        web_tools_denied: l.enforcement.web_tools_denied,
+        notes,
+    }
+}
+
+/// A task's scratch folder (fetch tasks): under the data home's `agents/`
+/// folder, which is written fresh for every run and never exported.
+pub fn scratch_dir(state: &AppState, task_id: &str) -> PathBuf {
+    state
+        .home
+        .root()
+        .join("agents")
+        .join("scratch")
+        .join(task_id)
+}
+
+/// The folder a task runs in: its scratch folder for a fetch task, else
+/// its agent's working folder.
+pub fn run_cwd(state: &AppState, agent: &AgentRow, task: &AgentTaskRow) -> Option<PathBuf> {
+    if is_fetch(task) {
+        Some(scratch_dir(state, &task.id))
+    } else {
+        super::workdir(&agent.config)
+    }
+}
+
+/// THE PER-RUN SETTINGS FILE (`--settings`): the envelope in Claude Code's
+/// own terms. A flag settings file outranks the folder's own for single
+/// values; lists combine (`folder_widens` says when the folder adds to
+/// them). Nothing here ever ALLOWS an action — an allow rule would skip the
+/// permission tool, and so Hearthloom.
+pub fn run_settings(env: &Envelope, cwd: &Path, enf: &Enforcement) -> Value {
+    let own_settings = [
+        cwd.join(".claude").join("settings.json"),
+        cwd.join(".claude").join("settings.local.json"),
+    ];
+    let mut deny: Vec<String> = vec![
+        // the run can't widen the next run's envelope through its folder
+        "Edit(/.claude/settings.json)".into(),
+        "Edit(/.claude/settings.local.json)".into(),
+    ];
+    // the same by absolute path (`//…`), where the path reads as one rule
+    for path in &own_settings {
+        let path = path.display().to_string();
+        if !path.contains(['(', ')']) {
+            deny.push(format!("Edit(/{path})"));
+        }
+    }
+    if env.network == Network::None {
+        deny.extend(["WebFetch".into(), "WebSearch".into()]);
+    }
+    let domains: Vec<String> = match env.network {
+        Network::None => Vec::new(),
+        Network::Allowlist => env.hosts.clone(),
+        Network::Open => vec!["*".into()],
+    };
+    let write_paths: Vec<String> = env
+        .write_paths
+        .iter()
+        .map(|p| super::expand_home(p).display().to_string())
+        .collect();
+    json!({
+        "permissions": {"deny": deny},
+        "sandbox": {
+            "enabled": enf.sandbox,
+            // asked for and possible here: a run that can't sandbox stops
+            // rather than run with decisions that counted on it
+            "failIfUnavailable": enf.sandbox,
+            // a sandboxed command still asks Hearthloom (the default was
+            // true before Claude Code 2.1.324)
+            "autoAllowBashIfSandboxed": false,
+            "allowUnsandboxedCommands": false,
+            "filesystem": {
+                "allowWrite": write_paths,
+                "denyWrite": own_settings.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            },
+            "network": {
+                "allowedDomains": domains,
+                "strictAllowlist": env.network != Network::Open,
+            },
+        },
+    })
+}
+
+/// A FETCH'S TEMP FOLDER IS ITS SCRATCH FOLDER. Beside the working folder,
+/// Claude Code's sandbox leaves its per-user temp folder writable
+/// (`<CLAUDE_CODE_TMPDIR>/claude-<uid>/`; by default under `/tmp` on macOS
+/// and the system's temp folder on Linux) and hands it to sandboxed
+/// commands as `$TMPDIR` — one folder shared by every run and session of
+/// the account. A fetch writes only in its scratch folder, so its run gets
+/// `CLAUDE_CODE_TMPDIR` and `TMPDIR` set to that folder (the returned
+/// variables), and its settings deny writes to the system's shared temp
+/// folders: should Claude Code still put its temp folder under one (it
+/// falls back there when the override is a long path), a write to it is
+/// refused, not shared. A data home inside a system temp folder leaves a
+/// fetch nothing it may write (fail closed).
+pub fn fetch_temp(settings: &mut Value, scratch: &Path) -> Vec<(String, String)> {
+    let mut shared: Vec<String> = Vec::new();
+    let tmpdir = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .filter(|t| t.is_absolute());
+    let candidates = [PathBuf::from("/tmp"), PathBuf::from("/private/tmp")]
+        .into_iter()
+        .chain(
+            tmpdir
+                .iter()
+                .flat_map(|t| [t.canonicalize().ok(), Some(t.clone())])
+                .flatten(),
+        );
+    for dir in candidates {
+        // only folders this machine has (a sandbox may refuse to bind one
+        // that doesn't exist); written without a trailing `/`
+        let dir: PathBuf = dir.components().collect();
+        let dir = dir.display().to_string();
+        if Path::new(&dir).exists() && !shared.contains(&dir) {
+            shared.push(dir);
+        }
+    }
+    if let Some(deny) = settings
+        .pointer_mut("/sandbox/filesystem/denyWrite")
+        .and_then(|d| d.as_array_mut())
+    {
+        deny.extend(shared.into_iter().map(Value::from));
+    }
+    let scratch = scratch.display().to_string();
+    vec![
+        ("CLAUDE_CODE_TMPDIR".to_string(), scratch.clone()),
+        ("TMPDIR".to_string(), scratch),
+    ]
+}
+
+/// A FETCH READS ONLY ITS SCRATCH FOLDER of what Hearthloom holds, and
+/// none of the account's own files. Its scratch folder lies inside the data
+/// home, beside the record, every other run's MCP config (which carries
+/// that agent's record key) and every other fetch's scratch folder. The
+/// run's settings turn on Claude Code's read block
+/// (`blockReadsOutsideWorkingDirectories`): its file tools refuse reads
+/// outside the working folder (the scratch folder), and its sandboxed
+/// commands lose the home folder and the other roots that hold the
+/// account's files (`/Users`, `/home`, `/Volumes`…) save the working
+/// folder, the session's temp folder (also the scratch folder —
+/// `fetch_temp`) and what Claude Code re-opens for git (never
+/// `~/.git-credentials`); a fetch never starts where the block doesn't
+/// reach its commands (`run_plan`). Its sandbox also denies sandboxed
+/// commands the data home wherever it lies (`denyRead`) save the scratch
+/// folder itself (`allowRead`). Each path is given as written and resolved
+/// (the sandbox matches real paths). `judge` holds the same line for every
+/// call that names a path.
+pub fn fetch_reads(settings: &mut Value, data_home: &Path, scratch: &Path) {
+    let forms = |p: &Path| -> Vec<Value> {
+        let mut out: Vec<String> = vec![p.display().to_string()];
+        if let Some(real) = resolved(p) {
+            let real = real.display().to_string();
+            if !out.contains(&real) {
+                out.push(real);
+            }
+        }
+        out.into_iter().map(Value::from).collect()
+    };
+    settings["permissions"]["blockReadsOutsideWorkingDirectories"] = json!(true);
+    settings["sandbox"]["filesystem"]["denyRead"] = Value::Array(forms(data_home));
+    settings["sandbox"]["filesystem"]["allowRead"] = Value::Array(forms(scratch));
+}
+
+/// Why a fetch task's tool call reaches outside its scratch folder, or
+/// None. Every path a call names (`file_path`, `notebook_path`, `path`,
+/// relative to the run's folder) must lie inside the scratch folder, links
+/// resolved; a file pattern (`Glob`'s `pattern`, `Grep`'s `glob`) must be
+/// relative with no `..` part. Fails closed: a path whose landing can't be
+/// told is outside.
+fn fetch_reaches_out(tool: &str, input: &Value, base: &Path, scratch: &Path) -> Option<String> {
+    let outside = "a fetch task reads and writes only in its own scratch folder";
+    for key in ["file_path", "notebook_path", "path"] {
+        match input.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(p)) if inside(p, base, scratch) => {}
+            Some(_) => return Some(outside.to_string()),
+        }
+    }
+    let patterns = [
+        (tool == "Glob").then(|| input.get("pattern")).flatten(),
+        input.get("glob"),
+    ];
+    for pattern in patterns.into_iter().flatten() {
+        let Some(p) = pattern.as_str() else {
+            return Some(outside.to_string());
+        };
+        if p.starts_with('/') || p.starts_with('~') || p.split(['/', '\\']).any(|part| part == "..")
+        {
+            return Some(outside.to_string());
+        }
+    }
+    None
+}
+
+/// The run secrets the envelope names, as the run gets them (`NAME`,
+/// value). A name with nothing sealed under it is left out.
+pub fn run_env(env: &Envelope) -> Vec<(String, String)> {
+    env.secrets
+        .iter()
+        .filter(|n| check_secret_name(n).is_ok())
+        .filter_map(|name| {
+            std::env::var(run_secret_var(name))
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| (name.clone(), v))
+        })
+        .collect()
+}
+
+/// How one tool call is judged against the envelope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Judgement {
+    /// The classes it is decided under (strictest wins); the first is the
+    /// one an approval records.
+    pub classes: Vec<&'static str>,
+    /// Why, in a few words (an approval's detail).
+    pub why: Option<String>,
+    /// Refused before any policy: the envelope forbids it outright.
+    pub refuse: Option<String>,
+}
+
+impl Judgement {
+    fn one(class: &'static str) -> Judgement {
+        Judgement {
+            classes: vec![class],
+            why: None,
+            refuse: None,
+        }
+    }
+}
+
+/// A `Bash` call against an envelope. Fails closed: a command that isn't
+/// plain words is never `read`, and could reach the network. While nothing
+/// holds the network to the envelope's hosts, any command could reach one
+/// — `reaches_network` only spots well-known ones (a script, `./upload`,
+/// `git push` aren't on it) — so only a read command the owner wrote whole,
+/// and that list doesn't flag, counts as staying off it.
+pub fn judge_bash(
+    input: &Value,
+    env: &Envelope,
+    enf: &Enforcement,
+    read_commands: &[String],
+) -> Judgement {
+    let Some(command) = input["command"].as_str() else {
+        return Judgement {
+            classes: vec!["other", "files"],
+            why: Some("a command Hearthloom couldn't read".into()),
+            refuse: None,
+        };
+    };
+    let leaves = input["dangerouslyDisableSandbox"] == json!(true);
+    let (writes_held, net_held) = if leaves {
+        (false, false)
+    } else {
+        (enf.writes, enf.network)
+    };
+    let words = plain_command_words(command);
+    let read_entry = words
+        .as_ref()
+        .and_then(|w| read_command_match(w, read_commands));
+    let net_crosses = env.network != Network::Open
+        && !net_held
+        && (read_entry.is_none() || super::reaches_network(command));
+    if let Some(entry) = read_entry {
+        if !net_crosses && !leaves {
+            return Judgement {
+                classes: vec!["read"],
+                why: Some(format!(
+                    "one of its read commands (`{entry}`), the whole command as you wrote it"
+                )),
+                refuse: None,
+            };
+        }
+    }
+    let mut classes = Vec::new();
+    let mut why = Vec::new();
+    if leaves {
+        classes.push("other");
+        why.push("it asks to run outside the sandbox".to_string());
+    }
+    if net_crosses {
+        classes.push("web");
+        why.push(if words.is_none() {
+            "it isn't plain words, so it could reach a host the envelope doesn't allow".to_string()
+        } else if super::reaches_network(command) {
+            "it could reach a host the envelope doesn't allow".to_string()
+        } else {
+            "nothing holds it to the hosts allowed, so it could reach one the envelope doesn't"
+                .to_string()
+        });
+    }
+    classes.push("files");
+    why.push(if writes_held {
+        "it may write, inside the paths allowed".to_string()
+    } else {
+        "it may write, and nothing holds it to the paths allowed".to_string()
+    });
+    Judgement {
+        classes,
+        why: Some(why.join("; ")),
+        refuse: None,
+    }
+}
+
+/// Is `path` (as a tool names it, relative to `cwd`) inside `root`? A
+/// path through a link that leads out is not. A path — or a root — whose
+/// folders don't exist yet (a write tool makes them) is judged by its
+/// nearest folder that does, resolved, plus the names still to be made.
+fn inside(path: &str, cwd: &Path, root: &Path) -> bool {
+    let p = Path::new(path);
+    let p = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        cwd.join(p)
+    };
+    match (resolved(&p), resolved(root)) {
+        (Some(real), Some(root)) => real.starts_with(&root),
+        _ => false,
+    }
+}
+
+/// Does a run's folder have a glob character (`*`, `?`, `[`) in its path —
+/// as written, or where it lands on disk, links resolved, folders still to
+/// be made laid on the nearest that exists (`resolved`)? The process runs
+/// in the folder it lands in. One whose landing can't be told counts as
+/// having one (fail closed).
+pub fn glob_in_path(cwd: &Path) -> bool {
+    let glob = |p: &Path| p.to_string_lossy().contains(['*', '?', '[']);
+    glob(cwd) || resolved(cwd).is_none_or(|real| glob(&real))
+}
+
+/// Where a path lands on disk: links resolved up to the nearest part that
+/// exists, the names still to be made laid on it. None when that can't be
+/// told — a `.` or `..` part, a link to nowhere (a write through it lands
+/// wherever it points), a part that can't be read.
+fn resolved(p: &Path) -> Option<PathBuf> {
+    if p.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return None;
+    }
+    // up to the nearest part that exists; the names above it are new
+    let mut at: &Path = p;
+    let mut new_names = Vec::new();
+    let existing = loop {
+        match std::fs::symlink_metadata(at) {
+            Ok(_) => break at.canonicalize().ok()?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                new_names.push(at.file_name()?);
+                at = at.parent()?;
+            }
+            Err(_) => return None,
+        }
+    };
+    Some(
+        new_names
+            .iter()
+            .rev()
+            .fold(existing, |real, name| real.join(name)),
+    )
+}
+
+const WRITE_TOOLS: &[&str] = &["Write", "Edit", "MultiEdit", "NotebookEdit"];
+
+/// How a task's tool call is judged. Only Claude Code agents have
+/// envelopes; any other harness's calls keep `classify_tool`'s class.
+pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -> Judgement {
+    let base = super::classify_tool(tool);
+    let Some(agent) = task
+        .agent_id
+        .as_deref()
+        .and_then(|id| state.store.agent(id).ok().flatten())
+        .filter(|a| a.harness == "claude_code")
+    else {
+        return Judgement::one(base);
+    };
+    // a writable path that has come to lead to the data home since it was
+    // checked (a link made later) allows nothing, to a write tool or Bash
+    let env = Envelope::of(&agent)
+        .for_task(task)
+        .without_paths_into(state.home.root());
+    let cwd = run_cwd(state, &agent, task);
+    let run = launched(&task.id);
+    let fetch = is_fetch(task);
+    // A write tool runs outside any sandbox: Hearthloom holds it to the
+    // working folder and the paths allowed (a fetch: its scratch folder).
+    if WRITE_TOOLS.contains(&tool) {
+        let path = input["file_path"]
+            .as_str()
+            .or_else(|| input["notebook_path"].as_str());
+        // a relative path is the process's own folder's
+        let base_dir = run.as_ref().map(|r| r.cwd.clone()).or_else(|| cwd.clone());
+        let roots: Vec<PathBuf> = if fetch {
+            vec![scratch_dir(state, &task.id)]
+        } else {
+            cwd.iter()
+                .cloned()
+                .chain(env.write_paths.iter().map(|p| super::expand_home(p)))
+                .collect()
+        };
+        let within = match (path, &base_dir) {
+            (Some(p), Some(dir)) => roots.iter().any(|root| inside(p, dir, root)),
+            _ => false,
+        };
+        if !within {
+            if fetch {
+                return Judgement {
+                    classes: vec!["files"],
+                    why: None,
+                    refuse: Some("a fetch task writes only in its own scratch folder".to_string()),
+                };
+            }
+            return Judgement {
+                classes: vec!["other", "files"],
+                why: Some(
+                    "it writes outside the working folder and the paths its envelope allows"
+                        .to_string(),
+                ),
+                refuse: None,
+            };
+        }
+    }
+    // a fetch reads only its scratch folder (`fetch_reads`): any call that
+    // names a path outside it is refused before any policy — Read, Glob,
+    // Grep, LS and the rest alike
+    if fetch {
+        let scratch = scratch_dir(state, &task.id);
+        let from = run
+            .as_ref()
+            .map(|r| r.cwd.clone())
+            .unwrap_or_else(|| scratch.clone());
+        if let Some(why) = fetch_reaches_out(tool, input, &from, &scratch) {
+            return Judgement {
+                classes: vec![base],
+                why: None,
+                refuse: Some(why),
+            };
+        }
+    }
+    if tool != "Bash" {
+        return Judgement::one(base);
+    }
+    // judged by what the running process has, not only the envelope now
+    let now_enf = enforcement(&env, cwd.as_deref());
+    let enf = for_run(run.as_ref(), &env, &now_enf, cwd.as_deref());
+    if fetch && (!enf.writes || input["dangerouslyDisableSandbox"] == json!(true)) {
+        return Judgement {
+            classes: vec!["files"],
+            why: None,
+            refuse: Some(
+                "a fetch task runs commands only inside the sandbox, which doesn't hold them to \
+                 its scratch folder here"
+                    .to_string(),
+            ),
+        };
+    }
+    // a charter that can't be read names no read command (fail closed)
+    let read_commands = state
+        .store
+        .agent_charter(&agent.id)
+        .map(|c| c.read_commands)
+        .unwrap_or_default();
+    judge_bash(input, &env, &enf, &read_commands)
+}
+
+/// The envelope for the Agents page: as set, what holds here, and the
+/// run secrets this node has to name.
+pub fn view(state: &AppState, agent: &AgentRow) -> Value {
+    let env = Envelope::of(agent);
+    let cwd = super::workdir(&agent.config);
+    let enf = enforcement(&env, cwd.as_deref());
+    json!({
+        "envelope": env,
+        "set": agent.config.get(ENVELOPE_KEY).is_some_and(|e| !e.is_null()),
+        "workdir": cwd.map(|c| c.display().to_string()),
+        "enforcement": enf,
+        "support": sandbox_support(),
+        "secrets_missing": env.secrets.iter()
+            .filter(|n| std::env::var(run_secret_var(n)).ok().is_none_or(|v| v.trim().is_empty()))
+            .collect::<Vec<_>>(),
+        "data_home": state.home.root().display().to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn enforced(env: &Envelope) -> Enforcement {
+        enforcement_with(
+            env,
+            &Support {
+                sandbox: true,
+                why: None,
+            },
+            None,
+        )
+    }
+
+    fn unsupported(env: &Envelope) -> Enforcement {
+        enforcement_with(
+            env,
+            &Support {
+                sandbox: false,
+                why: Some("no bubblewrap".into()),
+            },
+            None,
+        )
+    }
+
+    fn bash(command: &str) -> Value {
+        json!({"command": command})
+    }
+
+    fn reads() -> Vec<String> {
+        vec![
+            "git log".to_string(),
+            "git status".to_string(),
+            "git fetch".to_string(),
+        ]
+    }
+
+    #[test]
+    fn test_bash_inside_the_envelope_is_narrow_and_crossing_is_wide() {
+        let closed = Envelope {
+            network: Network::None,
+            sandbox: true,
+            ..Default::default()
+        };
+        let held = enforced(&closed);
+        assert!(held.writes && held.network);
+        let j = |cmd: &str, env: &Envelope, enf: &Enforcement| {
+            judge_bash(&bash(cmd), env, enf, &reads()).classes
+        };
+        // inside: a read command, the whole command as written, is read
+        assert_eq!(j("git log", &closed, &held), ["read"]);
+        // any word past it could make it write — an option, an output
+        // file, a subcommand's operand, a script — so it is files
+        assert_eq!(j("git log main", &closed, &held), ["files"]);
+        assert_eq!(j("git log --output=notes.md", &closed, &held), ["files"]);
+        assert_eq!(j("git log --oneline -5", &closed, &held), ["files"]);
+        let more = vec![
+            "uniq input.txt".to_string(),
+            "git branch".to_string(),
+            "sed -n".to_string(),
+        ];
+        for writes in [
+            "uniq input.txt output.txt",
+            "git branch new-branch",
+            "sed -n 'w output.txt' README.md",
+        ] {
+            assert_eq!(
+                judge_bash(&bash(writes), &closed, &held, &more).classes,
+                ["files"],
+                "{writes}"
+            );
+        }
+        for reads in ["uniq input.txt", "git branch", "sed -n"] {
+            assert_eq!(
+                judge_bash(&bash(reads), &closed, &held, &more).classes,
+                ["read"],
+                "{reads}"
+            );
+        }
+        // a network read command under a held `none` can't cross: read
+        assert_eq!(j("git fetch", &closed, &held), ["read"]);
+        // not a read command: files, never anything looser
+        assert_eq!(j("cargo build", &closed, &held), ["files"]);
+        // held: what isn't on the network list stays held too
+        assert_eq!(j("python3 fetch.py", &closed, &held), ["files"]);
+        // chaining or substitution never counts as reading
+        for chained in [
+            "git log && curl https://x.example",
+            "git log; rm -rf ~",
+            "git log | sh",
+            "git log $(curl x.example)",
+            "git log `id`",
+            "git status > /tmp/out",
+        ] {
+            assert!(!j(chained, &closed, &held).contains(&"read"), "{chained}");
+        }
+
+        // the same envelope where the sandbox can't run: nothing holds
+        let loose = unsupported(&closed);
+        assert!(!loose.writes && !loose.network);
+        assert!(loose.notes.iter().any(|n| n.contains("no bubblewrap")));
+        assert_eq!(
+            j("git log main", &closed, &loose),
+            ["web", "files"],
+            "only the whole command counts"
+        );
+        assert_eq!(j("git status", &closed, &loose), ["read"]);
+        // a program the network list doesn't know could still reach a host
+        for unknown in [
+            "python3 fetch.py",
+            "./upload",
+            "git push origin main",
+            "cargo build",
+        ] {
+            assert_eq!(j(unknown, &closed, &loose), ["web", "files"], "{unknown}");
+        }
+        assert_eq!(
+            j("curl https://x.example", &closed, &loose),
+            ["web", "files"],
+            "network when the envelope says none"
+        );
+        assert_eq!(
+            j("git fetch", &closed, &loose),
+            ["web", "files"],
+            "a read command that could cross is not read"
+        );
+        assert_eq!(
+            j("make all && echo ok", &closed, &loose),
+            ["web", "files"],
+            "can't be read whole: could reach the network"
+        );
+        // an allowlist that nothing holds is no better than none
+        let listed = Envelope {
+            network: Network::Allowlist,
+            hosts: vec!["api.example.com".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            j(
+                "curl https://api.example.com",
+                &listed,
+                &enforcement_with(
+                    &listed,
+                    &Support {
+                        sandbox: true,
+                        why: None
+                    },
+                    None
+                )
+            ),
+            ["web", "files"],
+            "sandbox off"
+        );
+        // open: the network is inside the envelope
+        let open = Envelope::default();
+        assert_eq!(
+            j("curl https://x.example", &open, &unsupported(&open)),
+            ["files"]
+        );
+        // asking to leave the sandbox is other, whatever the command — and
+        // nothing is held for it
+        let out = judge_bash(
+            &json!({"command": "git log", "dangerouslyDisableSandbox": true}),
+            &closed,
+            &held,
+            &reads(),
+        );
+        assert_eq!(out.classes, ["other", "files"]);
+        let out = judge_bash(
+            &json!({"command": "curl https://x.example", "dangerouslyDisableSandbox": true}),
+            &closed,
+            &held,
+            &reads(),
+        );
+        assert_eq!(out.classes, ["other", "web", "files"]);
+        // no command at all
+        assert_eq!(
+            judge_bash(&json!({}), &closed, &held, &reads()).classes,
+            ["other", "files"]
+        );
+        // a folder whose own settings widen the sandbox doesn't hold it
+        let widened = enforcement_with(
+            &closed,
+            &Support {
+                sandbox: true,
+                why: None,
+            },
+            Some("its .claude/settings.json adds more hosts"),
+        );
+        assert!(!widened.writes && !widened.network);
+        assert_eq!(j("git log main", &closed, &widened), ["web", "files"]);
+        assert_eq!(j("git status", &closed, &widened), ["read"]);
+    }
+
+    /// A running task is judged by what its process was started with: an
+    /// envelope changed mid-run never makes it look more confined than it
+    /// is, and a run with no record holds nothing.
+    #[test]
+    fn test_a_run_is_judged_by_what_it_was_started_with() {
+        let cwd = PathBuf::from("/work");
+        let closed = Envelope {
+            network: Network::None,
+            sandbox: true,
+            ..Default::default()
+        };
+        let unsandboxed = Envelope {
+            sandbox: false,
+            ..closed.clone()
+        };
+        let started = |env: &Envelope| Launched {
+            envelope: env.clone(),
+            enforcement: enforced(env),
+            cwd: cwd.clone(),
+        };
+        let j = |cmd: &str, now: &Envelope, run: Option<&Launched>| {
+            let enf = for_run(run, now, &enforced(now), Some(&cwd));
+            judge_bash(&bash(cmd), now, &enf, &reads()).classes
+        };
+        // started with the sandbox off, switched on since: still not held
+        let run = started(&unsandboxed);
+        assert!(!for_run(Some(&run), &closed, &enforced(&closed), Some(&cwd)).network);
+        assert_eq!(
+            j("curl https://x.example", &closed, Some(&run)),
+            ["web", "files"]
+        );
+        assert_eq!(j("python3 fetch.py", &closed, Some(&run)), ["web", "files"]);
+        // started held, still held: narrow
+        let run = started(&closed);
+        assert_eq!(j("python3 fetch.py", &closed, Some(&run)), ["files"]);
+        // started with an allowlist, narrowed to none since: the process
+        // can still reach that host
+        let listed = Envelope {
+            network: Network::Allowlist,
+            hosts: vec!["api.example.com".into()],
+            sandbox: true,
+            ..Default::default()
+        };
+        let run = started(&listed);
+        assert_eq!(j("python3 fetch.py", &closed, Some(&run)), ["web", "files"]);
+        // …and widened since: what it reaches is within what's allowed now
+        let wider = Envelope {
+            hosts: vec!["api.example.com".into(), "cdn.example.com".into()],
+            ..listed.clone()
+        };
+        assert_eq!(j("python3 fetch.py", &wider, Some(&run)), ["files"]);
+        // a writable path taken away since: writes don't hold
+        let writes = Envelope {
+            write_paths: vec!["/srv/build".into()],
+            ..closed.clone()
+        };
+        let run = started(&writes);
+        let enf = for_run(Some(&run), &closed, &enforced(&closed), Some(&cwd));
+        assert!(!enf.writes && enf.network);
+        assert_eq!(
+            j("git log main", &closed, Some(&run)),
+            ["files"],
+            "only the whole command counts"
+        );
+        assert_eq!(j("git status", &closed, Some(&run)), ["read"]);
+        // another working folder since: writes don't hold
+        let enf = for_run(
+            Some(&started(&closed)),
+            &closed,
+            &enforced(&closed),
+            Some(Path::new("/elsewhere")),
+        );
+        assert!(!enf.writes);
+        // no record of how it started: nothing holds
+        let enf = for_run(None, &closed, &enforced(&closed), Some(&cwd));
+        assert!(!enf.writes && !enf.network && !enf.sandbox);
+        assert_eq!(j("python3 fetch.py", &closed, None), ["web", "files"]);
+        assert_eq!(j("git status", &closed, None), ["read"]);
+    }
+
+    #[test]
+    fn test_a_path_through_a_link_that_leads_out_is_not_inside() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("work");
+        let out = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("there.txt"), "x").unwrap();
+        assert!(inside("new.txt", &root, &root));
+        assert!(inside(
+            &root.join("a.txt").display().to_string(),
+            &root,
+            &root
+        ));
+        assert!(!inside(
+            &out.join("there.txt").display().to_string(),
+            &root,
+            &root
+        ));
+        assert!(!inside("../outside/new.txt", &root, &root));
+        // folders that don't exist yet: judged by the nearest that does
+        assert!(inside("new-component/index.ts", &root, &root));
+        assert!(inside(
+            &root.join("a/b/c.txt").display().to_string(),
+            &root,
+            &root
+        ));
+        assert!(!inside(
+            &out.join("new/deeper/x.txt").display().to_string(),
+            &root,
+            &root
+        ));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&out, root.join("dir-link")).unwrap();
+            symlink(out.join("there.txt"), root.join("file-link")).unwrap();
+            symlink(out.join("not-yet.txt"), root.join("dangling")).unwrap();
+            assert!(
+                !inside("dir-link/new.txt", &root, &root),
+                "a folder that leads out"
+            );
+            assert!(
+                !inside("dir-link/new/deeper/x.txt", &root, &root),
+                "new folders under a link that leads out"
+            );
+            assert!(
+                !inside("dangling/new/x.txt", &root, &root),
+                "new folders under a link to nowhere"
+            );
+            assert!(!inside("file-link", &root, &root), "a file that leads out");
+            assert!(
+                !inside("dangling", &root, &root),
+                "a link to nowhere: a write lands where it points"
+            );
+        }
+    }
+
+    /// A write path the owner allowed that hasn't been made yet is judged
+    /// the same way as the path written: by its nearest folder that exists.
+    #[test]
+    fn test_an_allowed_root_not_made_yet_still_holds_its_writes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let generated = tmp.path().join("generated");
+        let deeper = tmp.path().join("out/generated");
+        for (root, write) in [
+            (&generated, generated.join("report.txt")),
+            (&generated, generated.join("a/b/report.txt")),
+            (&deeper, deeper.join("report.txt")),
+        ] {
+            assert!(
+                inside(&write.display().to_string(), &work, root),
+                "{} in {}",
+                write.display(),
+                root.display()
+            );
+        }
+        // still only what lies beneath it
+        for write in [
+            tmp.path().join("generated-else/x.txt"),
+            tmp.path().join("other/x.txt"),
+            work.join("x.txt"),
+            generated.join("../work/x.txt"),
+        ] {
+            assert!(
+                !inside(&write.display().to_string(), &work, &generated),
+                "{}",
+                write.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            // a root that is a link to nowhere: where it lands can't be told
+            let dangling = tmp.path().join("dangling-root");
+            symlink(tmp.path().join("not-yet"), &dangling).unwrap();
+            assert!(!inside(
+                &dangling.join("x.txt").display().to_string(),
+                &work,
+                &dangling
+            ));
+            // a root under a link that leads elsewhere is where it lands
+            let elsewhere = tmp.path().join("elsewhere");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            symlink(&elsewhere, tmp.path().join("via")).unwrap();
+            let via_root = tmp.path().join("via/new");
+            assert!(inside(
+                &elsewhere.join("new/x.txt").display().to_string(),
+                &work,
+                &via_root
+            ));
+            assert!(!inside(
+                &elsewhere.join("x.txt").display().to_string(),
+                &work,
+                &via_root
+            ));
+        }
+    }
+
+    #[test]
+    fn test_an_envelope_is_checked_strictly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let ok = Envelope::check(
+            &json!({"network": "allowlist", "hosts": ["API.Example.com", "*.example.org"],
+                    "write_paths": ["/srv/build"], "secrets": ["DEPLOY_TOKEN"], "sandbox": true}),
+            &data,
+        )
+        .unwrap();
+        assert_eq!(ok.hosts, ["*.example.org", "api.example.com"]);
+        assert_eq!(ok.secrets, ["DEPLOY_TOKEN"]);
+        for bad in [
+            json!({"network": "some"}),
+            json!({"network": "allowlist"}),
+            json!({"network": "none", "hosts": ["a.example.com"]}),
+            json!({"network": "allowlist", "hosts": ["https://a.example.com/x"]}),
+            json!({"network": "allowlist", "hosts": ["127.0.0.1"]}),
+            json!({"write_paths": ["relative/dir"]}),
+            json!({"write_paths": ["/srv/../etc"]}),
+            json!({"write_paths": ["/"]}),
+            json!({"write_paths": [data.display().to_string()]}),
+            json!({"write_paths": [data.join("x").display().to_string()]}),
+            json!({"write_paths": [tmp.path().display().to_string()]}),
+            json!({"secrets": ["deploy_token"]}),
+            json!({"secrets": ["ANTHROPIC_API_KEY"]}),
+            json!({"secrets": ["HEARTHLOOM_MASTER_KEY"]}),
+            json!({"secrets": ["LD_PRELOAD"]}),
+            json!({"secrets": ["PATH"]}),
+            json!({"sandbox": "yes"}),
+            json!({"wings": true}),
+        ] {
+            assert!(Envelope::check(&bad, &data).is_err(), "{bad}");
+        }
+        // stored and unreadable: the strictest
+        let agent = AgentRow {
+            id: "ag_x".into(),
+            name: "x".into(),
+            harness: "claude_code".into(),
+            config: json!({"envelope": "garbage"}),
+            secret_name: None,
+            key_id: None,
+            enabled: true,
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        assert_eq!(Envelope::of(&agent), Envelope::strictest());
+        let none_set = AgentRow {
+            config: json!({}),
+            ..agent
+        };
+        assert_eq!(Envelope::of(&none_set), Envelope::default());
+    }
+
+    /// A writable path is judged by where it lands: a link to the data
+    /// home, into it, or to a folder that holds it is refused as the data
+    /// home itself is, and so is a link to nowhere (it lands wherever it
+    /// will point). A link to a folder elsewhere, and a folder not made
+    /// yet, are fine.
+    #[test]
+    fn test_a_writable_path_through_a_link_to_the_data_home_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let link = |name: &str, to: &Path| {
+            let at = elsewhere.path().join(name);
+            std::os::unix::fs::symlink(to, &at).unwrap();
+            at
+        };
+        let to_data = link("to-data", &data);
+        let to_parent = link("to-parent", tmp.path());
+        let to_nowhere = link("to-nowhere", &elsewhere.path().join("missing"));
+        let out = elsewhere.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let to_out = link("to-out", &out);
+        let shown = |p: &Path| p.display().to_string();
+        for bad in [
+            to_data.clone(),
+            to_data.join("notes"),
+            to_data.join("not/made/yet"),
+            to_parent.clone(),
+            to_nowhere,
+        ] {
+            assert!(check_write_path(&shown(&bad), &data).is_err(), "{bad:?}");
+        }
+        for fine in [to_out, out.join("sub"), elsewhere.path().join("new/folder")] {
+            assert!(check_write_path(&shown(&fine), &data).is_ok(), "{fine:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_folders_own_settings_that_widen_are_noticed() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(folder_widens(tmp.path()).is_none());
+        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        let write = |v: Value| {
+            std::fs::write(tmp.path().join(".claude/settings.json"), v.to_string()).unwrap()
+        };
+        write(json!({"model": "x"}));
+        assert!(folder_widens(tmp.path()).is_none());
+        write(json!({"sandbox": {"excludedCommands": ["curl *"]}}));
+        assert!(folder_widens(tmp.path())
+            .unwrap()
+            .contains("outside the sandbox"));
+        write(json!({"permissions": {"allow": ["Bash(git push:*)"]}}));
+        assert!(folder_widens(tmp.path())
+            .unwrap()
+            .contains("never reach Hearthloom"));
+        std::fs::write(tmp.path().join(".claude/settings.json"), "{ not json").unwrap();
+        assert!(folder_widens(tmp.path()).is_some(), "unreadable counts");
+    }
+}

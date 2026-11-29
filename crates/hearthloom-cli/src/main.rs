@@ -5,6 +5,7 @@
 mod accounts;
 mod bench;
 mod calendar;
+mod charters;
 mod clearance;
 mod client;
 mod embers;
@@ -611,8 +612,10 @@ enum AgentsCmd {
     },
     /// What each agent may read of your record: all (everything but the
     /// vault), compartments (only the areas, sources and Projects named)
-    /// or none (no key; its tasks carry only your own words). With no
-    /// agent, lists every agent's. Needs the vault unlocked.
+    /// or none (no key; its tasks carry only your own words). A new agent
+    /// starts with none until you raise it (`--memory all`, or
+    /// `--compartments …`); agents you had before keep what they could
+    /// read. With no agent, lists every agent's. Needs the vault unlocked.
     Clearance {
         /// The agent's id or name (omit to list every agent's).
         agent: Option<String>,
@@ -630,6 +633,94 @@ enum AgentsCmd {
         #[arg(long)]
         boards: Option<String>,
     },
+    /// What each agent is for: role, strengths, a monthly budget, the
+    /// commands that count as reading (Claude Code), and whether Ask may
+    /// use it. With no agent, lists every agent's. Needs the vault
+    /// unlocked.
+    Charter {
+        /// The agent's id or name (omit to list every agent's).
+        agent: Option<String>,
+        /// One line: what it is for.
+        #[arg(long)]
+        role: Option<String>,
+        /// Comma-separated: what it's good at ("" = none).
+        #[arg(long)]
+        strengths: Option<String>,
+        /// Dollars a month (alerts at 80% and 100%), or `none`.
+        #[arg(long)]
+        budget: Option<String>,
+        /// on | off — hold its new tasks once the budget is used.
+        #[arg(long = "pause-at-budget")]
+        pause_at_budget: Option<String>,
+        /// Comma-separated commands whose Bash calls count as reading,
+        /// e.g. "git log,git status" ("" = none).
+        #[arg(long = "read-commands")]
+        read_commands: Option<String>,
+        /// on | off — may Ask hand this agent work?
+        #[arg(long)]
+        ask: Option<String>,
+    },
+    /// A Claude Code agent's environment on this node: network, the
+    /// further paths it may write, the run secrets it gets, and the
+    /// sandbox. With no agent, lists every one. Needs the vault unlocked.
+    Envelope {
+        /// The agent's id or name (omit to list every one).
+        agent: Option<String>,
+        /// none | allowlist | open
+        #[arg(long)]
+        network: Option<String>,
+        /// Comma-separated hosts (implies --network allowlist).
+        #[arg(long)]
+        hosts: Option<String>,
+        /// Comma-separated folders it may write besides its working folder.
+        #[arg(long = "write-paths")]
+        write_paths: Option<String>,
+        /// Comma-separated run secrets its runs get ("" = none).
+        #[arg(long)]
+        secrets: Option<String>,
+        /// on | off — Claude Code's own sandbox.
+        #[arg(long)]
+        sandbox: Option<String>,
+        /// Put back the default (open network, sandbox off, nothing more).
+        #[arg(long)]
+        reset: bool,
+    },
+    /// The run secrets this node holds for agents (names only; a value is
+    /// read from stdin, never the command line).
+    Secret {
+        #[command(subcommand)]
+        command: Option<RunSecretCmd>,
+    },
+    /// One fetch task under the fetch envelope (network as set, no
+    /// secrets, writes only in a scratch folder), then one acting task told
+    /// its output as quoted data. The second asks for your OK.
+    Chain {
+        /// The Claude Code agent that fetches.
+        #[arg(long = "fetch-agent")]
+        fetch_agent: String,
+        /// What to fetch.
+        #[arg(long)]
+        fetch: String,
+        /// The agent that acts on it.
+        #[arg(long)]
+        agent: String,
+        /// What to do with it.
+        #[arg(long)]
+        task: String,
+        /// Comma-separated kinds of action the second task needs.
+        #[arg(long)]
+        needs: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RunSecretCmd {
+    /// Every run secret's name and the agents that name it (the default).
+    List,
+    /// Seal one (its value from stdin).
+    Set { name: String },
+    /// Forget one.
+    Forget { name: String },
 }
 
 #[derive(Subcommand)]
@@ -2001,6 +2092,90 @@ async fn main() -> Result<()> {
             };
             let client = Client::with_url(home, url.clone())?;
             clearance::run(&client, agent, change, as_json).await?;
+        }
+        Cmd::Agents {
+            command:
+                AgentsCmd::Charter {
+                    agent,
+                    role,
+                    strengths,
+                    budget,
+                    pause_at_budget,
+                    read_commands,
+                    ask,
+                },
+        } => {
+            let change = charters::CharterChange {
+                role,
+                strengths: strengths.as_deref().map(clearance::list),
+                budget: budget.as_deref().map(charters::budget).transpose()?,
+                pause_at_budget: pause_at_budget
+                    .as_deref()
+                    .map(charters::switch)
+                    .transpose()?,
+                read_commands: read_commands.as_deref().map(clearance::list),
+                ask: ask.as_deref().map(charters::switch).transpose()?,
+            };
+            let client = Client::with_url(home, url.clone())?;
+            charters::charter(&client, agent, change, as_json).await?;
+        }
+        Cmd::Agents {
+            command:
+                AgentsCmd::Envelope {
+                    agent,
+                    network,
+                    hosts,
+                    write_paths,
+                    secrets,
+                    sandbox,
+                    reset,
+                },
+        } => {
+            let change = charters::EnvelopeChange {
+                network,
+                hosts: hosts.as_deref().map(clearance::list),
+                write_paths: write_paths.as_deref().map(clearance::list),
+                secrets: secrets.as_deref().map(clearance::list),
+                sandbox: sandbox.as_deref().map(charters::switch).transpose()?,
+                reset,
+            };
+            let client = Client::with_url(home, url.clone())?;
+            charters::envelope(&client, agent, change, as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Secret { command },
+        } => {
+            let op = match command.unwrap_or(RunSecretCmd::List) {
+                RunSecretCmd::List => charters::SecretOp::List,
+                RunSecretCmd::Set { name } => charters::SecretOp::Set(name),
+                RunSecretCmd::Forget { name } => charters::SecretOp::Forget(name),
+            };
+            let client = Client::with_url(home, url.clone())?;
+            charters::secret(&client, op, as_json).await?;
+        }
+        Cmd::Agents {
+            command:
+                AgentsCmd::Chain {
+                    fetch_agent,
+                    fetch,
+                    agent,
+                    task,
+                    needs,
+                },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            charters::chain(
+                &client,
+                charters::Chain {
+                    fetch_agent,
+                    fetch,
+                    agent,
+                    task,
+                    needs: needs.as_deref().map(clearance::list).unwrap_or_default(),
+                },
+                as_json,
+            )
+            .await?;
         }
         Cmd::Ember { command } => match command {
             EmberCmd::Search {

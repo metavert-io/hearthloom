@@ -277,7 +277,26 @@ pub struct AgentTaskRow {
     /// older node made the task): read as Ask's own text.
     #[serde(default)]
     pub brief_labels: Vec<ContentLabel>,
+    /// The envelope it runs under (v75): None = its agent's own;
+    /// `fetch` (`PRESET_FETCH`) = network as the agent's envelope says, no
+    /// secrets, no record key, writes only in a scratch folder of its own.
+    #[serde(default)]
+    pub preset: Option<String>,
+    /// The fetch task whose output this task takes as an input (v75): it
+    /// waits until that one finishes, then its brief gets the output as
+    /// quoted data — only if the flow check lets it through.
+    #[serde(default)]
+    pub chain_from: Option<String>,
+    /// The labels of what this task brought back (v75): set when a fetch
+    /// task finishes — its output is outside text, and it may echo
+    /// whatever its brief carried.
+    #[serde(default)]
+    pub output_labels: Vec<ContentLabel>,
 }
+
+/// The fetch envelope: a task that brings outside text in, kept apart
+/// from the task that acts on it.
+pub const PRESET_FETCH: &str = "fetch";
 
 /// Task lifecycle. `proposed` waits for the user's go (ask-first);
 /// `queued` is cleared to run and waits for the node that hosts its agent.
@@ -309,7 +328,7 @@ const AGENT_COLS: &str =
     "id, name, harness, config, secret_name, key_id, enabled, created_at, updated_at";
 const TASK_COLS: &str = "id, ask_id, agent_id, request, brief, classes, tainted, sensitive, status,
      result, error, node, actions, created_at, updated_at, inputs, outputs, taint_labels,
-     brief_limited, brief_labels";
+     brief_limited, brief_labels, preset, chain_from, output_labels";
 
 fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow> {
     Ok(AgentTaskRow {
@@ -336,6 +355,15 @@ fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow> {
         brief_labels: serde_json::from_str(&row.get::<_, String>(19)?).unwrap_or_else(|_| {
             vec![ContentLabel::unlabeled(
                 "a brief whose labels couldn't be read",
+                false,
+            )]
+        }),
+        preset: row.get(20)?,
+        chain_from: row.get(21)?,
+        // labels that can't be read let nothing through (fail closed)
+        output_labels: serde_json::from_str(&row.get::<_, String>(22)?).unwrap_or_else(|_| {
+            vec![ContentLabel::unlabeled(
+                "an output whose labels couldn't be read",
                 false,
             )]
         }),
@@ -374,6 +402,23 @@ fn clean_config(config: &Value) -> Value {
         }
     }
     Value::Object(out)
+}
+
+/// The config key that holds a Claude Code agent's capability ENVELOPE
+/// (v75; daemon `agents/envelope.rs`): node-local like the rest of the
+/// config, written only through `set_agent_envelope` (checked by the
+/// daemon first), kept by an ordinary save, carried when the agent moves.
+pub const ENVELOPE_KEY: &str = "envelope";
+
+/// `clean` with the envelope `from` held (an object), if any.
+fn with_envelope(mut clean: Value, from: &Value) -> Value {
+    if let (Some(map), Some(envelope)) = (
+        clean.as_object_mut(),
+        from.get(ENVELOPE_KEY).filter(|e| e.is_object()),
+    ) {
+        map.insert(ENVELOPE_KEY.into(), envelope.clone());
+    }
+    clean
 }
 
 impl Store {
@@ -419,10 +464,15 @@ impl Store {
         if !HARNESSES.contains(&input.harness.as_str()) {
             return Err(anyhow!("harness must be one of {HARNESSES:?}"));
         }
-        let config = clean_config(&input.config).to_string();
         let now = now_utc();
         let id = match id {
             Some(id) => {
+                // the envelope is set on its own (checked); a save keeps it
+                let held = self
+                    .agent(id)?
+                    .map(|a| a.config)
+                    .unwrap_or_else(|| json!({}));
+                let config = with_envelope(clean_config(&input.config), &held).to_string();
                 let conn = self.lock();
                 let changed = conn.execute(
                     "UPDATE agents SET name = ?2, harness = ?3, config = ?4,
@@ -443,12 +493,19 @@ impl Store {
             }
             None => {
                 let id = new_id("ag");
-                let conn = self.lock();
-                conn.execute(
+                let config = clean_config(&input.config).to_string();
+                let mut conn = self.lock();
+                let tx = conn.transaction()?;
+                tx.execute(
                     "INSERT INTO agents (id, name, harness, config, enabled, created_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
                     rusqlite::params![id, name, input.harness, config, input.enabled.unwrap_or(true) as i64, now],
                 )?;
+                // a new agent starts with no memory of the record, stored
+                // with it (v77), until the owner raises it
+                super::clearance::start_with_no_memory(&tx, &id)?;
+                tx.commit()?;
+                super::journal_row(&conn, actor, "governance", "governance", &id, "update")?;
                 id
             }
         };
@@ -463,6 +520,48 @@ impl Store {
         )?;
         drop(conn);
         self.agent(&id)?
+            .ok_or_else(|| anyhow!("agent vanished after write"))
+    }
+
+    /// Set (Some) or clear (None) an agent's capability envelope — the
+    /// daemon checks it first (`agents/envelope.rs`); only the owner with
+    /// the vault open reaches this. Journaled with the agent's row.
+    pub fn set_agent_envelope(
+        &self,
+        actor: &Actor,
+        id: &str,
+        envelope: Option<&Value>,
+    ) -> Result<AgentRow> {
+        let agent = self.agent(id)?.ok_or_else(|| anyhow!("no such agent"))?;
+        let mut config = agent.config.clone();
+        let map = config
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("that agent's settings can't be read"))?;
+        match envelope {
+            Some(e) if e.is_object() => {
+                map.insert(ENVELOPE_KEY.into(), e.clone());
+            }
+            Some(_) => return Err(anyhow!("an envelope is an object")),
+            None => {
+                map.remove(ENVELOPE_KEY);
+            }
+        }
+        let now = now_utc();
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE agents SET config = ?2, updated_at = ?3 WHERE id = ?1",
+            rusqlite::params![id, config.to_string(), now],
+        )?;
+        super::journal_row(&conn, actor, "agent", "agents", id, "update")?;
+        record_mutation(
+            &conn,
+            actor,
+            "agent_envelope_set",
+            &format!("agent_envelope_set:{id}:{now}"),
+            &json!({"id": id, "envelope": envelope}),
+        )?;
+        drop(conn);
+        self.agent(id)?
             .ok_or_else(|| anyhow!("agent vanished after write"))
     }
 
@@ -729,6 +828,75 @@ impl Store {
         super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
         drop(conn);
         self.agent_task(id)?.ok_or_else(|| anyhow!("no such task"))
+    }
+
+    /// Set the envelope a task runs under (`preset`) and the fetch task it
+    /// takes its input from (`chain_from`), right after it is made.
+    /// Journaled; the stamp moves so the other nodes get it.
+    pub fn set_agent_task_chain(
+        &self,
+        actor: &Actor,
+        id: &str,
+        preset: Option<&str>,
+        chain_from: Option<&str>,
+    ) -> Result<AgentTaskRow> {
+        if preset.is_some_and(|p| p != PRESET_FETCH) {
+            return Err(anyhow!("unknown task preset {preset:?}"));
+        }
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE agent_tasks SET preset = ?2, chain_from = ?3, updated_at = ?4 WHERE id = ?1",
+            rusqlite::params![id, preset, chain_from, now_utc()],
+        )?;
+        super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+        drop(conn);
+        self.agent_task(id)?.ok_or_else(|| anyhow!("no such task"))
+    }
+
+    /// Record the labels of what a task brought back (each once).
+    pub fn set_agent_task_output_labels(&self, id: &str, labels: &[ContentLabel]) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE agent_tasks SET output_labels = ?2, updated_at = ?3 WHERE id = ?1",
+            rusqlite::params![
+                id,
+                serde_json::to_string(&brief_labels_kept(labels))?,
+                now_utc()
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The tasks waiting for this fetch task's output.
+    pub fn agent_tasks_chained_from(&self, fetch_id: &str) -> Result<Vec<AgentTaskRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS} FROM agent_tasks WHERE chain_from = ?1 ORDER BY created_at"
+        ))?;
+        let rows = stmt.query_map([fetch_id], row_to_task)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Chained tasks still waiting for their fetch (`proposed`, with a task
+    /// to take from), oldest first, one page after `after` (created_at, id)
+    /// — however many newer tasks there are.
+    pub fn agent_tasks_waiting_on_chain(
+        &self,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<Vec<AgentTaskRow>> {
+        let (at, id) = after.unwrap_or(("", ""));
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLS} FROM agent_tasks
+             WHERE status = 'proposed' AND chain_from IS NOT NULL
+               AND (created_at > ?1 OR (created_at = ?1 AND id > ?2))
+             ORDER BY created_at, id LIMIT ?3"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params![at, id, limit as i64], row_to_task)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
     }
 
     pub fn agent_task(&self, id: &str) -> Result<Option<AgentTaskRow>> {
@@ -1189,8 +1357,11 @@ impl Store {
              ON CONFLICT(id) DO UPDATE SET name = excluded.name, harness = excluded.harness,
                  config = excluded.config, enabled = excluded.enabled, updated_at = excluded.updated_at,
                  key_id = NULL",
+            // the envelope travels with it: a move never widens what it may
+            // do (the daemon checks it against this node first — `unpack`)
             rusqlite::params![agent.id, agent.name, agent.harness,
-                clean_config(&agent.config).to_string(), agent.enabled as i64, now],
+                with_envelope(clean_config(&agent.config), &agent.config).to_string(),
+                agent.enabled as i64, now],
         )?;
         super::journal_row(&conn, actor, "agent", "agents", &agent.id, "update")?;
         record_mutation(
@@ -1253,12 +1424,10 @@ impl Store {
 
     pub fn agents_sync_export(&self, since: &str) -> Result<Value> {
         let conn = self.lock();
-        let dump = |table: &str| -> Result<Vec<Value>> {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT * FROM {table} WHERE synced_at > ?1 ORDER BY synced_at LIMIT 500"
-            ))?;
+        let rows_of = |sql: &str, arg: &str| -> Result<Vec<Value>> {
+            let mut stmt = conn.prepare(sql)?;
             let cols: Vec<String> = stmt.column_names().map(String::from).collect();
-            let rows = stmt.query_map([since], |row| {
+            let rows = stmt.query_map([arg], |row| {
                 let mut obj = serde_json::Map::new();
                 for (i, c) in cols.iter().enumerate() {
                     let v: rusqlite::types::Value = row.get(i)?;
@@ -1278,7 +1447,13 @@ impl Store {
             rows.collect::<std::result::Result<_, _>>()
                 .map_err(Into::into)
         };
-        let governance = dump("governance")?;
+        let dump = |table: &str| -> Result<Vec<Value>> {
+            rows_of(
+                &format!("SELECT * FROM {table} WHERE synced_at > ?1 ORDER BY synced_at LIMIT 500"),
+                since,
+            )
+        };
+        let mut governance = dump("governance")?;
         let tasks = dump("agent_tasks")?;
         let approvals = dump("agent_approvals")?;
         let directory = dump("agent_directory")?;
@@ -1310,18 +1485,38 @@ impl Store {
             .min()
             .or_else(|| ends.into_iter().max())
             .unwrap_or_else(|| since.to_string());
+        // A charter a node whose clock is behind may not take yet rides
+        // every page, outside the cursor, until a day past its stamp
+        // (`charters::sends_again`): the page that first carried it may be
+        // behind that node's cursor already.
+        let id_of = |row: &Value| row.get("id").and_then(|v| v.as_str()).map(String::from);
+        let mut sent: std::collections::HashSet<String> =
+            governance.iter().filter_map(id_of).collect();
+        for row in rows_of(
+            "SELECT * FROM governance WHERE charter IS NOT NULL AND charter_at > ?1
+             ORDER BY id",
+            &super::charters::sends_again_after(),
+        )? {
+            let at = row.get("charter_at").and_then(|v| v.as_str()).unwrap_or("");
+            if super::charters::sends_again(at) && id_of(&row).is_some_and(|id| sent.insert(id)) {
+                governance.push(row);
+            }
+        }
         Ok(
             json!({"governance": governance, "tasks": tasks, "approvals": approvals,
                   "directory": directory, "nodes": nodes, "next": next}),
         )
     }
 
-    /// Last-writer-wins by `updated_at`, per row. A decided approval is
-    /// never reopened by a stale pending copy (its stamp is newer).
+    /// Last-writer-wins by `updated_at`, per row — except an agent's
+    /// clearance and charter, each by its own stamp (`clearance_at`,
+    /// `charter_at`). A decided approval is never reopened by a stale
+    /// pending copy (its stamp is newer).
     pub fn agents_sync_apply(&self, batch: &Value) -> Result<usize> {
         const TABLES: &[(&str, &str, &[&str])] = &[
-            // the clearance beside the policy has its own stamp and is
-            // applied apart, below (`clearance_lww`)
+            // the clearance and the charter beside the policy each have a
+            // stamp of their own and are applied apart, below
+            // (`clearance_lww`, `charter_lww`)
             ("governance", "governance", &["id", "policy", "updated_at"]),
             (
                 "nodes",
@@ -1377,6 +1572,9 @@ impl Store {
                     "taint_labels",
                     "brief_limited",
                     "brief_labels",
+                    "preset",
+                    "chain_from",
+                    "output_labels",
                 ],
             ),
             (
@@ -1460,19 +1658,28 @@ impl Store {
                     ),
                     rusqlite::params_from_iter(values.iter()),
                 )?;
-                // an agent's clearance: last-writer-wins by ITS stamp, so a
-                // policy edit made elsewhere (a newer `updated_at` over a
-                // row that never held the clearance) can't wipe it, and a
-                // clearance change can't undo a newer policy. A sender
-                // that sends no stamp (a node from before clearances)
-                // leaves it as it is.
+                // an agent's clearance and charter: each last-writer-wins
+                // by ITS stamp, so a policy edit made elsewhere (a newer
+                // `updated_at` over a row that never held the newer one)
+                // can't wipe it, and neither change can undo a newer policy
+                // or the other. A sender that sends no stamp (a node from
+                // before it had one) leaves it as it is, and only an agent's
+                // row holds either (`agent_id_shaped`, the one rule).
                 if *table == "governance" {
-                    if let (Some(id), Some(raw), Some(at)) = (
-                        row.get("id").and_then(|v| v.as_str()),
-                        row.get("clearance").and_then(|v| v.as_str()),
-                        row.get("clearance_at").and_then(|v| v.as_str()),
-                    ) {
+                    let id = row
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|id| super::clearance::agent_id_shaped(id));
+                    let text = |c: &str| row.get(c).and_then(|v| v.as_str());
+                    if let (Some(id), Some(raw), Some(at)) =
+                        (id, text("clearance"), text("clearance_at"))
+                    {
                         applied += super::clearance::clearance_lww(&tx, id, raw, at)?;
+                    }
+                    if let (Some(id), Some(raw), Some(at)) =
+                        (id, text("charter"), text("charter_at"))
+                    {
+                        applied += super::charters::charter_lww(&tx, id, raw, at)?;
                     }
                 }
             }

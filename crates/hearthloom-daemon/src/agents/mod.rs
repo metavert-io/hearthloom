@@ -19,9 +19,13 @@
 //!
 //! The Agents page and every task card say which.
 
+pub mod chain;
+#[cfg(test)]
+mod charter_tests;
 pub mod claude_code;
 pub mod claude_pool;
 pub mod clearance;
+pub mod envelope;
 pub mod hermes;
 pub mod openclaw;
 
@@ -31,9 +35,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
-use hearthloom_core::store::{
-    decide, decide_all, Actor, AgentRow, AgentTaskRow, Decision, ACTION_CLASSES,
-};
+use hearthloom_core::store::{decide_all, Actor, AgentRow, AgentTaskRow, Decision, ACTION_CLASSES};
 use serde_json::{json, Value};
 
 use crate::AppState;
@@ -232,7 +234,9 @@ fn join_names(names: &[String]) -> String {
 /// and as the OS resolves them (/tmp is /private/tmp): sessions that ran
 /// there are the agent's, not the owner's.
 pub fn agent_workdirs(state: &AppState) -> Vec<std::path::PathBuf> {
-    let mut dirs = Vec::new();
+    // fetch tasks run in scratch folders under here (envelope.rs)
+    let scratch = state.home.root().join("agents").join("scratch");
+    let mut dirs = vec![scratch];
     for agent in state.store.agents().unwrap_or_default() {
         let Some(dir) = workdir(&agent.config) else {
             continue;
@@ -302,6 +306,17 @@ pub fn publish_self(state: &AppState) {
         // settles owner repairs (v69): a repair waits for every node to
         // say so (repair.rs `REPAIRS_ROLE`, `older_nodes`)
         "repairs": true,
+        // runs fetch tasks under the fetch envelope and hands their output
+        // on to a chained task, and relays them whole (v75, chain.rs
+        // `PRESETS_ROLE`)
+        "agent_presets": true,
+        // keeps an agent's charter and envelope: a charter set for an agent
+        // it hosts, and an agent moved to it (`CHARTERS_ROLE`)
+        "agent_charters": true,
+        // reads an agent with no clearance stored as none, and its upgrade
+        // kept the clearance only of agents it hosted then (v77,
+        // `MEMORY_OPT_IN_ROLE`)
+        "agent_memory_opt_in": true,
     });
     // where archives should live: always on, room, the owner's choice (0.5.90)
     let mut roles = roles;
@@ -338,6 +353,211 @@ pub fn publish_self(state: &AppState) {
             });
         }
         Tell::No => {}
+    }
+}
+
+/// The roles flag a node publishes when it keeps an agent's charter and
+/// envelope (v75): a charter set for an agent it hosts, and an agent moved
+/// to it. An older build drops both — the agent would run there with no
+/// envelope, and when that node later upgrades its migration would let
+/// Ask use an agent made since — so neither is handed to it.
+pub const CHARTERS_ROLE: &str = "agent_charters";
+
+/// The roles flag a node publishes when a new agent's memory is the
+/// owner's to give (v77): it reads an agent with no clearance stored as
+/// none, and its own upgrade kept the clearance only of the agents it
+/// hosted then. An older build reads no clearance as the whole record —
+/// and when it later upgrades, its migration would keep that for every
+/// agent it hosts — so an agent is never moved to one.
+pub const MEMORY_OPT_IN_ROLE: &str = "agent_memory_opt_in";
+
+/// A node not seen for this long doesn't hold up what needs every node
+/// (repair.rs uses the same span).
+const NODE_RECENT_DAYS: i64 = 30;
+
+/// The other nodes seen since `cutoff` that don't publish `role`, each as
+/// `name (version)`. Pure, for tests.
+pub(crate) fn nodes_lacking_from(
+    me: &str,
+    nodes: &[Value],
+    cutoff: &str,
+    role: &str,
+) -> Vec<String> {
+    nodes
+        .iter()
+        .filter(|n| n["node_id"].as_str().is_some_and(|id| id != me))
+        .filter(|n| n["last_seen"].as_str().is_some_and(|t| t > cutoff))
+        .filter(|n| n["roles"][role] != json!(true))
+        .map(|n| {
+            format!(
+                "{} ({})",
+                n["name"].as_str().unwrap_or("a node"),
+                n["version"].as_str().unwrap_or("an older version")
+            )
+        })
+        .collect()
+}
+
+/// This person's other nodes, seen in the last 30 days, that don't publish
+/// `role` — every node a synced row may pass through (a spoke reaches
+/// another only through the hub, which keeps only the columns its build
+/// knows) — and the node this one syncs through (`relay_lacking`) however
+/// long ago it was last seen.
+pub fn nodes_lacking(state: &AppState, role: &str) -> Vec<String> {
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(NODE_RECENT_DAYS))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut lacking = nodes_lacking_from(
+        &node_id(state),
+        &state.store.nodes().unwrap_or_default(),
+        &cutoff,
+        role,
+    );
+    if let Some(relay) = relay_lacking(state, role) {
+        if !lacking.contains(&relay) {
+            lacking.push(relay);
+        }
+    }
+    lacking
+}
+
+/// Where this node keeps which node its rows pass through: the paired
+/// node's address and the node id it gave (`note_relay`).
+const RELAY_KEY: &str = "peer.relay";
+
+/// Record which node this one syncs through: the paired node at `url`
+/// gave `node_id`, or none (a build from before it said — `/v1/peer/pubkey`
+/// answers with its id only where it keeps presets and charters).
+pub fn note_relay(state: &AppState, url: &str, node_id: Option<&str>) {
+    let _ = state.store.set_consolidation_state(
+        RELAY_KEY,
+        &json!({"url": url, "node_id": node_id}).to_string(),
+    );
+}
+
+/// Ask the paired node which node it is (each sync cycle, sync.rs). A node
+/// that doesn't answer leaves what was noted; one too old to know the
+/// route (404/405) or to say its id is noted as giving none.
+pub async fn check_relay(state: &AppState, client: &reqwest::Client, url: &str, key: &str) {
+    let Ok(res) = client
+        .get(format!("{url}/v1/peer/pubkey"))
+        .bearer_auth(key)
+        .timeout(std::time::Duration::from_secs(15))
+        .send()
+        .await
+    else {
+        return;
+    };
+    let status = res.status();
+    let id = if status.is_success() {
+        let Ok(body) = res.json::<Value>().await else {
+            return;
+        };
+        body["node_id"].as_str().map(String::from)
+    } else if status == reqwest::StatusCode::NOT_FOUND
+        || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+    {
+        None
+    } else {
+        return;
+    };
+    note_relay(state, url, id.as_deref());
+}
+
+/// The node this one's rows pass through — the paired node, the hub for a
+/// spoke — as `name (version)` when it doesn't publish `role`, however long
+/// ago it was last seen: a hub from before 0.5.74 announced itself only
+/// when it started, so it can fall out of the 30 days while it still
+/// relays. One not checked yet at the address paired with now, or that
+/// gave no id, counts as lacking it (fail closed). None when this node
+/// pairs with no other (the hub itself).
+fn relay_lacking(state: &AppState, role: &str) -> Option<String> {
+    let (name, url) = state.store.peer().ok().flatten()?;
+    let noted: Value = state
+        .store
+        .consolidation_state(RELAY_KEY)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if noted["url"].as_str() != Some(url.as_str()) {
+        return Some(format!("{name} (not checked yet — let the nodes sync)"));
+    }
+    let Some(id) = noted["node_id"].as_str() else {
+        return Some(format!("{name} (an older version)"));
+    };
+    if node_announces(state, id, role) {
+        return None;
+    }
+    let nodes = state.store.nodes().unwrap_or_default();
+    let listed = nodes.iter().find(|n| n["node_id"].as_str() == Some(id));
+    Some(format!(
+        "{} ({})",
+        listed.and_then(|n| n["name"].as_str()).unwrap_or(&name),
+        listed
+            .and_then(|n| n["version"].as_str())
+            .unwrap_or("an older version")
+    ))
+}
+
+/// Does this node (in the synced node list) publish `role`? This node
+/// does; one the list doesn't hold doesn't (fail closed).
+pub fn node_announces(state: &AppState, node: &str, role: &str) -> bool {
+    node == node_id(state)
+        || state
+            .store
+            .nodes()
+            .unwrap_or_default()
+            .iter()
+            .any(|n| n["node_id"].as_str() == Some(node) && n["roles"][role] == json!(true))
+}
+
+/// Does the node that hosts this agent publish `role`? This node does; one
+/// elsewhere says so in the synced node list; an agent whose host isn't
+/// known doesn't (fail closed).
+pub fn host_announces(state: &AppState, agent_id: &str, role: &str) -> bool {
+    if matches!(state.store.agent(agent_id), Ok(Some(_))) {
+        return true;
+    }
+    state
+        .store
+        .agent_directory()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|(a, _, _)| a.id == agent_id)
+        .is_some_and(|(_, node, _)| node_announces(state, &node, role))
+}
+
+/// Why an agent may not move to `to_node` (named `to_name`), or None. A
+/// move hands the receiver the agent's whole configuration — its envelope
+/// and charter included — so only a node that announces it keeps them
+/// (`CHARTERS_ROLE`) takes one, and only one that reads a missing clearance
+/// as no memory (`MEMORY_OPT_IN_ROLE`): an older build would let it read the
+/// whole record, and keep that on its later upgrade. A node the list
+/// doesn't hold, or that sent no id (an older build), doesn't.
+pub fn move_refusal(
+    state: &AppState,
+    agent: &AgentRow,
+    to_node: Option<&str>,
+    to_name: &str,
+) -> Option<String> {
+    match to_node {
+        Some(node)
+            if node_announces(state, node, CHARTERS_ROLE)
+                && node_announces(state, node, MEMORY_OPT_IN_ROLE) =>
+        {
+            None
+        }
+        Some(node) if node_announces(state, node, CHARTERS_ROLE) => Some(format!(
+            "{to_name} runs a Hearthloom too old to know that an agent's memory is yours to give \
+             (it could let {} read your whole record) — update it, let the nodes sync, then move \
+             the agent",
+            agent.name
+        )),
+        _ => Some(format!(
+            "{to_name} runs a Hearthloom too old to keep {}'s envelope and charter (it would run \
+             there without them) — update it, let the nodes sync, then move the agent",
+            agent.name
+        )),
     }
 }
 
@@ -660,6 +880,22 @@ pub fn task_card(state: &AppState, task: &AgentTaskRow) -> Result<Value> {
     }
     if task.agent_id.is_none() {
         card["guidance"] = guidance(&task.classes, !agents.is_empty());
+        // agents there are, but Ask may use none of them
+        let enabled = agents.iter().filter(|(a, _)| a.enabled).count();
+        let usable = agents
+            .iter()
+            .filter(|(a, _)| a.enabled && state.store.ask_may_use(&a.id))
+            .count();
+        if enabled > 0 && usable == 0 {
+            card["guidance"]["title"] = json!("Ask may use none of your agents");
+            card["guidance"]["ask_may_use"] = json!(false);
+            card["guidance"]["steps"] = json!([
+                "Open ☰ → Agents (it asks you to unlock the vault).",
+                "Switch on \"Ask may use this agent\" for the agent that should take this, and give \
+                 it a role so Ask knows what it's for.",
+                "Ask again — the task will go to that agent.",
+            ]);
+        }
     }
     // An agent on another machine that has gone quiet: say so (M8).
     if let Some((agent, node)) = found {
@@ -766,7 +1002,20 @@ pub fn propose_with(
 ) -> Result<Value> {
     let actor = Actor::new("system:ask");
     let agents: Vec<AgentRow> = all_agents(state).into_iter().map(|(a, _)| a).collect();
-    let agent = pick_agent(&agents, wanted_agent, classes);
+    // ASK MAY USE ONLY THE AGENTS THE OWNER LET IT (the charter's switch,
+    // synced with the governance; fails closed): enforced here, where the
+    // task is made — never in Ask's prompt.
+    let usable: Vec<AgentRow> = agents
+        .iter()
+        .filter(|a| state.store.ask_may_use(&a.id))
+        .cloned()
+        .collect();
+    if let Some(off) = named_but_not_usable(&agents, &usable, wanted_agent) {
+        return refuse_for_ask(
+            state, &actor, ask_id, sensitive, request, classes, tainted, reads, &off,
+        );
+    }
+    let agent = pick_agent(&usable, wanted_agent, classes);
     let brief = match &agent {
         Some(agent) => clearance::brief_for(state, agent, request, brief, reads, sensitive),
         // guidance only: nothing is dispatched (a task keeps its agent)
@@ -796,8 +1045,104 @@ pub fn propose_with(
     let Some(agent) = agent else {
         return task_card(state, &task); // guidance, nothing dispatched
     };
+    dispatch(state, &actor, &agent, &task, sensitive)?;
+    let task = state
+        .store
+        .agent_task(&task.id)?
+        .ok_or_else(|| anyhow!("task vanished"))?;
+    task_card(state, &task)
+}
+
+/// The enabled agent the owner's words named that Ask may not use — when
+/// no agent Ask may use has that name.
+fn named_but_not_usable(
+    agents: &[AgentRow],
+    usable: &[AgentRow],
+    wanted: Option<&str>,
+) -> Option<AgentRow> {
+    let name = wanted.map(str::trim).filter(|n| !n.is_empty())?;
+    let named = |a: &&AgentRow| a.enabled && a.name.eq_ignore_ascii_case(name);
+    if usable.iter().any(|a| named(&a)) {
+        return None;
+    }
+    agents.iter().find(named).cloned()
+}
+
+/// What an ask that named an agent Ask may not use leaves behind: a task
+/// for that agent, refused before anything is sent, with the reason on its
+/// card and a denied dispatch approval (recorded and journaled like any
+/// other). Its brief is the owner's own words — it goes nowhere.
+#[allow(clippy::too_many_arguments)]
+fn refuse_for_ask(
+    state: &AppState,
+    actor: &Actor,
+    ask_id: Option<&str>,
+    sensitive: bool,
+    request: &str,
+    classes: &[String],
+    tainted: Option<&str>,
+    reads: &AskReads,
+    agent: &AgentRow,
+) -> Result<Value> {
+    let reason = format!(
+        "Ask isn't allowed to use {}; change it on the Agents page",
+        agent.name
+    );
+    let task = state.store.create_agent_task_labelled(
+        actor,
+        ask_id,
+        Some(&agent.id),
+        request,
+        request,
+        classes,
+        tainted,
+        sensitive,
+        if tainted.is_some() {
+            &reads.taint_labels
+        } else {
+            &[]
+        },
+        None,
+        &[hearthloom_core::store::ContentLabel::owner_words(request)],
+    )?;
+    let summary = format!(
+        "{} → {}",
+        agent.name,
+        hearthloom_core::unseen::reveal(&request.chars().take(160).collect::<String>())
+    );
+    state.store.add_approval(
+        &task.id,
+        "dispatch",
+        None,
+        &summary,
+        &json!({"reason": reason, "agent": agent.name, "ask_may_use": false}),
+        "denied",
+        Some("system:governance"),
+    )?;
+    let task =
+        state
+            .store
+            .set_agent_task_status(actor, &task.id, "refused", None, Some(&reason), None)?;
+    crate::bus::touch(state, "operational.changed");
+    task_card(state, &task)
+}
+
+/// THE DISPATCH DECISION for a task with its agent chosen: governance
+/// decides whether it goes now, waits for the owner, or is refused —
+/// `decide_all` on what the harness could do, the task's taint, and the
+/// daily limit. Every task that reaches an agent comes through here (Ask's
+/// hand-off, a chained task once its fetch is done).
+pub(crate) fn dispatch(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    sensitive: bool,
+) -> Result<()> {
+    let request = task.request.as_str();
+    let tainted = task.tainted.as_deref();
     let policy = state.store.effective_policy(Some(&agent.id))?;
-    let judged = dispatch_classes(&agent, &task.classes);
+    let judged = dispatch_classes(agent, &task.classes);
     let mut decision = decide_all(&policy, &judged, tainted);
     if judged.len() > task.classes.len() {
         if let Decision::Ask(reason) = &decision {
@@ -821,8 +1166,14 @@ pub fn propose_with(
         agent.name,
         hearthloom_core::unseen::reveal(&request.chars().take(160).collect::<String>())
     );
-    let detail = json!({"classes": task.classes, "judged_on": judged, "tainted": tainted, "agent": agent.name,
+    let mut detail = json!({"classes": task.classes, "judged_on": judged, "tainted": tainted, "agent": agent.name,
         "brief_limited": task.brief_limited});
+    if let Some(preset) = &task.preset {
+        detail["preset"] = json!(preset);
+    }
+    if let Some(from) = &task.chain_from {
+        detail["chain_from"] = json!(from);
+    }
     match decision {
         Decision::Never(reason) => {
             state.store.add_approval(
@@ -835,7 +1186,7 @@ pub fn propose_with(
                 Some("system:governance"),
             )?;
             state.store.set_agent_task_status(
-                &actor,
+                actor,
                 &task.id,
                 "refused",
                 None,
@@ -863,15 +1214,11 @@ pub fn propose_with(
             )?;
             state
                 .store
-                .set_agent_task_status(&actor, &task.id, "queued", None, None, None)?;
+                .set_agent_task_status(actor, &task.id, "queued", None, None, None)?;
             KICK.notify_one();
         }
     }
-    let task = state
-        .store
-        .agent_task(&task.id)?
-        .ok_or_else(|| anyhow!("task vanished"))?;
-    task_card(state, &task)
+    Ok(())
 }
 
 /// The owner decides a pending approval. A dispatch approval clears the
@@ -1008,7 +1355,7 @@ pub fn outside_content(tool: &str, input: &Value) -> Option<String> {
 /// Whether a shell command fetches from the network. A heuristic that errs
 /// toward yes (a URL anywhere in the command counts): a false yes only
 /// means the owner is asked a little sooner.
-fn reaches_network(command: &str) -> bool {
+pub(crate) fn reaches_network(command: &str) -> bool {
     let words: Vec<String> = command
         .split(|c: char| !(c.is_ascii_alphanumeric() || "-_./".contains(c)))
         .filter(|w| !w.is_empty())
@@ -1143,7 +1490,11 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
         Ok(Some(t)) if t.status == "running" => t,
         _ => return (false, "that task is no longer running".into()),
     };
-    let class = classify_tool(tool);
+    // judged by the agent's ENVELOPE (envelope.rs): a Bash call by what it
+    // could cross, decided under the strictest of its classes
+    let judgement = envelope::judge(state, &task, tool, input);
+    let class = judgement.classes.first().copied().unwrap_or("other");
+    let classes: Vec<String> = judgement.classes.iter().map(|c| c.to_string()).collect();
     let policy = match state.store.effective_policy(task.agent_id.as_deref()) {
         Ok(p) => p,
         Err(_) => return (false, "the agent's settings could not be read".into()),
@@ -1159,7 +1510,28 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
         "{tool}: {}",
         hearthloom_core::unseen::reveal(&input.to_string().chars().take(300).collect::<String>())
     );
-    let detail = json!({"tool": tool, "input": input});
+    let mut detail = json!({"tool": tool, "input": input});
+    if classes.len() > 1 {
+        detail["classes"] = json!(classes);
+    }
+    if let Some(why) = &judgement.why {
+        detail["envelope"] = json!(why);
+    }
+    // what the envelope forbids outright is refused before any policy
+    if let Some(why) = judgement.refuse {
+        let mut detail = detail;
+        detail["reason"] = json!(why);
+        let _ = state.store.add_approval(
+            task_id,
+            "tool",
+            Some(class),
+            &summary,
+            &detail,
+            "denied",
+            Some("system:governance"),
+        );
+        return (false, why);
+    }
     if actions > policy.actions_per_task as i64 {
         let _ = state.store.add_approval(
             task_id,
@@ -1178,7 +1550,7 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
             ),
         );
     }
-    match decide(&policy, class, task.tainted.as_deref()) {
+    match decide_all(&policy, &classes, task.tainted.as_deref()) {
         Decision::Auto => {
             let _ = state.store.add_approval(
                 task_id,
@@ -1335,6 +1707,22 @@ fn record_outcome(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, ok: b
     crate::bus::touch(state, "operational.changed");
 }
 
+/// Let Ask hand this agent work (its charter's switch), for tests whose
+/// agents Ask delegates to.
+#[cfg(test)]
+pub(crate) fn let_ask_use(state: &AppState, agent_id: &str) {
+    let charter = state
+        .store
+        .agent_charter(agent_id)
+        .unwrap()
+        .merged(&json!({"ask_may_use": true}))
+        .unwrap();
+    state
+        .store
+        .agent_charter_set(&Actor::new("human:test"), agent_id, &charter)
+        .unwrap();
+}
+
 /// The runner's start of one task, for tests elsewhere in the crate.
 #[cfg(test)]
 pub(crate) async fn run_one_for_test(state: AppState, agent: AgentRow, task: AgentTaskRow) {
@@ -1344,13 +1732,45 @@ pub(crate) async fn run_one_for_test(state: AppState, agent: AgentRow, task: Age
 async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let actor = Actor::new(format!("agent:{}", agent.name));
     let node = node_name(&state);
+    // its charter's budget used, with "pause new tasks" on: it waits (the
+    // owner raises the budget, or the month turns)
+    if let Some(waiting) = crate::budget::agent_paused(&state, &agent) {
+        note_waiting(
+            &state,
+            &actor,
+            &task,
+            &waiting,
+            "An agent task is waiting for its budget",
+        );
+        return;
+    }
+    // a fetch task or chained task waits while a node it may pass through
+    // doesn't know presets (chain.rs): never run without its preset
+    if envelope::is_fetch(&task) || task.chain_from.is_some() {
+        if let Some(why) = chain::presets_unknown_to(&state) {
+            note_waiting(
+                &state,
+                &actor,
+                &task,
+                &format!("waiting: for nodes to upgrade — {why}"),
+                "An agent task is waiting for nodes to upgrade",
+            );
+            return;
+        }
+    }
     // Claude Code runs on an account of the pool; when none can take it,
     // the task waits in the queue (the loop asks again every 10 seconds)
     let seat = if agent.harness == "claude_code" {
         match claude_pool::pick(&state, agent.config["model"].as_str()) {
             Ok(seat) => Some(seat),
             Err(waiting) => {
-                note_waiting(&state, &actor, &task, &waiting);
+                note_waiting(
+                    &state,
+                    &actor,
+                    &task,
+                    &waiting,
+                    "An agent task is waiting for Claude",
+                );
                 return;
             }
         }
@@ -1448,6 +1868,19 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
         Ok(text) => ("done", Some(text.as_str()), None),
         Err(err) => ("failed", None, Some(format!("{err:#}"))),
     };
+    // a fetch task's output is data with labels, set before it reads as
+    // done anywhere (a chained task's node acts on "done")
+    if outcome.is_ok() && envelope::is_fetch(&task) {
+        let task = state
+            .store
+            .agent_task(&task.id)
+            .ok()
+            .flatten()
+            .unwrap_or(task.clone());
+        let _ = state
+            .store
+            .set_agent_task_output_labels(&task.id, &chain::output_labels(&agent, &task));
+    }
     let _ =
         state
             .store
@@ -1462,12 +1895,13 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
             .map(String::clone)
             .unwrap_or_else(|e| format!("{e:#}")),
     );
+    chain::catch_up(&state);
 }
 
 /// A task that can't start yet says why (in its `error`, while queued) —
 /// written only when the reason changes: every write syncs. The owner
 /// hears once per wait, not once per task.
-fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str) {
+fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str, title: &str) {
     if task.error.as_deref() == Some(why) {
         return;
     }
@@ -1478,7 +1912,7 @@ fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str)
         &Actor::new("system:governance"),
         "system:governance",
         "info",
-        "An agent task is waiting for Claude",
+        title,
         why.trim_start_matches("waiting: "),
         Some(("#/agents", Some("see it"))),
         Some(&format!("claude-wait:{why}")),
@@ -1510,6 +1944,7 @@ pub fn report(state: &AppState, task_id: &str, ok: bool, text: &str) -> Result<A
     )?;
     revoke_tokens(task_id);
     record_outcome(state, &agent, &task, ok, &text);
+    chain::catch_up(state);
     Ok(task)
 }
 
@@ -1531,6 +1966,9 @@ pub async fn run_loop(state: AppState) {
         }
         // a clearance of none that arrived by sync takes the key away here
         clearance::enforce(&state);
+        // a fetch that finished (here, or elsewhere and synced) hands its
+        // output on to the task waiting for it
+        chain::catch_up(&state);
         let Ok(agents) = state.store.agents() else {
             continue;
         };
@@ -1595,37 +2033,142 @@ secrets travel sealed to the receiving node's peer public key (the
 LLM-key envelope pattern); its Hearthloom key does not travel — keys
 are node-local — so the receiver mints its own with the same areas. */
 
-/// What travels: the configuration, plus the harness secrets sealed — and
-/// its clearance as this node knows it, so the receiver never mints its
-/// key under the default while the synced one is still on its way.
+/// What travels: the configuration (its envelope included), plus the
+/// harness secrets sealed — and its clearance and charter as this node
+/// knows them, so the receiver never mints its key under the default, nor
+/// runs it without its charter (its read commands, its budget's pause),
+/// while the synced ones are still on their way.
 pub fn pack(state: &AppState, agent: &AgentRow, recipient_public_b64: &str) -> Result<Value> {
     let secrets = json!({"TOKEN": secret(&agent.id, "TOKEN"), "HOOK": secret(&agent.id, "HOOK")});
     let sealed = crate::peerkey::seal_to(recipient_public_b64, secrets.to_string().as_bytes())?;
-    let mut bundle = carried_clearance(state, &agent.id);
+    let mut bundle = carried_governance(state, &agent.id);
     bundle["agent"] = json!(agent);
     bundle["sealed_secrets"] = json!(sealed);
     Ok(bundle)
 }
 
-/// The clearance a move carries: as stored here, with its own stamp
-/// (`clearance_at`), so the receiver settles it by the same last-writer-
-/// wins as the agents leg — a change the owner makes after the move, on
-/// either node, still wins everywhere.
-fn carried_clearance(state: &AppState, agent_id: &str) -> Value {
-    match state.store.agent_clearance_stored(agent_id) {
-        Ok(Some((raw, at))) => json!({"clearance": raw, "clearance_at": at}),
-        _ => json!({"clearance": null, "clearance_at": null}),
-    }
+/// The clearance and charter a move carries: as stored here, each with its
+/// own stamp (`clearance_at`, `charter_at`), so the receiver settles them
+/// by the same last-writer-wins as the agents leg — a change the owner
+/// makes after the move, on either node, still wins everywhere.
+fn carried_governance(state: &AppState, agent_id: &str) -> Value {
+    let (clearance, clearance_at) = match state.store.agent_clearance_stored(agent_id) {
+        Ok(Some((raw, at))) => (json!(raw), json!(at)),
+        _ => (Value::Null, Value::Null),
+    };
+    let (charter, charter_at) = match state.store.agent_charter_stored(agent_id) {
+        Ok(Some((raw, at))) => (json!(raw), json!(at)),
+        _ => (Value::Null, Value::Null),
+    };
+    json!({"clearance": clearance, "clearance_at": clearance_at,
+           "charter": charter, "charter_at": charter_at})
+}
+
+/// A stored text a bundle carries (`key`), with its stamp (`key_at`; one
+/// carried without a stamp only stands in for none), or None.
+fn carried(bundle: &Value, key: &str) -> Option<(String, String)> {
+    let carried = bundle.get(key).filter(|c| !c.is_null())?;
+    let raw = match carried {
+        Value::String(raw) => raw.clone(),
+        other => other.to_string(),
+    };
+    let at = bundle[format!("{key}_at")]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    Some((raw, at))
+}
+
+/// The envelope a moved agent brings, checked HERE (`Envelope::check`
+/// against this node's data home, as every envelope this node stores is):
+/// a write path that is fine where it came from can hold this node's data.
+/// Its checked form, or nothing when it brings none; one that can't be
+/// used here refuses the move — the node it leaves keeps it — and is never
+/// stored as sent, nor dropped (no envelope at all is the open default).
+/// One that can't be read as an envelope (a field of the wrong type, or
+/// null) is the strictest where it is (`Envelope::of`), so it refuses the
+/// move too: `check` reads such a field as absent, which is the open
+/// default.
+fn checked_envelope(state: &AppState, agent: &mut AgentRow) -> Result<()> {
+    let Some(raw) = agent
+        .config
+        .get(hearthloom_core::store::ENVELOPE_KEY)
+        .filter(|e| !e.is_null())
+    else {
+        return Ok(());
+    };
+    let checked = serde_json::from_value::<envelope::Envelope>(raw.clone())
+        .map_err(anyhow::Error::from)
+        .and_then(|_| envelope::Envelope::check(raw, state.home.root()))
+        .map_err(|e| {
+            anyhow!(
+                "{}'s envelope can't hold on this node ({e:#}) — change it where the agent is \
+                 now, then move it",
+                agent.name
+            )
+        })?;
+    agent.config[hearthloom_core::store::ENVELOPE_KEY] = serde_json::to_value(checked)?;
+    Ok(())
 }
 
 /// Install a packed agent here: config, secrets, a fresh key, directory.
+/// What can fail before the agent runs here — the envelope's check, the
+/// sealed secrets, its clearance and charter — is done before it is
+/// installed; should a later step fail, the install is undone. Either way
+/// an error leaves the agent where it was (its old host keeps it, since
+/// only a success lets that host forget it), never on both nodes.
 pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
-    let agent: AgentRow = serde_json::from_value(bundle["agent"].clone())
+    let mut agent: AgentRow = serde_json::from_value(bundle["agent"].clone())
         .map_err(|e| anyhow!("that agent bundle is malformed: {e}"))?;
+    checked_envelope(state, &mut agent)?;
     let actor = Actor::new("system:agents-move");
+    let opened: Option<Value> = match bundle["sealed_secrets"].as_str() {
+        Some(sealed) => Some(serde_json::from_slice(&crate::peerkey::open_local(
+            sealed,
+        )?)?),
+        None => None,
+    };
+    // its clearance and charter travel on the agents leg too, which may
+    // lag this bundle: each one the bundle carries is settled with the one
+    // held here by their own stamps, as the leg would (the newer wins; one
+    // carried without a stamp only stands in for none) — never stamped
+    // now, which would let it outrank a change the owner made after the
+    // move began. One that can't be read is none (fail closed); an agent
+    // that had a key gets one here, under the clearance that won, unless
+    // that is none. Settled before the agent is installed: neither needs
+    // it, and a governance row left by a move that fails afterwards holds
+    // nothing the agents leg wouldn't bring
+    if let Some((raw, at)) = carried(bundle, "clearance") {
+        state
+            .store
+            .agent_clearance_adopt(&actor, &agent.id, &raw, &at)?;
+    }
+    if let Some((raw, at)) = carried(bundle, "charter") {
+        state
+            .store
+            .agent_charter_adopt(&actor, &agent.id, &raw, &at)?;
+    }
+    let here_before = state.store.agent(&agent.id)?.is_some();
     let installed = state.store.adopt_agent(&actor, &agent)?;
-    if let Some(sealed) = bundle["sealed_secrets"].as_str() {
-        let opened: Value = serde_json::from_slice(&crate::peerkey::open_local(sealed)?)?;
+    let finished = finish_unpack(state, &actor, &agent, installed, opened.as_ref());
+    if finished.is_err() && !here_before {
+        if let Ok(Some(current)) = state.store.agent(&agent.id) {
+            let _ = forget(state, &current);
+        }
+    }
+    finished
+}
+
+/// The rest of `unpack`, once the agent is installed: its secrets, its key,
+/// the directory.
+fn finish_unpack(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    installed: AgentRow,
+    opened: Option<&Value>,
+) -> Result<AgentRow> {
+    if let Some(opened) = opened {
         for what in ["TOKEN", "HOOK"] {
             if let Some(value) = opened[what].as_str() {
                 hearthloom_core::secrets::set_env_vars(
@@ -1635,28 +2178,11 @@ pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
             }
         }
     }
-    // its clearance travels on the agents leg too, which may lag this
-    // bundle: the one the bundle carries is settled with the one held here
-    // by their own stamps, as the leg would (the newer wins; one carried
-    // without a stamp only stands in for none) — never stamped now, which
-    // would let it outrank a change the owner made after the move began.
-    // One that can't be read is none (fail closed); an agent that had a
-    // key gets one here, under the clearance that won, unless that is none
-    if let Some(carried) = bundle.get("clearance").filter(|c| !c.is_null()) {
-        let raw = match carried {
-            Value::String(raw) => raw.clone(),
-            other => other.to_string(),
-        };
-        let at = bundle["clearance_at"].as_str().unwrap_or("");
-        state
-            .store
-            .agent_clearance_adopt(&actor, &installed.id, &raw, at)?;
-    }
     clearance::adopt_legacy_areas(state, &installed);
     if (agent.key_id.is_some() || installed.config.get("areas").is_some())
         && may_read_memory(state, &installed.id)
     {
-        mint_agent_key(state, &installed, &actor)?;
+        mint_agent_key(state, &installed, actor)?;
     }
     let installed = state.store.agent(&installed.id)?.unwrap_or(installed);
     state
@@ -1668,8 +2194,9 @@ pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
 
 /// Forget an agent that now lives elsewhere: its key, its secrets, its
 /// configuration. The directory row is left for the new host to update,
-/// and its governance row stays (`release_agent`): a clearance narrowed
-/// here after the move was packed still reaches the new host by sync.
+/// and its governance row stays (`release_agent`): a clearance or charter
+/// changed here after the move was packed still reaches the new host by
+/// sync.
 pub fn forget(state: &AppState, agent: &AgentRow) -> Result<()> {
     let actor = Actor::new("system:agents-move");
     if let Some(key) = &agent.key_id {
@@ -2407,6 +2934,7 @@ mod tests {
                 },
             )
             .unwrap();
+        let_ask_use(&state, &agent.id);
 
         // Default policy: ask first. The dispatch waits for the owner.
         let card = propose(
@@ -2552,7 +3080,8 @@ mod tests {
         assert_eq!(never["task"]["status"], "refused");
     }
 
-    /// The owner set every kind of action to "do it".
+    /// The owner set every kind of action to "do it", and let Ask use the
+    /// agent.
     fn all_auto(state: &AppState, me: &Actor) -> AgentRow {
         let modes: serde_json::Map<String, Value> = ACTION_CLASSES
             .iter()
@@ -2562,7 +3091,7 @@ mod tests {
             .store
             .set_policy(me, "global", &json!({"modes": modes}))
             .unwrap();
-        state
+        let agent = state
             .store
             .save_agent(
                 me,
@@ -2574,7 +3103,9 @@ mod tests {
                     enabled: None,
                 },
             )
-            .unwrap()
+            .unwrap();
+        let_ask_use(state, &agent.id);
+        agent
     }
 
     /// Hermes and OpenClaw read things Hearthloom never sees: once their

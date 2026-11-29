@@ -160,6 +160,169 @@ pub fn check(state: &AppState) -> Result<Option<u8>> {
     Ok(Some(level))
 }
 
+/* ————— each agent's own budget (its charter, v75) —————
+The same alert for one agent's runs: its charter names a monthly figure,
+the cycle prices the month's ledger rows for that agent's tasks (every
+node) and raises one notification at 80% and one at 100%, never stating
+the amount spent. A run on a Claude subscription records its tokens at no
+cost (`subscription:<model>`, $0 on the Spend page and in the node's own
+budget above, which keeps counting what is billed); for the AGENT's budget
+it counts at what the same tokens would cost through the API — the price
+table's figure for that model (`agent_spend`): an estimate, from what the
+run itself reported, never from any account or endpoint. Which thresholds
+were announced is node-local (same dedupe key on every node). With the
+charter's "pause new tasks at 100%" on — off by default — its queued tasks
+wait (`agent_paused`) until the budget is raised or the month turns; a task
+already running finishes. */
+
+/// `<YYYY-MM>@<budget>:<level>` per agent: the highest threshold announced
+/// this month against this figure (a new figure is measured afresh).
+fn agent_alerted_key(agent_id: &str) -> String {
+    format!("agent.budget.alerted.{agent_id}")
+}
+
+/// One agent's spend this month, as its budget counts it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AgentSpend {
+    /// Everything its budget counts: API-billed runs at their price, and
+    /// subscription runs at their API-equivalent cost.
+    pub total: f64,
+    /// The part that is subscription runs' API-equivalent cost — an
+    /// estimate ("estimated (subscription)" on the Agents page).
+    pub subscription: f64,
+}
+
+/// The model a ledger row names, without the subscription mark, when it is
+/// a subscription run's (`subscription:<model>`).
+fn subscription_model(model: &str) -> Option<&str> {
+    let prefix = hearthloom_core::provider::SUBSCRIPTION_MODEL_PREFIX;
+    model
+        .get(..prefix.len())
+        .filter(|p| p.eq_ignore_ascii_case(prefix))
+        .map(|_| &model[prefix.len()..])
+}
+
+/// This month's spend on one agent's runs, every node: each model's tokens
+/// at its price; a subscription run's at the API price of the model it ran
+/// (the same tokens, the same table — config overrides first, then
+/// `pricing_for`). A model with no price on file adds nothing.
+pub fn agent_spend(state: &AppState, agent_id: &str, today: NaiveDate) -> Result<AgentSpend> {
+    let (from, to) = month_bounds(today);
+    let mut spend = AgentSpend::default();
+    for (model, usage) in state.store.agent_usage_totals(agent_id, &from, &to)? {
+        match subscription_model(&model) {
+            Some(api_model) => {
+                if let Some(p) = crate::http::priced(&state.home, api_model) {
+                    let cost = usage_cost_usd(&p, &usage);
+                    spend.total += cost;
+                    spend.subscription += cost;
+                }
+            }
+            None => {
+                if let Some(p) = crate::http::priced(&state.home, &model) {
+                    spend.total += usage_cost_usd(&p, &usage);
+                }
+            }
+        }
+    }
+    Ok(spend)
+}
+
+/// This month's estimated spend on one agent's runs, every node, as its
+/// budget counts it (`agent_spend`).
+pub fn agent_month_spend(state: &AppState, agent_id: &str, today: NaiveDate) -> Result<f64> {
+    Ok(agent_spend(state, agent_id, today)?.total)
+}
+
+/// Every agent's budget against its month: announce a newly crossed
+/// threshold, once. Returns (agent id, level) for each announced.
+pub fn check_agents(state: &AppState) -> Result<Vec<(String, u8)>> {
+    let today = Utc::now().date_naive();
+    let mut announced = Vec::new();
+    for (agent, _) in crate::agents::all_agents(state) {
+        let Some(budget) = state
+            .store
+            .agent_charter(&agent.id)
+            .ok()
+            .and_then(|c| c.budget_usd)
+        else {
+            continue;
+        };
+        let Some(level) = level_reached(agent_month_spend(state, &agent.id, today)?, budget) else {
+            continue;
+        };
+        let month = format!("{}@{budget:.2}", today.format("%Y-%m"));
+        let alerted = state
+            .store
+            .consolidation_state(&agent_alerted_key(&agent.id))?
+            .unwrap_or_default();
+        if !is_news(&month, level, &alerted) {
+            continue;
+        }
+        let pauses = state
+            .store
+            .agent_charter(&agent.id)
+            .is_ok_and(|c| c.pause_at_budget);
+        let (title, severity) = if level >= 100 {
+            (
+                format!("{} has used its monthly budget", agent.name),
+                "warn",
+            )
+        } else {
+            (
+                format!("{} has reached 80% of its monthly budget", agent.name),
+                "info",
+            )
+        };
+        let body = format!(
+            "Its budget for {} is ${budget:.2}, counted across your nodes from the price table \
+             (runs on a Claude subscription count at what the same tokens would cost through \
+             the API — an estimate). {}",
+            today.format("%B"),
+            if level >= 100 && pauses {
+                "Its new tasks wait until you raise the budget or the month turns."
+            } else {
+                "Nothing is switched off — this is a heads-up."
+            }
+        );
+        state.store.notify(
+            &Actor::new("system:daemon"),
+            "system:daemon",
+            severity,
+            &title,
+            &body,
+            Some(("#/agents", Some("open Agents"))),
+            Some(&format!(
+                "agent-budget:{}:{}:{level}",
+                agent.id,
+                today.format("%Y-%m")
+            )),
+        )?;
+        state
+            .store
+            .set_consolidation_state(&agent_alerted_key(&agent.id), &format!("{month}:{level}"))?;
+        crate::bus::touch(state, "notification.created");
+        announced.push((agent.id.clone(), level));
+    }
+    Ok(announced)
+}
+
+/// Why this agent's new tasks wait, when its charter pauses them at its
+/// budget and the budget is used; None otherwise (and when the spend
+/// can't be read: the alert, not this, is the budget's main voice).
+pub fn agent_paused(state: &AppState, agent: &hearthloom_core::store::AgentRow) -> Option<String> {
+    let charter = state.store.agent_charter(&agent.id).ok()?;
+    let budget = charter.budget_usd.filter(|_| charter.pause_at_budget)?;
+    let spent = agent_month_spend(state, &agent.id, Utc::now().date_naive()).ok()?;
+    (level_reached(spent, budget) == Some(100)).then(|| {
+        format!(
+            "waiting: {} has used its monthly budget (${budget:.2}) and its charter pauses new \
+             tasks there — raise the budget on the Agents page, or it starts next month",
+            agent.name
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

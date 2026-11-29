@@ -57,14 +57,128 @@ fn port() -> String {
     std::env::var("HEARTHLOOM_PORT").unwrap_or_else(|_| "43278".into())
 }
 
+/// How one task runs, from its agent's envelope (envelope.rs): the folder,
+/// the settings file Claude Code gets with `--settings`, the secrets added
+/// to `child_env::inherited()`, and whether the record's memory server is
+/// offered. Separate so tests can check it without running anything.
+#[derive(Debug)]
+pub struct RunPlan {
+    pub cwd: std::path::PathBuf,
+    pub settings: Value,
+    pub secrets: Vec<(String, String)>,
+    /// A fetch task's temp folder variables (`TMPDIR`, `CLAUDE_CODE_TMPDIR`
+    /// set to its scratch folder — envelope.rs `fetch_temp`); empty
+    /// otherwise.
+    pub temp_env: Vec<(String, String)>,
+    pub memory: bool,
+    /// A fetch task's scratch folder, made for the run and removed after.
+    pub scratch: Option<std::path::PathBuf>,
+    /// The envelope the settings carry and what holds of it here: what the
+    /// run's calls are judged by while it runs (envelope.rs `launch`).
+    pub envelope: super::envelope::Envelope,
+    pub enforcement: super::envelope::Enforcement,
+}
+
+pub fn run_plan(state: &AppState, agent: &AgentRow, task: &AgentTaskRow) -> Result<RunPlan> {
+    let fetch = super::envelope::is_fetch(task);
+    let cwd = super::envelope::run_cwd(state, agent, task).ok_or_else(|| {
+        anyhow!(
+            "choose a working folder for {} on the Agents page",
+            agent.name
+        )
+    })?;
+    // a writable path that has come to lead into the data home since it was
+    // checked (a link made later) is never handed to the sandbox
+    let envelope = super::envelope::Envelope::of(agent)
+        .for_task(task)
+        .without_paths_into(state.home.root());
+    let enforcement = super::envelope::enforcement(&envelope, Some(&cwd));
+    // a fetch writes only in its scratch folder: only the sandbox can hold
+    // its commands there, so it never starts where the sandbox can't
+    if fetch && !enforcement.writes {
+        return Err(anyhow!(
+            "a fetch task runs only inside Claude Code's sandbox, which can't hold it here: {}",
+            enforcement.notes.join(" ")
+        ));
+    }
+    // its sandboxed commands are kept from the account's files — the home
+    // folder and the other folders that hold them, credentials included —
+    // by the read block its settings turn on (`fetch_reads`), which Claude
+    // Code doesn't apply to them when the folder it starts in has a glob
+    // character in its path: a fetch never starts in one — as written or
+    // where it lands, links resolved (`glob_in_path`)
+    if fetch && super::envelope::glob_in_path(&cwd) {
+        return Err(anyhow!(
+            "a fetch task can't run here: the path of its scratch folder ({}), or of where it \
+             leads, holds *, ? or [, and Claude Code's sandbox doesn't keep its commands from \
+             your files there",
+            cwd.display()
+        ));
+    }
+    let mut settings = super::envelope::run_settings(&envelope, &cwd, &enforcement);
+    // the sandbox's writable temp folder goes into the scratch folder, and
+    // the system's shared ones are not a fetch's to write
+    let temp_env = if fetch {
+        // and it reads only its scratch folder of what Hearthloom holds
+        super::envelope::fetch_reads(&mut settings, state.home.root(), &cwd);
+        super::envelope::fetch_temp(&mut settings, &cwd)
+    } else {
+        Vec::new()
+    };
+    Ok(RunPlan {
+        settings,
+        // a fetch task's envelope names none (`for_task`)
+        secrets: super::envelope::run_env(&envelope),
+        temp_env,
+        // a fetch task never holds the record's key: what it reads from
+        // outside must not meet the record in the same run
+        memory: !fetch && super::may_read_memory(state, &agent.id),
+        scratch: fetch.then(|| cwd.clone()),
+        cwd,
+        envelope,
+        enforcement,
+    })
+}
+
+/// Removes a run's files when the run ends, however it ends.
+struct Cleanup(Vec<std::path::PathBuf>);
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(path);
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// A run's file under the data home's `agents/` folder, 0600.
+fn write_private(state: &AppState, name: &str, body: &str) -> Result<std::path::PathBuf> {
+    let dir = state.home.root().join("agents");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    std::fs::write(&path, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(path)
+}
+
 /// The MCP config handed to Claude Code: written 0600 for the run, then
 /// removed. It holds two bearer tokens (the agent's key and the task's
-/// governance token), so it never outlives the task.
+/// governance token), so it never outlives the task. `memory` false: no
+/// record server at all (a fetch task, or an agent cleared for none).
 fn write_mcp_config(
     state: &AppState,
     agent: &AgentRow,
     task: &AgentTaskRow,
     token: &str,
+    memory: bool,
 ) -> Result<std::path::PathBuf> {
     let base = format!("http://127.0.0.1:{}", port());
     let mut servers = serde_json::Map::new();
@@ -78,8 +192,8 @@ fn write_mcp_config(
     );
     // An agent cleared for none of the record gets no memory server, even
     // if a key was left behind (its key is refused anyway — clearance.rs)
-    if let Some(key) =
-        super::secret(&agent.id, "KEY").filter(|_| super::may_read_memory(state, &agent.id))
+    if let Some(key) = super::secret(&agent.id, "KEY")
+        .filter(|_| memory && super::may_read_memory(state, &agent.id))
     {
         servers.insert(
             "hearthloom".into(),
@@ -90,20 +204,22 @@ fn write_mcp_config(
             }),
         );
     }
-    let dir = state.home.root().join("agents");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{}.mcp.json", task.id));
-    std::fs::write(&path, json!({"mcpServers": servers}).to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(path)
+    write_private(
+        state,
+        &format!("{}.mcp.json", task.id),
+        &json!({"mcpServers": servers}).to_string(),
+    )
 }
 
 /// The command line (separate so tests can check it without running it).
-pub fn command_args(agent: &AgentRow, prompt: &str, mcp_config: &std::path::Path) -> Vec<String> {
+/// `settings` is the run's own settings file: the envelope in Claude
+/// Code's terms (envelope.rs `run_settings`).
+pub fn command_args(
+    agent: &AgentRow,
+    prompt: &str,
+    mcp_config: &std::path::Path,
+    settings: &std::path::Path,
+) -> Vec<String> {
     let mut args = vec![
         "-p".into(),
         prompt.into(),
@@ -115,6 +231,9 @@ pub fn command_args(agent: &AgentRow, prompt: &str, mcp_config: &std::path::Path
         "--no-session-persistence".into(),
         "--setting-sources".into(),
         "project".into(),
+        // flag settings load beside the project's and outrank them
+        "--settings".into(),
+        settings.display().to_string(),
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
         mcp_config.display().to_string(),
@@ -295,12 +414,13 @@ pub async fn run(
     token: &str,
     seat: &super::claude_pool::Seat,
 ) -> Result<String> {
-    let workdir = super::workdir(&agent.config).ok_or_else(|| {
-        anyhow!(
-            "choose a working folder for {} on the Agents page",
-            agent.name
-        )
-    })?;
+    let plan = run_plan(state, agent, task)?;
+    let mut cleanup = Cleanup(Vec::new());
+    if let Some(scratch) = &plan.scratch {
+        std::fs::create_dir_all(scratch)?;
+        cleanup.0.push(scratch.clone());
+    }
+    let workdir = plan.cwd.clone();
     if !workdir.is_dir() {
         return Err(anyhow!(
             "the working folder {} doesn't exist",
@@ -308,7 +428,14 @@ pub async fn run(
         ));
     }
     let claude = find_claude(agent)?;
-    let config_path = write_mcp_config(state, agent, task, token)?;
+    let config_path = write_mcp_config(state, agent, task, token, plan.memory)?;
+    cleanup.0.push(config_path.clone());
+    let settings_path = write_private(
+        state,
+        &format!("{}.settings.json", task.id),
+        &plan.settings.to_string(),
+    )?;
+    cleanup.0.push(settings_path.clone());
     let prompt = format!("{}{}", super::preamble(agent), super::brief_for_model(task));
     let timeout = std::time::Duration::from_secs(
         agent.config["timeout_secs"]
@@ -317,14 +444,28 @@ pub async fn run(
             .clamp(60, 86_400),
     );
     let stop_at_cap = super::claude_pool::load(state).stop_at_cap;
+    // what this process gets is what its calls are judged by while it runs,
+    // whatever the envelope says later (forgotten when the run ends)
+    let _launch = super::envelope::launch(
+        &task.id,
+        super::envelope::Launched {
+            envelope: plan.envelope.clone(),
+            enforcement: plan.enforcement.clone(),
+            cwd: plan.cwd.clone(),
+        },
+    );
     // never the daemon's secrets (an API key there would also be billed
     // instead of the owner's subscription): see child_env.rs. The seat
-    // adds the account's Claude Code home, or the key for the fallback.
+    // adds the account's Claude Code home, or the key for the fallback;
+    // the envelope adds the run secrets it names, and nothing else; a
+    // fetch's temp folder is its scratch folder.
     let mut child = tokio::process::Command::new(&claude)
         .env_clear()
         .envs(crate::child_env::inherited())
+        .envs(plan.secrets.iter().cloned())
+        .envs(plan.temp_env.iter().cloned())
         .envs(seat.env())
-        .args(command_args(agent, &prompt, &config_path))
+        .args(command_args(agent, &prompt, &config_path, &settings_path))
         .current_dir(workdir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -510,10 +651,16 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        let args = command_args(&agent, "do it", std::path::Path::new("/tmp/x.json"));
+        let args = command_args(
+            &agent,
+            "do it",
+            std::path::Path::new("/tmp/x.json"),
+            std::path::Path::new("/tmp/s.json"),
+        );
         let joined = args.join(" ");
         for must in [
             "--setting-sources project",
+            "--settings /tmp/s.json",
             "--strict-mcp-config",
             "--permission-mode manual",
             "--permission-prompt-tool mcp__hearthloom_gov__approve",

@@ -233,6 +233,7 @@ undoing it brings the original back in view on every node, hides the
 copies it made even where the original hasn't arrived yet, and can't
 itself be taken back. Every node publishes `roles.repairs` in
 the node list; applying is refused while a node seen in the last 30 days
+— or the node this one syncs through, however long ago it was seen —
 lacks it (it would show the corrected copy beside the original), unless
 the owner says otherwise. The same
 mechanism repairs ChatGPT conversations (`hearthloom repair chatgpt
@@ -766,11 +767,24 @@ each win or lose by their own time, and a moved agent's clearance is
 settled by the stamp it travelled with; the node it left keeps the
 agent's governance row, so a change made there mid-move still syncs), and
 changed only by the owner with the vault open: `memory` is `all`
-(everything but the vault — the default, what agents could read before),
+(everything but the vault, what agents could read before),
 `compartments` (a list, as above) or `none` (no key at all; still
 orchestrated, but told only the owner's words); `talk` and `boards` name
 the agents it may message and the boards it may use (empty; later phases
 use them). The vault never reaches an agent at any level.
+
+**A new agent starts with `none`** (v77): it is stored when the agent is
+made, under the oldest stamp, in the same transaction (`clearance::
+start_with_no_memory`), so any clearance the owner sets on any node wins
+over it and the row older nodes receive says so; an agent with no
+clearance stored reads as `none`, and its key is refused (never revoked).
+The v77 migration kept what every agent the migrating node HOSTED could
+read (`all`, or its legacy key areas as compartments), under the oldest
+stamp — never an agent it knew only from the synced directory, whose host
+decides (the "Ask may use" rule below), so a node that upgrades late never
+widens an agent made since. An agent moves only to a node that publishes
+`roles.agent_memory_opt_in` (`agents::MEMORY_OPT_IN_ROLE`): an older one
+would read a missing clearance as `all` and keep that on its upgrade.
 
 Content moving toward an agent carries a **label**, computed from the
 record when asked, never stored per row: its compartments (area, source,
@@ -802,7 +816,17 @@ the agent:
   can't be read again then can't be in Ask's own brief: record content
   with no id (a raw query, the graph's names — a traverse, or the people
   and relations a day's view shows — a clipped result), or more
-  than a task keeps labels for — such a brief is cut back at once;
+  than a task keeps labels for — such a brief is cut back at once. Nor
+  can anything Ask read through a virtual-source handle (`vsearch`,
+  `vfetch`, `vquery`: archived mail, the `gmail` source, HearthFS and other
+  mounts, a numeric sidecar — label kind `read_in_place`; a lookup that
+  failed too, since its error reaches the model and the source can write
+  it), at ANY clearance, `all` included: it is read in place and its privacy is judged
+  only as it is read, so a privacy rule added before dispatch couldn't
+  reach a brief quoting it. The flow check refuses it on `Channel::Brief`
+  (as it does `unlabeled`), and also the label an earlier build wrote for
+  such a read (an `outside` label "a mounted source (…)"), so a task an
+  older node made is cut back at dispatch; the card says why;
 - later: messages between agents (`Channel::Message`, the sender's `talk`)
   and board entries (`Channel::Board`).
 
@@ -817,6 +841,145 @@ only once the owner attaches there too.
 The taint rule is unchanged; a task (and an ask) now also records the
 labels of the outside text that tainted it (`taint_labels`), so a later
 phase can tell trusted chains apart.
+
+### Agents: charters, envelopes and fetching apart from acting
+
+Every agent has a **charter** (v75, core `store/charters.rs`), the third
+column of its `governance` row (synced and journaled with the policy and
+clearance, but last-writer-wins by its own stamp, `charter_at` (v76), as
+the clearance has `clearance_at`: a policy edit made on another node never
+brings back an older charter, and moving the agent settles the charter
+the bundle carries by that stamp, never by when it arrived; a stamp that
+isn't a real whole-second UTC time, or lies more than a day past the
+node's clock (whatever stamp the node holds), is never taken from another node,
+and one held that isn't a real time or lies further ahead loses to any
+taken — so no stamp leaves the owner's next change unable to win; a row
+whose charter stamp is no more than a day behind the node's clock rides
+every agents page outside the cursor, so a node whose clock was too far
+behind to take it takes it once its clock allows; only the
+owner with the vault open changes it, and only for an agent whose host
+publishes `roles.agent_charters` — an older host would drop it): a one-line
+`role`, a short list of `strengths`, a monthly `budget_usd` (daemon
+`budget.rs` alerts at 80% and 100% for the agent's own priced runs —
+`llm_usage` rows of purpose `agent` whose ref is one of its tasks; a run on
+a Claude subscription, recorded at $0 as `subscription:<model>`, counts
+there at its API-equivalent cost, the same tokens priced for `<model>` by
+the same table (`budget::agent_spend`, an estimate from what the run
+reported — no endpoint or credential is read), shown apart on the Agents
+page as "estimated (subscription)"; the Spend page and the node's own
+budget still count it as $0 — and,
+with `pause_at_budget` on, holds its queued tasks), the `read_commands`
+that count as reading for a Claude Code agent, and `ask_may_use`. Ask may
+hand work only to agents whose switch is on: `agents::propose_with`
+refuses a delegate that names another with a task card and a denied
+dispatch approval, picks only among usable agents otherwise, and Ask's
+system prompt lists only those, each with its role and strengths (built
+once per ask, so the cached block stays byte-stable within it). The v75
+migration switched the switch on for every agent the migrating node
+hosted — never one it knew only from the synced directory, since a node
+upgrading after the agent's host can't tell whether the agent was made
+since; the host's own migration decides. New ones start without it.
+
+A Claude Code agent is governed by the **environment** it runs in, not by
+tool names. Its node-local **envelope** (daemon `agents/envelope.rs`,
+kept in the agent's config and carried when it moves — checked again by
+the node it lands on, against that node's data home, which refuses the
+move when it can't hold there or can't be read as an envelope) names the
+network
+(`none` | `allowlist` of hosts | `open`), the folders it may write beside
+its working folder (never Hearthloom's data folder, nor a path that leads
+into it or holds it through a link — checked when saved, and again when a
+run starts, so one swapped for a link since is never handed to the
+sandbox), the node's run secrets its runs get (sealed as
+`HEARTHLOOM_RUN_SECRET_<NAME>`, handed over as `<NAME>`; none by default)
+and whether Claude Code's sandbox is on. The bridge enforces it with
+Claude Code's own mechanisms: a per-run `--settings` file (sandbox on or
+off, `autoAllowBashIfSandboxed: false` so a sandboxed command still asks
+Hearthloom, `allowUnsandboxedCommands: false`, the writable paths and
+allowed hosts, deny rules for WebFetch/WebSearch with the network shut and
+for the folder's own settings files — never an allow rule), beside the
+unchanged `--setting-sources project --strict-mcp-config
+--permission-prompt-tool …`, and an environment of
+`child_env::inherited()` plus exactly the named secrets.
+
+An agent **moves** only to a node that publishes `roles.agent_charters`
+in the synced node list (`agents::move_refusal`; the receiver names
+itself — `/v1/peer/pubkey` answers with its node id, and a node asking for
+an agent sends its own): an older build would drop the envelope and the
+charter, run the agent unconfined, and on its later upgrade let Ask use
+it. The receiver settles everything that can fail — the envelope's check,
+the sealed secrets, the clearance and charter — before it installs the
+agent, and undoes the install if a later step fails, so a failed move
+leaves the agent only where it was.
+
+A `Bash` call is **judged against the envelope**: read as plain words
+(no metacharacter, pipe, chaining or substitution — core
+`plain_command_words`), one of the charter's read commands that crosses
+nothing is `read` — matched as the whole command, word for word, never as
+a prefix: a word past an entry can make a reading command write (an
+option, `git log --output=F`; an output file, `uniq in out`; a name a
+subcommand creates, `git branch x`; a script, `sed -n 'w F'`), and only
+the program knows which; anything
+else is `files`, plus `web` when it could reach a host the envelope doesn't
+allow, plus `other` when it asks to leave the sandbox, decided under the
+strictest (`decide_all`). Nothing is judged more loosely than plain `files`
+unless the owner named it as reading. A write tool (`Write`, `Edit`…),
+which no sandbox holds, aimed outside the working folder and the write
+paths (links resolved; folders still to be made — in the path written or
+in an allowed path — are judged by the nearest that exists) is decided as
+`other` too. What the platform can't
+hold counts as unenforced: with the sandbox off, unavailable (Linux
+without bubblewrap and socat), or widened by the working folder's own
+Claude Code settings, every command but a read command is `web` under
+`none`/`allowlist` —
+Hearthloom can't tell which programs stay off the network. The Agents page
+says so in plain words. A running task is judged by what its process was
+started with: the bridge records the run's envelope and what held
+(`envelope::launch`), and a call counts as held only where both that run
+and the envelope as it is now hold it — an envelope changed mid-run never
+makes the process look more confined than it is.
+
+**The fetch envelope** is the first step of separating fetching from
+acting. A task with `preset = fetch` runs with the network as its agent's
+envelope says, no secrets, no record key, in a scratch folder of its own
+(`<home>/agents/scratch/<task>`) that is its only writable place — a
+write tool aimed elsewhere is refused before any policy, and its commands
+are held there by Claude Code's sandbox, always on for a fetch: a fetch
+doesn't start where the sandbox can't hold it, and a command it runs while
+nothing holds it is refused. The sandbox also leaves Claude Code's
+per-user temp folder writable, so a fetch's run gets `TMPDIR` and
+`CLAUDE_CODE_TMPDIR` set to its scratch folder and its settings deny the
+system's shared temp folders (`envelope::fetch_temp`). Of what Hearthloom
+holds it **reads** only its scratch folder: the data folder around it
+holds the record, every other run's MCP config (with that agent's record
+key) and other fetches' folders, so its settings turn on Claude Code's
+read block — its file tools refuse reads outside its working folder, and
+its sandboxed commands lose the home folder and the other roots of the
+account's files, credentials included — and its sandbox deny reading the
+data folder save the scratch folder (`envelope::fetch_reads`); it never
+starts where that block doesn't reach its commands (a start folder whose
+path, as written or where its links lead, holds `*`, `?` or `[`), and
+every call that names a path outside it — Read, Glob, Grep, LS, through a
+link or `..` — is refused before any policy. Its output is
+stored on the task as data with labels (`output_labels`: outside text,
+plus whatever its brief carried). The owner can chain one fetch task into
+one acting task (`POST /v1/agents/chain`, `agents/chain.rs`): the acting
+task waits, then its brief gets the output quoted inside `<fetched>`
+(defused by `fence::outside`) only if `flow_check` lets those labels —
+read again from the record where and when it is handed on, as dispatch
+reads a brief's — reach its agent, else the owner's words alone; told the
+output, it is tainted by
+it, so `decide` asks before it runs and before each action. The taint
+rule is not relaxed; the labels are recorded for a later, separately
+reviewed step. Every node of the owner's seen in the last 30 days must
+publish `roles.agent_presets` — the agents' hosts and the hub the tasks
+pass through, since an older hub keeps only the columns its build knows
+and the fetch task would reach its host as an ordinary one. The node this
+one syncs through counts however long ago it was last seen (an older hub
+announced itself only when it started): each sync asks it which node it
+is, and one not asked yet or that gives no id counts as older. A chain is
+refused until then; a fetch or chained task already queued waits ("for
+nodes to upgrade") rather than run without its preset.
 - **The browser rule**: cross-origin access (CORS) is granted only to
   requests carrying a bearer key. A keyless request that a page on
   another site made (`Sec-Fetch-Site`, or a foreign `Origin`) is refused

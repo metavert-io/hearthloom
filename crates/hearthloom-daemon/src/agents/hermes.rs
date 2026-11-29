@@ -115,6 +115,9 @@ mod tests {
             taint_labels: vec![],
             brief_limited: None,
             brief_labels: vec![],
+            preset: None,
+            chain_from: None,
+            output_labels: vec![],
         };
         let body = request_body(&agent, &task);
         assert_eq!(body["model"], "hermes-agent");

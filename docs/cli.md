@@ -218,10 +218,86 @@ hearthloom agents clearance Writer --talk ag_… --boards launch
 `--memory` is `all`, `compartments` or `none`; naming `--compartments`
 (`area:<work|personal|family|health>`, `source:<name>`,
 `project:<Project name>`, matched exactly) implies `compartments`. Flags you leave out keep
-their current value; `""` empties a list. Nothing in the vault ever
-reaches an agent. A change applies to tasks already waiting too: each
-task's brief is checked again against the clearance right before it
-starts. Takes `--json`, needs the owner and the vault open.
+their current value; `""` empties a list. **A new agent starts with
+`none`** — no key, its tasks carry only your words — until you raise it
+here (`--memory all`, or `--compartments …`) or on the Agents page;
+agents you had before the upgrade keep what they could read. Nothing in
+the vault ever reaches an agent. A change applies to tasks already
+waiting too: each task's brief is checked again against the clearance
+right before it starts. Takes `--json`, needs the owner and the vault
+open.
+
+### `agents charter` — what each agent is for
+
+```
+hearthloom agents charter                              # every agent's charter
+hearthloom agents charter Docs --role "keeps the docs current" \
+    --strengths "release notes,API reference" --ask on
+hearthloom agents charter Docs --budget 20 --pause-at-budget on
+hearthloom agents charter Docs --read-commands "git log,git status,cargo tree"
+hearthloom agents charter Docs --budget none --ask off
+```
+
+`--ask on` lets Ask hand the agent work (new agents start off; agents
+that existed before schema v75 kept it on the machine that runs them). A
+charter is refused for an agent that lives on a machine whose Hearthloom
+is too old to keep one — update that machine first. The budget is dollars a month for
+the agent's own priced runs — a run on a Claude subscription counts at
+what the same tokens would cost through the API, an estimate shown as
+"estimated (subscription)" (the Spend page and the node's own budget
+still count it as $0) — with an alert at 80% and 100%; `--pause-at-budget on` holds its new tasks
+once it's used. `--read-commands` (Claude Code agents) names commands whose
+`Bash` calls count as reading: plain words only, no programs that run
+other programs (`sh`, `python`, `env`, `xargs`…). A call counts only when
+it is an entry exactly, word for word — never one with more words after
+it, since any word can make a reading command write: an option
+(`git log --output=FILE`), an output file (`uniq in.txt out.txt`), a name a
+subcommand creates (`git branch new`), a script (`sed -n 'w FILE'`). So
+write each command whole, options and arguments included
+(`git log --oneline -20`). Flags you leave out keep
+their value; `""` empties a list. Synced to every node; `--json`; owner
+and the vault open.
+
+### `agents envelope` and `agents secret` — where a Claude Code agent runs
+
+```
+hearthloom agents envelope                             # every Claude Code agent here
+hearthloom agents envelope Docs --network none --sandbox on
+hearthloom agents envelope Docs --hosts api.example.com,*.example.org
+hearthloom agents envelope Docs --write-paths /srv/build --secrets DEPLOY_TOKEN
+hearthloom agents envelope Docs --reset                # open network, sandbox off, nothing more
+hearthloom agents secret set DEPLOY_TOKEN              # the value from stdin (prompted, never argv)
+hearthloom agents secret                               # names, and which agents name each
+hearthloom agents secret forget DEPLOY_TOKEN
+```
+
+The envelope belongs to this node (it travels with the agent when it
+moves). Naming `--hosts` implies `--network allowlist`. Run secrets are
+sealed on this node and reach only the runs of agents whose envelope
+names them — never a fetch task. The listing says plainly what this
+machine can't hold (the sandbox off, or unavailable — Linux needs
+bubblewrap and socat); that part is judged as open — with the network
+limited, every command but a read command then counts as using websites. A running task keeps being judged by the envelope it
+started with. `--json`; owner and the vault open.
+
+### `agents chain` — fetch first, then act
+
+```
+hearthloom agents chain --fetch-agent Docs --fetch "the release notes on the docs site" \
+    --agent Writer --task "update CHANGES.md from them" --needs files
+```
+
+The fetch runs under the fetch envelope (network as set, no secrets, no
+key to your record, writes only in a scratch folder — its temp folder too —
+and of Hearthloom's data reads only that folder, inside Claude Code's
+sandbox — it won't start on a machine where the sandbox can't run); the
+second task
+waits for it, is told its output as quoted data — only if its clearance
+lets it — and asks for your OK before it runs. Refused while any of your
+machines seen in the last 30 days, or the hub this one syncs through
+however long ago it was seen, runs a version that doesn't know fetch
+tasks, naming it; a fetch already queued then waits.
+Needs the owner.
 
 ### `ember` — install, manage, develop
 
@@ -648,7 +724,8 @@ the old one — even where the old one is retired, or private on that node
 alone — doesn't re-mint its own copies for `copies`, and as a hub it
 doesn't pass an undo between your other nodes. Every node publishes
 whether it knows repairs in the node list; the dry run names any node
-seen in the last 30 days that doesn't, and `--apply` is refused while
+seen in the last 30 days that doesn't (and the node this one syncs
+through, however long ago it was seen), and `--apply` is refused while
 there is one, unless you add `--allow-older-nodes` (for a node you know
 is gone). Once it is upgraded, the run reaches it and it settles the
 records: the old copies go behind the corrected ones, and private labels
