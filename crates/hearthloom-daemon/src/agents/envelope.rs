@@ -1083,8 +1083,10 @@ fn named_paths(input: &Value) -> Vec<Option<&str>> {
 /// None. Every path a call names (`named_paths`: `file_path`,
 /// `notebook_path`, `path`…, relative to the run's folder) must lie inside
 /// the scratch folder, links resolved; a file pattern (`Glob`'s `pattern`,
-/// `Grep`'s `glob`) must be relative with no `..` part. Fails closed: a
-/// path whose landing can't be told is outside.
+/// `Grep`'s `glob`) must be relative with no `..` part, and hold no brace
+/// (`{..,x}/*` expands to `../*`) and no backslash (an escape): what it
+/// names is then only what it says. Fails closed: a path whose landing
+/// can't be told is outside.
 fn fetch_reaches_out(tool: &str, input: &Value, base: &Path, scratch: &Path) -> Option<String> {
     let outside = "a fetch task reads and writes only in its own scratch folder";
     for path in named_paths(input) {
@@ -1101,7 +1103,10 @@ fn fetch_reaches_out(tool: &str, input: &Value, base: &Path, scratch: &Path) -> 
         let Some(p) = pattern.as_str() else {
             return Some(outside.to_string());
         };
-        if p.starts_with('/') || p.starts_with('~') || p.split(['/', '\\']).any(|part| part == "..")
+        if p.starts_with('/')
+            || p.starts_with('~')
+            || p.contains(['{', '}', '\\'])
+            || p.split('/').any(|part| part == "..")
         {
             return Some(outside.to_string());
         }

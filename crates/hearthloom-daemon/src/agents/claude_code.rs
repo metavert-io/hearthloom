@@ -276,6 +276,9 @@ impl std::fmt::Display for LimitHit {
 impl std::error::Error for LimitHit {}
 
 /// Tools that only look. A run that used nothing else can start again.
+/// `inbox` only looks in mode `list`: reading marks messages read, and an
+/// acknowledgement is recorded — a run started again from the top would
+/// never be told of them (`used_tool` names those modes apart).
 const LOOK_ONLY: &[&str] = &[
     "Read",
     "Glob",
@@ -292,6 +295,26 @@ const LOOK_ONLY: &[&str] = &[
 
 pub fn did_something(tools: &[String]) -> bool {
     tools.iter().any(|t| !LOOK_ONLY.contains(&t.as_str()))
+}
+
+/// A tool call as `did_something` judges it: its name, and for `inbox` in
+/// any mode but `list` (the one it takes when none is given, as the server
+/// reads it) the mode too — `mcp__hearthloom__inbox read` changes
+/// something. A call whose input can't be read isn't taken for a look.
+fn used_tool(item: &Value) -> Option<String> {
+    let name = item["name"].as_str()?;
+    if name != "mcp__hearthloom__inbox" {
+        return Some(name.to_string());
+    }
+    let mode = match item.get("input") {
+        Some(Value::Object(input)) => input.get("mode").and_then(|m| m.as_str()).unwrap_or("list"),
+        _ => "unknown",
+    };
+    Some(if mode == "list" {
+        name.to_string()
+    } else {
+        format!("{name} {mode}")
+    })
 }
 
 /// Claude Code's words when an account is out ("You've hit your session
@@ -357,8 +380,8 @@ fn observe(
         Some("assistant") => {
             for item in event["message"]["content"].as_array().into_iter().flatten() {
                 if item["type"] == "tool_use" {
-                    if let Some(name) = item["name"].as_str() {
-                        w.tools.push(name.to_string());
+                    if let Some(used) = used_tool(item) {
+                        w.tools.push(used);
                     }
                 }
             }
@@ -892,6 +915,108 @@ mod tests {
             "{err:#}"
         );
         std::env::remove_var("HEARTHLOOM_TEST_SECRET_POOL");
+    }
+
+    /// A RUN THAT READ OR ACKNOWLEDGED A MESSAGE CHANGED SOMETHING: out of
+    /// usage after `inbox` in mode `list` (or none) it only looked and can
+    /// start again; after `inbox` read or acknowledge — messages marked
+    /// read, an acknowledgement recorded — or an inbox call whose input
+    /// can't be read, it must not.
+    #[tokio::test]
+    async fn test_a_run_that_read_or_acknowledged_messages_is_never_started_again() {
+        use super::super::claude_pool::{Account, Seat};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = hearthloom_core::paths::Home::at(tmp.path());
+        home.init().unwrap();
+        let state = AppState {
+            store: std::sync::Arc::new(
+                hearthloom_core::store::Store::open(&home.db_path()).unwrap(),
+            ),
+            home,
+            embedder: None,
+            llm: None,
+            auth_locked: Default::default(),
+            bus: Default::default(),
+            killswitch: Default::default(),
+            running: Default::default(),
+        };
+        let actor = hearthloom_core::Actor::new("human:test");
+        let workdir = tmp.path().join("work");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let seat = Seat {
+            config_dir: Some(tmp.path().join("acct")),
+            account: Some(Account {
+                id: "ca_test".into(),
+                label: "work".into(),
+                cap_5h: 100,
+                cap_7d: 100,
+                enabled: true,
+                models: vec![],
+            }),
+            api_key: None,
+        };
+        let limit = concat!(
+            "cat <<'EOF'\n",
+            r#"{"type":"result","subtype":"success","is_error":true,"result":"You've hit your session limit · resets 3:45pm"}"#,
+            "\nEOF\nexit 1"
+        );
+        for (n, input, changed) in [
+            (1, Some(json!({})), false),
+            (2, Some(json!({"mode": "list", "unread": true})), false),
+            (3, Some(json!({"mode": "read", "id": "msg_1"})), true),
+            (4, Some(json!({"mode": "acknowledge", "id": "msg_1"})), true),
+            (5, None, true),
+        ] {
+            let mut call = json!({"type": "tool_use", "name": "mcp__hearthloom__inbox"});
+            if let Some(input) = input {
+                call["input"] = input;
+            }
+            let event = json!({"type": "assistant", "message": {"content": [call]}});
+            let script = tmp.path().join(format!("inbox{n}.sh"));
+            std::fs::write(
+                &script,
+                format!(
+                    "#!/bin/sh\necho '{}'\necho '{event}'\n{limit}\n",
+                    json!({"type": "system", "subtype": "init", "apiKeySource": "none"})
+                ),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let agent = state
+                .store
+                .save_agent(
+                    &actor,
+                    None,
+                    &hearthloom_core::store::AgentIn {
+                        name: format!("Desk hand {n}"),
+                        harness: "claude_code".into(),
+                        config: json!({"workdir": workdir, "claude_path": script}),
+                        enabled: Some(true),
+                    },
+                )
+                .unwrap();
+            let task = state
+                .store
+                .create_agent_task(
+                    &actor,
+                    None,
+                    Some(&agent.id),
+                    "do it",
+                    "do it",
+                    &[],
+                    None,
+                    false,
+                )
+                .unwrap();
+            state
+                .store
+                .set_agent_task_status(&actor, &task.id, "running", None, None, None)
+                .unwrap();
+            let err = run(&state, &agent, &task, "tok", &seat).await.unwrap_err();
+            let hit = err.downcast_ref::<LimitHit>().expect("a limit hit");
+            assert_eq!(hit.did_something, changed, "{event}");
+        }
     }
 
     #[test]

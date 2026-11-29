@@ -796,20 +796,24 @@ fn readable(
 
 /// Taint the reader's running tasks with what it just read that isn't the
 /// owner's words — as reading the record would (`taint_from_record_read`).
-fn taint_reader(state: &AppState, agent: &AgentRow, what: &str, labels: &[ContentLabel]) {
+/// Fails when its running tasks can't be read or a taint can't be written,
+/// as `carry_boards` does: the caller then hands nothing over — what isn't
+/// the owner's never reaches a task left untainted.
+fn taint_reader(
+    state: &AppState,
+    agent: &AgentRow,
+    what: &str,
+    labels: &[ContentLabel],
+) -> Result<()> {
     let outside: Vec<&ContentLabel> = labels.iter().filter(|l| l.outside).collect();
     if outside.is_empty() {
-        return;
+        return Ok(());
     }
-    for task in state
-        .store
-        .running_agent_tasks(&agent.id)
-        .unwrap_or_default()
-    {
+    for task in state.store.running_agent_tasks(&agent.id)? {
         let mut first = true;
         for label in &outside {
             let why = format!("{what} — {}", label.describe());
-            if let Ok(true) = state.store.taint_agent_task(&task, &why, Some(label)) {
+            if state.store.taint_agent_task(&task, &why, Some(label))? {
                 crate::bus::touch(state, "operational.changed");
             }
             if first {
@@ -820,6 +824,7 @@ fn taint_reader(state: &AppState, agent: &AgentRow, what: &str, labels: &[Conten
             }
         }
     }
+    Ok(())
 }
 
 /// A message as its reader's model reads it: the sender's name (one line)
@@ -959,7 +964,7 @@ fn inbox(
                 }
             }
             carry_boards(state, agent, &boards)?;
-            taint_reader(state, agent, "a message from another agent", &taken);
+            taint_reader(state, agent, "a message from another agent", &taken)?;
             Ok(json!({"messages": shown}))
         }
         "acknowledge" => {
@@ -1077,7 +1082,7 @@ fn board_read(
         })
         .collect();
     carry_boards(state, agent, &boards)?;
-    taint_reader(state, agent, &format!("the board {}", board.name), &taken);
+    taint_reader(state, agent, &format!("the board {}", board.name), &taken)?;
     let mut out = json!({
         "board": board.name,
         "title": board.title,

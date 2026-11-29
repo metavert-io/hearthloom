@@ -4179,3 +4179,48 @@ async fn test_a_procedure_runs_now_only_from_where_its_agent_lives() {
     assert_eq!(run.classes, ["files"]);
     envelope::pretend_sandbox_for_test(None);
 }
+
+/// A ROW A MOVE LEFT BEHIND NEVER DECIDES A PROCEDURE: the agent moved from
+/// a to b, which narrowed its envelope and resumed its order there, while a
+/// still holds its old row (the move's answer lost: leaving). "Run now" on
+/// a refuses, as on any node that doesn't host the agent, and makes
+/// nothing; on b the run is decided by b's envelope.
+#[tokio::test]
+async fn test_a_procedure_is_never_decided_from_a_row_a_move_left_behind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (a, b) = (
+        state_at(&tmp.path().join("a")),
+        state_at(&tmp.path().join("b")),
+    );
+    envelope::pretend_sandbox_for_test(Some(true));
+    let work = tmp.path().join("work");
+    let commit = repo(&work, "echo ok");
+    let keeper = new_agent(&a, "Keeper", json!({"workdir": work}));
+    publish_self(&a);
+    publish_self(&b);
+    let order = procedure_order(&a, &keeper, &commit);
+    sync(&a, &b);
+    let bundle = packed(&a, &keeper).unwrap();
+    unpack(&b, &bundle).unwrap();
+    let landed = b.store.agent(&keeper.id).unwrap().unwrap();
+    set_envelope(&b, &landed, json!({"network": "none", "sandbox": true}));
+    let resumed = set_enabled(&b, &order, true).unwrap();
+    assert_eq!(resumed.host, Some(node_id(&b)));
+    sync(&a, &b);
+    assert!(
+        matches!(orders::host(&a, &keeper.id), orders::Host::Leaving(_)),
+        "a still holds the row it moved"
+    );
+    let on_a = a.store.order(&order.id).unwrap().unwrap();
+    assert!(on_a.enabled && on_a.host == Some(node_id(&b)));
+    let err = orders::run_now(&a, &on_a).unwrap_err();
+    assert!(format!("{err:#}").contains("another node"), "{err:#}");
+    sync(&a, &b);
+    for node in [&a, &b] {
+        assert!(node.store.order_runs(&order.id, 10).unwrap().is_empty());
+    }
+    // where it lives now: decided by its envelope there
+    let run = orders::run_now(&b, &resumed).unwrap();
+    assert_eq!(run.classes, ["files"]);
+    envelope::pretend_sandbox_for_test(None);
+}

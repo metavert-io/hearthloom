@@ -222,7 +222,8 @@ agent's key) — whether through Claude Code's file tools or a command, and
 its commands can't read your home folder's files (credentials such as
 `~/.git-credentials` included); it won't start where Claude Code can't
 hold that (a data folder whose path holds `*`, `?` or `[`, or that is a
-link to such a folder).
+link to such a folder). A file pattern it searches with may hold no `{`,
+`}` or `\` (one pattern per search instead of `*.{html,json}`).
 Fetch tasks need every one of your machines seen in the last 30 days to
 run a version that knows them, and the hub they sync through however
 long ago it was last seen; until then a chain is refused, and one already

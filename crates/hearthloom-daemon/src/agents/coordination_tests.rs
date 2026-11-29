@@ -470,6 +470,100 @@ async fn test_a_message_its_recipient_cant_hold_is_refused_and_reading_one_taint
         .is_some());
 }
 
+/// READING ANOTHER AGENT'S WORDS FAILS CLOSED: when the reader's task can't
+/// be tainted (the store refuses the write), a message read and a board
+/// read both answer with an error and carry none of the words — never the
+/// text with the task left untainted.
+#[tokio::test]
+async fn test_words_whose_taint_cant_be_recorded_are_never_handed_over() {
+    let (state, _tmp) = state();
+    auto(&state);
+    let writer = new_agent(&state, "writer-agent");
+    let reader = new_agent(&state, "reader-agent");
+    state
+        .store
+        .create_board(
+            &owner(),
+            &state.home,
+            "launch",
+            "Launch",
+            "",
+            "area:work",
+            "",
+        )
+        .unwrap();
+    clear(
+        &state,
+        &writer,
+        json!({"memory": "compartments", "compartments": ["area:work"],
+        "talk": [reader.id], "boards": ["launch"]}),
+    );
+    clear(
+        &state,
+        &reader,
+        json!({"memory": "compartments", "compartments": ["area:work"], "boards": ["launch"]}),
+    );
+    running_task(&state, &writer);
+    let writer_key = key(&state, &writer);
+    let sent = tool(
+        &state,
+        Some(&writer_key),
+        "send",
+        json!({"to": reader.id, "text": "the message words"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(sent["status"], "sent", "{sent}");
+    tool(
+        &state,
+        Some(&writer_key),
+        "board",
+        json!({"board": "launch", "mode": "add", "text": "the entry words"}),
+    )
+    .await
+    .unwrap();
+    let reading = running_task(&state, &reader);
+    // no taint can be written now
+    rusqlite::Connection::open(state.home.db_path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER no_taint BEFORE UPDATE OF tainted ON agent_tasks
+             BEGIN SELECT RAISE(ABORT, 'disk trouble'); END;",
+        )
+        .unwrap();
+    let reader_key = key(&state, &reader);
+    let read = tool(
+        &state,
+        Some(&reader_key),
+        "inbox",
+        json!({"mode": "read", "id": sent["id"]}),
+    )
+    .await;
+    assert!(
+        read.as_ref()
+            .is_err_and(|e| !e.contains("the message words")),
+        "{read:?}"
+    );
+    let read = tool(
+        &state,
+        Some(&reader_key),
+        "board",
+        json!({"board": "launch", "mode": "read"}),
+    )
+    .await;
+    assert!(
+        read.as_ref().is_err_and(|e| !e.contains("the entry words")),
+        "{read:?}"
+    );
+    assert!(state
+        .store
+        .agent_task(&reading)
+        .unwrap()
+        .unwrap()
+        .tainted
+        .is_none());
+}
+
 /// THE SENDER IS THE SERVER'S: whatever the arguments claim, a message and
 /// a board entry are filed under the key's agent.
 #[tokio::test]

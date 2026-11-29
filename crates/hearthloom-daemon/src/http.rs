@@ -9422,29 +9422,10 @@ async fn peer_pair(
 
 /// A NEW PAIRING always re-offers from zero — stale cursors from a previous
 /// peer silently pushed nothing to a fresh node (2026-07-18); idempotency
-/// makes this free against a duplicate node.
+/// makes this free against a duplicate node. Every leg's cursors, the one
+/// list unpairing forgets too (`PEER_CURSOR_KEYS`).
 fn reset_cursors_for_new_peer(store: &hearthloom_core::Store) -> anyhow::Result<()> {
-    store.set_consolidation_state("peer_push_cursor", "0")?;
-    store.set_consolidation_state("peer_pull_cursor", "0")?;
-    for key in [
-        "peer_scope_push_ts",
-        "peer_scope_pull_ts",
-        "peer_mirror_ts",
-        "peer_telemetry_push_ts",
-        "peer_telemetry_pull_ts",
-        "peer_notif_push_ts",
-        "peer_notif_pull_ts",
-        "peer_verdict_push_ts",
-        "peer_verdict_pull_ts",
-        "peer_messages_push_ts",
-        "peer_messages_pull_ts",
-        "peer_bus_cursor",
-        "peer_first_sync_notified",
-        "peer_fail_streak",
-    ] {
-        store.set_consolidation_state(key, "")?;
-    }
-    Ok(())
+    store.reset_peer_cursors()
 }
 
 #[cfg(test)]
@@ -9471,6 +9452,78 @@ mod peer_pair_tests {
                 "{key}"
             );
         }
+    }
+
+    /// EVERY LEG STARTS OVER WITH A FRESH PEER: a new pairing and an
+    /// unpairing forget the same cursors — the agents leg (stops,
+    /// clearances, charters, tasks) and the device legs among them — and
+    /// every `peer_…` key the sync code keeps is one of them (a leg's own,
+    /// or a leg's prefix whose push and pull cursors are), or one of the
+    /// few named here that aren't cursors. A new leg whose cursors were left
+    /// out fails here.
+    #[test]
+    fn test_a_new_pairing_and_an_unpairing_forget_every_legs_cursors() {
+        use hearthloom_core::store::PEER_CURSOR_KEYS;
+        // what the peer said of itself, the cycle's outcome and the
+        // owner's pause, and wire fields — none a cursor
+        const NOT_CURSORS: &[&str] = &[
+            "peer_inbound",
+            "peer_last_outcome",
+            "peer_sync_paused",
+            "peer_version",
+            "peer_llm_configured",
+            "peer_informed",
+            "peer_supported",
+        ];
+        for (file, source) in [
+            ("sync.rs", include_str!("sync.rs")),
+            ("bus.rs", include_str!("bus.rs")),
+        ] {
+            for (at, _) in source.match_indices("\"peer_") {
+                let word: String = source[at + 1..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '_')
+                    .collect();
+                let leg = ["push_ts", "pull_ts"]
+                    .iter()
+                    .all(|end| PEER_CURSOR_KEYS.contains(&format!("{word}_{end}").as_str()));
+                assert!(
+                    PEER_CURSOR_KEYS.contains(&word.as_str())
+                        || leg
+                        || NOT_CURSORS.contains(&word.as_str()),
+                    "{file} keeps {word}: add its cursors to PEER_CURSOR_KEYS"
+                );
+            }
+        }
+        for key in ["peer_agents_push_ts", "peer_agents_pull_ts"] {
+            assert!(PEER_CURSOR_KEYS.contains(&key), "{key}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let home = hearthloom_core::paths::Home::at(tmp.path());
+        home.init().unwrap();
+        let store = hearthloom_core::Store::open(&home.db_path()).unwrap();
+        let actor = hearthloom_core::Actor::new("human:test");
+        let set_all = || {
+            for key in PEER_CURSOR_KEYS {
+                store.set_consolidation_state(key, "7").unwrap();
+            }
+        };
+        let left = || -> Vec<&str> {
+            PEER_CURSOR_KEYS
+                .iter()
+                .copied()
+                .filter(|key| store.consolidation_state(key).unwrap().is_some())
+                .collect()
+        };
+        set_all();
+        super::reset_cursors_for_new_peer(&store).unwrap();
+        assert!(left().is_empty(), "a new pairing left {:?}", left());
+        set_all();
+        store
+            .set_peer(&actor, "attic", "https://brain.example.com/")
+            .unwrap();
+        store.remove_peer(&actor).unwrap();
+        assert!(left().is_empty(), "an unpairing left {:?}", left());
     }
 }
 

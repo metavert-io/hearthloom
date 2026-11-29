@@ -428,7 +428,7 @@ fn count_held(
                 &format!(
                     "UPDATE agent_tasks SET held_writes = held_writes + 1, updated_at = {}
                      WHERE id = ?1",
-                    super::agents::task_stamp_sql(2)
+                    super::agents::task_touch_sql(2)
                 ),
                 rusqlite::params![task, now_utc()],
             )?;
@@ -438,7 +438,7 @@ fn count_held(
                 &format!(
                     "UPDATE agent_tasks SET held_writes = held_writes + 1, updated_at = {}
                      WHERE agent_id = ?1 AND finished_at IS NULL AND status = 'running'",
-                    super::agents::task_stamp_sql(2)
+                    super::agents::task_touch_sql(2)
                 ),
                 rusqlite::params![agent, now_utc()],
             )?;

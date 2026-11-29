@@ -1269,7 +1269,8 @@ the design log 2026-07-14.
   the cursor is `page_cursor`); episodes' scope leg by `scope_synced_at`;
   rowid/seq legs (episodes, photos, journal) were already safe. A new
   timestamp leg: add its table to RELAY_STAMPED in a migration and page by
-  synced_at. Last-writer-wins decisions still use the TRUE stamps.
+  synced_at. Last-writer-wins decisions still use the TRUE stamps. Every
+  leg's cursors go in `store::PEER_CURSOR_KEYS` (unpairing and a new pairing forget exactly those; a test checks sync.rs).
 - **PEER-SYNC IS THE DEFAULT FOR EVERY NEW SYSTEM (Jon 2026-08-16,
   recorded as law).** Any new table/subsystem holding user-visible state
   gets a peering leg unless a specific exclusion is decided and written
@@ -1430,9 +1431,10 @@ the design log 2026-07-14.
   (g)). Agent CONFIG routes need owner + vault; approvals need owner
   only (vault too when the task is `sensitive`). Agent configs are
   node-local (secrets in .env.sealed as HEARTHLOOM_AGENT_<ID>_{KEY,TOKEN,
-  HOOK}); policy/tasks/approvals sync (/v1/sync/agents, LWW; every write
-  to a task's row stamps it forward, past its own stamp —
-  `agents.rs::task_stamp_sql`, never a bare `now_utc()`). Harness
+  HOOK}); policy/tasks/approvals sync (/v1/sync/agents, LWW; a write that
+  changes a task's state stamps it forward, past its own stamp —
+  `agents.rs::task_stamp_sql` — and a tool call's count or note never
+  past the clock, `task_touch_sql`; never a bare `now_utc()`). Harness
   callbacks (`/mcp/governance`, `/v1/agents/tasks/{id}/report`,
   `/v1/agents/hook/{agent}`) bypass API-key auth in the middleware and
   check their OWN tokens (per-task in memory, or the sealed hook token).
@@ -1770,7 +1772,7 @@ the design log 2026-07-14.
   sandbox's `denyRead` = the data home, `allowRead` = the scratch folder
   (`envelope::fetch_reads`), and `judge` refuses before any policy every
   call that names a path outside it (`file_path`/`notebook_path`/`path`,
-  links resolved) or an absolute/`..` file pattern (`fetch_reaches_out`);
+  links resolved) or an absolute/`..`/brace/backslash file pattern (`fetch_reaches_out`);
   `run_plan` refuses to start one where the sandbox
   can't hold it, and a fetch's command is refused while nothing holds it
   (or it asks to leave the sandbox); its output is DATA with `output_labels`
@@ -1825,7 +1827,7 @@ the design log 2026-07-14.
   an agent task with `order_id` + `order_slot` and the id
   `order_task_id(order, slot)`, made only if absent — never a random id.
   Only the host fires (`orders::tick`, `Host::Here` + `host`); elsewhere it
-  waits and a quiet host is escalated. A procedure's run is decided only where its agent is kept (`fire` refuses a directory copy: the envelope is node-local). SWITCHING AN ORDER OFF (pause,
+  waits and a quiet host is escalated. A procedure's run is decided only where its agent is hosted now and the order runs (`fire` refuses a directory copy and a row a move left behind: the envelope is node-local). SWITCHING AN ORDER OFF (pause,
   delete, another agent, a move) cancels its runs that haven't started
   (`cancel_unstarted`, denying the approvals they wait on, each stamped past its own), and a resume starts fresh: no slot before
   `resumed_at` runs, and a run keeps the GENERATION it was made in
@@ -2097,7 +2099,7 @@ the design log 2026-07-14.
   can't reach the reader now — the reader's OWN earlier words too — and a
   withheld entry shows neither its section's name nor a proposal's target
   (`entry_json`: writer-chosen words); reading one that isn't the owner's
-  words TAINTS the reader's running tasks (`taint_reader`) — only the
+  words TAINTS the reader's running tasks (`taint_reader`; a taint it can't record withholds the words) — only the
   words of the task running now don't, and only while it is the ONE task
   its agent runs (`from_this_run`: an earlier task's context isn't this
   one's, and an agent's key is shared by its tasks, so with two running a
@@ -2602,8 +2604,8 @@ the design log 2026-07-14.
   default OFF; the key reaches a run only through the fallback seat
   (`Seat::env`), and a subscription run whose init event shows any
   `apiKeySource` but `none` is killed before it spends. A run that hit a
-  limit restarts only when it used nothing outside `LOOK_ONLY` — a run
-  that changed something must not run twice. Waiting reasons live in the
+  limit restarts only when it used nothing outside `LOOK_ONLY` (`inbox`
+  counts only in mode `list`) — a run that changed something must not run twice. Waiting reasons live in the
   queued task's `error` (prefix `waiting`), written only when they change
   (every write syncs).
 - **AN UPGRADE SETS THE KEPT KEY'S SCOPES (0.5.84).** `install_from_dir`

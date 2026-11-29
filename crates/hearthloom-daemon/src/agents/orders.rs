@@ -1271,7 +1271,7 @@ pub fn fire(
     hits: Option<&Hits>,
 ) -> Result<Option<AgentTaskRow>> {
     let actor = Actor::new(ORIGIN);
-    let Some(host) = order.host.as_deref() else {
+    let Some(host_id) = order.host.as_deref() else {
         return Ok(None);
     };
     let slot = order_slot(kind, at);
@@ -1285,14 +1285,20 @@ pub fn fire(
             // node-local, and the directory's copy of an agent kept on
             // another node carries none — read as the open default, an
             // enforced, offline run would be decided as unenforced and its
-            // output labelled outside text. Only a node that keeps the
-            // agent decides one.
-            let here = state.store.agent(&agent.id)?.ok_or_else(|| {
-                anyhow!(
-                    "its agent lives on another node — run its procedure there, where its \
-                     envelope is"
-                )
-            })?;
+            // output labelled outside text. Only the node that hosts the
+            // agent now, and that the order runs on, decides one (as
+            // `switch_on_here` and `tick` tell "here"): a row a move left
+            // behind (`Host::Leaving`) holds the envelope and the sandbox
+            // of a node the agent no longer runs on.
+            let here = match host(state, &agent.id) {
+                Host::Here(here) | Host::Disabled(here) if host_id == super::node_id(state) => here,
+                _ => {
+                    return Err(anyhow!(
+                        "its agent lives on another node — run its procedure there, where its \
+                         envelope is"
+                    ))
+                }
+            };
             let env = super::envelope::Envelope::of(&here);
             (
                 procedure::classes(&env, &procedure::hold(&env)),
@@ -1307,7 +1313,7 @@ pub fn fire(
         &OrderTask {
             order_id: &order.id,
             agent_id: &agent.id,
-            host,
+            host: host_id,
             slot: &slot,
             request: &order.objective,
             brief: &brief,

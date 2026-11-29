@@ -1340,7 +1340,7 @@ impl Store {
             &format!(
                 "UPDATE agent_tasks SET tainted = ?2, updated_at = {}
                  WHERE id = ?1 AND (tainted IS NULL OR tainted = '')",
-                task_stamp_sql(3)
+                task_touch_sql(3)
             ),
             rusqlite::params![id, why, now_utc()],
         )? > 0;
@@ -1361,7 +1361,7 @@ impl Store {
                         &format!(
                             "UPDATE agent_tasks SET taint_labels = ?2, updated_at = {}
                              WHERE id = ?1",
-                            task_stamp_sql(3)
+                            task_touch_sql(3)
                         ),
                         rusqlite::params![id, serde_json::to_string(&labels)?, now_utc()],
                     )?;
@@ -1401,7 +1401,7 @@ impl Store {
         conn.execute(
             &format!(
                 "UPDATE agent_tasks SET taint_labels = ?2, updated_at = {} WHERE id = ?1",
-                task_stamp_sql(3)
+                task_touch_sql(3)
             ),
             rusqlite::params![id, serde_json::to_string(&labels)?, now_utc()],
         )?;
@@ -1445,7 +1445,7 @@ fn append_task_log_in(
             "UPDATE agent_tasks SET {column} = json_insert({column}, '$[#]', json(?2)),
                  updated_at = {stamp}
              WHERE id = ?1 AND json_array_length({column}) < 200",
-            stamp = task_stamp_sql(3)
+            stamp = task_touch_sql(3)
         ),
         rusqlite::params![id, entry.to_string(), now_utc()],
     )?;
@@ -1482,7 +1482,7 @@ impl Store {
         conn.execute(
             &format!(
                 "UPDATE agent_tasks SET actions = actions + 1, updated_at = {} WHERE id = ?1",
-                task_stamp_sql(2)
+                task_touch_sql(2)
             ),
             rusqlite::params![id, now_utc()],
         )?;
@@ -2250,11 +2250,35 @@ fn publish_on(
 /// task made, given its chain, then set waiting — would otherwise tie, and
 /// a write after one stamped ahead of the clock would go back, so a peer
 /// that read the row between them would keep the earlier state for good.
-/// Every write to a task's row stamps it this way.
+/// Every write that changes a task's STATE stamps it this way — its status
+/// (a cancel, a start, an end), its chain and its claim, its output labels,
+/// its brief; the counts and notes a run's tool calls add use
+/// `task_touch_sql`.
 pub(super) fn task_stamp_sql(now: usize) -> String {
     format!(
         "CASE WHEN ?{now} > updated_at THEN ?{now}
               ELSE COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?{now})
+         END"
+    )
+}
+
+/// A COUNT OR A NOTE A RUN'S TOOL CALLS ADD — an action counted, an input
+/// or output noted, a taint or a label, a held write — stamps the row the
+/// later of `?{now}` and its own stamp: never back, and never further
+/// ahead of the clock. A busy run makes several such writes a second, and each a second
+/// past the last would carry the row minutes ahead of every clock, so a
+/// cancel made on another node later would lose to it (the agents leg
+/// takes only a newer row). One that ties with what a peer read reaches it
+/// with the next write in a later second, or with the task's next state
+/// change (`task_stamp_sql`, past it) — but once the task has ENDED
+/// nothing comes after it, so then it stamps past its own as a state change
+/// does. A stamp that can't be read gives way to now.
+pub(super) fn task_touch_sql(now: usize) -> String {
+    format!(
+        "CASE WHEN ?{now} > updated_at THEN ?{now}
+              WHEN status IN ('done','failed','cancelled','refused')
+                  THEN COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at, '+1 second'), ?{now})
+              ELSE COALESCE(strftime('%Y-%m-%dT%H:%M:%SZ', updated_at), ?{now})
          END"
     )
 }
@@ -3275,6 +3299,66 @@ mod tests {
             b.agent_task(&act.id).unwrap().unwrap().error.as_deref(),
             Some("waiting: for the fetch")
         );
+    }
+
+    /// A BUSY RUN NEVER CARRIES ITS TASK'S STAMP AHEAD OF THE CLOCK: many
+    /// tool calls in one second — actions counted, inputs and outputs noted,
+    /// taints, labels — leave the stamp at most a second or two past now
+    /// (`task_touch_sql`), so a cancel the owner makes on another node a
+    /// moment later wins on both nodes.
+    #[test]
+    fn test_a_busy_runs_counts_never_outrun_a_cancel_made_later_elsewhere() {
+        let a = store();
+        let b = store();
+        let task = a
+            .create_agent_task(&actor(), None, None, "r", "b", &[], None, false)
+            .unwrap();
+        a.start_agent_task_run(&actor(), &task.id, "claude_code", None, None)
+            .unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        for i in 0..40 {
+            let page = format!("page {i}");
+            a.bump_agent_task_actions(&task.id).unwrap();
+            a.add_agent_task_input(&task.id, &page, "WebFetch").unwrap();
+            a.add_agent_task_output(&task.id, "note", &format!("nt_{i:03}"))
+                .unwrap();
+            a.taint_agent_task(
+                &task.id,
+                "a web page",
+                Some(&ContentLabel::outside(&page, true)),
+            )
+            .unwrap();
+            a.label_agent_task(
+                &task.id,
+                &ContentLabel::board_read(&format!("bd_{i:03}"), &page, "area:work", "work"),
+            )
+            .unwrap();
+        }
+        let held = a.agent_task(&task.id).unwrap().unwrap();
+        assert_eq!(held.actions, 40);
+        let soon = (chrono::Utc::now() + chrono::Duration::seconds(2))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        assert!(
+            held.updated_at <= soon,
+            "{} runs ahead of the clock ({soon})",
+            held.updated_at
+        );
+        // the owner cancels it on the other node, a moment later
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        b.set_agent_task_status(&actor(), &task.id, "cancelled", None, None, None)
+            .unwrap();
+        a.agents_sync_apply(&b.agents_sync_export("").unwrap())
+            .unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        for node in [&a, &b] {
+            assert_eq!(
+                node.agent_task(&task.id).unwrap().unwrap().status,
+                "cancelled"
+            );
+        }
     }
 
     /// A TASK'S HELD COUNT ONLY GROWS, ON EVERY NODE (v81): it is merged from

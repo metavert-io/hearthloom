@@ -1796,6 +1796,59 @@ async fn test_a_fetch_reads_only_its_scratch_folder() {
     }
 }
 
+/// A FETCH'S FILE PATTERN NAMES ONLY WHAT IT SAYS: a `Glob` pattern or a
+/// `Grep` glob holding a brace (`{..,x}/*` expands to `../*`, `{/,x}…` to a
+/// root) or a backslash (an escape) is refused before any policy, even with
+/// every kind of action set to "do it"; a plain one in the scratch folder
+/// still goes.
+#[tokio::test]
+async fn test_a_fetch_pattern_never_reaches_out_through_braces_or_escapes() {
+    let (state, tmp) = state();
+    envelope::pretend_sandbox_for_test(Some(true));
+    every_action_automatic(&state);
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    new_agent(&state, "Fetcher", "claude_code", json!({"workdir": work}));
+    new_agent(&state, "Doer", "claude_code", json!({"workdir": work}));
+    let cards = chain::propose(
+        &state,
+        "Fetcher",
+        "fetch the notes",
+        "Doer",
+        "use them",
+        &[],
+    )
+    .unwrap();
+    let fetch_id = cards["fetch"]["task"]["id"].as_str().unwrap().to_string();
+    state
+        .store
+        .set_agent_task_status(&owner(), &fetch_id, "running", None, None, None)
+        .unwrap();
+    std::fs::create_dir_all(envelope::scratch_dir(&state, &fetch_id)).unwrap();
+    for (tool, input) in [
+        ("Glob", json!({"pattern": "{..,zz}/**"})),
+        ("Glob", json!({"pattern": "{/,zz}Users/*"})),
+        ("Glob", json!({"pattern": "notes/{.,.}{.,.}/*.json"})),
+        ("Glob", json!({"pattern": "\\.\\./*.json"})),
+        (
+            "Grep",
+            json!({"pattern": "Bearer", "glob": "{..,zz}/*.json"}),
+        ),
+        ("Grep", json!({"pattern": "Bearer", "glob": "..\\*.json"})),
+    ] {
+        let (ok, why) = tool_permission(&state, &fetch_id, tool, &input).await;
+        assert!(!ok && why.contains("scratch"), "{tool} {input}: {why}");
+    }
+    for (tool, input) in [
+        ("Glob", json!({"pattern": "**/*.html"})),
+        ("Grep", json!({"pattern": "notes", "glob": "*.html"})),
+    ] {
+        let (ok, why) = tool_permission(&state, &fetch_id, tool, &input).await;
+        assert!(ok, "{tool} {input}: {why}");
+    }
+    envelope::pretend_sandbox_for_test(None);
+}
+
 /// A fetch task or chain is made only while every node of the owner's
 /// seen lately knows presets — the hub a task passes through included: an
 /// older hub keeps only the columns its build knows, and the fetch task
