@@ -76,7 +76,11 @@ fn write_mcp_config(
             "headers": {"Authorization": format!("Bearer {token}")},
         }),
     );
-    if let Some(key) = super::secret(&agent.id, "KEY") {
+    // An agent cleared for none of the record gets no memory server, even
+    // if a key was left behind (its key is refused anyway — clearance.rs)
+    if let Some(key) =
+        super::secret(&agent.id, "KEY").filter(|_| super::may_read_memory(state, &agent.id))
+    {
         servers.insert(
             "hearthloom".into(),
             json!({

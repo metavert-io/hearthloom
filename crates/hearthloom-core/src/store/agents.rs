@@ -24,6 +24,7 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use super::clearance::ContentLabel;
 use super::{record_mutation, Actor, Store};
 use crate::time::now_utc;
 use crate::unseen;
@@ -257,6 +258,25 @@ pub struct AgentTaskRow {
     /// Everything it wrote: `[{kind, id, at}]` (a proposal, a note…).
     #[serde(default)]
     pub outputs: Value,
+    /// The labels of the outside text that tainted it (v74, store
+    /// `clearance.rs`) — where it came from, who wrote it — beside the
+    /// reason string in `tainted`, so a later phase can tell trusted
+    /// chains apart. Recording them changes no decision.
+    #[serde(default)]
+    pub taint_labels: Vec<ContentLabel>,
+    /// Why the brief Ask wrote was cut back to the owner's own words (the
+    /// flow check refused what it drew on, for this agent's clearance);
+    /// None = sent as written.
+    #[serde(default)]
+    pub brief_limited: Option<String>,
+    /// The labels of what the brief carries (v74): the owner's words, and
+    /// Ask's text with everything it drew on, or the memories a cut-back
+    /// brief names. The runner checks them again, read fresh, against the
+    /// agent's clearance right before it hands the brief over (daemon
+    /// `agents::clearance::brief_at_dispatch`). Empty = not recorded (an
+    /// older node made the task): read as Ask's own text.
+    #[serde(default)]
+    pub brief_labels: Vec<ContentLabel>,
 }
 
 /// Task lifecycle. `proposed` waits for the user's go (ask-first);
@@ -288,7 +308,8 @@ fn row_to_agent(row: &rusqlite::Row) -> rusqlite::Result<AgentRow> {
 const AGENT_COLS: &str =
     "id, name, harness, config, secret_name, key_id, enabled, created_at, updated_at";
 const TASK_COLS: &str = "id, ask_id, agent_id, request, brief, classes, tainted, sensitive, status,
-     result, error, node, actions, created_at, updated_at, inputs, outputs";
+     result, error, node, actions, created_at, updated_at, inputs, outputs, taint_labels,
+     brief_limited, brief_labels";
 
 fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow> {
     Ok(AgentTaskRow {
@@ -309,12 +330,25 @@ fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow> {
         updated_at: row.get(14)?,
         inputs: serde_json::from_str(&row.get::<_, String>(15)?).unwrap_or_else(|_| json!([])),
         outputs: serde_json::from_str(&row.get::<_, String>(16)?).unwrap_or_else(|_| json!([])),
+        taint_labels: serde_json::from_str(&row.get::<_, String>(17)?).unwrap_or_default(),
+        brief_limited: row.get(18)?,
+        // labels that can't be read let nothing through (fail closed)
+        brief_labels: serde_json::from_str(&row.get::<_, String>(19)?).unwrap_or_else(|_| {
+            vec![ContentLabel::unlabeled(
+                "a brief whose labels couldn't be read",
+                false,
+            )]
+        }),
     })
 }
 
 fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
 }
+
+/// The agent that reads with a key — run for every request by a scoped
+/// key that names no agent, so it searches `idx_agents_key_id` (v74).
+const AGENT_HOLDING_KEY_SQL: &str = "SELECT id FROM agents WHERE key_id = ?1 LIMIT 1";
 
 /// Config keys an agent may carry (non-secret). Anything else is dropped.
 const CONFIG_KEYS: &[&str] = &[
@@ -352,6 +386,16 @@ impl Store {
         ))?;
         let rows = stmt.query_map([], row_to_agent)?;
         rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// The agent configured here that reads with this key (its `key_id`),
+    /// if any — one lookup on `idx_agents_key_id`, for the request path
+    /// (a key minted before keys named their agent).
+    pub fn agent_holding_key(&self, key_id: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        conn.query_row(AGENT_HOLDING_KEY_SQL, [key_id], |r| r.get(0))
+            .optional()
             .map_err(Into::into)
     }
 
@@ -439,14 +483,45 @@ impl Store {
         Ok(())
     }
 
+    /// Forget which key an agent reads with (its key was revoked: an
+    /// agent cleared for none of the record holds none).
+    pub fn clear_agent_key(&self, id: &str) -> Result<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE agents SET key_id = NULL, updated_at = ?2 WHERE id = ?1 AND key_id IS NOT NULL",
+            rusqlite::params![id, now_utc()],
+        )?;
+        Ok(())
+    }
+
     pub fn delete_agent(&self, actor: &Actor, id: &str) -> Result<Option<AgentRow>> {
+        self.remove_agent(actor, id, true)
+    }
+
+    /// Forget an agent that moved to another node: its configuration goes,
+    /// its governance row stays. The policy and clearance there belong to
+    /// an agent that still exists, and a change the owner made here after
+    /// the move was packed reaches the new host only on that row (the
+    /// agents leg, by the clearance's own stamp).
+    pub fn release_agent(&self, actor: &Actor, id: &str) -> Result<Option<AgentRow>> {
+        self.remove_agent(actor, id, false)
+    }
+
+    fn remove_agent(
+        &self,
+        actor: &Actor,
+        id: &str,
+        with_governance: bool,
+    ) -> Result<Option<AgentRow>> {
         let Some(agent) = self.agent(id)? else {
             return Ok(None);
         };
         let conn = self.lock();
         super::journal_row(&conn, actor, "agent", "agents", id, "delete")?;
         conn.execute("DELETE FROM agents WHERE id = ?1", [id])?;
-        conn.execute("DELETE FROM governance WHERE id = ?1", [id])?;
+        if with_governance {
+            conn.execute("DELETE FROM governance WHERE id = ?1", [id])?;
+        }
         record_mutation(
             &conn,
             actor,
@@ -553,6 +628,39 @@ impl Store {
         tainted: Option<&str>,
         sensitive: bool,
     ) -> Result<AgentTaskRow> {
+        self.create_agent_task_labelled(
+            actor,
+            ask_id,
+            agent_id,
+            request,
+            brief,
+            classes,
+            tainted,
+            sensitive,
+            &[],
+            None,
+            &[],
+        )
+    }
+
+    /// `create_agent_task` with the labels of the outside text that
+    /// tainted it, why its brief was cut back (if it was), and the labels
+    /// of what the brief carries.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_agent_task_labelled(
+        &self,
+        actor: &Actor,
+        ask_id: Option<&str>,
+        agent_id: Option<&str>,
+        request: &str,
+        brief: &str,
+        classes: &[String],
+        tainted: Option<&str>,
+        sensitive: bool,
+        taint_labels: &[ContentLabel],
+        brief_limited: Option<&str>,
+        brief_labels: &[ContentLabel],
+    ) -> Result<AgentTaskRow> {
         let classes: Vec<String> = classes
             .iter()
             .map(|c| {
@@ -570,8 +678,9 @@ impl Store {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO agent_tasks (id, ask_id, agent_id, request, brief, classes, tainted,
-                 sensitive, status, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'proposed', ?9, ?9)",
+                 sensitive, status, created_at, updated_at, taint_labels, brief_limited,
+                 brief_labels)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'proposed', ?9, ?9, ?10, ?11, ?12)",
             rusqlite::params![
                 id,
                 ask_id,
@@ -582,12 +691,44 @@ impl Store {
                 tainted,
                 sensitive as i64,
                 now,
+                serde_json::to_string(&capped_labels(taint_labels))?,
+                brief_limited,
+                serde_json::to_string(&brief_labels_kept(brief_labels))?,
             ],
         )?;
         super::journal_row(&conn, actor, "agent_task", "agent_tasks", &id, "create")?;
         drop(conn);
         self.agent_task(&id)?
             .ok_or_else(|| anyhow!("task vanished after write"))
+    }
+
+    /// Replace a task's brief before it is handed over (the dispatch check
+    /// cut it back): the new text, why, and the labels of what it carries
+    /// now. Journaled; the stamp moves so the card on every node says so.
+    pub fn set_agent_task_brief(
+        &self,
+        actor: &Actor,
+        id: &str,
+        brief: &str,
+        brief_limited: Option<&str>,
+        brief_labels: &[ContentLabel],
+    ) -> Result<AgentTaskRow> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE agent_tasks SET brief = ?2, brief_limited = ?3, brief_labels = ?4,
+                 updated_at = ?5
+             WHERE id = ?1",
+            rusqlite::params![
+                id,
+                brief.chars().take(8000).collect::<String>(),
+                brief_limited,
+                serde_json::to_string(&brief_labels_kept(brief_labels))?,
+                now_utc(),
+            ],
+        )?;
+        super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+        drop(conn);
+        self.agent_task(id)?.ok_or_else(|| anyhow!("no such task"))
     }
 
     pub fn agent_task(&self, id: &str) -> Result<Option<AgentTaskRow>> {
@@ -702,18 +843,47 @@ impl Store {
             .ok_or_else(|| anyhow!("task vanished after write"))
     }
 
-    /// Count one more action against the task's limit; returns the count.
     /// Mark a task as having read content the owner didn't write, part-way
     /// through its run. The first reason stays (later approvals quote it);
-    /// an already tainted task is left as it is. True when this call
-    /// tainted it. The stamp moves so the change reaches the other nodes.
-    pub fn taint_agent_task(&self, id: &str, why: &str) -> Result<bool> {
+    /// an already tainted task keeps its reason. True when this call
+    /// tainted it. The label of what was read is recorded either way
+    /// (`taint_labels`, each once, at most `MAX_TAINT_LABELS`): the reason
+    /// says why approvals ask, the labels say what came in. The stamp
+    /// moves so the change reaches the other nodes. `decide` reads only
+    /// `tainted`, so a label changes no decision.
+    pub fn taint_agent_task(
+        &self,
+        id: &str,
+        why: &str,
+        label: Option<&ContentLabel>,
+    ) -> Result<bool> {
         let conn = self.lock();
-        Ok(conn.execute(
+        let tainted = conn.execute(
             "UPDATE agent_tasks SET tainted = ?2, updated_at = ?3
              WHERE id = ?1 AND (tainted IS NULL OR tainted = '')",
             rusqlite::params![id, why, now_utc()],
-        )? > 0)
+        )? > 0;
+        if let Some(label) = label {
+            let current: Option<String> = conn
+                .query_row(
+                    "SELECT taint_labels FROM agent_tasks WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(current) = current {
+                let mut labels: Vec<ContentLabel> =
+                    serde_json::from_str(&current).unwrap_or_default();
+                if !labels.contains(label) && labels.len() < MAX_TAINT_LABELS {
+                    labels.push(label.clone());
+                    conn.execute(
+                        "UPDATE agent_tasks SET taint_labels = ?2, updated_at = ?3 WHERE id = ?1",
+                        rusqlite::params![id, serde_json::to_string(&labels)?, now_utc()],
+                    )?;
+                }
+            }
+        }
+        Ok(tainted)
     }
 
     /// Note one more outside thing a task read (`inputs`, capped at 200).
@@ -771,6 +941,7 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Count one more action against the task's limit; returns the count.
     pub fn bump_agent_task_actions(&self, id: &str) -> Result<i64> {
         let conn = self.lock();
         conn.execute(
@@ -1149,6 +1320,8 @@ impl Store {
     /// never reopened by a stale pending copy (its stamp is newer).
     pub fn agents_sync_apply(&self, batch: &Value) -> Result<usize> {
         const TABLES: &[(&str, &str, &[&str])] = &[
+            // the clearance beside the policy has its own stamp and is
+            // applied apart, below (`clearance_lww`)
             ("governance", "governance", &["id", "policy", "updated_at"]),
             (
                 "nodes",
@@ -1201,6 +1374,9 @@ impl Store {
                     "inputs",
                     "outputs",
                     "harness",
+                    "taint_labels",
+                    "brief_limited",
+                    "brief_labels",
                 ],
             ),
             (
@@ -1237,6 +1413,23 @@ impl Store {
                 {
                     continue;
                 }
+                // Only the columns the sender sent (wire-compat per field):
+                // a peer from before a column existed leaves it as it is
+                // here — an older node's policy change must not wipe an
+                // agent's clearance back to the default — and a new row
+                // takes the column's default. Except a task's `harness`: a
+                // node that doesn't keep it can have started the run again
+                // on another harness, so its row leaves the harness unknown
+                // (NULL — store/owned.rs then lets the run go on until it is
+                // closed), never the one kept here before.
+                const UNKNOWN_WHEN_UNSENT: &[(&str, &str)] = &[("agent_tasks", "harness")];
+                let cols: Vec<&str> = cols
+                    .iter()
+                    .copied()
+                    .filter(|c| {
+                        row.get(*c).is_some() || UNKNOWN_WHEN_UNSENT.contains(&(*table, *c))
+                    })
+                    .collect();
                 let values: Vec<rusqlite::types::Value> = cols
                     .iter()
                     .map(|c| match row.get(*c) {
@@ -1267,11 +1460,67 @@ impl Store {
                     ),
                     rusqlite::params_from_iter(values.iter()),
                 )?;
+                // an agent's clearance: last-writer-wins by ITS stamp, so a
+                // policy edit made elsewhere (a newer `updated_at` over a
+                // row that never held the clearance) can't wipe it, and a
+                // clearance change can't undo a newer policy. A sender
+                // that sends no stamp (a node from before clearances)
+                // leaves it as it is.
+                if *table == "governance" {
+                    if let (Some(id), Some(raw), Some(at)) = (
+                        row.get("id").and_then(|v| v.as_str()),
+                        row.get("clearance").and_then(|v| v.as_str()),
+                        row.get("clearance_at").and_then(|v| v.as_str()),
+                    ) {
+                        applied += super::clearance::clearance_lww(&tx, id, raw, at)?;
+                    }
+                }
             }
         }
         tx.commit()?;
         Ok(applied)
     }
+}
+
+/// The most taint labels kept on one task.
+pub const MAX_TAINT_LABELS: usize = 100;
+
+fn capped_labels(labels: &[ContentLabel]) -> Vec<ContentLabel> {
+    let mut out: Vec<ContentLabel> = Vec::new();
+    for label in labels {
+        if out.len() >= MAX_TAINT_LABELS {
+            break;
+        }
+        if !out.contains(label) {
+            out.push(label.clone());
+        }
+    }
+    out
+}
+
+/// The most labels Ask's own brief may rest on. A brief is checked again
+/// at dispatch from its labels, so every one of them is kept: an ask that
+/// read more than this hands on a cut-back brief instead
+/// (daemon agents/clearance.rs `brief_for`).
+pub const MAX_BRIEF_LABELS: usize = 400;
+
+/// The labels kept with a brief, once each. Every label but the owner's
+/// own words is kept, however many: a dependency left out would not be
+/// read again at dispatch, and a memory moved into the vault while the
+/// task waited would still go out. The owner's words never change and
+/// always pass, so only they stop at the cap.
+fn brief_labels_kept(labels: &[ContentLabel]) -> Vec<ContentLabel> {
+    let mut out: Vec<ContentLabel> = Vec::new();
+    for label in labels {
+        if out.contains(label) {
+            continue;
+        }
+        if label.kind == super::clearance::OWNER_WORDS && out.len() >= MAX_BRIEF_LABELS {
+            continue;
+        }
+        out.push(label.clone());
+    }
+    out
 }
 
 /// The most of an approval's detail kept, in characters. An action's whole
@@ -1392,6 +1641,30 @@ mod tests {
     }
     fn actor() -> Actor {
         Actor::new("human:test")
+    }
+
+    /// The request path's key lookup searches an index, never the table.
+    #[test]
+    fn test_the_key_lookup_searches_an_index() {
+        let s = store();
+        let conn = s.lock();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {AGENT_HOLDING_KEY_SQL}"))
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(["key"], |r| r.get(3))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("USING INDEX idx_agents_key_id")),
+            "{plan:?}"
+        );
+        assert!(
+            plan.iter().all(|step| !step.starts_with("SCAN")),
+            "{plan:?}"
+        );
     }
 
     #[test]
@@ -1855,5 +2128,55 @@ mod tests {
         a.agents_sync_apply(&b.agents_sync_export("").unwrap())
             .unwrap();
         assert_eq!(a.agent_directory().unwrap()[0].2, "Mac mini");
+    }
+
+    /// A task row from a node that keeps no harness (it has no column for
+    /// it) leaves the harness unknown — that node may have started the run
+    /// again on another one — while the columns it doesn't know of either,
+    /// the labels, stay as they are here.
+    #[test]
+    fn test_a_task_row_without_a_harness_leaves_it_unknown() {
+        let a = store();
+        let task = a
+            .create_agent_task_labelled(
+                &actor(),
+                None,
+                None,
+                "r",
+                "b",
+                &[],
+                Some("read outside text"),
+                false,
+                &[ContentLabel::unlabeled("a raw query", false)],
+                None,
+                &[],
+            )
+            .unwrap();
+        a.start_agent_task_run(&actor(), &task.id, "claude_code", None, None)
+            .unwrap();
+        let harness = |s: &Store| -> Option<String> {
+            s.lock()
+                .query_row(
+                    "SELECT harness FROM agent_tasks WHERE id = ?1",
+                    [&task.id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert_eq!(harness(&a).as_deref(), Some("claude_code"));
+        let mut row = a.agents_sync_export("").unwrap()["tasks"][0].clone();
+        let obj = row.as_object_mut().unwrap();
+        for c in ["harness", "taint_labels", "brief_limited", "brief_labels"] {
+            obj.remove(c);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        obj.insert("updated_at".into(), json!(now_utc()));
+        a.agents_sync_apply(&json!({ "tasks": [row] })).unwrap();
+        assert_eq!(harness(&a), None, "the run's harness can't be told");
+        assert_eq!(
+            a.agent_task(&task.id).unwrap().unwrap().taint_labels.len(),
+            1,
+            "a column the sender doesn't know of stays"
+        );
     }
 }

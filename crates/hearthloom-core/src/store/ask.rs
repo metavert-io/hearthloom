@@ -110,9 +110,12 @@ impl Store {
             None => 0,
         };
         let sensitive = if open { 1 } else { existing };
+        // `asked_by`: every caller names the asker from the request's
+        // authentication (http.rs `write_actor`, or the owner-only stream),
+        // never the request body — what `ask_asked_by` vouches for
         conn.execute(
-            "INSERT INTO ask_log (id, ts, actor, question, sensitive, thread)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO ask_log (id, ts, actor, question, sensitive, thread, asked_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?3)",
             rusqlite::params![id, now_utc(), actor.actor, question, sensitive, thread],
         )?;
         if let (true, Some(root)) = (open, thread) {
@@ -386,6 +389,21 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Who asked this turn, as the server named it (`asked_by`, v74): a
+    /// person's `human:…` or another key's `agent:key:…`. None for a turn
+    /// recorded before v74 — its `actor` is whatever the request said, so
+    /// nothing vouches for it — or an unknown id. Reads past the vault
+    /// guard, like `ask_turns_tainted`: callers already hold the turn.
+    pub fn ask_asked_by(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row("SELECT asked_by FROM ask_log WHERE id = ?1", [id], |row| {
+                row.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten())
     }
 
     pub fn ask_get(&self, id: &str) -> Result<Option<AskRecord>> {

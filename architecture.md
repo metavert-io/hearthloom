@@ -701,7 +701,7 @@ The vault is **per viewer**. An unlock belongs to whoever made it — one
 signed-in browser session, one API key, or (on a node with no login) the
 keyless local caller — and only that viewer's reads see private rows.
 Each request runs with its viewer in a thread-local read scope
-(`ReadScope`, next to the area filter), carried into blocking work and
+(`ReadScope`, next to the compartment filter), carried into blocking work and
 spawned tasks by the daemon's `scoped.rs`; work without a viewer —
 consolidation passes, sync — reads locked. While a viewer's vault is
 locked it can move things into the vault but not out of it: relabels
@@ -741,7 +741,82 @@ Three rules sit above the lock state:
   capture) and reaches only a default-deny route table; it can expire,
   is rate-capped, never sees private material (it can't unlock), and
   everything it writes is attributed to it and can be undone. An agent
-  can request a scoped key and the owner approves it.
+  can request a scoped key and the owner approves it. A scoped key's
+  reads can be limited to **compartments** (`store/compartments.rs`): life
+  areas (`area:work`, the older `grants.areas` form), sources
+  (`source:substack`) and Projects (`project:<name>`, the project and the
+  repos the owner put under it — named by the Project's name, which every
+  node knows it by, and resolved to each node's own entities, merges
+  included; a name a node doesn't hold admits nothing there, and only the
+  owner renames a Project. Putting a repo under a Project is node-local,
+  like the graph's edges, so elsewhere the compartment admits the
+  Project's own links only — naming the repo as well clears it on every
+  node), admitted as a union and never the vault. The
+  filter rides in the same thread-local read scope as the viewer;
+  episode reads apply all three kinds (`Store::episode_guard`), rows that
+  carry only a life area (entities, notes, tasks, edges) apply the areas
+  alone, and raw SQL and Ask are refused under it.
+
+### Agents: clearance, labels and the flow check
+
+Every agent has a **clearance** (v74, `store/clearance.rs`), stored beside
+its policy override in `governance`, synced and journaled with it under a
+stamp of its own (`clearance_at`: a clearance change and a policy edit
+each win or lose by their own time, and a moved agent's clearance is
+settled by the stamp it travelled with; the node it left keeps the
+agent's governance row, so a change made there mid-move still syncs), and
+changed only by the owner with the vault open: `memory` is `all`
+(everything but the vault — the default, what agents could read before),
+`compartments` (a list, as above) or `none` (no key at all; still
+orchestrated, but told only the owner's words); `talk` and `boards` name
+the agents it may message and the boards it may use (empty; later phases
+use them). The vault never reaches an agent at any level.
+
+Content moving toward an agent carries a **label**, computed from the
+record when asked, never stored per row: its compartments (area, source,
+linked Projects), who wrote it (`episode_origin`'s writer, a note's
+writer) and whether outside text reached it (the same judgement as the
+taint checks, "this source is mine" included). **One function,
+`flow_check(labels, clearance, channel)`, decides** whether it may reach
+the agent:
+
+- the agent's own reads — its key is bound to it (`grants.agent`), and the
+  middleware enters its current clearance as the request's compartment
+  filter, the set form of the same rule (`none` refuses the key; a key
+  with a limit of its own reads only what both admit), resolved once per
+  request; MCP checks every returned memory and entity again, under that
+  same access, as a backstop. A key is taken away only for a clearance
+  that reads as `none` — one this build can't read only refuses it;
+- briefs — when Ask hands work on (only for a question the owner asked:
+  another key's question is outside text, never the owner's words, and so
+  is an earlier turn recorded before the server noted who asked —
+  `ask_log.asked_by`), everything the ask read (re-derived from its
+  trace, earlier turns included) is labelled and checked; a brief that
+  drew on more than the agent may see is replaced by the owner's own
+  words, plus — for an agent with memory — references to the memories it
+  may read, looked up as the agent would read them, and the task card
+  says so. The labels of what a brief carries stay on the task, every one
+  of them, and the runner checks them again, read fresh, against the
+  agent's clearance right before every start, so a clearance narrowed (or
+  a memory moved into the vault) while the task waited still holds. What
+  can't be read again then can't be in Ask's own brief: record content
+  with no id (a raw query, the graph's names — a traverse, or the people
+  and relations a day's view shows — a clipped result), or more
+  than a task keeps labels for — such a brief is cut back at once;
+- later: messages between agents (`Channel::Message`, the sender's `talk`)
+  and board entries (`Channel::Board`).
+
+A Project compartment admits the Project's memories and those of the
+Projects the owner put under it (the owner's latest word on the pair
+counts across merges of either); a `contains` edge an import asserts
+widens nothing, and neither does an attach recorded before v74 (whose
+writer the request named) until the owner attaches it again. An attach
+is recorded on the node where it was made, so another node counts it
+only once the owner attaches there too.
+
+The taint rule is unchanged; a task (and an ask) now also records the
+labels of the outside text that tainted it (`taint_labels`), so a later
+phase can tell trusted chains apart.
 - **The browser rule**: cross-origin access (CORS) is granted only to
   requests carrying a bearer key. A keyless request that a page on
   another site made (`Sec-Fetch-Site`, or a foreign `Origin`) is refused
@@ -966,7 +1041,11 @@ history are in `CLAUDE.md` and the design log.
 - Every new read query carries the scope guard.
 - Whose words a text is gets decided at check time, through one judge
   (`OwnedWords`) — never by rewriting stored trust.
-- Private never reaches a cloud pass or a persisted artifact.
+- Private never reaches a cloud pass or a persisted artifact — or an
+  agent, at any clearance.
+- Content reaches an agent only through the one flow check
+  (`flow_check`): its key's reads, its briefs, and later its messages and
+  boards. A new path that hands an agent content calls it.
 - Enforcement lives in the store and the tool layer, not in a prompt.
 
 **Cognition**

@@ -4531,6 +4531,7 @@ async function askShowTask(card) {
         ${c.depth && ag.DEPTH[c.depth] ? `<span class="agent-depth" data-depth="${esc(c.depth)}" title="${esc(ag.DEPTH[c.depth][1])}">${esc(ag.DEPTH[c.depth][0])}</span>` : ""}
         <span class="agent-status-tag" data-status="${esc(t.status)}">${esc(statusText)}</span></div>
       <details><summary class="meta">what it was asked to do</summary><div class="md">${md(t.brief)}</div></details>
+      ${t.brief_limited ? `<p class="meta agent-limited">🔒 ${esc(t.brief_limited)}</p>` : ""}
       <div>${(t.classes || []).map((cl) => `<span class="task-tag plain-tag">${esc(ag.CLASS_LABEL[cl] || cl)}</span>`).join(" ")}</div>
       ${t.status === "refused" && t.error ? `<p class="meta">${esc(t.error)}</p>` : ""}
       ${t.status === "queued" && t.error?.startsWith("waiting") ? `<p class="meta">⏸ ${esc(t.error.replace(/^waiting: /, ""))}</p>` : ""}

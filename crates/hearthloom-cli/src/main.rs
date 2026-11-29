@@ -5,6 +5,7 @@
 mod accounts;
 mod bench;
 mod calendar;
+mod clearance;
 mod client;
 mod embers;
 mod eval;
@@ -607,6 +608,27 @@ enum AgentsCmd {
     Accounts {
         #[command(subcommand)]
         command: Option<AccountsCmd>,
+    },
+    /// What each agent may read of your record: all (everything but the
+    /// vault), compartments (only the areas, sources and Projects named)
+    /// or none (no key; its tasks carry only your own words). With no
+    /// agent, lists every agent's. Needs the vault unlocked.
+    Clearance {
+        /// The agent's id or name (omit to list every agent's).
+        agent: Option<String>,
+        /// all | compartments | none
+        #[arg(long)]
+        memory: Option<String>,
+        /// Comma-separated: area:work, source:substack, project:<Project
+        /// name> (implies --memory compartments).
+        #[arg(long)]
+        compartments: Option<String>,
+        /// Comma-separated agent ids it may message ("" = none).
+        #[arg(long)]
+        talk: Option<String>,
+        /// Comma-separated boards it may use ("" = none).
+        #[arg(long)]
+        boards: Option<String>,
     },
 }
 
@@ -1960,6 +1982,25 @@ async fn main() -> Result<()> {
             };
             let client = Client::with_url(home, url.clone())?;
             accounts::run(&client, op, as_json).await?;
+        }
+        Cmd::Agents {
+            command:
+                AgentsCmd::Clearance {
+                    agent,
+                    memory,
+                    compartments,
+                    talk,
+                    boards,
+                },
+        } => {
+            let change = clearance::Change {
+                memory,
+                compartments: compartments.as_deref().map(clearance::list),
+                talk: talk.as_deref().map(clearance::list),
+                boards: boards.as_deref().map(clearance::list),
+            };
+            let client = Client::with_url(home, url.clone())?;
+            clearance::run(&client, agent, change, as_json).await?;
         }
         Cmd::Ember { command } => match command {
             EmberCmd::Search {

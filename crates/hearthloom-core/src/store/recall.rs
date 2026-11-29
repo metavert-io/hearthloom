@@ -41,7 +41,7 @@ impl Store {
         if date.len() != 10 || date.as_bytes()[4] != b'-' || date.as_bytes()[7] != b'-' {
             return Err(anyhow!("date must be YYYY-MM-DD, got {date:?}"));
         }
-        let guard = self.scope_guard("scope");
+        let guard = self.episode_guard("");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT {EPISODE_COLUMNS} FROM episodes
@@ -56,6 +56,7 @@ impl Store {
 
         let mut day_episodes = Vec::new();
         let mut entity_ids = std::collections::BTreeSet::new();
+        let hidden = self.scope_hider();
         for episode in episodes {
             let mut stmt = conn.prepare(
                 "SELECT e.id, ee.role
@@ -65,7 +66,6 @@ impl Store {
             let rows: Vec<(String, String)> = stmt
                 .query_map([&episode.id], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect::<std::result::Result<_, _>>()?;
-            let hidden = self.scope_hider();
             let mut entities = Vec::new();
             for (id, role) in rows {
                 // Merged identities display as their surviving entity.
@@ -109,6 +109,12 @@ impl Store {
                 else {
                     continue;
                 };
+                // both ends, as for the episodes' entities: the far end of
+                // an edge is often an entity no episode of the day shows
+                // (private, or outside the reader's compartments)
+                if hidden(&src_row.scope) || hidden(&dst_row.scope) {
+                    continue;
+                }
                 valid_edges.push(DayEdge {
                     src: src_row,
                     relation,
@@ -128,7 +134,7 @@ impl Store {
     /// Episodes whose local event date falls in [from, to] (YYYY-MM-DD,
     /// inclusive), oldest first.
     pub fn recall_span(&self, from: &str, to: &str, limit: usize) -> Result<Vec<EpisodeRow>> {
-        let guard = self.scope_guard("scope");
+        let guard = self.episode_guard("");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT {EPISODE_COLUMNS} FROM episodes
@@ -152,7 +158,7 @@ impl Store {
         if self.scope_hidden(&entity.scope) {
             return Err(anyhow!("unknown entity: {name}"));
         }
-        let guard = self.scope_guard("ep.scope");
+        let guard = self.episode_guard("ep");
         let conn = self.lock();
         // Episodes citing any member of the merge group count.
         let group = merge_group(&conn, &entity.id)?;
@@ -221,6 +227,80 @@ mod tests {
         assert_eq!(day.episodes[0].episode.id, "ep_evening");
         let day = store.recall_day("2026-03-16").unwrap();
         assert!(day.episodes.is_empty());
+    }
+
+    /// An edge of the day whose far end is hidden from the reader — in
+    /// the vault, or outside its compartments — isn't shown, by name or
+    /// as a record.
+    #[test]
+    fn test_day_edges_hide_an_end_the_reader_cant_see() {
+        use crate::ingest::{EdgeAssertion, EntityRef, EpisodeDraft, IngestBatch};
+        use crate::time::{EventTime, TimeUncertainty};
+        let tmp = tempfile::tempdir().unwrap();
+        let home = crate::paths::Home::at(tmp.path());
+        home.init().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let person = |name: &str| EntityRef {
+            entity_type: "Person".into(),
+            name: name.into(),
+            role: "mentioned".into(),
+            attributes: vec![],
+        };
+        store
+            .apply_batch(
+                &home,
+                &IngestBatch {
+                    actor: "human:dashboard".into(),
+                    session_id: None,
+                    episodes: vec![EpisodeDraft {
+                        source: "memory".into(),
+                        source_ref: "lunch".into(),
+                        kind: "note".into(),
+                        title: "lunch".into(),
+                        body: "lunch with a colleague".into(),
+                        event_time: EventTime::parse_rfc3339(
+                            "2026-04-02T12:00:00Z",
+                            TimeUncertainty::Exact,
+                        )
+                        .unwrap(),
+                        trust: "self".into(),
+                        scope: Some("work".into()),
+                        entities: vec![person("Alder Colleague"), person("Birch Contact")],
+                        edges: vec![EdgeAssertion {
+                            src: 0,
+                            relation: "knows".into(),
+                            dst: 1,
+                        }],
+                    }],
+                },
+            )
+            .unwrap();
+        let edge_ends = |s: &Store| -> Vec<String> {
+            s.recall_day("2026-04-02")
+                .unwrap()
+                .valid_edges
+                .iter()
+                .flat_map(|e| [e.src.name.clone(), e.dst.name.clone()])
+                .collect()
+        };
+        assert!(edge_ends(&store).contains(&"Birch Contact".to_string()));
+        let set_scope = |scope: &str| {
+            store
+                .lock()
+                .execute(
+                    "UPDATE entities SET scope = ?1 WHERE name = 'Birch Contact'",
+                    [scope],
+                )
+                .unwrap();
+        };
+        // the far end moves into the vault: gone while locked
+        set_scope("private");
+        assert!(edge_ends(&store).is_empty(), "{:?}", edge_ends(&store));
+        // …and outside a reader's compartments
+        set_scope("health");
+        assert!(!edge_ends(&store).is_empty());
+        let _work = crate::store::enter_area_filter(&["work".into()]);
+        assert!(edge_ends(&store).is_empty(), "{:?}", edge_ends(&store));
     }
 
     #[test]

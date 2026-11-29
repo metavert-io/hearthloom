@@ -119,6 +119,9 @@ mod tests {
             updated_at: String::new(),
             inputs: serde_json::json!([]),
             outputs: serde_json::json!([]),
+            taint_labels: vec![],
+            brief_limited: None,
+            brief_labels: vec![],
         };
         let body = hook_body(
             &agent,

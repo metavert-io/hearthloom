@@ -663,7 +663,7 @@ impl Store {
     /// Full text body of an episode (from the FTS shadow; the raw file on
     /// disk is the canonical copy).
     pub fn episode_body(&self, id: &str) -> Result<Option<String>> {
-        let guard = self.scope_guard("e.scope");
+        let guard = self.episode_guard("e");
         let conn = self.lock();
         conn.query_row(
             &format!(
@@ -715,7 +715,7 @@ impl Store {
 
     /// One LIVE episode (retired and replaced ones read as absent).
     pub fn episode(&self, id: &str) -> Result<Option<EpisodeRow>> {
-        let guard = self.scope_guard("scope");
+        let guard = self.episode_guard("");
         let conn = self.lock();
         conn.query_row(
             &format!("SELECT {EPISODE_COLUMNS} FROM episodes WHERE id = ?1 AND superseded_by IS NULL{guard}"),
@@ -735,7 +735,7 @@ impl Store {
         &self,
         id: &str,
     ) -> Result<Option<(EpisodeRow, Option<String>, Option<String>)>> {
-        let guard = self.scope_guard("e.scope");
+        let guard = self.episode_guard("e");
         let conn = self.lock();
         let columns = EPISODE_COLUMNS
             .split(", ")

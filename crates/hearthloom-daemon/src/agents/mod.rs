@@ -21,8 +21,11 @@
 
 pub mod claude_code;
 pub mod claude_pool;
+pub mod clearance;
 pub mod hermes;
 pub mod openclaw;
+
+pub use clearance::{may_read_memory, AskReads};
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -428,12 +431,15 @@ impl Announce {
     }
 }
 
-/// Publish every agent this node hosts into the synced directory.
+/// Publish every agent this node hosts into the synced directory (and
+/// carry an area limit set before clearances existed into its clearance).
 pub fn publish_all(state: &AppState) {
     let (id, name) = (node_id(state), node_name(state));
     for agent in state.store.agents().unwrap_or_default() {
+        clearance::adopt_legacy_areas(state, &agent);
         let _ = state.store.publish_agent(&agent, &id, &name, false);
     }
+    clearance::enforce(state);
 }
 
 /// Every agent Ask can hand work to: this node's own, then the ones the
@@ -714,7 +720,9 @@ pub fn dispatch_classes(agent: &AgentRow, claimed: &[String]) -> Vec<String> {
     classes
 }
 
-/// Ask's hand-off: create the task and let governance decide its fate.
+/// Ask's hand-off with nothing known of what the ask read (tests; the
+/// live paths call `propose_with`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn propose(
     state: &AppState,
@@ -726,18 +734,64 @@ pub fn propose(
     wanted_agent: Option<&str>,
     tainted: Option<&str>,
 ) -> Result<Value> {
+    propose_with(
+        state,
+        ask_id,
+        sensitive,
+        request,
+        brief,
+        classes,
+        wanted_agent,
+        tainted,
+        &AskReads::default(),
+    )
+}
+
+/// Ask's hand-off: create the task and let governance decide its fate.
+/// Knowing what the ask read and the owner said, the brief passes THE
+/// FLOW CHECK for the chosen agent's clearance, or is cut back to the
+/// owner's own words (`clearance::brief_for`, said on the card); the
+/// labels of the outside text that tainted the ask go on the task.
+#[allow(clippy::too_many_arguments)]
+pub fn propose_with(
+    state: &AppState,
+    ask_id: Option<&str>,
+    sensitive: bool,
+    request: &str,
+    brief: &str,
+    classes: &[String],
+    wanted_agent: Option<&str>,
+    tainted: Option<&str>,
+    reads: &AskReads,
+) -> Result<Value> {
     let actor = Actor::new("system:ask");
     let agents: Vec<AgentRow> = all_agents(state).into_iter().map(|(a, _)| a).collect();
     let agent = pick_agent(&agents, wanted_agent, classes);
-    let task = state.store.create_agent_task(
+    let brief = match &agent {
+        Some(agent) => clearance::brief_for(state, agent, request, brief, reads, sensitive),
+        // guidance only: nothing is dispatched (a task keeps its agent)
+        None => clearance::Brief {
+            text: brief.to_string(),
+            limited: None,
+            labels: vec![hearthloom_core::store::ContentLabel::ask_wrote(!sensitive)],
+        },
+    };
+    let task = state.store.create_agent_task_labelled(
         &actor,
         ask_id,
         agent.as_ref().map(|a| a.id.as_str()),
         request,
-        brief,
+        &brief.text,
         classes,
         tainted,
         sensitive,
+        if tainted.is_some() {
+            &reads.taint_labels
+        } else {
+            &[]
+        },
+        brief.limited.as_deref(),
+        &brief.labels,
     )?;
     let Some(agent) = agent else {
         return task_card(state, &task); // guidance, nothing dispatched
@@ -767,7 +821,8 @@ pub fn propose(
         agent.name,
         hearthloom_core::unseen::reveal(&request.chars().take(160).collect::<String>())
     );
-    let detail = json!({"classes": task.classes, "judged_on": judged, "tainted": tainted, "agent": agent.name});
+    let detail = json!({"classes": task.classes, "judged_on": judged, "tainted": tainted, "agent": agent.name,
+        "brief_limited": task.brief_limited});
     match decision {
         Decision::Never(reason) => {
             state.store.add_approval(
@@ -881,7 +936,11 @@ pub async fn tool_permission(
     let (allowed, reason) = decide_tool(state, task_id, tool, input).await;
     if allowed {
         if let Some(why) = outside_content(tool, input) {
-            let _ = state.store.taint_agent_task(task_id, &why);
+            // an agent's run reads with the vault locked: whatever it is,
+            // it isn't the vault
+            let mut label = hearthloom_core::store::ContentLabel::outside(&why, true);
+            label.source = Some(tool.chars().take(80).collect());
+            let _ = state.store.taint_agent_task(task_id, &why, Some(&label));
             // provenance: every outside read, not just the first (v61)
             let _ = state.store.add_agent_task_input(task_id, &why, tool);
         }
@@ -902,7 +961,13 @@ fn taint_if_unseen(state: &AppState, agent: &AgentRow, task_id: &str) {
             "whatever {} reads while it works, which Hearthloom can't see",
             h.label
         );
-        if state.store.taint_agent_task(task_id, &why).unwrap_or(false) {
+        let mut label = hearthloom_core::store::ContentLabel::outside(&why, true);
+        label.source = Some(agent.harness.clone());
+        if state
+            .store
+            .taint_agent_task(task_id, &why, Some(&label))
+            .unwrap_or(false)
+        {
             let _ = state
                 .store
                 .add_agent_task_input(task_id, &why, &agent.harness);
@@ -997,7 +1062,7 @@ pub fn taint_from_record_read(state: &AppState, key_id: &str, tool: &str, result
     if tasks.is_empty() {
         return;
     }
-    let why = if tool == "traverse" {
+    let (why, labels) = if tool == "traverse" {
         // graph names carry no episode id: check them against their evidence
         let ids: Vec<String> = result["hops"]
             .as_array()
@@ -1009,15 +1074,41 @@ pub fn taint_from_record_read(state: &AppState, key_id: &str, tool: &str, result
             })
             .unwrap_or_default();
         match state.store.entity_names_unverified(&ids) {
-            Ok(None) => None,
-            _ => Some("names in the knowledge graph that others can choose".to_string()),
+            Ok(None) => (None, Vec::new()),
+            _ => {
+                let why = "names in the knowledge graph that others can choose".to_string();
+                (
+                    Some(why.clone()),
+                    vec![hearthloom_core::store::ContentLabel::unlabeled(&why, true)],
+                )
+            }
         }
     } else {
-        crate::rlm::untrusted_episodes(state, &result.to_string())
+        let text = result.to_string();
+        let why = crate::rlm::untrusted_episodes(state, &text);
+        // what came in, by label: the outside memories among the results
+        let labels = match &why {
+            None => Vec::new(),
+            Some(why) => {
+                let found = state
+                    .store
+                    .episode_labels(&crate::rlm::episode_ids_in(&text))
+                    .map(|labels| clearance::outside_labels(&labels))
+                    .unwrap_or_default();
+                if found.is_empty() {
+                    vec![hearthloom_core::store::ContentLabel::unlabeled(why, true)]
+                } else {
+                    found
+                }
+            }
+        };
+        (why, labels)
     };
     if let Some(why) = why {
         for task in tasks {
-            let _ = state.store.taint_agent_task(&task, &why);
+            for label in &labels {
+                let _ = state.store.taint_agent_task(&task, &why, Some(label));
+            }
             let _ =
                 state
                     .store
@@ -1244,6 +1335,12 @@ fn record_outcome(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, ok: b
     crate::bus::touch(state, "operational.changed");
 }
 
+/// The runner's start of one task, for tests elsewhere in the crate.
+#[cfg(test)]
+pub(crate) async fn run_one_for_test(state: AppState, agent: AgentRow, task: AgentTaskRow) {
+    run_one(state, agent, task).await
+}
+
 async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let actor = Actor::new(format!("agent:{}", agent.name));
     let node = node_name(&state);
@@ -1260,6 +1357,9 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     } else {
         None
     };
+    // THE FLOW CHECK AT DISPATCH: what the brief carries, read again, must
+    // pass the agent's clearance as it is NOW — every start, a restart too
+    let task = clearance::brief_at_dispatch(&state, &agent, &task);
     // a waiting note goes once the task runs
     let clear = task
         .error
@@ -1429,6 +1529,8 @@ pub async fn run_loop(state: AppState) {
             publish_self(&state);
             announced = std::time::Instant::now();
         }
+        // a clearance of none that arrived by sync takes the key away here
+        clearance::enforce(&state);
         let Ok(agents) = state.store.agents() else {
             continue;
         };
@@ -1493,11 +1595,27 @@ secrets travel sealed to the receiving node's peer public key (the
 LLM-key envelope pattern); its Hearthloom key does not travel — keys
 are node-local — so the receiver mints its own with the same areas. */
 
-/// What travels: the configuration, plus the harness secrets sealed.
-pub fn pack(agent: &AgentRow, recipient_public_b64: &str) -> Result<Value> {
+/// What travels: the configuration, plus the harness secrets sealed — and
+/// its clearance as this node knows it, so the receiver never mints its
+/// key under the default while the synced one is still on its way.
+pub fn pack(state: &AppState, agent: &AgentRow, recipient_public_b64: &str) -> Result<Value> {
     let secrets = json!({"TOKEN": secret(&agent.id, "TOKEN"), "HOOK": secret(&agent.id, "HOOK")});
     let sealed = crate::peerkey::seal_to(recipient_public_b64, secrets.to_string().as_bytes())?;
-    Ok(json!({"agent": agent, "sealed_secrets": sealed}))
+    let mut bundle = carried_clearance(state, &agent.id);
+    bundle["agent"] = json!(agent);
+    bundle["sealed_secrets"] = json!(sealed);
+    Ok(bundle)
+}
+
+/// The clearance a move carries: as stored here, with its own stamp
+/// (`clearance_at`), so the receiver settles it by the same last-writer-
+/// wins as the agents leg — a change the owner makes after the move, on
+/// either node, still wins everywhere.
+fn carried_clearance(state: &AppState, agent_id: &str) -> Value {
+    match state.store.agent_clearance_stored(agent_id) {
+        Ok(Some((raw, at))) => json!({"clearance": raw, "clearance_at": at}),
+        _ => json!({"clearance": null, "clearance_at": null}),
+    }
 }
 
 /// Install a packed agent here: config, secrets, a fresh key, directory.
@@ -1517,13 +1635,28 @@ pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
             }
         }
     }
-    if agent.key_id.is_some() || installed.config.get("areas").is_some() {
-        let areas = installed.config["areas"].as_array().map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect::<Vec<_>>()
-        });
-        mint_agent_key(state, &installed, areas, &actor)?;
+    // its clearance travels on the agents leg too, which may lag this
+    // bundle: the one the bundle carries is settled with the one held here
+    // by their own stamps, as the leg would (the newer wins; one carried
+    // without a stamp only stands in for none) — never stamped now, which
+    // would let it outrank a change the owner made after the move began.
+    // One that can't be read is none (fail closed); an agent that had a
+    // key gets one here, under the clearance that won, unless that is none
+    if let Some(carried) = bundle.get("clearance").filter(|c| !c.is_null()) {
+        let raw = match carried {
+            Value::String(raw) => raw.clone(),
+            other => other.to_string(),
+        };
+        let at = bundle["clearance_at"].as_str().unwrap_or("");
+        state
+            .store
+            .agent_clearance_adopt(&actor, &installed.id, &raw, at)?;
+    }
+    clearance::adopt_legacy_areas(state, &installed);
+    if (agent.key_id.is_some() || installed.config.get("areas").is_some())
+        && may_read_memory(state, &installed.id)
+    {
+        mint_agent_key(state, &installed, &actor)?;
     }
     let installed = state.store.agent(&installed.id)?.unwrap_or(installed);
     state
@@ -1534,7 +1667,9 @@ pub fn unpack(state: &AppState, bundle: &Value) -> Result<AgentRow> {
 }
 
 /// Forget an agent that now lives elsewhere: its key, its secrets, its
-/// configuration. The directory row is left for the new host to update.
+/// configuration. The directory row is left for the new host to update,
+/// and its governance row stays (`release_agent`): a clearance narrowed
+/// here after the move was packed still reaches the new host by sync.
 pub fn forget(state: &AppState, agent: &AgentRow) -> Result<()> {
     let actor = Actor::new("system:agents-move");
     if let Some(key) = &agent.key_id {
@@ -1542,11 +1677,14 @@ pub fn forget(state: &AppState, agent: &AgentRow) -> Result<()> {
     }
     let vars: Vec<String> = ["KEY", "TOKEN", "HOOK"]
         .iter()
+        .filter(|w| secret(&agent.id, w).is_some())
         .map(|w| secret_var(&agent.id, w))
         .collect();
-    let blank: Vec<(&str, &str)> = vars.iter().map(|v| (v.as_str(), "")).collect();
-    let _ = hearthloom_core::secrets::set_env_vars(state.home.root(), &blank);
-    state.store.delete_agent(&actor, &agent.id)?;
+    if !vars.is_empty() {
+        let blank: Vec<(&str, &str)> = vars.iter().map(|v| (v.as_str(), "")).collect();
+        let _ = hearthloom_core::secrets::set_env_vars(state.home.root(), &blank);
+    }
+    state.store.release_agent(&actor, &agent.id)?;
     Ok(())
 }
 
@@ -1571,19 +1709,24 @@ pub fn classes_json() -> Value {
 }
 
 /// Mint (or replace) the scoped Hearthloom key an agent reads the record
-/// with — read-only on memory, tasks and notes, limited to `areas`. The
+/// with — read-only on memory, tasks and notes, BOUND TO THE AGENT
+/// (`grants.agent`): every request it makes reads under the agent's
+/// current clearance (`clearance::key_reads`), so a clearance change needs
+/// no new key. An agent cleared for none of the record gets no key. The
 /// secret goes to .env.sealed; only the key id is stored on the agent.
-pub fn mint_agent_key(
-    state: &AppState,
-    agent: &AgentRow,
-    areas: Option<Vec<String>>,
-    actor: &Actor,
-) -> Result<String> {
+pub fn mint_agent_key(state: &AppState, agent: &AgentRow, actor: &Actor) -> Result<String> {
+    clearance::adopt_legacy_areas(state, agent);
+    if !may_read_memory(state, &agent.id) {
+        return Err(anyhow!(
+            "{} is cleared for none of your record, so it gets no key — change its clearance first",
+            agent.name
+        ));
+    }
     if let Some(old) = &agent.key_id {
         let _ = state.store.revoke_api_key(actor, old);
     }
     let grants: hearthloom_core::store::KeyGrants = serde_json::from_value(json!({
-        "memory": "read", "tasks": "read", "notes": "read", "areas": areas,
+        "memory": "read", "tasks": "read", "notes": "read", "agent": agent.id,
     }))?;
     let (row, secret) = state.store.create_api_key_scoped(
         actor,
@@ -1592,19 +1735,6 @@ pub fn mint_agent_key(
         None,
         Some(&grants),
     )?;
-    // remember the areas so a move to another node can re-mint the same
-    let mut config = agent.config.clone();
-    config["areas"] = json!(areas.clone().unwrap_or_default());
-    let _ = state.store.save_agent(
-        actor,
-        Some(&agent.id),
-        &hearthloom_core::store::AgentIn {
-            name: agent.name.clone(),
-            harness: agent.harness.clone(),
-            config,
-            enabled: Some(agent.enabled),
-        },
-    );
     hearthloom_core::secrets::set_env_vars(
         state.home.root(),
         &[(&secret_var(&agent.id, "KEY"), &secret)],
