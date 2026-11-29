@@ -1437,7 +1437,8 @@ the design log 2026-07-14.
   past the clock, `task_touch_sql`; never a bare `now_utc()`; AN ENDED
   TASK STAYS ENDED — `TASK_ENDED`: a peer's copy never takes one back to
   proposed/queued/running however new its stamp, and an open task takes
-  a peer's end whatever its stamp, as a state change here, keeping its
+  a peer's end whatever its stamp, as a state change here — its result,
+  error, end time and output labels, never blanking one held — keeping its
   own counts — `agents_sync_apply`; between two ends the newer wins).
   Harness
   callbacks (`/mcp/governance`, `/v1/agents/tasks/{id}/report`,

@@ -2185,8 +2185,9 @@ impl Store {
                 // host's last count of a run (or a run ended there before a
                 // later write here) is a change of state HERE, stamped past
                 // the row's own (`task_stamp_sql`). Only the end is taken
-                // (status, and the result, error and end time it came with);
-                // what this node counted stays, and the newer stamp carries
+                // (status, and the result, error, end time and output labels
+                // it came with); what this node counted stays, and the newer
+                // stamp carries
                 // it back to the node that ended the task, which takes it
                 // (two ends: the newer wins, as before) — so both settle on
                 // one row. Kept at the sender's older stamp, the two copies
@@ -2201,13 +2202,18 @@ impl Store {
                                 status.to_string().into(),
                                 now_utc().into(),
                             ];
-                            for column in ["result", "error", "finished_at"] {
-                                if let Some(v) = row.get(column) {
-                                    args.push(match v {
-                                        Value::String(s) => rusqlite::types::Value::Text(s.clone()),
-                                        _ => rusqlite::types::Value::Null,
-                                    });
-                                    sets.push(format!("{column} = ?{}", args.len()));
+                            // what the end brings: the run's outcome and the
+                            // labels of what it brought back (a fetch's output
+                            // is handed on only with them); a value it doesn't
+                            // carry — a cancel's empty result — never wipes
+                            // the one held here, as `move_agent_task` keeps it
+                            for column in ["result", "error", "finished_at", "output_labels"] {
+                                if let Some(Value::String(s)) = row.get(column) {
+                                    args.push(rusqlite::types::Value::Text(s.clone()));
+                                    sets.push(format!(
+                                        "{column} = COALESCE(?{}, {column})",
+                                        args.len()
+                                    ));
                                 }
                             }
                             applied += tx.execute(
@@ -3574,6 +3580,73 @@ mod tests {
             a.agents_sync_apply(&json!({ "tasks": [stale] })).unwrap();
             assert_eq!(task_state(&a, &id).0, "cancelled");
         }
+    }
+
+    /// AN OLDER END BRINGS ITS OUTCOME: the host finishes a fetch — its
+    /// result and the labels of what it brought back — while the other
+    /// node holds the open task under a later stamp (its clock ahead). The
+    /// other node takes the end with its result and output labels, and the
+    /// row it sends back keeps them on the host: a fetch's output is handed
+    /// on only with its labels. A cancel that carries no result never wipes
+    /// the one held.
+    #[test]
+    fn test_an_older_end_brings_its_result_and_output_labels() {
+        let (a, b, id) = task_on_two_nodes();
+        a.lock()
+            .execute(
+                "UPDATE agent_tasks SET actions = 1, updated_at = '2030-01-01T00:00:05Z'
+                 WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        b.lock()
+            .execute(
+                "UPDATE agent_tasks SET status = 'done', result = 'fetched',
+                     output_labels = '[\"outside\"]', finished_at = '2030-01-01T00:00:03Z',
+                     updated_at = '2030-01-01T00:00:03Z' WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        let outcome = |s: &Store| -> (String, Option<String>, Option<String>) {
+            s.lock()
+                .query_row(
+                    "SELECT status, result, output_labels FROM agent_tasks WHERE id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap()
+        };
+        let done = (
+            "done".to_string(),
+            Some("fetched".to_string()),
+            Some("[\"outside\"]".to_string()),
+        );
+        pull(&a, &b);
+        assert_eq!(outcome(&a), done, "the end came with its outcome");
+        pull(&b, &a);
+        assert_eq!(outcome(&b), done, "and the row sent back keeps it");
+        assert_eq!(task_state(&a, &id), task_state(&b, &id));
+
+        // a cancel with no result over an open task that holds one
+        let (a, b, id) = task_on_two_nodes();
+        b.lock()
+            .execute(
+                "UPDATE agent_tasks SET result = 'partial', updated_at = '2030-01-01T00:00:05Z'
+                 WHERE id = ?1",
+                [&id],
+            )
+            .unwrap();
+        a.set_agent_task_status(&actor(), &id, "cancelled", None, None, None)
+            .unwrap();
+        pull(&b, &a);
+        let held: Option<String> = b
+            .lock()
+            .query_row("SELECT result FROM agent_tasks WHERE id = ?1", [&id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(held.as_deref(), Some("partial"));
+        assert_eq!(task_state(&b, &id).0, "cancelled");
     }
 
     /// Between two ends the newer stays, as before: a run its host finished
