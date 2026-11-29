@@ -1863,10 +1863,20 @@ async fn test_a_procedure_that_leaves_a_child_behind_ends_within_its_time_limit(
         envelope::pretend_sandbox_for_test(None);
         return;
     }
+    // the script exits only once the child has left the run's process group
+    // (the child marks it): the runner ends the group when the script exits,
+    // and a child still starting up would go with it instead of escaping
+    let escaped = tmp.path().join("escaped");
     script(
         &work,
         "run.sh",
-        "perl -e 'use POSIX qw(setsid); exit 0 if fork; setsid(); sleep 20' &\necho started",
+        &format!(
+            "perl -e 'use POSIX qw(setsid); exit 0 if fork; setsid(); \
+             open(my $f, \">\", $ARGV[0]); close $f; sleep 20' '{0}' &\n\
+             i=0; while [ ! -e '{0}' ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i+1)); done\n\
+             echo started",
+            escaped.display()
+        ),
     );
     let escaping = commit_all(&work, "escaping");
     let mut input = order_in(&state, &keeper, daily(), None);
@@ -1886,6 +1896,10 @@ async fn test_a_procedure_that_leaves_a_child_behind_ends_within_its_time_limit(
         started.elapsed() < std::time::Duration::from_secs(15),
         "held past its time limit: {:?}",
         started.elapsed()
+    );
+    assert!(
+        escaped.exists(),
+        "the child never left the run's process group"
     );
     envelope::pretend_sandbox_for_test(None);
 }
