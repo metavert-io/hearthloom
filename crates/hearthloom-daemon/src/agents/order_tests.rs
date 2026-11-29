@@ -4169,7 +4169,13 @@ async fn test_a_procedure_runs_now_only_from_where_its_agent_lives() {
     sync(&a, &b);
     let on_b = b.store.order(&order.id).unwrap().unwrap();
     let err = orders::run_now(&b, &on_b).unwrap_err();
-    assert!(format!("{err:#}").contains("another node"), "{err:#}");
+    let orders::Host::Elsewhere { node, .. } = orders::host(&b, &keeper.id) else {
+        panic!("b knows the agent only from the directory");
+    };
+    assert!(
+        format!("{err:#}").contains(&format!("lives on {node} —")),
+        "{err:#}"
+    );
     sync(&a, &b);
     for node in [&a, &b] {
         assert!(node.store.order_runs(&order.id, 10).unwrap().is_empty());
@@ -4219,6 +4225,20 @@ async fn test_a_procedure_is_never_decided_from_a_row_a_move_left_behind() {
     for node in [&a, &b] {
         assert!(node.store.order_runs(&order.id, 10).unwrap().is_empty());
     }
+    // a node that knows the agent only from the directory says where it lives
+    let c = state_at(&tmp.path().join("c"));
+    publish_self(&c);
+    sync(&b, &c);
+    let orders::Host::Elsewhere { node, .. } = orders::host(&c, &keeper.id) else {
+        panic!("c knows the agent only from the directory");
+    };
+    let on_c = c.store.order(&order.id).unwrap().unwrap();
+    let err = orders::run_now(&c, &on_c).unwrap_err();
+    assert!(
+        format!("{err:#}").contains(&format!("lives on {node} —")),
+        "{err:#}"
+    );
+    assert!(c.store.order_runs(&order.id, 10).unwrap().is_empty());
     // where it lives now: decided by its envelope there
     let run = orders::run_now(&b, &resumed).unwrap();
     assert_eq!(run.classes, ["files"]);

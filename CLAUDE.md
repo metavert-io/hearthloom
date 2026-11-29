@@ -1736,9 +1736,14 @@ the design log 2026-07-14.
   folder other than `agents/scratch`); no `realpath`: can't be told. What the platform
   can't hold is UNENFORCED (`enforcement_with`: sandbox off, unavailable —
   Linux without bwrap+socat — or widened by the folder's own
-  `.claude/settings.json` (hooks and the other commands Claude Code runs
-  itself, `env`, and the sandbox's socket, port and proxy settings
-  count too — `folder_widens`), which is read in a child process given two
+  `.claude/settings.json` (the commands Claude Code runs itself —
+  `statusLine`, the credential helpers —, `env`, and the sandbox's socket,
+  port and proxy settings count too — `folder_review`; HOOKS DON'T: every
+  run's settings set `disableAllHooks`, which outranks the folder's own,
+  its `false` too — checked with Claude Code 2.1.330 — so a folder with
+  hooks holds and its card says they're off, `HOOKS_OFF_NOTE`; never drop
+  `disableAllHooks` from `run_settings` without counting hooks again),
+  which is read in a child process given two
   seconds (`child_env::run_within`, the `mount_alive` pattern: never on a
   thread of the daemon) — `.claude` can be a mount that never answers — without
   following a link: anything but a plain file in a real `.claude` folder,

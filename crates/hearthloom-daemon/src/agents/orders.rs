@@ -1292,6 +1292,13 @@ pub fn fire(
             // of a node the agent no longer runs on.
             let here = match host(state, &agent.id) {
                 Host::Here(here) | Host::Disabled(here) if host_id == super::node_id(state) => here,
+                // say which node, so the owner knows where to run it
+                Host::Elsewhere { node, .. } => {
+                    return Err(anyhow!(
+                        "its agent lives on {node} — run its procedure there, where its \
+                         envelope is"
+                    ))
+                }
                 _ => {
                     return Err(anyhow!(
                         "its agent lives on another node — run its procedure there, where its \

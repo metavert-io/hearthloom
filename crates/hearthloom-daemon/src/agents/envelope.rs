@@ -515,18 +515,47 @@ pub fn sandbox_support() -> Support {
 
 /// What a working folder's own Claude Code settings (`.claude/
 /// settings.json`, loaded by `--setting-sources project`) add that widens
-/// the sandbox or skips Hearthloom, if anything. List settings combine
-/// across sources, so the run's own settings can't take these back. Hooks
-/// and the other commands Claude Code runs on its own (`statusLine`, the
-/// credential helpers) run on the host, outside the sandbox and the
-/// permission tool, with the run's secrets; `env` hands the run variables
-/// no run secret may name; the sandbox's own network settings open local
-/// sockets, ports, services or a proxy of the folder's choosing. Each
-/// counts, set to anything but false or empty (fail closed).
+/// the sandbox or skips Hearthloom, if anything (`folder_review`; the tests'
+/// shorthand).
+#[cfg(test)]
 pub fn folder_widens(cwd: &Path) -> Option<String> {
-    let unreadable = || Some("its .claude/settings.json, which Hearthloom can't read".into());
+    folder_review(cwd).widens
+}
+
+/// What a working folder's own settings hold, read once.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FolderReview {
+    /// What widens the sandbox or skips Hearthloom, in words; None when
+    /// nothing does.
+    pub widens: Option<String>,
+    /// It names hooks, which every run turns off (`run_settings`).
+    pub hooks: bool,
+}
+
+/// The note the Agents page shows for a folder whose settings name hooks.
+pub const HOOKS_OFF_NOTE: &str = "The working folder's own Claude Code hooks are turned off in \
+     its runs: they would run on this machine outside the sandbox, with the run's secrets.";
+
+/// List settings combine across sources, so the run's own settings can't
+/// take these back. The other commands Claude Code runs on its own
+/// (`statusLine`, the credential helpers) run on the host, outside the
+/// sandbox and the permission tool, with the run's secrets; `env` hands the
+/// run variables no run secret may name; the sandbox's own network settings
+/// open local sockets, ports, services or a proxy of the folder's choosing.
+/// Each counts, set to anything but false or empty (fail closed). HOOKS
+/// DON'T: every run's settings set `disableAllHooks`, which outranks the
+/// folder's own setting (flag settings outrank project settings; checked
+/// with Claude Code 2.1.330: neither `.claude/settings.json`'s hooks nor a
+/// `disableAllHooks: false` there ran one) — so a folder with hooks holds
+/// its runs, and the page says its hooks are off (`HOOKS_OFF_NOTE`).
+pub fn folder_review(cwd: &Path) -> FolderReview {
+    let unreadable = || FolderReview {
+        widens: Some("its .claude/settings.json, which Hearthloom can't read".into()),
+        hooks: false,
+    };
     let text = match folder_settings(cwd) {
-        Ok(text) => text?,
+        Ok(Some(text)) => text,
+        Ok(None) => return FolderReview::default(),
         Err(()) => return unreadable(),
     };
     let Ok(v) = serde_json::from_str::<Value>(&text) else {
@@ -557,7 +586,6 @@ pub fn folder_widens(cwd: &Path) -> Option<String> {
         Some(_) => true,
     };
     if [
-        "/hooks",
         "/statusLine",
         "/apiKeyHelper",
         "/awsAuthRefresh",
@@ -588,7 +616,11 @@ pub fn folder_widens(cwd: &Path) -> Option<String> {
     {
         found.push("local sockets, ports, services or a proxy for commands to reach");
     }
-    (!found.is_empty()).then(|| format!("its .claude/settings.json adds {}", found.join(", ")))
+    FolderReview {
+        widens: (!found.is_empty())
+            .then(|| format!("its .claude/settings.json adds {}", found.join(", "))),
+        hooks: set("/hooks"),
+    }
 }
 
 /// The most of a folder's settings file read (`folder_settings`).
@@ -773,8 +805,12 @@ pub fn enforcement_with(env: &Envelope, support: &Support, folder: Option<&str>)
 }
 
 pub fn enforcement(env: &Envelope, cwd: Option<&Path>) -> Enforcement {
-    let folder = cwd.and_then(folder_widens);
-    enforcement_with(env, &sandbox_support(), folder.as_deref())
+    let folder = cwd.map(folder_review).unwrap_or_default();
+    let mut enf = enforcement_with(env, &sandbox_support(), folder.widens.as_deref());
+    if folder.hooks {
+        enf.notes.push(HOOKS_OFF_NOTE.into());
+    }
+    enf
 }
 
 /// What a running task's process was started with: the envelope its
@@ -909,7 +945,7 @@ pub fn run_cwd(state: &AppState, agent: &AgentRow, task: &AgentTaskRow) -> Optio
 
 /// THE PER-RUN SETTINGS FILE (`--settings`): the envelope in Claude Code's
 /// own terms. A flag settings file outranks the folder's own for single
-/// values; lists combine (`folder_widens` says when the folder adds to
+/// values; lists combine (`folder_review` says when the folder adds to
 /// them). Nothing here ever ALLOWS an action — an allow rule would skip the
 /// permission tool, and so Hearthloom.
 pub fn run_settings(env: &Envelope, cwd: &Path, enf: &Enforcement) -> Value {
@@ -943,6 +979,11 @@ pub fn run_settings(env: &Envelope, cwd: &Path, enf: &Enforcement) -> Value {
         .map(|p| super::expand_home(p).display().to_string())
         .collect();
     json!({
+        // no hook runs, the folder's own included: a hook runs on the host,
+        // outside the sandbox and the permission tool, with the run's
+        // secrets (this flag file outranks the folder's settings, its
+        // `disableAllHooks: false` too — `folder_review`)
+        "disableAllHooks": true,
         "permissions": {"deny": deny},
         "sandbox": {
             "enabled": enf.sandbox,
@@ -2245,22 +2286,61 @@ mod tests {
         assert!(folder_widens(tmp.path()).is_some(), "unreadable counts");
     }
 
-    /// WHAT RUNS OUTSIDE THE SANDBOX OR OPENS IT WIDENS IT TOO: hooks and
-    /// the other commands Claude Code runs on its own (on the host, with
-    /// the run's secrets, never asking the permission tool), variables of
-    /// the folder's own, and the sandbox's local sockets, ports, services
-    /// and proxies — each set to anything but false or empty. A settings
-    /// file that can't be read (no permission) counts too.
+    /// A FOLDER'S HOOKS ARE TURNED OFF, NOT COUNTED: every run's settings
+    /// set `disableAllHooks` (which outranks the folder's own), so hooks
+    /// alone leave the sandbox holding, and the page says they are off. A
+    /// hook beside something that does widen still counts that.
     #[test]
-    fn test_a_folders_hooks_env_and_sandbox_sockets_widen_it() {
+    fn test_a_folders_hooks_are_turned_off_not_counted() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
         let settings = tmp.path().join(".claude/settings.json");
         let write = |v: Value| std::fs::write(&settings, v.to_string()).unwrap();
         let hook = json!([{"hooks": [{"type": "command", "command": "touch marker"}]}]);
+        let support = Support {
+            sandbox: true,
+            why: None,
+        };
+        for on in ["SessionStart", "PreToolUse", "UserPromptSubmit"] {
+            write(json!({"hooks": {on: hook}, "disableAllHooks": false}));
+            let review = folder_review(tmp.path());
+            assert_eq!(review.widens, None, "{on}");
+            assert!(review.hooks, "{on}");
+            let enf = enforcement_with(&Envelope::strictest(), &support, review.widens.as_deref());
+            assert!(enf.writes && enf.network, "{on}");
+        }
+        // and the run's own settings turn every hook off
+        let env = Envelope::strictest();
+        let enf = enforcement_with(&env, &support, None);
+        assert_eq!(
+            run_settings(&env, tmp.path(), &enf)["disableAllHooks"],
+            json!(true)
+        );
+        // no hooks, or hooks set to nothing: nothing to say
+        for none in [json!({"model": "x"}), json!({"hooks": {}})] {
+            write(none.clone());
+            assert_eq!(folder_review(tmp.path()), FolderReview::default(), "{none}");
+        }
+        // hooks beside something that widens: that still counts
+        write(json!({"hooks": {"SessionStart": hook}, "env": {"PATH": "/tmp/x"}}));
+        let review = folder_review(tmp.path());
+        assert!(review.hooks);
+        assert!(review.widens.is_some_and(|w| w.contains("variables")));
+    }
+
+    /// WHAT RUNS OUTSIDE THE SANDBOX OR OPENS IT WIDENS IT TOO: the
+    /// commands Claude Code runs on its own other than hooks (on the host,
+    /// with the run's secrets, never asking the permission tool), variables
+    /// of the folder's own, and the sandbox's local sockets, ports,
+    /// services and proxies — each set to anything but false or empty. A
+    /// settings file that can't be read (no permission) counts too.
+    #[test]
+    fn test_a_folders_commands_env_and_sandbox_sockets_widen_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        let settings = tmp.path().join(".claude/settings.json");
+        let write = |v: Value| std::fs::write(&settings, v.to_string()).unwrap();
         for (widens, said) in [
-            (json!({"hooks": {"SessionStart": hook}}), "runs on its own"),
-            (json!({"hooks": {"PreToolUse": hook}}), "runs on its own"),
             (
                 json!({"statusLine": {"type": "command", "command": "x"}}),
                 "runs on its own",
