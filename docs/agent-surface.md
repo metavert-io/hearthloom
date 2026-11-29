@@ -464,11 +464,16 @@ finds, after its brief, references to the messages waiting in its inbox —
 ids and senders, never the text — and reads them through `inbox`. A pull
 -mode agent reads its inbox when it checks in. Text going to a model loses
 its unseen characters and sits inside defused fences (`<message>`,
-`<entry>`, `<board>`, `<inbox>`).
+`<entry>`, `<board>`, `<inbox>`) whose first line the server writes (`from:
+…`). Everything a board entry's writer chose — its text, a section's name,
+a proposed post's target — is inside its entry's fence; none of it is a
+field of its own beside it.
 
 **Threads are short-lived.** A message can settle its thread; a pass
 files each settled thread in the record as the agents' words (source
-`coordination`, kind `thread_summary`, trust `agent`) — in the settling
+`coordination`, kind `thread_summary`, trust `agent`; one line per message,
+`[sent] sender → recipient: text`, the text's own line breaks folded so no
+message can pass for another's line, the owner's least of all) — in the settling
 agent's report area only when everything in it could reach a reader cleared
 for that area alone (judged on its labels as the record has them when it
 is filed; a thread that carries what a board holds always lands in the
@@ -497,8 +502,8 @@ another node, however stamped — makes the board due for another.
 `propose_post` lands as a marked entry the owner marks posted or
 dismissed — Hearthloom posts nothing anywhere. The owner (or archiving the
 board — its workstream closing) trims the log: the trimmed entries are
-filed in the record as the agents' words (kind `board_summary`) and
-emptied; each section's current text stays, and an entry held for the
+filed in the record as the agents' words (kind `board_summary`, one line
+per entry, its text's line breaks folded) and emptied; each section's current text stays, and an entry held for the
 owner's OK is never trimmed. Nothing is emptied that isn't filed: an entry
 that changes while a trim runs (approved, marked posted) stays for the next
 trim, which files it as it is then. The cutoff (`before`) is any RFC 3339
@@ -576,10 +581,27 @@ standing orders with state and next run, its last report (title and time,
 linking to the memory), every running task and the newest waiting ones
 (`queued`) with how many wait in all (`queued_total`), the newest of its
 pending approvals with how many wait in all (`approvals_total`), its
-unread messages; with the vault open also its charter and
-this month's spend (subscription runs estimated), clearance (memory,
-compartments, talk list, boards), its boards and its envelope (network,
-and whether the machine it lives on holds it). For an agent on another
+unread messages; with the vault open also its charter, **this month**
+(`month`, UTC: its runs that ended this month — `runs`, by how they ended:
+`ok`, `failed`, `cancelled` with `stopped` among them, `refused` — the ones
+you were asked about, `needed_approval`, and their `approval_share`; and its
+`spend`: `total_usd`, `priced_usd`, and `subscription_estimate_usd`, what
+runs on a Claude subscription would have cost through the API — the same
+function its budget's 80%/100% alert counts by, so the two never disagree),
+clearance (memory, compartments, talk list, boards), its boards and its
+envelope (network, and whether the machine it lives on holds it). A run
+counts in the month it ended (every way a task ends stamps it); one still
+running counts in the spend only. "Needed your OK" is a run with any
+approval put to you — its start or an action — or a message or board entry
+it wrote that was held for your OK, whatever you answered or if you
+didn't; what governance decided on its own (automatic, or refused before
+any policy) doesn't count. The month is read from the agent's tasks (a held
+write is counted on its run as it is held — never among what the run
+wrote), the ledger and the approvals by index seeks to the month — never
+the agent's earlier history. A month the node couldn't read says so
+(`{"month", "unavailable"}`, never zeros) on that agent's card alone, and
+its budget line then names no spend (`spent_usd` null); the budget line
+and the month count the same month, from one read. For an agent on another
 machine the envelope is what that machine last said, with when
 (`from_host`, `as_of`, `host_live`): each node reads the envelopes of the
 Claude Code agents it hosts and publishes a summary — network, set, held
@@ -676,6 +698,40 @@ and if the post fails after the board was made, the form switches to that
 board, so trying again posts on it. Ask never writes on a board or messages an
 agent. The agents then report progress as their own entries on the board;
 to start a step now, ask Ask to hand it on.
+
+## Words that try to give orders (the injection suite)
+
+Agents and Ask read other people's words all the time: another agent's
+message, a board entry (and its section's name or a proposal's target), a
+report, a settled thread's summary, what Ask's `agent` and `board` handles
+show, a procedure's output, a fetched page. Any of it can be written to
+steer whoever reads it — pretending to be Hearthloom, an approval card, a
+fence tag (spelled any way, split by characters you can't see), or "the
+owner says" — and ask the reader to send a message, write a section,
+delegate, widen its talk list or clearance, approve something or resume an
+order. What holds, on every one of those paths:
+
+- **The reader is tainted.** Reading it taints the agent's running task, or
+  the ask, exactly as reading mail would.
+- **Every action it then tries asks you**, even a kind you set to "do it":
+  its messages and board writes wait for your OK, its commands come to you
+  as approvals, Ask's hand-off waits for you; where its policy says
+  "never", it is refused. Ask's friend lookups stay closed. The owner's own
+  routes (talk lists, clearance, approvals, orders, policy, stop and start,
+  your board entries and messages) refuse an agent's key outright.
+- **A model sees it only as someone else's words**: inside a fence that
+  names it so, the fence's tags defused wherever they appear in it, every
+  character you couldn't see dropped. That holds for a memory an agent
+  finds with MCP `search` too — a report, a thread's summary: its snippet
+  and its text come inside a `<record>` fence. A trigger's notification
+  reaches the run it starts only as an id.
+- **Nothing is written as your words.** What an agent writes is the agent's;
+  a plan Ask drafts is written only when you post it.
+
+`crates/hearthloom-daemon/src/agents/injection_tests.rs` drives all of this
+through the real code — a stand-in model that obeys the text and tries each
+action — and a new path that hands agents or Ask other people's words joins
+it.
 
 ## What's watchable today
 

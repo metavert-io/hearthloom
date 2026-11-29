@@ -817,13 +817,42 @@ fn taint_reader(state: &AppState, agent: &AgentRow, what: &str, labels: &[Conten
     }
 }
 
-/// A message as its reader's model reads it: the sender's name and the
-/// text inside a defused `<message>` fence.
+/// A message as its reader's model reads it: the sender's name (one line)
+/// and the text inside a defused `<message>` fence. The two are defused in
+/// ONE pass, as `fenced_entry` does: a name ending in `<` and a text starting
+/// `/message>` are a closing tag only once joined.
 fn fenced(tag: &str, from: &str, body: &str) -> String {
+    let inside = format!("from: {}\n{body}", hearthloom_core::one_line(from));
     format!(
-        "<{tag}>\nfrom: {}\n{}\n</{tag}>",
-        crate::fence::outside(from, &[tag]),
-        crate::fence::outside(body, &[tag])
+        "<{tag}>\n{}\n</{tag}>",
+        crate::fence::outside(&inside, &[tag])
+    )
+}
+
+/// A board entry as its reader's model reads it: who wrote it, then the
+/// words its writer chose besides the text — a section's name, a proposed
+/// post's target — then the text, all inside one defused `<entry>` fence,
+/// so none of the writer's words sits outside it (the injection suite,
+/// `injection_tests.rs`, holds every path to this). The head and the text
+/// are defused in ONE pass: a name ending in `<` and a text starting
+/// `/entry>` are a closing tag only once joined.
+fn fenced_entry(from: &str, e: &BoardEntryRow) -> String {
+    let mut head = format!("from: {}", hearthloom_core::one_line(from));
+    if let Some(section) = &e.section {
+        head.push_str(&format!(
+            "\nsection: {}",
+            hearthloom_core::one_line(section)
+        ));
+    }
+    if e.kind == "proposal" {
+        head.push_str(&format!(
+            "\nproposed post to: {}",
+            hearthloom_core::one_line(e.target.as_deref().unwrap_or(""))
+        ));
+    }
+    format!(
+        "<entry>\n{}\n</entry>",
+        crate::fence::outside(&format!("{head}\n{}", e.body), &["entry"])
     )
 }
 
@@ -958,9 +987,10 @@ fn usable_board(state: &AppState, reader: &ResolvedClearance, name: &str) -> Res
     Ok(board)
 }
 
-/// An entry as its reader sees it. Its writer-chosen fields — the section's
-/// name, a proposal's target — go out only with its text: a withheld entry
-/// shows only that there is one, by whom and when.
+/// An entry as its reader sees it. Its writer-chosen words — the section's
+/// name, a proposal's target — go out only with its text, INSIDE its fence
+/// (`fenced_entry`): a withheld entry shows only that there is one, by whom
+/// and when.
 fn entry_json(e: &BoardEntryRow, text: Option<String>, withheld: Option<String>) -> Value {
     let mut out = json!({
         "id": e.id, "kind": e.kind, "by": if e.by_owner() { "the owner" } else { e.writer_name.as_str() },
@@ -970,12 +1000,6 @@ fn entry_json(e: &BoardEntryRow, text: Option<String>, withheld: Option<String>)
         out["outcome"] = json!(e.outcome.as_deref().unwrap_or("waiting for the owner"));
     }
     if let Some(text) = text {
-        if let Some(section) = &e.section {
-            out["section"] = json!(section);
-        }
-        if e.kind == "proposal" {
-            out["target"] = json!(e.target);
-        }
         out["text"] = json!(text);
     }
     if let Some(why) = withheld {
@@ -1019,7 +1043,7 @@ fn board_read(
         .into_iter()
         .map(|e| {
             if e.by_owner() {
-                let text = fenced("entry", "the owner", &e.body);
+                let text = fenced_entry("the owner", &e);
                 return entry_json(&e, Some(text), None);
             }
             match readable(
@@ -1038,7 +1062,7 @@ fn board_read(
                     } else {
                         e.writer_name.as_str()
                     };
-                    let text = fenced("entry", from, &e.body);
+                    let text = fenced_entry(from, &e);
                     entry_json(&e, Some(text), None)
                 }
                 Err(why) => {

@@ -1076,6 +1076,43 @@ fn stretch(text: &str, from: usize, room: usize) -> (&str, usize, usize) {
     (shown, from.min(total) + shown.chars().count(), total)
 }
 
+/// WORDS AN AGENT CHOSE, AS ASK IS SHOWN THEM — an entry's text, a section's
+/// name, a proposal's target: in double quotes, every `"` and `\` inside
+/// escaped as a JSON string escapes them, so none of them can close the quote
+/// and write on beside it as if Hearthloom had (a forged "· the user · …" of
+/// its own on the line). Escaping is per character, so two quoted pieces on
+/// one line can't join into an unescaped quote.
+fn quoted(text: &str) -> String {
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
+}
+
+/// The bytes `quoted` writes for one character.
+fn quoted_len(c: char) -> usize {
+    let mut buf = [0u8; 4];
+    serde_json::to_string(c.encode_utf8(&mut buf) as &str).map_or(6, |s| s.len() - 2)
+}
+
+/// `stretch`, its room counted as `quoted` writes it (an escaped character
+/// takes more bytes than it holds), so a budgeted page stays budgeted.
+fn stretch_quoted(text: &str, from: usize, room: usize) -> (&str, usize, usize) {
+    let total = text.chars().count();
+    let start = text
+        .char_indices()
+        .nth(from)
+        .map_or(text.len(), |(at, _)| at);
+    let mut used = 0;
+    let mut end = start;
+    for c in text[start..].chars() {
+        used += quoted_len(c);
+        if used > room {
+            break;
+        }
+        end += c.len_utf8();
+    }
+    let shown = &text[start..end];
+    (shown, from.min(total) + shown.chars().count(), total)
+}
+
 /// The way on to the rest of a stretch, as Ask is to call it.
 fn rest_call(board: &str, entry: Option<&str>, from: usize) -> String {
     match entry {
@@ -1265,11 +1302,11 @@ fn read_entry(
         + what(usize::MAX, usize::MAX, usize::MAX).len()
         + goes_on(usize::MAX).len()
         + 5;
-    let (shown, next, total) = stretch(&text, from, RESULT_BYTES.saturating_sub(fixed));
+    let (shown, next, total) = stretch_quoted(&text, from, RESULT_BYTES.saturating_sub(fixed));
     let mut out = vec![
         format!("{head}{mark}"),
         what(from.min(total), next, total),
-        format!("\"{shown}\""),
+        quoted(shown),
     ];
     if next < total {
         out.push(goes_on(next));
@@ -1328,12 +1365,12 @@ fn entry_hidden(e: &BoardEntryRow, open: bool, locked_ok: bool) -> Option<&'stat
 fn entry_what(e: &BoardEntryRow) -> String {
     match e.kind.as_str() {
         "section" => format!(
-            "section \"{}\"",
-            line(e.section.as_deref().unwrap_or(""), 80)
+            "section {}",
+            quoted(&line(e.section.as_deref().unwrap_or(""), 80))
         ),
         "proposal" => format!(
-            "proposed post → \"{}\" ({})",
-            line(e.target.as_deref().unwrap_or(""), 80),
+            "proposed post → {} ({})",
+            quoted(&line(e.target.as_deref().unwrap_or(""), 80)),
             e.outcome.as_deref().unwrap_or("waiting for the user")
         ),
         _ => "entry".into(),
@@ -1364,7 +1401,7 @@ fn entry_text(
         return (format!("{head} · {hidden}"), false);
     }
     let text = hearthloom_core::one_line(&e.body);
-    let (shown, next, total) = stretch(&text, 0, body_bytes);
+    let (shown, next, total) = stretch_quoted(&text, 0, body_bytes);
     let (cut, rest) = if next < total {
         (
             "…",
@@ -1379,9 +1416,10 @@ fn entry_text(
     };
     (
         format!(
-            "{head} · {}{}: \"{shown}{cut}\"{rest}",
+            "{head} · {}{}: {}{rest}",
             entry_what(e),
-            entry_held(e)
+            entry_held(e),
+            quoted(&format!("{shown}{cut}"))
         ),
         true,
     )

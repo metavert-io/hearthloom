@@ -14786,6 +14786,26 @@ pub(crate) fn charter_json(state: &AppState, agent_id: &str) -> Value {
     let spent = charter.budget_usd.and_then(|_| {
         crate::budget::agent_spend(state, agent_id, chrono::Utc::now().date_naive()).ok()
     });
+    charter_shown(&charter, spent)
+}
+
+/// `charter_json`, the agent's spend this month read already (`None`: it
+/// couldn't be) — the roster reads it once for a card's budget line and its
+/// month alike (`supervision::roster_on`).
+pub(crate) fn charter_json_with(
+    state: &AppState,
+    agent_id: &str,
+    spend: Option<crate::budget::AgentSpend>,
+) -> Value {
+    let charter = state.store.agent_charter(agent_id).unwrap_or_default();
+    let spent = charter.budget_usd.and(spend);
+    charter_shown(&charter, spent)
+}
+
+fn charter_shown(
+    charter: &hearthloom_core::store::Charter,
+    spent: Option<crate::budget::AgentSpend>,
+) -> Value {
     let cents = |s: f64| (s * 100.0).round() / 100.0;
     json!({
         "role": charter.role,

@@ -2482,3 +2482,578 @@ async fn test_an_agent_hosted_elsewhere_shows_its_envelope_as_its_host_said() {
     let keys: Vec<&String> = said.as_object().unwrap().keys().collect();
     assert_eq!(keys.len(), 4, "{said}");
 }
+
+/// AN AGENT'S MONTH ON ITS CARD, AS ITS BUDGET COUNTS IT: this month's runs
+/// by how they ended (ok, failed, cancelled — a stop's among them —,
+/// refused), the share the owner was asked about, and its spend — priced
+/// runs at their price, a subscription run at what the same tokens cost
+/// through the API, labelled an estimate — counted from the record alone: a
+/// hand-built month, the month before it (which counts for nothing, nor does
+/// a run's spend recorded then though it ended now), and another agent's
+/// runs (which count for it alone). Shown only with the viewer's vault open
+/// and to no key but the owner's, in `agents roster --json` as on the card;
+/// and the budget's alert counts the very same spend.
+#[tokio::test]
+async fn test_the_roster_counts_an_agents_month_as_its_budget_does() {
+    use chrono::{Datelike, TimeZone};
+    let (state, _tmp) = state();
+    let agent = new_agent(&state, "counted-agent", json!({}));
+    let other = new_agent(&state, "other-agent", json!({}));
+    let theirs = agent_key(&state, &agent);
+    let (admin_id, admin) = admin(&state, "cli");
+    let now = chrono::Utc::now();
+    let month_start = chrono::Utc
+        .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
+        .unwrap();
+    let stamp =
+        |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    // this month, seconds after it began; the month before, days before
+    let this = |secs: i64| stamp(month_start + chrono::Duration::seconds(secs));
+    let last = |days: i64| stamp(month_start - chrono::Duration::days(days));
+    let db = rusqlite::Connection::open(state.home.db_path()).unwrap();
+    let task = |id: &str, of: &AgentRow, status: &str, error: Option<&str>, ended: Option<&str>| {
+        let at = ended.map_or_else(|| this(1), String::from);
+        db.execute(
+            "INSERT INTO agent_tasks (id, agent_id, request, brief, status, error, created_at,
+                                      updated_at, started_at, finished_at)
+             VALUES (?1, ?2, 'r', 'b', ?3, ?4, ?5, ?5, ?5, ?6)",
+            rusqlite::params![id, of.id, status, error, at, ended],
+        )
+        .unwrap();
+    };
+    // tokens of one model, a tenth of a million input tokens at a time
+    // (Opus input is $5 a million: each tenth is $0.50)
+    let spent = |id: &str, task: &str, model: &str, tenths: i64, at: &str| {
+        db.execute(
+            "INSERT INTO llm_usage (id, ts, node, purpose, ref_id, provider, model, tier,
+                                    input_tokens, output_tokens, cache_creation_tokens,
+                                    cache_read_tokens, latency_ms, status)
+             VALUES (?1, ?2, 'local', 'agent', ?3, 'claude-code', ?4, 'agent', ?5, 0, 0, 0, 1,
+                     'ok')",
+            rusqlite::params![id, at, task, model, tenths * 100_000],
+        )
+        .unwrap();
+    };
+    let approval = |id: &str, task: &str, kind: &str, status: &str, by: Option<&str>| {
+        db.execute(
+            "INSERT INTO agent_approvals (id, task_id, kind, summary, status, decided_by,
+                                          created_at, updated_at)
+             VALUES (?1, ?2, ?3, 's', ?4, ?5, ?6, ?6)",
+            rusqlite::params![id, task, kind, status, by, this(2)],
+        )
+        .unwrap();
+    };
+    let (opus, subscription) = ("claude-opus-4-8", "subscription:claude-opus-4-8");
+    let governance = hearthloom_core::store::GOVERNANCE_DECIDER;
+    // a priced run, done: it went by itself ($10)
+    task("at_priced", &agent, "done", None, Some(&this(10)));
+    spent("lu_priced", "at_priced", opus, 20, &this(5));
+    approval(
+        "ap_priced",
+        "at_priced",
+        "dispatch",
+        "auto",
+        Some(governance),
+    );
+    // a run on a subscription, done: the owner let it start ($5, estimated)
+    task("at_sub", &agent, "done", None, Some(&this(11)));
+    spent("lu_sub", "at_sub", subscription, 10, &this(6));
+    approval(
+        "ap_sub",
+        "at_sub",
+        "dispatch",
+        "approved",
+        Some("human:dashboard"),
+    );
+    // failed ($2): an action put to the owner, never answered
+    task(
+        "at_failed",
+        &agent,
+        "failed",
+        Some("it broke"),
+        Some(&this(12)),
+    );
+    spent("lu_failed", "at_failed", opus, 4, &this(7));
+    approval(
+        "ap_failed",
+        "at_failed",
+        "tool",
+        "denied",
+        Some("system:timeout"),
+    );
+    // declined by the owner before it started
+    task(
+        "at_declined",
+        &agent,
+        "cancelled",
+        Some("you declined it"),
+        Some(&this(13)),
+    );
+    approval(
+        "ap_declined",
+        "at_declined",
+        "dispatch",
+        "denied",
+        Some("key:cli"),
+    );
+    // ended by its stop; and one its policy refused
+    task(
+        "at_stopped",
+        &agent,
+        "cancelled",
+        Some(STOPPED_WHY),
+        Some(&this(14)),
+    );
+    approval(
+        "ap_stopped",
+        "at_stopped",
+        "dispatch",
+        "auto",
+        Some(governance),
+    );
+    task(
+        "at_refused",
+        &agent,
+        "refused",
+        Some("never"),
+        Some(&this(15)),
+    );
+    approval(
+        "ap_refused",
+        "at_refused",
+        "dispatch",
+        "denied",
+        Some(governance),
+    );
+    // still running ($1): its spend counts, it isn't a run that ended
+    task("at_running", &agent, "running", None, None);
+    spent("lu_running", "at_running", opus, 2, &this(8));
+    // ended now, spent last month: a run, but no spend this month
+    task("at_span", &agent, "done", None, Some(&this(16)));
+    spent("lu_span", "at_span", opus, 10, &last(1));
+    // the month before: nothing of it counts
+    task("at_old", &agent, "done", None, Some(&last(3)));
+    spent("lu_old", "at_old", opus, 40, &last(3));
+    approval(
+        "ap_old",
+        "at_old",
+        "dispatch",
+        "approved",
+        Some("human:dashboard"),
+    );
+    task(
+        "at_old_failed",
+        &agent,
+        "failed",
+        Some("it broke"),
+        Some(&last(2)),
+    );
+    // another agent's month counts for it alone ($50)
+    task("ot_done", &other, "done", None, Some(&this(17)));
+    spent("lu_other", "ot_done", opus, 100, &this(9));
+    approval(
+        "ap_other",
+        "ot_done",
+        "dispatch",
+        "approved",
+        Some("human:dashboard"),
+    );
+    drop(db);
+
+    let app = crate::http::router(state.clone());
+    let card_of = |roster: &Value, name: &str| -> Value {
+        roster["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    // no key but the owner's, and not while the vault is locked
+    let (status, _) = call(&app, "GET", "/v1/agents/roster", json!({}), &theirs).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, roster) = call(&app, "GET", "/v1/agents/roster", json!({}), &admin).await;
+    assert!(
+        card_of(&roster, "counted-agent").get("month").is_none(),
+        "the month shows only with the vault open"
+    );
+
+    unlock(&state, &admin_id);
+    let (status, roster) = call(&app, "GET", "/v1/agents/roster", json!({}), &admin).await;
+    assert_eq!(status, StatusCode::OK, "{roster}");
+    let month = card_of(&roster, "counted-agent")["month"].clone();
+    assert_eq!(month["month"], json!(now.format("%Y-%m").to_string()));
+    for (key, want) in [
+        ("runs", 7),
+        ("ok", 3),
+        ("failed", 1),
+        ("cancelled", 2),
+        ("stopped", 1),
+        ("refused", 1),
+        ("needed_approval", 3),
+    ] {
+        assert_eq!(month[key], json!(want), "{key}: {month}");
+    }
+    assert_eq!(month["approval_share"], json!(0.43), "3 of 7");
+    assert_eq!(
+        month["spend"],
+        json!({"total_usd": 18.0, "priced_usd": 13.0, "subscription_estimate_usd": 5.0}),
+        "priced $10 + $2 + $1 (still running); the subscription run's $5 an estimate"
+    );
+    let theirs_month = card_of(&roster, "other-agent")["month"].clone();
+    assert_eq!(theirs_month["runs"], 1);
+    assert_eq!(theirs_month["needed_approval"], 1);
+    assert_eq!(theirs_month["spend"]["total_usd"], json!(50.0));
+
+    // THE ONE FUNCTION: the charter's spend on the card and the budget's
+    // alert count exactly what the month shows — at $18 of $20 its 80%
+    // alert is raised, for this agent alone
+    let charter = state
+        .store
+        .agent_charter(&agent.id)
+        .unwrap()
+        .merged(&json!({"budget_usd": 20.0}))
+        .unwrap();
+    state
+        .store
+        .agent_charter_set(&owner(), &agent.id, &charter)
+        .unwrap();
+    let (_, roster) = call(&app, "GET", "/v1/agents/roster", json!({}), &admin).await;
+    let card = card_of(&roster, "counted-agent");
+    assert_eq!(
+        card["charter"]["spent_usd"],
+        card["month"]["spend"]["total_usd"]
+    );
+    assert_eq!(
+        card["charter"]["spent_subscription_usd"],
+        card["month"]["spend"]["subscription_estimate_usd"]
+    );
+    assert_eq!(
+        crate::budget::check_agents(&state).unwrap(),
+        vec![(agent.id.clone(), 80)]
+    );
+}
+
+/// An agent's run that ended at `at`, with what it spent on Opus then
+/// (tenths of a million input tokens: $0.50 each), its ledger row `lu_<id>`.
+fn ran_and_spent(state: &AppState, agent: &AgentRow, id: &str, at: &str, tenths: i64) {
+    let db = rusqlite::Connection::open(state.home.db_path()).unwrap();
+    db.execute(
+        "INSERT INTO agent_tasks (id, agent_id, request, brief, status, created_at, updated_at,
+                                  started_at, finished_at)
+         VALUES (?1, ?2, 'r', 'b', 'done', ?3, ?3, ?3, ?3)",
+        rusqlite::params![id, agent.id, at],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO llm_usage (id, ts, node, purpose, ref_id, provider, model, tier,
+                                input_tokens, output_tokens, cache_creation_tokens,
+                                cache_read_tokens, latency_ms, status)
+         VALUES (?1, ?2, 'local', 'agent', ?3, 'claude-code', 'claude-opus-4-8', 'agent', ?4,
+                 0, 0, 0, 1, 'ok')",
+        rusqlite::params![format!("lu_{id}"), at, id, tenths * 100_000],
+    )
+    .unwrap();
+}
+
+fn set_budget(state: &AppState, agent: &AgentRow, usd: f64) {
+    let charter = state
+        .store
+        .agent_charter(&agent.id)
+        .unwrap()
+        .merged(&json!({"budget_usd": usd}))
+        .unwrap();
+    state
+        .store
+        .agent_charter_set(&owner(), &agent.id, &charter)
+        .unwrap();
+}
+
+/// ONE AGENT'S MONTH THAT CAN'T BE READ FAILS ONLY ITS OWN CARD: the roster
+/// still comes back with every card (and its Stop button); that agent's month
+/// says it is unavailable — on the card and in `agents roster --json` alike —
+/// never zeros, and its budget line names no spend; every other agent's month
+/// is counted as ever.
+#[tokio::test]
+async fn test_a_month_that_cant_be_read_fails_only_its_own_card() {
+    let (state, _tmp) = state();
+    let broken = new_agent(&state, "broken-agent", json!({}));
+    let fine = new_agent(&state, "fine-agent", json!({}));
+    let (admin_id, admin) = admin(&state, "cli");
+    set_budget(&state, &broken, 20.0);
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    ran_and_spent(&state, &fine, "at_fine", &now, 4);
+    ran_and_spent(&state, &broken, "at_broken", &now, 4);
+    // a ledger row of the broken agent's run that doesn't read: its model
+    // stored as bytes, not text
+    rusqlite::Connection::open(state.home.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE llm_usage SET model = X'00ff' WHERE ref_id = 'at_broken'",
+            [],
+        )
+        .unwrap();
+    unlock(&state, &admin_id);
+    let app = crate::http::router(state.clone());
+    let (status, roster) = call(&app, "GET", "/v1/agents/roster", json!({}), &admin).await;
+    assert_eq!(status, StatusCode::OK, "{roster}");
+    let card_of = |name: &str| -> Value {
+        roster["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no card for {name}: {roster}"))
+    };
+    let card = card_of("broken-agent");
+    assert_eq!(
+        card["month"],
+        json!({"month": chrono::Utc::now().format("%Y-%m").to_string(),
+               "unavailable": supervision::MONTH_UNAVAILABLE}),
+        "{card}"
+    );
+    assert!(card["charter"]["spent_usd"].is_null(), "{card}");
+    assert!(card.get("stopped").is_some() && card["id"] == json!(broken.id));
+    let month = &card_of("fine-agent")["month"];
+    assert_eq!(month["runs"], 1, "{month}");
+    assert_eq!(month["spend"]["total_usd"], json!(2.0), "{month}");
+}
+
+/// A CARD COUNTS ONE MONTH: the charter's budget line and the month's spend
+/// come from one read, for the month the roster was built in — never the
+/// budget line for "now" beside the month for another day (a roster built
+/// across midnight on the 1st showed last month's on one, this month's on
+/// the other).
+#[tokio::test]
+async fn test_a_cards_budget_line_and_month_count_the_same_month() {
+    let (state, _tmp) = state();
+    let agent = new_agent(&state, "counted-agent", json!({}));
+    let (admin_id, _) = admin(&state, "cli");
+    set_budget(&state, &agent, 100.0);
+    // $1 in January 2025; $5 now
+    ran_and_spent(&state, &agent, "at_then", "2025-01-15T00:00:00Z", 2);
+    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    ran_and_spent(&state, &agent, "at_now", &now, 10);
+    let _me = hearthloom_core::store::enter_viewer(&format!("key:{admin_id}"));
+    state.store.vault_unlock(5);
+    let day = chrono::NaiveDate::from_ymd_opt(2025, 1, 31).unwrap();
+    let roster = supervision::roster_on(&state, day).unwrap();
+    let card = roster["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "counted-agent")
+        .cloned()
+        .unwrap();
+    assert_eq!(card["month"]["month"], "2025-01", "{card}");
+    assert_eq!(card["month"]["spend"]["total_usd"], json!(1.0), "{card}");
+    assert_eq!(
+        card["charter"]["spent_usd"], card["month"]["spend"]["total_usd"],
+        "the budget line counts the card's month: {card}"
+    );
+}
+
+/// A RUN WHOSE ONLY ASK WAS A WRITE HELD FOR THE OWNER is one the owner was
+/// asked about: its messages and its board entry go through the agent's own
+/// MCP tools and are held (the policy asks), and the run counts in its
+/// month's share — still once the owner has sent one message, declined the
+/// other and approved the entry. A run that put nothing to the owner
+/// doesn't.
+#[tokio::test]
+async fn test_a_run_whose_writes_were_held_counts_as_asking_the_owner() {
+    let (state, _tmp) = state();
+    let agent = new_agent(&state, "held-agent", json!({}));
+    state
+        .store
+        .create_board(&owner(), &state.home, "launch", "", "", "area:work", "")
+        .unwrap();
+    let clearance = hearthloom_core::store::Clearance::check(&json!({
+        "memory": "compartments", "compartments": ["area:work"],
+        "talk": ["owner"], "boards": ["launch"],
+    }))
+    .unwrap();
+    super::clearance::set_clearance(&state, &agent.id, &clearance, &owner()).unwrap();
+    let key = agent_key(&state, &agent);
+    let app = crate::http::router(state.clone());
+    let tool = |name: &str, args: Value| {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": name, "arguments": args}})
+    };
+    let written = |body: &Value| -> Value {
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let run = |request: &str| {
+        let task = state
+            .store
+            .create_agent_task(
+                &owner(),
+                None,
+                Some(&agent.id),
+                request,
+                "Brief.",
+                &[],
+                None,
+                false,
+            )
+            .unwrap();
+        state
+            .store
+            .start_agent_task_run(&owner(), &task.id, "claude_code", None, None)
+            .unwrap();
+        task.id
+    };
+    let end = |task: &str, status: &str| {
+        state
+            .store
+            .set_agent_task_status(&owner(), task, status, None, None, None)
+            .unwrap();
+    };
+
+    // a run that sends the owner two messages, both held
+    let messaging = run("report to the owner");
+    let mut held = Vec::new();
+    for text in ["the launch slips", "the launch is on"] {
+        let (status, body) = call(
+            &app,
+            "POST",
+            "/mcp",
+            tool("send", json!({"to": "owner", "text": text})),
+            &key,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let sent = written(&body);
+        assert_eq!(sent["status"], "held", "{sent}");
+        held.push(sent["id"].as_str().unwrap().to_string());
+    }
+    end(&messaging, "done");
+    // a run that writes a section on the board, held
+    let writing = run("write the plan");
+    let (_, body) = call(
+        &app,
+        "POST",
+        "/mcp",
+        tool(
+            "board",
+            json!({"board": "launch", "mode": "update_section", "section": "plan",
+                   "text": "ship on Friday"}),
+        ),
+        &key,
+    )
+    .await;
+    let entry = written(&body);
+    assert_eq!(entry["status"], "held", "{entry}");
+    end(&writing, "failed");
+    // a run that put nothing to the owner
+    let quiet = run("look around");
+    end(&quiet, "done");
+
+    let today = chrono::Utc::now().date_naive();
+    let counted = |what: &str| {
+        let month = supervision::month(&state, &agent.id, today).unwrap();
+        assert_eq!(month["runs"], 3, "{what}: {month}");
+        assert_eq!(month["needed_approval"], 2, "{what}: {month}");
+        assert_eq!(month["approval_share"], json!(0.67), "{what}: {month}");
+    };
+    counted("while they wait");
+    // the owner decides each: the runs were still put to the owner
+    super::coordination::decide_held(&state, &held[0], true).unwrap();
+    super::coordination::decide_held(&state, &held[1], false).unwrap();
+    state
+        .store
+        .board_entry_decide(
+            &owner(),
+            &state.home,
+            entry["id"].as_str().unwrap(),
+            "approve",
+        )
+        .unwrap();
+    counted("once decided");
+}
+
+/// A HELD WRITE IS COUNTED WHEREVER IT LANDS, AND NEVER SHOWN AS WRITTEN: a
+/// run whose log of what it wrote is full (200 entries) still counts its held
+/// message as one put to the owner; and a held write never joins the run's
+/// `outputs` — what provenance shows the run WROTE — whatever the owner
+/// decides (a sent message isn't there either).
+#[tokio::test]
+async fn test_a_held_write_counts_past_a_full_log_and_is_never_shown_as_written() {
+    let (state, _tmp) = state();
+    let agent = new_agent(&state, "busy-agent", json!({}));
+    let clearance = hearthloom_core::store::Clearance::check(&json!({
+        "memory": "compartments", "compartments": ["area:work"], "talk": ["owner"],
+    }))
+    .unwrap();
+    super::clearance::set_clearance(&state, &agent.id, &clearance, &owner()).unwrap();
+    let key = agent_key(&state, &agent);
+    let app = crate::http::router(state.clone());
+    let send = |text: &str| {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "send", "arguments": {"to": "owner", "text": text}}})
+    };
+    let run = |request: &str| {
+        let task = state
+            .store
+            .create_agent_task(
+                &owner(),
+                None,
+                Some(&agent.id),
+                request,
+                "Brief.",
+                &[],
+                None,
+                false,
+            )
+            .unwrap();
+        state
+            .store
+            .start_agent_task_run(&owner(), &task.id, "claude_code", None, None)
+            .unwrap();
+        task.id
+    };
+    let outputs = |task: &str| state.store.agent_task(task).unwrap().unwrap().outputs;
+
+    // a run that wrote 200 things, then a message held for the owner
+    let busy = run("write everything");
+    for i in 0..200 {
+        state
+            .store
+            .add_agent_task_output(&busy, "note", &format!("nt_{i:03}"))
+            .unwrap();
+    }
+    let full = outputs(&busy);
+    let (_, body) = call(&app, "POST", "/mcp", send("the notes are done"), &key).await;
+    let sent: Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(sent["status"], "held", "{sent}");
+    state
+        .store
+        .set_agent_task_status(&owner(), &busy, "done", None, None, None)
+        .unwrap();
+    // a run whose one message is held, then refused by the owner
+    let quiet = run("say one thing");
+    let (_, body) = call(&app, "POST", "/mcp", send("one thing"), &key).await;
+    let refused: Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(refused["status"], "held", "{refused}");
+    super::coordination::decide_held(&state, refused["id"].as_str().unwrap(), false).unwrap();
+    state
+        .store
+        .set_agent_task_status(&owner(), &quiet, "done", None, None, None)
+        .unwrap();
+
+    assert_eq!(outputs(&busy), full, "what it wrote is as it was");
+    assert_eq!(
+        outputs(&quiet),
+        json!([]),
+        "a held message isn't something the run wrote"
+    );
+    let month = supervision::month(&state, &agent.id, chrono::Utc::now().date_naive()).unwrap();
+    assert_eq!(month["runs"], 2, "{month}");
+    assert_eq!(
+        month["needed_approval"], 2,
+        "both runs put a write to the owner: {month}"
+    );
+}

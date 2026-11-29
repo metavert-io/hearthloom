@@ -71,8 +71,9 @@ fn store(state: &AppState, value: &str, stamp: &str) -> Result<()> {
     Ok(())
 }
 
-/// `[first day of this month, first day of the next)`, as ISO days.
-fn month_bounds(today: NaiveDate) -> (String, String) {
+/// `[first day of this month, first day of the next)`, as ISO days — the
+/// month every budget and the roster's per-agent numbers count (UTC).
+pub(crate) fn month_bounds(today: NaiveDate) -> (String, String) {
     let start = today.with_day(1).unwrap_or(today);
     let next = if start.month() == 12 {
         NaiveDate::from_ymd_opt(start.year() + 1, 1, 1)

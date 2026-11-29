@@ -404,6 +404,22 @@ pub(super) fn row_to_board(row: &rusqlite::Row) -> rusqlite::Result<BoardRow> {
     })
 }
 
+/// A write HELD for the owner's OK is counted on its task
+/// (`agent_tasks.held_writes`, v81), where the run's month counts it as one
+/// the owner was asked about (`agent_month_runs`) — the count keeps it
+/// whatever the owner decides; the write's own status doesn't. Never in the
+/// task's `outputs`: that is what the run WROTE (provenance shows it so),
+/// and it stops at 200 entries. Called in the write's own transaction.
+fn count_held(conn: &rusqlite::Connection, task: Option<&str>, status: &str) -> Result<()> {
+    if let (Some(task), "held") = (task, status) {
+        conn.execute(
+            "UPDATE agent_tasks SET held_writes = held_writes + 1, updated_at = ?2 WHERE id = ?1",
+            rusqlite::params![task, now_utc()],
+        )?;
+    }
+    Ok(())
+}
+
 /// A name one line long, not empty, not too long (a section, a target).
 fn name_shaped(name: &str) -> bool {
     let name = name.trim();
@@ -528,7 +544,12 @@ impl Store {
         if m.body.trim().is_empty() {
             return Err(anyhow!("a message needs some text"));
         }
-        let conn = self.lock();
+        // ONE TRANSACTION: the message, its task's held count and its line
+        // in the mutations log land together or not at all — a failure part
+        // way never leaves a message stored that the log doesn't name, nor
+        // one its sender, told it failed, would send again beside it
+        let mut conn = self.lock();
+        let conn = conn.transaction()?;
         let thread = match &m.thread {
             Some(thread) => {
                 let party_of = party(&m.sender);
@@ -570,6 +591,7 @@ impl Store {
                 now,
             ],
         )?;
+        count_held(&conn, m.task_id.as_deref(), &m.status)?;
         record_mutation(
             &conn,
             actor,
@@ -578,12 +600,13 @@ impl Store {
             &json!({"id": id, "thread": thread, "sender": m.sender,
                     "recipient": m.recipient, "status": m.status, "reason": m.reason}),
         )?;
-        conn.query_row(
+        let row = conn.query_row(
             &format!("SELECT {MESSAGE_COLS} FROM agent_messages WHERE id = ?1"),
             [&id],
             row_to_message,
-        )
-        .map_err(Into::into)
+        )?;
+        conn.commit()?;
+        Ok(row)
     }
 
     pub fn message(&self, id: &str) -> Result<Option<MessageRow>> {
@@ -990,6 +1013,10 @@ impl Store {
         let carried: Vec<ContentLabel> = messages.iter().flat_map(|m| m.carried_labels()).collect();
         let labels = self.labels_read_again(&carried)?;
         let scope = summary_area(&labels, area);
+        // ONE LINE PER MESSAGE: a message's own line breaks are folded, so
+        // its text can never pass for another message's line — a forged
+        // "[time] the owner → …" stays inside the line of the agent that
+        // wrote it (the injection suite, daemon `injection_tests.rs`)
         let mut body = String::new();
         for m in messages {
             let line = format!(
@@ -997,7 +1024,7 @@ impl Store {
                 m.sent_at,
                 crate::one_line(&m.sender_name),
                 crate::one_line(&m.recipient_name),
-                m.body.trim()
+                crate::one_line(&m.body)
             );
             if body.chars().count() + line.chars().count() > SUMMARY_CHARS {
                 body.push_str("[…]\n");
@@ -1005,10 +1032,7 @@ impl Store {
             }
             body.push_str(&line);
         }
-        let title = format!(
-            "A settled thread: {}",
-            crate::one_line(&clip(&messages[0].body, 80))
-        );
+        let title = thread_title(messages);
         self.file_summary(
             home,
             source_ref,
@@ -1235,7 +1259,11 @@ impl Store {
             }
             _ => None,
         };
-        let conn = self.lock();
+        // ONE TRANSACTION, as `message_record`: the entry, its journal line,
+        // its task's held count, the board's index and its line in the
+        // mutations log land together or not at all
+        let mut conn = self.lock();
+        let conn = conn.transaction()?;
         let board: Option<String> = conn
             .query_row(
                 "SELECT id FROM notes_index WHERE id = ?1 AND kind = 'board' AND status != 'deleted'",
@@ -1276,6 +1304,7 @@ impl Store {
             ],
         )?;
         journal_row(&conn, actor, "board_entry", "board_entries", &id, "create")?;
+        count_held(&conn, e.task_id.as_deref(), &e.status)?;
         if e.status == "live" {
             reindex_board(&conn, home, &e.board_id)?;
         }
@@ -1287,12 +1316,13 @@ impl Store {
             &json!({"id": id, "board": e.board_id, "writer": e.writer, "kind": e.kind,
                     "status": e.status}),
         )?;
-        conn.query_row(
+        let row = conn.query_row(
             &format!("SELECT {ENTRY_COLS} FROM board_entries WHERE id = ?1"),
             [&id],
             row_to_entry,
-        )
-        .map_err(Into::into)
+        )?;
+        conn.commit()?;
+        Ok(row)
     }
 
     pub fn board_entry(&self, id: &str) -> Result<Option<BoardEntryRow>> {
@@ -1748,6 +1778,67 @@ struct TrimItem {
     raw_labels: String,
 }
 
+/// A SETTLED THREAD'S TITLE, from what the server recorded — who took part
+/// (the names it gave each sender and recipient, one line each) and when the
+/// thread settled — NEVER A WORD OF THE MESSAGES: a memory's title reaches
+/// readers with no fence (MCP `search` and `recall` hand it on as it is,
+/// only the text sits in a `<record>` fence), so an agent's text must never
+/// be in it (the injection suite, daemon `injection_tests.rs`).
+/// `shown_title` relies on its start (`THREAD_TITLE_START`).
+fn thread_title(messages: &[MessageRow]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for m in messages {
+        for name in [&m.sender_name, &m.recipient_name] {
+            let name = crate::one_line(name);
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    const NAMED: usize = 3;
+    let mut who: Vec<String> = names.iter().take(NAMED).cloned().collect();
+    if names.len() > NAMED {
+        who.push(format!("{} more", names.len() - NAMED));
+    }
+    let who = match who.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        None => "agents".into(),
+    };
+    let settled = messages
+        .iter()
+        .filter(|m| m.settles)
+        .map(|m| m.sent_at.as_str())
+        .max()
+        .unwrap_or_default();
+    format!(
+        "{THREAD_TITLE_START}{who}: {} message{}, settled {settled}",
+        messages.len(),
+        if messages.len() == 1 { "" } else { "s" }
+    )
+}
+
+/// How every title `thread_title` writes begins.
+const THREAD_TITLE_START: &str = "A settled thread between ";
+
+/// A MEMORY'S TITLE AS A READER WITH NO FENCE IS HANDED IT (MCP `search` and
+/// `recall`). A settled thread's summary whose title `thread_title` didn't
+/// write — an earlier build's "A settled thread: " and the opening of an
+/// agent's message, stored before, or filed since by one of the owner's
+/// nodes not yet upgraded (episodes are append-only and the first arrival
+/// wins, so the record keeps it) — is shown as "A settled thread": the
+/// agent's words stay in its text, which the reader gets inside a fence.
+pub fn shown_title<'a>(source: &str, kind: &str, title: &'a str) -> &'a str {
+    if source == "coordination"
+        && kind == "thread_summary"
+        && !title.starts_with(THREAD_TITLE_START)
+    {
+        "A settled thread"
+    } else {
+        title
+    }
+}
+
 /// An entry's line in a trimmed log's memory: when, who, what, its text.
 fn trim_line(e: &BoardEntryRow) -> String {
     let what = match (e.kind.as_str(), &e.section, &e.target) {
@@ -1759,6 +1850,9 @@ fn trim_line(e: &BoardEntryRow) -> String {
         ),
         _ => String::new(),
     };
+    // ONE LINE PER ENTRY, its own line breaks folded: an agent's text can't
+    // pass for another entry's line in the filed log, the owner's least of
+    // all (the injection suite, daemon `injection_tests.rs`)
     format!(
         "[{}] {}{what}: {}\n",
         e.created_at,
@@ -1767,7 +1861,7 @@ fn trim_line(e: &BoardEntryRow) -> String {
         } else {
             &e.writer_name
         }),
-        e.body.trim()
+        crate::one_line(&e.body)
     )
 }
 
@@ -2284,6 +2378,84 @@ mod tests {
             status: "live".into(),
             ..Default::default()
         }
+    }
+
+    /// A WRITE HELD FOR THE OWNER LANDS WHOLE OR NOT AT ALL: the message or
+    /// entry, its task's held count and its line in the mutations log are one
+    /// transaction. While the log can't be written nothing is stored — so the
+    /// agent, told it failed, sends nothing twice — and once it can, each
+    /// write lands with its line and counts once on its task, whose `outputs`
+    /// (what the run wrote) it never joins.
+    #[test]
+    fn test_a_held_write_is_never_stored_without_its_line_in_the_mutations_log() {
+        let (_tmp, home) = home();
+        let store = Store::open_in_memory().unwrap();
+        store
+            .lock()
+            .execute(
+                "INSERT INTO agent_tasks (id, agent_id, request, brief, status, created_at,
+                                          updated_at)
+                 VALUES ('at_1', 'ag_one', 'r', 'b', 'running', '2026-11-01T00:00:00Z',
+                         '2026-11-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+        let board = store
+            .create_board(&owner(), &home, "launch", "", "", "area:work", "work")
+            .unwrap();
+        let agent = Actor::new("agent:research-agent");
+        let mut held = message("agent:ag_one", "owner", "wait for it");
+        held.status = "held".into();
+        held.task_id = Some("at_1".into());
+        let mut held_entry = entry(&board, "agent:ag_one", "the plan");
+        held_entry.status = "held".into();
+        held_entry.task_id = Some("at_1".into());
+        let count = |sql: &str| -> i64 { store.lock().query_row(sql, [], |r| r.get(0)).unwrap() };
+
+        store
+            .lock()
+            .execute_batch(
+                "CREATE TEMP TRIGGER no_log BEFORE INSERT ON mutations
+                 BEGIN SELECT RAISE(ABORT, 'the log is out of reach'); END;",
+            )
+            .unwrap();
+        assert!(store.message_record(&agent, &held).is_err());
+        assert!(store.board_entry_add(&agent, &home, &held_entry).is_err());
+        assert_eq!(count("SELECT COUNT(*) FROM agent_messages"), 0);
+        assert_eq!(count("SELECT COUNT(*) FROM board_entries"), 0);
+        assert_eq!(
+            count("SELECT held_writes FROM agent_tasks WHERE id = 'at_1'"),
+            0
+        );
+
+        store
+            .lock()
+            .execute_batch("DROP TRIGGER temp.no_log")
+            .unwrap();
+        let m = store.message_record(&agent, &held).unwrap();
+        let e = store.board_entry_add(&agent, &home, &held_entry).unwrap();
+        assert_eq!(count("SELECT COUNT(*) FROM agent_messages"), 1);
+        assert_eq!(count("SELECT COUNT(*) FROM board_entries"), 1);
+        for key in [format!("message:{}", m.id), format!("board_entry:{}", e.id)] {
+            let logged: i64 = store
+                .lock()
+                .query_row(
+                    "SELECT COUNT(*) FROM mutations WHERE idempotency_key = ?1",
+                    [&key],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(logged, 1, "{key}");
+        }
+        assert_eq!(
+            count("SELECT held_writes FROM agent_tasks WHERE id = 'at_1'"),
+            2
+        );
+        assert_eq!(
+            count("SELECT json_array_length(outputs) FROM agent_tasks WHERE id = 'at_1'"),
+            0,
+            "a held write isn't something the run wrote"
+        );
     }
 
     /// An agent never rewrites a board, so its entries never make the

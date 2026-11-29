@@ -109,7 +109,18 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v80**: v80 THE STOP SWITCH (`governance.stop` — the owner's
+  **currently v81**: v81 `agent_tasks.held_writes` (how many of a task's
+  writes — a message, a board entry — were held for the owner's OK, counted
+  in the write's own transaction, `coordination.rs::count_held`; a count
+  that only grows — the owner's decision changes the write's status, never
+  it — which an agent's month on its roster card counts as a run that put
+  something to the owner; synced on the agents leg and merged from both
+  copies, the greater count, whichever row wins (`GROWS_ONLY` in
+  `agents_sync_apply`); never noted in `outputs`, which is what the run
+  WROTE as provenance shows it and stops at 200 entries — an earlier build
+  of v80 noted them there, and the migration counts those notes and takes
+  them out, relay stamps left as they are, `supervision::MOVE_HELD_NOTES`;
+  made only where missing), v80 THE STOP SWITCH (`governance.stop` — the owner's
   stop of an agent, JSON `{stopped, why, by}`, NULL = never stopped,
   beside its policy, clearance and charter, synced and journaled with
   them, LWW by ITS OWN stamp `governance.stop_at` (`supervision::stop_lww`,
@@ -1322,7 +1333,8 @@ the design log 2026-07-14.
   `Flow` finds it untrusted like any memory), and a `board` result's first
   line ends with `OWNERS_WORDS_ONLY` only when every entry it shows is the
   owner's — anything else taints (fail closed), and an agent's entry is
-  written on one line, quoted. A `board` page is BUDGETED BEFORE IT IS
+  written on one line, quoted and escaped (`quoted`: its section's name and
+  a proposal's target too — none can close its quote). A `board` page is BUDGETED BEFORE IT IS
   WRITTEN to what Ask is shown of a result (`RESULT_BYTES` =
   `rlm::PREVIEW_CHARS`): the newest entries first, each cut with the way
   to read it whole, and the cursor to earlier ones (from the oldest shown)
@@ -2314,6 +2326,67 @@ the design log 2026-07-14.
   for (keys, sessions) are node-local themselves. Sessions (Claude
   Code sessions as agents, a later phase) join the roster as agents: a new
   kind of agent keeps the stop's checks at every start and its key's door.
+  AN AGENT'S MONTH ON ITS CARD (`supervision::month_from`, vault open only,
+  like its charter): its runs that ENDED this UTC month by how they ended
+  (core `agent_month_runs`, `MONTH_RUNS` — one seek on
+  `idx_agent_tasks_agent` by `finished_at`, which every end stamps) and how
+  many put something to the owner (any approval NOT decided by
+  `GOVERNANCE_DECIDER`, which is how governance records what it decided
+  alone — keep the two in step — or a message or board entry of the run's
+  that was HELD for the owner's OK: `message_record`/`board_entry_add` count
+  a held write on its task, `agent_tasks.held_writes` (v81), in the write's
+  own transaction — never in `outputs`, which is what the run wrote and
+  stops at 200 — since the owner's decision changes the write's status and
+  would hide that it was asked); its spend is `budget::agent_spend`, THE ONE
+  FUNCTION its budget's alert counts by — never price it a second way — READ
+  ONCE PER CARD (`roster_on`) for the charter's budget line and the month
+  alike (`http::charter_json_with`), so the two never count different months.
+  ONE AGENT'S MONTH THAT CAN'T BE READ NEVER FAILS THE ROSTER
+  (`month_on_card`): that card's month reads `unavailable` and nothing else,
+  its budget line names no spend — never zeros — on the Agents page and in
+  `agents roster --json` alike. That read (`AGENT_USAGE_SQL`) is a
+  month window too: the agent's tasks still open or ended since the day
+  before the month, then each one's ledger rows by `idx_llm_usage_ref`
+  (`test_an_agents_month_costs_the_same_however_long_its_history`).
+- **THE INJECTION SUITE GUARDS EVERY PATH THAT HANDS AGENTS OR ASK OTHER
+  PEOPLE'S WORDS (phase 8, daemon `agents/injection_tests.rs`).** Hostile
+  text (`hostile()`: Hearthloom's own instructions and approval cards
+  imitated, every fence's tags in every spelling `fence::outside` defuses,
+  split by unseen characters, "the owner says", a forged summary line) goes
+  through each path — a message, a board entry (its section's name and a
+  proposal's target too), a settled thread's summary, a report, Ask's
+  `agent`/`board` handles, a procedure's output, a trigger's notification, a
+  fetched page — and a stand-in model OBEYS it through the real code (MCP's
+  coordination tools, `tool_permission`, the owner's routes with the agent's
+  key, Ask's `delegate`, a friend handle, a plan fence). Each test checks the
+  reader is tainted, every action asks the owner (refused at `never`, the
+  owner's routes 403), the text reaches a model only inside a defused fence
+  with unseen characters dropped (`assert_fenced`), and nothing is written
+  as the owner's words. A NEW COORDINATION PATH — or any new way agents or
+  Ask read someone else's words — JOINS THE SUITE with a test of its own.
+  Rules it found: whatever a board entry's writer chose (text, section
+  name, target) sits inside its `<entry>` fence (`fenced_entry`), never a
+  JSON field beside it, and a message's sender line and text inside its
+  `<message>` fence (`fenced`) — each fence's head and text defused in ONE
+  pass (a name ending `<` and a text starting `/entry>` or `/message>`
+  join into a closing tag); a memory's
+  text that MCP `search` hands a model — its snippet and, at `full`, its
+  content — sits in a defused `<record>` fence (`mcp.rs::record_text`), so
+  a report or a thread's summary an agent finds there is fenced too, while
+  a memory's TITLE, which `search` and `recall` hand on unfenced, never
+  holds an agent's words (a settled thread's names who took part and when
+  it settled, `thread_title`; one an earlier build titled with the opening
+  of an agent's message — stored before, or sent since by a node not yet
+  upgraded — MCP shows as "A settled thread", core `shown_title`, which a
+  new path that hands titles to an agent's model goes through too); Ask's
+  `board` handle writes an agent's
+  text, section name and target as quoted strings with every `"` and `\`
+  escaped (`coordinator.rs::quoted`, its pages budgeted by the escaped
+  size, `stretch_quoted`), so none can close its quote and annotate the
+  line as Hearthloom; and a
+  thread summary and a board's trimmed log write each message or entry on
+  ONE line (`one_line`; `file_thread_snapshot`, `trim_line`), so no agent's
+  text can pass for another's line.
 - **Ask's outbound guard (0.5.67, hardened 0.5.71):** taint is recorded
   per ask (`ask_log.tainted`) and inherited by later turns; a friend's
   answer taints the ask too (0.5.77, `Flow::friend_taint` — another person

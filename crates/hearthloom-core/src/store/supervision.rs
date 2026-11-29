@@ -343,6 +343,66 @@ pub(crate) const MOVED_AT_DDL: &str = "
          WHERE rowid = NEW.rowid;
     END;";
 
+/// AN AGENT'S RUNS THAT ENDED IN A SPAN — what its roster card counts for
+/// the month (`agent_month_runs`): its tasks whose `finished_at` falls in
+/// [`?2`, `?3`), by `idx_agent_tasks_agent` (agent, finished_at) — a seek to
+/// the span, never the agent's earlier history — by how each ended, and how
+/// many the owner was asked about: an approval not decided by
+/// `GOVERNANCE_DECIDER` (each task's approvals by `idx_agent_approvals_task`),
+/// or a message or board entry it wrote that was held for the owner's OK
+/// (`agent_tasks.held_writes`, v81 — a count kept with the write, that only
+/// grows: the owner's decision changes the write's status, never the count;
+/// never the task's `outputs`, which is what the run WROTE and stops at 200
+/// entries) — this repeats `GOVERNANCE_DECIDER`'s value. Every way a task
+/// ends sets `finished_at` (done, failed, cancelled, refused); one still open
+/// isn't counted. `?4` include the tasks born of a vault-open ask, `?5` the
+/// reason a stop gives (`STOPPED_WHY`).
+const MONTH_RUNS: &str = "SELECT COUNT(*),
+            COALESCE(SUM(t.status = 'done'), 0),
+            COALESCE(SUM(t.status = 'failed'), 0),
+            COALESCE(SUM(t.status = 'cancelled'), 0),
+            COALESCE(SUM(t.status = 'cancelled' AND t.error = ?5), 0),
+            COALESCE(SUM(t.status = 'refused'), 0),
+            COALESCE(SUM(t.held_writes > 0
+                         OR EXISTS (SELECT 1 FROM agent_approvals a INDEXED BY idx_agent_approvals_task
+                                     WHERE a.task_id = t.id
+                                       AND a.decided_by IS NOT 'system:governance')), 0)
+     FROM agent_tasks t INDEXED BY idx_agent_tasks_agent
+     WHERE t.agent_id = ?1 AND t.finished_at >= ?2 AND t.finished_at < ?3
+       AND t.status IN ('done', 'failed', 'cancelled', 'refused')
+       AND (?4 OR t.sensitive = 0)";
+
+/// The v81 migration's move: what an earlier build of v80 noted in a task's
+/// `outputs` of its writes held for the owner (entries of kind `message held
+/// for the owner` / `board entry held for the owner`) counted into
+/// `held_writes` and taken out of `outputs`, its other entries kept in order.
+/// Only rows whose `outputs` reads as JSON and holds such an entry change.
+pub(super) const MOVE_HELD_NOTES: &str = "UPDATE agent_tasks SET
+         held_writes = held_writes
+             + (SELECT COUNT(*) FROM json_each(outputs) o
+                 WHERE json_extract(CASE o.type WHEN 'object' THEN o.value END, '$.kind')
+                       IN ('message held for the owner', 'board entry held for the owner')),
+         outputs = (SELECT json_group_array(CASE o.type WHEN 'object' THEN json(o.value)
+                                                        WHEN 'array' THEN json(o.value)
+                                                        ELSE o.value END)
+                      FROM json_each(outputs) o
+                     WHERE COALESCE(json_extract(CASE o.type WHEN 'object' THEN o.value END,
+                                                 '$.kind'), '')
+                           NOT IN ('message held for the owner', 'board entry held for the owner'))
+     WHERE outputs LIKE '%held for the owner%'
+       AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(outputs) THEN outputs ELSE '[]' END) o
+                    WHERE json_extract(CASE o.type WHEN 'object' THEN o.value END, '$.kind')
+                          IN ('message held for the owner', 'board entry held for the owner'));";
+
+/// WHICH APPROVALS PUT SOMETHING TO THE OWNER (`MONTH_RUNS`, beside the
+/// writes held for them — `agent_tasks.held_writes`): every one but
+/// those governance decided by itself, as it recorded them — `auto`, or a
+/// refusal before any policy — which it writes decided by
+/// `system:governance`. One asked of the owner is written pending, with no
+/// decider, and keeps whoever decided it later: the owner, its timeout
+/// (`system:timeout`), or the stop that ended its task.
+pub const GOVERNANCE_DECIDER: &str = "system:governance";
+
 /// Runs that moved here after `?1` — finished, done or failed, as this node
 /// saw them finish (`moved_at`, `idx_agent_tasks_moved`). `?2` as above.
 const RUNS_FINISHED: &str = "FROM agent_tasks INDEXED BY idx_agent_tasks_moved
@@ -698,6 +758,39 @@ impl Store {
         )?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(Into::into)
+    }
+
+    /// ONE AGENT'S RUNS THAT ENDED IN `[from, to)` — its roster card's
+    /// month (`MONTH_RUNS`): how many, how each ended, and how many the
+    /// owner was asked about. One statement, a seek to the span on the
+    /// agent's index — never its earlier history. The tasks born of a
+    /// vault-open ask only with `include_sensitive`.
+    pub fn agent_month_runs(
+        &self,
+        agent_id: &str,
+        from: &str,
+        to: &str,
+        include_sensitive: bool,
+    ) -> Result<MonthRuns> {
+        let conn = self.lock();
+        let n = |r: &rusqlite::Row, i: usize| -> rusqlite::Result<usize> {
+            Ok(r.get::<_, i64>(i)?.max(0) as usize)
+        };
+        Ok(conn.query_row(
+            MONTH_RUNS,
+            rusqlite::params![agent_id, from, to, include_sensitive, STOPPED_WHY],
+            |r| {
+                Ok(MonthRuns {
+                    runs: n(r, 0)?,
+                    ok: n(r, 1)?,
+                    failed: n(r, 2)?,
+                    cancelled: n(r, 3)?,
+                    stopped: n(r, 4)?,
+                    refused: n(r, 5)?,
+                    needed_approval: n(r, 6)?,
+                })
+            },
+        )?)
     }
 
     /// How many messages this sender (`agent:<id>`) has waiting for the
@@ -1079,6 +1172,28 @@ fn summaries_in_view(
     Ok(out)
 }
 
+/// One agent's runs that ended in a span, as its roster card counts them
+/// (`agent_month_runs`).
+#[derive(Debug, Clone, Copy, Default, Serialize, PartialEq, Eq)]
+pub struct MonthRuns {
+    /// Every run that ended: ok, failed, cancelled (stopped ones included)
+    /// or refused.
+    pub runs: usize,
+    /// Finished, done.
+    pub ok: usize,
+    pub failed: usize,
+    /// Cancelled — by the owner, declined before it started, by a pause of
+    /// its order, or by its agent's stop.
+    pub cancelled: usize,
+    /// Of the cancelled, those its agent's stop ended (`STOPPED_WHY`).
+    pub stopped: usize,
+    /// Never sent: refused by its policy (`never`), or its agent was stopped.
+    pub refused: usize,
+    /// Of all of them, those the owner was asked about — their start or any
+    /// action (an approval not decided by `GOVERNANCE_DECIDER`).
+    pub needed_approval: usize,
+}
+
 /// One agent's tasks that haven't ended, as its card shows them.
 #[derive(Debug, Clone, Default)]
 pub struct AgentOpenTasks {
@@ -1439,6 +1554,7 @@ mod tests {
                 super::super::charters::AGENT_USAGE_SQL.to_string(),
                 &["agent_tasks", "llm_usage"],
             ),
+            (MONTH_RUNS.to_string(), &["agent_tasks", "agent_approvals"]),
             (
                 super::super::agents::approvals_by_agent_sql(" AND COALESCE(t.sensitive, 0) = 0"),
                 &["agent_approvals", "agent_tasks"],
@@ -1463,12 +1579,15 @@ mod tests {
             // every table read is a SEARCH on an index — never a SCAN of
             // any of them (aliases name them in the plan: `SCAN t`); only
             // the threads grouped from the index (`settled`, or a count's
-            // subquery) and the approvals ranked from theirs (`ranked`) —
-            // rows made by the statement itself — are read in turn
+            // subquery), the approvals ranked from theirs (`ranked`) — rows
+            // made by the statement itself — and one run's own `outputs`
+            // (`wrote`, at most 200 entries of the row in hand) are read in
+            // turn
             assert!(
                 plan.iter().all(|step| !step.starts_with("SCAN")
                     || step == "SCAN settled"
                     || step == "SCAN ranked"
+                    || step.starts_with("SCAN wrote VIRTUAL TABLE")
                     || step.starts_with("SCAN (subquery-")),
                 "a table of {tables:?} is scanned:\n{sql}\n{plan:?}"
             );
@@ -1508,6 +1627,79 @@ mod tests {
                 "a page is sorted before its limit:\n{sql}\n{plan:?}"
             );
         }
+    }
+
+    /// WHAT AN EARLIER BUILD NOTED OF HELD WRITES MOVES INTO THE COUNT (v81):
+    /// a task whose `outputs` holds notes of a message and a board entry held
+    /// for the owner gets them counted in `held_writes` and taken out of what
+    /// it wrote, its other outputs kept in order; one whose `outputs` doesn't
+    /// read is left as it is; no relay stamp moves (nothing is sent again).
+    #[test]
+    fn test_held_notes_an_earlier_build_kept_in_outputs_move_into_the_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("h.db");
+        {
+            let s = Store::open(&path).unwrap();
+            let conn = s.lock();
+            let task = |id: &str, outputs: &str| {
+                conn.execute(
+                    "INSERT INTO agent_tasks (id, agent_id, request, brief, status, outputs,
+                                              created_at, updated_at)
+                     VALUES (?1, 'ag_x', 'r', 'b', 'done', ?2, '2026-11-02T00:00:00Z',
+                             '2026-11-02T00:00:00Z')",
+                    rusqlite::params![id, outputs],
+                )
+                .unwrap();
+            };
+            task(
+                "at_noted",
+                r#"[{"kind":"proposal","id":"pr_1","at":"t1"},
+                    {"kind":"message held for the owner","id":"am_1","at":"t2"},
+                    {"kind":"note","id":"nt_1","at":"t3"},
+                    {"kind":"board entry held for the owner","id":"be_1","at":"t4"}]"#,
+            );
+            task("at_unreadable", "held for the owner, not JSON");
+            task("at_plain", r#"[{"kind":"note","id":"nt_2","at":"t5"}]"#);
+            // a file from before the count
+            conn.execute_batch(
+                "ALTER TABLE agent_tasks DROP COLUMN held_writes;
+                 PRAGMA user_version = 80;",
+            )
+            .unwrap();
+        }
+        let relay = |conn: &rusqlite::Connection| -> Vec<String> {
+            let mut stmt = conn
+                .prepare("SELECT synced_at FROM agent_tasks ORDER BY id")
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+            rows.map(Result::unwrap).collect()
+        };
+        let before = relay(&rusqlite::Connection::open(&path).unwrap());
+        let s = Store::open(&path).unwrap();
+        let conn = s.lock();
+        let row = |id: &str| -> (i64, String) {
+            conn.query_row(
+                "SELECT held_writes, outputs FROM agent_tasks WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        let (held, outputs) = row("at_noted");
+        assert_eq!(held, 2);
+        let outputs: serde_json::Value = serde_json::from_str(&outputs).unwrap();
+        assert_eq!(
+            outputs,
+            json!([{"kind": "proposal", "id": "pr_1", "at": "t1"},
+                   {"kind": "note", "id": "nt_1", "at": "t3"}]),
+            "what it wrote, in order"
+        );
+        assert_eq!(
+            row("at_unreadable"),
+            (0, "held for the owner, not JSON".to_string())
+        );
+        assert_eq!(row("at_plain").0, 0);
+        assert_eq!(relay(&conn), before, "relay stamps left as they were");
     }
 
     /// WHEN A ROW MOVED IS THIS NODE'S, SET ONCE: a run synced in finished
@@ -1895,6 +2087,143 @@ mod tests {
         assert!(
             many <= few + few / 2,
             "every card's approvals cost {few} steps with 2 agents, {many} with 100"
+        );
+    }
+
+    /// AN AGENT'S MONTH COSTS THE SAME HOWEVER LONG ITS HISTORY: its roster
+    /// card's runs (`MONTH_RUNS`) and its spend — the one read its budget's
+    /// alert prices too (`AGENT_USAGE_SQL`) — are seeks to the month on the
+    /// agent's own index: what they cost doesn't grow with the runs it ended
+    /// in earlier months (and their ledger rows), nor with the other agents'
+    /// runs and ledger rows of the same month. And they count what they
+    /// should: the month's ended runs by how they ended, those the owner was
+    /// asked about, and the tokens of the runs that could have spent in it.
+    #[test]
+    fn test_an_agents_month_costs_the_same_however_long_its_history() {
+        assert!(
+            MONTH_RUNS.contains(&format!("'{GOVERNANCE_DECIDER}'")),
+            "the month's count repeats who decides on governance's own"
+        );
+        let (from, to, since) = ("2026-11-01", "2026-12-01", "2026-10-31");
+        let work = |history: usize| -> (i64, i64) {
+            let s = Store::open_in_memory().unwrap();
+            let conn = s.lock();
+            let task = |id: &str, agent: &str, status: &str, at: &str| {
+                conn.execute(
+                    "INSERT INTO agent_tasks
+                         (id, agent_id, request, brief, status, error, created_at, updated_at,
+                          finished_at)
+                     VALUES (?1, ?2, 'r', 'b', ?3, CASE WHEN ?3 = 'cancelled' THEN ?5 END,
+                             ?4, ?4, CASE WHEN ?3 = 'running' THEN NULL ELSE ?4 END)",
+                    rusqlite::params![id, agent, status, at, STOPPED_WHY],
+                )
+                .unwrap();
+            };
+            let spent = |id: &str, task: &str, at: &str| {
+                conn.execute(
+                    "INSERT INTO llm_usage (id, ts, node, purpose, ref_id, provider, model, tier,
+                                            input_tokens, output_tokens, cache_creation_tokens,
+                                            cache_read_tokens, latency_ms, status)
+                     VALUES (?1, ?2, 'local', 'agent', ?3, 'claude-code', 'claude-opus-4-8',
+                             'agent', 1000, 10, 0, 0, 1, 'ok')",
+                    rusqlite::params![id, at, task],
+                )
+                .unwrap();
+            };
+            let asked = |id: &str, task: &str, decided_by: Option<&str>| {
+                conn.execute(
+                    "INSERT INTO agent_approvals
+                         (id, task_id, kind, summary, status, decided_by, created_at, updated_at)
+                     VALUES (?1, ?2, 'dispatch', 's', 'approved', ?3,
+                             '2026-11-02T00:00:00Z', '2026-11-02T00:00:00Z')",
+                    rusqlite::params![id, task, decided_by],
+                )
+                .unwrap();
+            };
+            conn.execute_batch("BEGIN").unwrap();
+            for i in 0..history {
+                // its earlier months, each run with what it spent
+                let at = format!("2026-{:02}-10T00:00:00Z", 1 + i % 9);
+                task(&format!("at_old_{i:05}"), "ag_x", "done", &at);
+                spent(&format!("lu_old_{i:05}"), &format!("at_old_{i:05}"), &at);
+                asked(&format!("ap_old_{i:05}"), &format!("at_old_{i:05}"), None);
+                // the other agents' month
+                let now = format!("2026-11-{:02}T00:00:00Z", 2 + i % 20);
+                task(&format!("at_oth_{i:05}"), "ag_y", "done", &now);
+                spent(&format!("lu_oth_{i:05}"), &format!("at_oth_{i:05}"), &now);
+            }
+            // its month: two done (one the owner was asked about, one decided
+            // by governance alone), one failed, one ended by its stop, one
+            // still running — and a run that ended the day before the month
+            // began, whose tokens were recorded before it ended
+            task("at_ok", "ag_x", "done", "2026-11-03T00:00:00Z");
+            asked("ap_ok", "at_ok", Some("human:dashboard"));
+            task("at_auto", "ag_x", "done", "2026-11-04T00:00:00Z");
+            asked("ap_auto", "at_auto", Some(GOVERNANCE_DECIDER));
+            task("at_bad", "ag_x", "failed", "2026-11-05T00:00:00Z");
+            // a run whose only ask was a message held for the owner
+            task("at_held", "ag_x", "done", "2026-11-05T12:00:00Z");
+            conn.execute(
+                "UPDATE agent_tasks SET held_writes = 1 WHERE id = ?1",
+                ["at_held"],
+            )
+            .unwrap();
+            task("at_stop", "ag_x", "cancelled", "2026-11-06T00:00:00Z");
+            task("at_run", "ag_x", "running", "2026-11-07T00:00:00Z");
+            task("at_eve", "ag_x", "done", "2026-10-31T12:00:00Z");
+            for (id, task_id, at) in [
+                ("lu_ok", "at_ok", "2026-11-03T00:00:00Z"),
+                ("lu_bad", "at_bad", "2026-11-05T00:00:00Z"),
+                ("lu_run", "at_run", "2026-11-07T00:00:00Z"),
+                ("lu_eve", "at_eve", "2026-10-31T11:00:00Z"),
+            ] {
+                spent(id, task_id, at);
+            }
+            conn.execute_batch("COMMIT").unwrap();
+            let steps = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> (i64, Vec<i64>) {
+                let mut stmt = conn.prepare(sql).unwrap();
+                let mut rows = stmt.query(params).unwrap();
+                let mut first = Vec::new();
+                while let Some(row) = rows.next().unwrap() {
+                    // every column of the runs' one row; the tokens of each model
+                    let cols = row.as_ref().column_count();
+                    for c in 0..cols {
+                        if let Ok(n) = row.get::<_, i64>(c) {
+                            first.push(n);
+                        }
+                    }
+                }
+                drop(rows);
+                (
+                    i64::from(stmt.get_status(rusqlite::StatementStatus::VmStep)),
+                    first,
+                )
+            };
+            let (runs, counted) = steps(MONTH_RUNS, &[&"ag_x", &from, &to, &true, &STOPPED_WHY]);
+            assert_eq!(
+                counted,
+                vec![5, 3, 1, 1, 1, 0, 2],
+                "runs, ok, failed, cancelled, stopped, refused, asked"
+            );
+            let (usage, tokens) = steps(
+                super::super::charters::AGENT_USAGE_SQL,
+                &[&"ag_x", &from, &to, &since],
+            );
+            assert_eq!(
+                tokens,
+                vec![3000, 30, 0, 0],
+                "the month's three runs that spent, and nothing of its history"
+            );
+            (runs, usage)
+        };
+        let ((runs_few, usage_few), (runs_many, usage_many)) = (work(200), work(2000));
+        assert!(
+            runs_many <= runs_few + runs_few / 2,
+            "the month's runs cost {runs_few} steps with 200 earlier runs, {runs_many} with 2000"
+        );
+        assert!(
+            usage_many <= usage_few + usage_few / 2,
+            "the month's spend cost {usage_few} steps with 200 earlier runs, {usage_many} with 2000"
         );
     }
 

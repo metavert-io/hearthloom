@@ -29,6 +29,8 @@ pub mod coordination;
 pub mod coordinator;
 pub mod envelope;
 pub mod hermes;
+#[cfg(test)]
+mod injection_tests;
 pub mod openclaw;
 #[cfg(test)]
 mod order_tests;

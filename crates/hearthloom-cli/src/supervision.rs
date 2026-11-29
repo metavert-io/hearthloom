@@ -16,6 +16,49 @@ fn when(t: &str) -> String {
     t.get(..16).unwrap_or(t).replace('T', " ")
 }
 
+/// An agent's month (its card's `month`, vault open): the runs that ended
+/// this month by how they ended, the share that needed your OK, and what it
+/// spent — subscription runs as an estimate of what the API would charge.
+/// A month the node couldn't read (`unavailable`) says so, never zeros.
+fn month_lines(m: &Value) -> Vec<String> {
+    if let Some(why) = m["unavailable"].as_str() {
+        return vec![format!("  {}: {why}", s(m, "month"))];
+    }
+    let n = |k: &str| m[k].as_u64().unwrap_or(0);
+    let usd = |k: &str| m["spend"][k].as_f64().unwrap_or(0.0);
+    let mut runs = format!(
+        "  {}: {} run{} ended — {} ok, {} failed, {} cancelled",
+        s(m, "month"),
+        n("runs"),
+        if n("runs") == 1 { "" } else { "s" },
+        n("ok"),
+        n("failed"),
+        n("cancelled"),
+    );
+    if n("stopped") > 0 {
+        runs.push_str(&format!(" ({} by a stop)", n("stopped")));
+    }
+    if n("refused") > 0 {
+        runs.push_str(&format!(", {} refused", n("refused")));
+    }
+    if let Some(share) = m["approval_share"].as_f64() {
+        runs.push_str(&format!(
+            "; {} ({:.0}%) needed your OK",
+            n("needed_approval"),
+            share * 100.0
+        ));
+    }
+    let mut spent = format!("  spent this month: ${:.2}", usd("total_usd"));
+    if usd("subscription_estimate_usd") > 0.0 {
+        spent.push_str(&format!(
+            " (${:.2} priced, ${:.2} estimated (subscription))",
+            usd("priced_usd"),
+            usd("subscription_estimate_usd")
+        ));
+    }
+    vec![runs, spent]
+}
+
 /// One agent's card, as lines.
 fn card(a: &Value) -> Vec<String> {
     let mut out = Vec::new();
@@ -60,16 +103,23 @@ fn card(a: &Value) -> Vec<String> {
             out.push(format!("  role: {role}"));
         }
         if let Some(budget) = c["budget_usd"].as_f64() {
-            let spent = c["spent_usd"].as_f64().unwrap_or(0.0);
-            let sub = c["spent_subscription_usd"].as_f64().unwrap_or(0.0);
-            out.push(format!(
-                "  budget: ${spent:.2} of ${budget:.2} this month{}",
-                if sub > 0.0 {
-                    format!(" (${sub:.2} estimated, subscription)")
-                } else {
-                    String::new()
+            // a spend the node couldn't read is said so, never $0
+            match c["spent_usd"].as_f64() {
+                Some(spent) => {
+                    let sub = c["spent_subscription_usd"].as_f64().unwrap_or(0.0);
+                    out.push(format!(
+                        "  budget: ${spent:.2} of ${budget:.2} this month{}",
+                        if sub > 0.0 {
+                            format!(" (${sub:.2} estimated, subscription)")
+                        } else {
+                            String::new()
+                        }
+                    ));
                 }
-            ));
+                None => out.push(format!(
+                    "  budget: ${budget:.2} this month (what it spent couldn't be read)"
+                )),
+            }
         }
         out.push(format!(
             "  Ask {}",
@@ -79,6 +129,9 @@ fn card(a: &Value) -> Vec<String> {
                 "doesn't use it"
             }
         ));
+    }
+    if let Some(m) = a.get("month").filter(|m| m.is_object()) {
+        out.extend(month_lines(m));
     }
     if let Some(c) = a.get("clearance").filter(|c| c.is_object()) {
         out.push(format!("  reads: {}", s(c, "says")));
@@ -215,8 +268,9 @@ pub async fn roster(client: &Client, as_json: bool) -> Result<()> {
     }
     if r["locked"] == json!(true) {
         println!(
-            "(Vault locked: how each agent is set up — charter, spend, clearance, boards, \
-             envelope — and private reports show once you run `hearthloom vault unlock`.)"
+            "(Vault locked: how each agent is set up — charter, this month's runs and spend, \
+             clearance, boards, envelope — and private reports show once you run \
+             `hearthloom vault unlock`.)"
         );
     }
     Ok(())
@@ -271,4 +325,66 @@ pub async fn start(client: &Client, agent: &str, as_json: bool) -> Result<()> {
         s(&r["agent"], "name")
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The month a card shows: every run counted by how it ended, the share
+    /// that needed your OK, and subscription spend named as an estimate.
+    #[test]
+    fn test_a_cards_month_says_how_runs_ended_and_what_was_estimated() {
+        let card = json!({
+            "name": "research-agent", "harness_label": "Claude Code", "id": "ag_x",
+            "host": {"node": "laptop", "live": true},
+            "month": {
+                "month": "2026-11", "runs": 7, "ok": 3, "failed": 1, "cancelled": 2,
+                "stopped": 1, "refused": 1, "needed_approval": 3, "approval_share": 0.43,
+                "spend": {"total_usd": 18.0, "priced_usd": 13.0, "subscription_estimate_usd": 5.0},
+            },
+        });
+        let lines = super::card(&card).join("\n");
+        assert!(
+            lines.contains(
+                "2026-11: 7 runs ended — 3 ok, 1 failed, 2 cancelled (1 by a stop), 1 refused; \
+                 3 (43%) needed your OK"
+            ),
+            "{lines}"
+        );
+        assert!(
+            lines.contains(
+                "spent this month: $18.00 ($13.00 priced, $5.00 estimated (subscription))"
+            ),
+            "{lines}"
+        );
+        // no runs: no share to speak of
+        let quiet = month_lines(&json!({"month": "2026-11", "runs": 0, "spend": {}})).join("\n");
+        assert!(!quiet.contains("needed your OK"), "{quiet}");
+    }
+
+    /// A month — or a budget's spend — the node couldn't read says so,
+    /// never as zeros.
+    #[test]
+    fn test_a_month_that_couldnt_be_read_is_never_shown_as_zero() {
+        let card = json!({
+            "name": "research-agent", "harness_label": "Claude Code", "id": "ag_x",
+            "host": {"node": "laptop", "live": true},
+            "charter": {"budget_usd": 20.0, "spent_usd": null, "ask_may_use": false},
+            "month": {"month": "2026-11", "unavailable": "this month's numbers couldn't be read"},
+        });
+        let lines = super::card(&card).join("\n");
+        assert!(
+            lines.contains("2026-11: this month's numbers couldn't be read"),
+            "{lines}"
+        );
+        assert!(
+            lines.contains("budget: $20.00 this month (what it spent couldn't be read)"),
+            "{lines}"
+        );
+        assert!(
+            !lines.contains("$0.00") && !lines.contains("0 runs"),
+            "{lines}"
+        );
+    }
 }
