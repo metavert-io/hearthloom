@@ -17,4 +17,11 @@ ignore = [
     # planned as its own change, which removes these two entries.
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained, no known vulnerability; move to jiff planned" },
     { id = "RUSTSEC-2026-0555", reason = "chrono-tz unmaintained, no known vulnerability; move to jiff planned" },
+    # curve25519-dalek 4.1.3's AVX-512 backend can miscompute a scalar
+    # multiplication (2026-11). In 4.0.0-4.1.3 that backend is only chosen
+    # in a NIGHTLY build on an AVX-512 CPU; every build here (CI, release
+    # binaries, the Dockerfile's pinned rust image) uses stable Rust, so the
+    # serial/AVX2 backends run. The fix (5.1.0) arrives with the next
+    # ed25519-dalek/x25519-dalek major versions, which removes this entry.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only on nightly builds; all builds here use stable" },
 ]
