@@ -121,6 +121,18 @@ pub async fn install_path(client: &Client, args: InstallArgs<'_>) -> Result<i32>
         std::fs::read(&abs).with_context(|| format!("reading {}", abs.display()))?
     };
     let staged = client.post_bytes("/v1/plugins/upload", bytes).await?;
+    install_staged(client, staged, &abs.display().to_string(), args).await
+}
+
+/// The rest of an install once the node has staged the package (an upload,
+/// or a rollback's copy of the version before): the consent screen, the
+/// grants, the install. `rerun` names it in the line a script is told to run.
+pub async fn install_staged(
+    client: &Client,
+    staged: Value,
+    rerun_target: &str,
+    args: InstallArgs<'_>,
+) -> Result<i32> {
     let staged_path = staged
         .get("path")
         .and_then(|x| x.as_str())
@@ -191,7 +203,7 @@ pub async fn install_path(client: &Client, args: InstallArgs<'_>) -> Result<i32>
     let review = needs_review(&staged);
     let rerun = format!(
         "hearthloom{url_flag} ember install {}{} --yes{}",
-        shell_word(&abs.display().to_string()),
+        shell_word(rerun_target),
         // an ember that asks for nothing (text only) takes no --grant
         if requested.is_empty() {
             String::new()
@@ -724,14 +736,34 @@ pub async fn config(
 }
 
 /// What installed embers bring, with whether each is adopted.
-pub async fn contributions(client: &Client, ember: Option<&str>, as_json: bool) -> Result<()> {
+pub async fn contributions(
+    client: &Client,
+    ember: Option<&str>,
+    search: Option<&str>,
+    as_json: bool,
+) -> Result<()> {
     let res = client.get("/v1/plugins/contributions", &[]).await?;
+    // a search over what's installed, here: every word in the title or text
+    let words: Vec<String> = search
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
     let items: Vec<Value> = res["contributions"]
         .as_array()
         .cloned()
         .unwrap_or_default()
         .into_iter()
         .filter(|c| ember.is_none_or(|e| c["ember"] == e))
+        .filter(|c| {
+            let text = format!(
+                "{} {}",
+                c["title"].as_str().unwrap_or(""),
+                c["body"].as_str().unwrap_or("")
+            )
+            .to_lowercase();
+            words.iter().all(|w| text.contains(w.as_str()))
+        })
         .collect();
     if as_json {
         println!("{}", json!({"contributions": items}));
@@ -810,6 +842,50 @@ pub async fn adopt(
 }
 
 /// The publisher keys whose embers' text counts as your own words.
+/// `ember rollback`: the node stages the version an upgrade replaced; the
+/// install that follows is the usual one, consent and all.
+pub async fn rollback(client: &Client, name: &str, args: InstallArgs<'_>) -> Result<i32> {
+    let staged = client
+        .post(
+            &format!("/v1/plugins/{}/rollback", crate::urlencode(name)),
+            &json!({}),
+        )
+        .await?;
+    if !args.as_json {
+        eprintln!(
+            "rolling {name} back to {} (as a folder install: nobody's signed release)",
+            staged
+                .get("version")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?")
+        );
+    }
+    let target = staged
+        .get("path")
+        .and_then(|p| p.as_str())
+        .unwrap_or("")
+        .to_string();
+    install_staged(client, staged, &target, args).await
+}
+
+/// `ember pin|unpin`.
+pub async fn pin(client: &Client, name: &str, pin: bool, as_json: bool) -> Result<()> {
+    let res = client
+        .post(
+            &format!("/v1/plugins/{}/pin", crate::urlencode(name)),
+            &json!({"pin": pin}),
+        )
+        .await?;
+    if as_json {
+        println!("{res}");
+    } else if pin {
+        println!("✓ {name} stays at the version it has: `ember update` passes it by");
+    } else {
+        println!("✓ {name} can be updated again");
+    }
+    Ok(())
+}
+
 /// A public key's fingerprint as the node keeps it (`ed25519:` and the
 /// first 32 hex digits of the SHA-256 of its 32 bytes) — the daemon's
 /// `registry_client::key_fingerprint`.

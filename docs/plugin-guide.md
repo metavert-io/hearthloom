@@ -518,6 +518,19 @@ something. Keys are registered by their public key or its fingerprint,
 never by a key id, since another publisher can use the same id
 (`hearthloom ember own-keys --add <public key>`).
 
+## Rolling back and pinning (host 0.5.102)
+
+An upgrade keeps the version it replaced, one back, beside the package
+(`pkg.prev`). `hearthloom ember rollback <name>` installs it again through
+the same consent screen as any install from a folder; it counts as nobody's
+signed release, so what it brings is its publisher's words again until a
+signed version replaces it. `hearthloom ember pin <name>` keeps an ember at
+the version it has (`ember update` passes it by); `unpin` lets it be
+updated. Uninstalling drops both. `hearthloom ember contributions --search
+<words>` finds an installed ember's recipes and skills by what they say,
+and `ember search` shows how many recipes and skills a registry's package
+brings when the registry lists them.
+
 ## Replication (`"sync": "mirror"`)
 
 If the user runs a paired always-on node, a mirror-sync'd plugin's KV

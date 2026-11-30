@@ -722,6 +722,28 @@ pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> V
             // lost what it carried: it counts as record content no label
             // can be read for (fail closed). The owner's entries carry
             // nothing but their words.
+            // an ember's recipe Ask was shown (agents/coordinator.rs
+            // `recipes`) is its publisher's words at the text adopted: a
+            // brief carries them as such (the owner's recipes are notes,
+            // labelled by their ids below)
+            "recipes" => {
+                let held = state.store.usable_ember_contributions().unwrap_or_default();
+                for word in result
+                    .split_whitespace()
+                    .filter(|w| w.starts_with("ember:"))
+                {
+                    let found = held.iter().find(|c| {
+                        c.kind == "recipe" && word == format!("ember:{}:{}", c.ember, c.item)
+                    });
+                    match found {
+                        Some(c) => carried.push(ContentLabel::package_words(&c.ember, &c.digest)),
+                        None => other.push(ContentLabel::unlabeled(
+                            "an ember's recipe no longer held",
+                            locked,
+                        )),
+                    }
+                }
+            }
             "board" => {
                 for id in super::coordinator::shown_entry_ids(result) {
                     match state.store.board_entry(&id) {

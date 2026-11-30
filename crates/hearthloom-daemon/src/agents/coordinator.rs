@@ -57,7 +57,7 @@ use super::orders::{Host, Hosts};
 use crate::AppState;
 
 /// The roster handles, as Ask names them.
-pub const HANDLES: &[&str] = &["agents", "agent", "board"];
+pub const HANDLES: &[&str] = &["agents", "agent", "board", "recipes"];
 
 /// How a `board` result's first line ends when every entry it shows is the
 /// owner's own (`rlm::Flow`: only this positive mark keeps the ask clean).
@@ -117,6 +117,7 @@ pub fn run(state: &AppState, tool: &str, args: &Value) -> Result<String> {
         "agents" => find(state, args),
         "agent" => describe(state, args),
         "board" => board(state, args),
+        "recipes" => recipes(state, args),
         other => Err(anyhow!("unknown roster handle {other}")),
     }
 }
@@ -1464,3 +1465,105 @@ fn entry_text(
 #[cfg(test)]
 #[path = "coordinator_tests.rs"]
 mod tests;
+
+/// `recipes {query?}` — the user's agent recipes Ask may suggest (0.5.102):
+/// their own, and the ember recipes they adopted, each with its id, title,
+/// summary, fields and what it needs. Reads only; a suggestion is an action
+/// fence the user fills in, drafts and makes themselves (`app.js`). The
+/// first line says everything shown is the user's own words only when no
+/// ember's recipe is shown (an ember's text is its publisher's).
+fn recipes(state: &AppState, args: &Value) -> Result<String> {
+    let query = args["query"]
+        .as_str()
+        .map(|q| {
+            q.chars()
+                .take(QUERY_CHARS)
+                .collect::<String>()
+                .to_lowercase()
+        })
+        .unwrap_or_default();
+    let words: Vec<&str> = query.split_whitespace().collect();
+    let listed: Vec<Value> = super::recipes::list(state)?
+        .into_iter()
+        .filter(|r| r.get("problem").is_none())
+        .filter(|r| r.get("ember").is_none() || r["adopted"].as_bool() == Some(true))
+        .filter(|r| {
+            let text = format!(
+                "{} {}",
+                r["title"].as_str().unwrap_or(""),
+                r["summary"].as_str().unwrap_or("")
+            )
+            .to_lowercase();
+            words.iter().all(|w| text.contains(w))
+        })
+        .collect();
+    let owners_only = listed
+        .iter()
+        .all(|r| r.get("ember").is_none() || r["owners_own"].as_bool() == Some(true));
+    let mut out = format!(
+        "the user's recipes ({}){}",
+        listed.len(),
+        if owners_only { OWNERS_WORDS_ONLY } else { "" }
+    );
+    if listed.is_empty() {
+        out.push_str("\n(none yet: they write one on the Agents page)");
+    }
+    for r in &listed {
+        let fields: Vec<String> = r["fields"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| {
+                let mut s = format!(
+                    "{} ({}, {}",
+                    f["key"].as_str().unwrap_or("?"),
+                    f["label"].as_str().unwrap_or(""),
+                    f["kind"].as_str().unwrap_or("text")
+                );
+                if f["optional"].as_bool() == Some(true) {
+                    s.push_str(", optional");
+                }
+                if let Some(opts) = f["options"].as_array().filter(|o| !o.is_empty()) {
+                    let opts: Vec<&str> = opts.iter().filter_map(|o| o.as_str()).collect();
+                    s.push_str(&format!(", one of {}", opts.join("|")));
+                }
+                s.push(')');
+                s
+            })
+            .collect();
+        let from = match r["ember"].as_str() {
+            Some(e) if r["owners_own"].as_bool() == Some(true) => {
+                format!(" · from the ember {e} (the user's own)")
+            }
+            Some(e) => format!(" · from the ember {e} (its publisher's words)"),
+            None => String::new(),
+        };
+        let line = format!(
+            "- {} \"{}\" — {} · fields: {} · needs: {}{from}",
+            r["id"].as_str().unwrap_or("?"),
+            quoted(r["title"].as_str().unwrap_or("")),
+            r["summary"].as_str().unwrap_or(""),
+            if fields.is_empty() {
+                "none".into()
+            } else {
+                fields.join("; ")
+            },
+            r["needs"]
+                .as_array()
+                .map(|n| n
+                    .iter()
+                    .filter_map(|x| x.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "))
+                .unwrap_or_default(),
+        );
+        let line = clip_line(&line, LINE_BYTES * 2);
+        if out.len() + line.len() + 1 > RESULT_BYTES {
+            out.push_str("\n(more: narrow with `query`)");
+            break;
+        }
+        out.push('\n');
+        out.push_str(&line);
+    }
+    Ok(out)
+}

@@ -83,6 +83,197 @@ fn file_present(folder: &Path, path: &str, since: Option<i64>) -> Option<Result<
     })
 }
 
+/// How long a check script may run.
+const SCRIPT_WAIT: Duration = Duration::from_secs(120);
+/// The most of a check script's output kept (its last characters), for the
+/// owner's eyes on the task's card.
+const SCRIPT_NOTE_CHARS: usize = 400;
+
+/// THE CHECK RUNNER (0.5.102): run a `script` check — the owner named the
+/// commit in the recipe, which is the approval — read from git at that
+/// commit (`procedure::export`, never the working tree), in the sandbox the
+/// tool servers use with nothing writable but its own scratch folder: the
+/// working folder read-only, the data home hidden, no network, no secrets
+/// (`child_env::inherited()` only), its own session killed at every end,
+/// two minutes. Exit 0 passes; anything that keeps it from running answers
+/// "can't be told" (None), never a pass.
+fn script_passes(
+    state: &AppState,
+    workdir: &Path,
+    task_id: &str,
+    path: &str,
+    commit: &str,
+) -> (Option<bool>, String) {
+    if !super::envelope::sandbox_support().sandbox {
+        return (
+            None,
+            "this machine has no sandbox to run a check script in".into(),
+        );
+    }
+    if super::procedure::runs_as_root() {
+        return (
+            None,
+            "Hearthloom runs as root here, so no check script runs".into(),
+        );
+    }
+    let scratch = state
+        .home
+        .root()
+        .join("agents")
+        .join("check-runs")
+        .join(format!("{task_id}-{}", uuid::Uuid::new_v4().simple()));
+    if std::fs::create_dir_all(&scratch).is_err() {
+        return (None, "its scratch folder couldn't be made".into());
+    }
+    let answer = (|| {
+        let procedure = super::procedure::Procedure {
+            path: path.to_string(),
+            commit: Some(commit.to_string()),
+            approved_at: None,
+            timeout_secs: SCRIPT_WAIT.as_secs(),
+        };
+        let export_to = scratch.join("export");
+        std::fs::create_dir_all(&export_to)
+            .map_err(|_| "its export folder couldn't be made".to_string())?;
+        let exported = super::procedure::export(workdir, &procedure, &export_to)
+            .map_err(|why| format!("{path} couldn't be read at {}: {why}", &commit[..12]))?;
+        let tmp = scratch.join("tmp");
+        std::fs::create_dir_all(&tmp)
+            .map_err(|_| "its temp folder couldn't be made".to_string())?;
+        let named = |p: &Path| {
+            p.canonicalize()
+                .ok()
+                .and_then(|r| r.to_str().map(String::from))
+                .filter(|t| !t.contains(['"', '\\', '\n', '\0']))
+                .ok_or_else(|| "a folder can't be named to the sandbox".to_string())
+        };
+        let (home, scratch_s) = (named(state.home.root())?, named(&scratch)?);
+        let mut command = if cfg!(target_os = "macos") {
+            let mut c = std::process::Command::new("/usr/bin/sandbox-exec");
+            c.arg("-p")
+                .arg(super::tools::seatbelt_profile(
+                    &home, &scratch_s, None, false,
+                ))
+                .arg(&exported.script);
+            c
+        } else {
+            let mut c = std::process::Command::new("bwrap");
+            c.args(super::tools::bwrap_args(&home, &scratch_s, None, false))
+                .arg("--")
+                .arg(&exported.script);
+            c
+        };
+        command
+            .current_dir(workdir)
+            .env_clear()
+            .envs(crate::child_env::inherited())
+            .env("HEARTHLOOM_WORKDIR", workdir)
+            .env("TMPDIR", &tmp)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: between fork and exec; `setsid` is async-signal-safe —
+            // the script leads a group of its own, killed at every end
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("{path} couldn't start ({e})"))?;
+        let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(p) = pipe {
+                    use std::io::Read;
+                    let _ = p.take(64 * 1024).read_to_end(&mut buf);
+                }
+                let _ = tx.send(buf);
+            });
+            rx
+        };
+        let out = read(
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        );
+        let err = read(
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
+        );
+        let deadline = std::time::Instant::now() + SCRIPT_WAIT;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => break None,
+            }
+        };
+        // everything it started ends now (its group), then it is reaped
+        crate::child_env::kill_group(Some(child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+        let mut said = out.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
+        said.extend(err.recv_timeout(Duration::from_secs(2)).unwrap_or_default());
+        let said = String::from_utf8_lossy(&said);
+        let tail: String = {
+            let chars: Vec<char> = said.trim().chars().collect();
+            chars[chars.len().saturating_sub(SCRIPT_NOTE_CHARS)..]
+                .iter()
+                .collect()
+        };
+        let tail = hearthloom_core::unseen::reveal(&tail);
+        Ok(match status {
+            None => (
+                None,
+                format!("{path} ran past {}s and was stopped", SCRIPT_WAIT.as_secs()),
+            ),
+            Some(s) if s.success() => (
+                Some(true),
+                format!(
+                    "{path} passed{}",
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {tail}")
+                    }
+                ),
+            ),
+            Some(s) => (
+                Some(false),
+                format!(
+                    "{path} failed ({}){}",
+                    s.code().map_or("killed".into(), |c| format!("exit {c}")),
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {tail}")
+                    }
+                ),
+            ),
+        })
+    })();
+    super::procedure::remove_run_dir(&scratch);
+    match answer {
+        Ok(a) => a,
+        Err(why) => (None, why),
+    }
+}
+
 /// When a task was made, in seconds since 1970 (None when it can't be read).
 /// From when a file counts as this run's: when the run started here (the
 /// host's own clock), else when the task was made.
@@ -157,6 +348,18 @@ pub fn after_run(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, ok: bo
                     .answer_task_check(&actor, &task.id, index, passed, &note);
             }
             Check::Owner { question } => asks.push(question.clone()),
+            Check::Script { path, commit } => {
+                let (passed, note) = match &folder {
+                    Err(why) => (None, (*why).to_string()),
+                    Ok(dir) => script_passes(state, dir, &task.id, path, commit),
+                };
+                if passed == Some(false) {
+                    failed.push(note.clone());
+                }
+                let _ = state
+                    .store
+                    .answer_task_check(&actor, &task.id, index, passed, &note);
+            }
         }
     }
     if !asks.is_empty() {

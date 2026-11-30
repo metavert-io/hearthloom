@@ -844,8 +844,13 @@ pub fn install_from_dir(
     if existing_row_present {
         sidecar_stop(&name);
     }
+    // the version it replaces is kept, one back, for `ember rollback`
+    let prev = dir.join(PREVIOUS_PKG);
     if pkg.exists() {
-        std::fs::remove_dir_all(&pkg)?;
+        if prev.exists() {
+            std::fs::remove_dir_all(&prev)?;
+        }
+        std::fs::rename(&pkg, &prev)?;
     }
     copy_tree(src, &pkg)?;
     std::fs::create_dir_all(dir.join("data"))?;
@@ -1305,6 +1310,67 @@ pub fn read_contributions(
     Ok(out)
 }
 
+/// Where the version an upgrade replaced is kept (one back).
+pub const PREVIOUS_PKG: &str = "pkg.prev";
+
+/// THE VERSION BEFORE, staged to install again (`ember rollback`): a copy
+/// of the kept package in a staging folder of its own, installed through the
+/// same consent and install as any package from a folder — never in place.
+/// A rollback is nobody's signed release: what it brings counts as its
+/// publisher's words, the owner's own key aside (nothing here verified it).
+pub fn stage_previous(state: &AppState, name: &str) -> Result<PathBuf> {
+    if !plain_relative(Path::new(name)) || name.contains('/') {
+        bail!("{name:?} isn't an ember's name");
+    }
+    state
+        .store
+        .plugin(name)?
+        .ok_or_else(|| anyhow!("no installed ember {name:?}"))?;
+    let prev = plugin_dir(state, name).join(PREVIOUS_PKG);
+    if !prev.is_dir() {
+        bail!("{name} keeps no earlier version (only an upgrade made here keeps one)");
+    }
+    let staged = state
+        .home
+        .root()
+        .join("plugins")
+        .join(".staging")
+        .join(format!("rollback-{}", uuid::Uuid::new_v4().simple()));
+    copy_tree(&prev, &staged)?;
+    load_manifest(&staged)?;
+    Ok(staged)
+}
+
+/// The embers `ember update` leaves as they are (node-local, the owner's).
+pub const PINNED: &str = "embers.pinned";
+
+pub fn pinned(state: &AppState) -> Vec<String> {
+    state
+        .store
+        .consolidation_state(PINNED)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn set_pinned(state: &AppState, name: &str, pin: bool) -> Result<Vec<String>> {
+    let mut list = pinned(state);
+    list.retain(|n| n != name);
+    if pin {
+        state
+            .store
+            .plugin(name)?
+            .ok_or_else(|| anyhow!("no installed ember {name:?}"))?;
+        list.push(name.to_string());
+        list.sort();
+    }
+    state
+        .store
+        .set_consolidation_state(PINNED, &serde_json::to_string(&list)?)?;
+    Ok(list)
+}
+
 /// Uninstall: stop + remove the unit, revoke the key (and any live UI
 /// tokens), drop the registry row. The data dir is REPORTED, never
 /// deleted — it's the user's.
@@ -1322,6 +1388,9 @@ pub fn uninstall(state: &AppState, name: &str) -> Result<PathBuf> {
     // its mail watches and queue go with it (the removal syncs)
     let _ = state.store.mail_watches_forget(&actor, name);
     state.store.uninstall_plugin(&actor, name)?;
+    // the version kept for a rollback, and a pin, go with it
+    let _ = std::fs::remove_dir_all(plugin_dir(state, name).join(PREVIOUS_PKG));
+    let _ = set_pinned(state, name, false);
     Ok(plugin_dir(state, name).join("data"))
 }
 

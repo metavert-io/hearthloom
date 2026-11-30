@@ -689,7 +689,10 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   held scopes and WITHHOLDS new ones unless granted — never grant what
   nobody named; exit codes 0/3/4/5/1 and the `--json` `status` strings
   are a contract scripts (minidash) depend on: don't renumber them),
-  `ember enable|disable|config`, `mine list|add|remove` ("this source is
+  `ember enable|disable|config`, `ember rollback|pin|unpin` (0.5.102: one
+  version back is kept as `pkg.prev`, staged to install again through the
+  usual consent — never in place, never as a signed release; a pin makes
+  `ember update` pass it by), `ember contributions [--search]`, `mine list|add|remove` ("this source is
   mine", v68 — `add` needs the vault unlocked), `agents clearance
   [<agent>] [--memory all|compartments|none] [--compartments …] [--talk
   …] [--boards …]` (v74, cli clearance.rs — owner + vault open), `agents
@@ -1324,8 +1327,13 @@ the design log 2026-07-14.
   (`retract()` in `run_query`); a new provider's `complete_streaming`
   must return the same `Completion`, usage included, as `complete` — or
   not override it (why `custom` endpoints are not streamed).
-  (g) ASK AS COORDINATOR (daemon `agents/coordinator.rs`): THREE ROSTER
-  HANDLES, READS ONLY — `agents {query?, state?, after?}` (find), `agent
+  (g) ASK AS COORDINATOR (daemon `agents/coordinator.rs`): THE ROSTER
+  HANDLES, READS ONLY — and `recipes {query?}` (0.5.102: the owner's
+  recipes and the ember recipes they adopted; its first line carries
+  `OWNERS_WORDS_ONLY` only when no publisher's recipe is shown, and an
+  ember recipe shown is a `PACKAGE_WORDS` label in `transcript_reads`; Ask
+  suggests one only as a `recipe` action fence, which the owner fills in,
+  drafts and makes through the recipe routes — Ask never starts it) — `agents {query?, state?, after?}` (find), `agent
   {name, section?, from?}` (describe), `board {name?, before?, entry?,
   from?}` (read) — in the
   RLM's handle set, never MCP tools; a later kind of agent (Claude Code sessions) joins
@@ -2277,7 +2285,14 @@ the design log 2026-07-14.
   a thread stuck there is never freed), and the whole after-run on the
   blocking pool (`after_run_blocking`; the report route runs `report`
   there) — never on a runtime thread; a fetch task or a harness with no
-  envelope answers "can't be told" (None). A task's checks set after a
+  envelope answers "can't be told" (None). A `script` check (`script
+  <path> @ <commit>`, the commit the owner wrote — the approval) is run by
+  the host from that commit read from git (`procedure::export`, never the
+  working tree) in the tool servers' sandbox with only its scratch folder
+  writable (`tools::seatbelt_profile`/`bwrap_args` with no working folder),
+  no network, no secrets, its own session killed at every end, two
+  minutes (`checks::script_passes`); exit 0 passes; no sandbox, root, or a
+  commit it can't read is "can't be told" — never a pass. A task's checks set after a
   peer took it reach that peer whatever the stamps (`set_task_checks`
   stamps the task forward, and the agents leg fills checks a node holds
   none of); two answers in one second settle by the whole answer

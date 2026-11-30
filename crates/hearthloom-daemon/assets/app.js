@@ -190,6 +190,13 @@ async function bindCharts(root, charts, askId) {
         bindPlan(el, spec);
         return;
       }
+      // "recipe": one of the user's recipes, filled in as Ask read their
+      // words. The click opens its fields (theirs to check and change); a
+      // draft shows exactly what a run would make; only "make it" makes it.
+      if (spec.type === "recipe" && spec.recipe) {
+        bindRecipe(el, spec);
+        return;
+      }
       // "keep": file this whole answer back into the record as a
       // finding (citations preserved). The click is the human gate.
       if (spec.type === "keep") {
@@ -226,6 +233,80 @@ async function bindCharts(root, charts, askId) {
     }
     el.innerHTML = buildChartSVG(item) || "";
   });
+}
+
+/* ————— a recipe Ask suggested → filled in, drafted, made by the owner ————— */
+function bindRecipe(el, spec) {
+  el.innerHTML = `<button class="btn ask-action-btn">🧾 fill in this recipe</button>
+    <span class="meta"> — nothing is made unless you do</span>`;
+  el.querySelector(".ask-action-btn").onclick = () => openRecipeForm(el, spec);
+}
+async function openRecipeForm(el, spec) {
+  el.innerHTML = `<span class="meta">reading your recipes…</span>`;
+  let recipe;
+  try {
+    const listed = await api("/v1/agents/recipes");
+    recipe = (listed.recipes || []).find((r) => r.id === spec.recipe && !r.problem);
+  } catch (err) {
+    el.innerHTML = `<span class="meta">✗ couldn't read your recipes: ${esc(err.message)}</span>`;
+    return;
+  }
+  if (!recipe) {
+    el.innerHTML = `<span class="meta">✗ that recipe isn't one of yours here (open ☰ → Agents → recipes)</span>`;
+    return;
+  }
+  const given = spec.fields && typeof spec.fields === "object" ? spec.fields : {};
+  const inputs = (recipe.fields || []).map((f) => `
+    <label class="meta agent-field" style="display:block">${esc(f.label || f.key)}${f.optional ? " (optional)" : ""}
+      <input data-recipe-field="${esc(f.key)}" value="${esc(String(given[f.key] ?? ""))}"></label>`).join("");
+  el.innerHTML = `<div class="card"><b>${esc(recipe.title)}</b>
+    ${recipe.ember ? `<p class="meta">from the ember ${esc(recipe.ember)}${recipe.owners_own ? " (your own)" : " — its publisher's words: a task from it asks before every action"}</p>` : ""}
+    <p class="meta">Ask filled these in from what you said — check them:</p>${inputs || `<p class="meta">no fields</p>`}
+    <div class="tend-actions"><button class="btn btn-quiet recipe-ask-draft">draft</button></div>
+    <div class="recipe-ask-out"></div></div>`;
+  const out = el.querySelector(".recipe-ask-out");
+  const read = () => {
+    const fields = {};
+    el.querySelectorAll("[data-recipe-field]").forEach((i) => { if (i.value.trim()) fields[i.dataset.recipeField] = i.value; });
+    return { fields, tz: Intl.DateTimeFormat().resolvedOptions().timeZone };
+  };
+  // a change after the draft asks for a new one
+  el.querySelectorAll("[data-recipe-field]").forEach((i) => i.addEventListener("input", () => { out.innerHTML = ""; }));
+  el.querySelector(".recipe-ask-draft").onclick = async () => {
+    const input = read();
+    out.innerHTML = `<span class="meta">drafting…</span>`;
+    let d;
+    try {
+      d = await apiPost(`/v1/agents/recipes/${encodeURIComponent(recipe.id)}/draft`, input);
+    } catch (err) {
+      out.innerHTML = `<p class="meta">✗ ${esc(err.message)}</p>`;
+      return;
+    }
+    const blocked = d.refused || (d.missing || []).length;
+    out.innerHTML = `<p class="meta">goes to <b>${esc(d.agent?.name)}</b> — ${esc(d.agent?.why)}</p>
+      ${d.hidden ? `<p class="meta"><b>${d.hidden} character${d.hidden > 1 ? "s" : ""} you couldn't see</b>, marked below.</p>` : ""}
+      <pre class="meta">${esc(d.objective_shown || "")}</pre>
+      <p class="meta">${(d.decisions || []).map((x) => `${esc(x.class)}: ${esc(x.decision)}`).join(" · ")}</p>
+      ${d.refused ? `<p class="meta"><b>Its rules never allow this</b> (${esc(d.refused)}).</p>` : ""}
+      ${(d.missing || []).length ? `<p class="meta"><b>It isn't given what this recipe needs:</b> ${(d.missing || []).map(esc).join("; ")}</p>` : ""}
+      ${(d.notes || []).map((n) => `<p class="meta">${esc(n)}</p>`).join("")}
+      ${blocked ? "" : `<button class="btn recipe-ask-run">make it</button>`}`;
+    out.querySelector(".recipe-ask-run")?.addEventListener("click", async (ev) => {
+      ev.target.disabled = true;
+      try {
+        const res = await apiPost(`/v1/agents/recipes/${encodeURIComponent(recipe.id)}/run`, {
+          ...input,
+          expect_digest: d.recipe?.digest ?? null,
+          expect_objective: d.objective ?? null,
+          expect_agent: d.agent?.id ?? null,
+        });
+        out.innerHTML = `<p class="meta">✓ handed to ${esc(res.task?.agent?.name || d.agent?.name || "the agent")} — ☰ → Agents shows it</p>`;
+      } catch (err) {
+        ev.target.disabled = false;
+        out.insertAdjacentHTML("beforeend", `<p class="meta">✗ couldn't make it: ${esc(err.message)}</p>`);
+      }
+    });
+  };
 }
 
 /* ————— a plan Ask drafted → the owner's own entry on a board ————— */

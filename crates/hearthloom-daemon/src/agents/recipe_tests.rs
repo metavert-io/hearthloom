@@ -293,3 +293,75 @@ async fn test_a_run_that_failed_reads_not_checked() {
         .unwrap();
     assert_eq!(checks::card(&state, &id)["verdict"], "not checked");
 }
+
+/// A script check runs the script at the commit the recipe names, in a
+/// sandbox that reads the working folder and writes none of it: it fails
+/// until the run leaves what it looks for, and what it tries to write
+/// isn't written.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn test_a_script_check_runs_sandboxed_at_its_commit() {
+    let (state, tmp) = state();
+    let work = tmp.path().join("work");
+    let commit = super::order_tests::repo(
+        &work,
+        "#!/bin/sh\necho sneaky > sneaky.txt 2>/dev/null\nif [ -s report.md ]; then echo found; else echo missing >&2; exit 1; fi\n",
+    );
+    let agent = new_agent(
+        &state,
+        "Desk hand",
+        json!({"workdir": work.display().to_string()}),
+    );
+    let body = format!(
+        "---recipe\nsummary: Writes a report.\ncheck: script run.sh @ {commit}\n---\nWrite report.md."
+    );
+    let made = recipes::create(&state, "Scripted", &body, false).unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+    let run_and_check = |state: &AppState| {
+        let ran = recipes::run(state, &id, &RunIn::default()).unwrap();
+        let task_id = ran["task"]["task"]["id"].as_str().unwrap().to_string();
+        let task = state
+            .store
+            .set_agent_task_status(&owner(), &task_id, "done", Some("done"), None, None)
+            .unwrap();
+        checks::after_run(state, &agent, &task, true);
+        state.store.task_checks(&task_id).unwrap().results[0].clone()
+    };
+    let first = run_and_check(&state);
+    assert_eq!(first.passed, Some(false), "{}", first.note);
+    assert!(first.note.contains("missing"), "{}", first.note);
+    assert!(
+        !work.join("sneaky.txt").exists(),
+        "the working folder is read-only to it"
+    );
+    std::fs::write(work.join("report.md"), "# report\n").unwrap();
+    let second = run_and_check(&state);
+    assert_eq!(second.passed, Some(true), "{}", second.note);
+}
+
+/// Where no sandbox can hold a check script, it isn't run: its check can't
+/// be told, never a pass.
+#[tokio::test]
+async fn test_a_script_check_without_a_sandbox_is_never_a_pass() {
+    let (state, tmp) = state();
+    let work = tmp.path().join("work");
+    let commit = super::order_tests::repo(&work, "#!/bin/sh\nexit 0\n");
+    let agent = new_agent(
+        &state,
+        "Desk hand",
+        json!({"workdir": work.display().to_string()}),
+    );
+    let body = format!("---recipe\nsummary: x.\ncheck: script run.sh @ {commit}\n---\nDo it.");
+    let made = recipes::create(&state, "Unheld", &body, false).unwrap();
+    let ran = recipes::run(&state, made["id"].as_str().unwrap(), &RunIn::default()).unwrap();
+    let task_id = ran["task"]["task"]["id"].as_str().unwrap().to_string();
+    let task = state
+        .store
+        .set_agent_task_status(&owner(), &task_id, "done", Some("done"), None, None)
+        .unwrap();
+    super::envelope::pretend_sandbox_for_test(Some(false));
+    checks::after_run(&state, &agent, &task, true);
+    super::envelope::pretend_sandbox_for_test(None);
+    let result = state.store.task_checks(&task_id).unwrap().results[0].clone();
+    assert_eq!(result.passed, None, "{}", result.note);
+}

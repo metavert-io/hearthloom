@@ -1220,6 +1220,9 @@ enum EmberCmd {
     Contributions {
         /// One ember's only.
         ember: Option<String>,
+        /// Only those whose title or text holds all these words.
+        #[arg(long)]
+        search: Option<String>,
     },
     /// Adopt one of an ember's recipes or skills at the text it holds now
     /// (it's printed first): only an adopted item reaches an agent, and a
@@ -1335,6 +1338,21 @@ enum EmberCmd {
         #[arg(long)]
         accept_changes: bool,
     },
+    /// Install again the version an upgrade replaced (one back is kept):
+    /// the same consent screen as any install from a folder.
+    Rollback {
+        name: String,
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, value_delimiter = ',')]
+        grant: Vec<String>,
+        #[arg(long)]
+        accept_changes: bool,
+    },
+    /// Keep an ember at the version it has: `ember update` passes it by.
+    Pin { name: String },
+    /// Let `ember update` update it again.
+    Unpin { name: String },
     /// Stop, revoke, and remove an ember (its data folder stays).
     Uninstall {
         name: String,
@@ -2866,9 +2884,10 @@ async fn main() -> Result<()> {
                 let reg = registry::Registry::connect(registry).await?;
                 reg.info(&name).await?;
             }
-            EmberCmd::Contributions { ember } => {
+            EmberCmd::Contributions { ember, search } => {
                 let client = Client::with_url(home, url.clone())?;
-                embers::contributions(&client, ember.as_deref(), as_json).await?;
+                embers::contributions(&client, ember.as_deref(), search.as_deref(), as_json)
+                    .await?;
             }
             EmberCmd::Adopt {
                 ember,
@@ -2990,6 +3009,39 @@ async fn main() -> Result<()> {
                 if code != 0 {
                     std::process::exit(code);
                 }
+            }
+            EmberCmd::Rollback {
+                name,
+                yes,
+                grant,
+                accept_changes,
+            } => {
+                let client = Client::with_url(home, url.clone())?;
+                let code = embers::rollback(
+                    &client,
+                    &name,
+                    embers::InstallArgs {
+                        path: "",
+                        grant,
+                        yes,
+                        accept_changes,
+                        upgrade_host: false,
+                        as_json,
+                        url: url.as_deref(),
+                    },
+                )
+                .await?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
+            EmberCmd::Pin { name } => {
+                let client = Client::with_url(home, url.clone())?;
+                embers::pin(&client, &name, true, as_json).await?;
+            }
+            EmberCmd::Unpin { name } => {
+                let client = Client::with_url(home, url.clone())?;
+                embers::pin(&client, &name, false, as_json).await?;
             }
             EmberCmd::Uninstall { name, yes } => {
                 let client = Client::with_url(home, url.clone())?;
