@@ -14915,7 +14915,9 @@ async fn agents_view(
         .iter()
         .map(|h| {
             json!({"id": h.id, "label": h.label, "depth": h.depth, "runs": h.runs,
-                        "good_for": h.good_for, "blurb": h.blurb})
+                        "good_for": h.good_for, "blurb": h.blurb,
+                        "local_folder": h.local_folder, "envelope": h.envelope,
+                        "account_pool": h.account_pool})
         })
         .collect();
     let approvals = state.store.pending_approvals(!locked)?;

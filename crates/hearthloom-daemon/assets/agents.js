@@ -13,6 +13,10 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
 
 let api, apiPost, apiDelete, confirmDanger;
 
+// a harness's properties as the catalog gives them (never its id matched
+// in place: a new harness is a new catalog entry)
+const harnessOf = (id) => (data?.catalog || []).find((h) => h.id === id) || {};
+
 export const CLASS_LABEL = {
   read: "Look things up",
   write_record: "Add tasks & notes to Hearthloom",
@@ -810,7 +814,7 @@ function charterSection(id, c = {}, harness) {
       <p class="meta">You're told at 80% and at 100%${esc(spent)}. Runs on a Claude subscription count at what the
         same tokens would cost through the API — estimated (subscription), from what each run reported; the
         subscription itself isn't charged more, and its own limits still apply.</p>
-      ${harness === "claude_code" ? `
+      ${harnessOf(harness).envelope ? `
       <label class="meta agent-field" style="display:block">commands that count as reading — one per line
         <textarea class="charter-reads" rows="3" placeholder="git log&#10;git status&#10;cargo tree">${esc(lines(c.read_commands))}</textarea></label>
       <p class="meta">A Bash call that is one of these, read as plain words — no pipes, chaining, redirection,
@@ -894,7 +898,7 @@ function envelopeSection(entry) {
    start where it can't run); a second is told what it brought back as quoted data,
    and asks for your OK before it runs. */
 function chainCard() {
-  const fetchers = (data.agents || []).filter((e) => e.agent.harness === "claude_code" && e.agent.enabled);
+  const fetchers = (data.agents || []).filter((e) => harnessOf(e.agent.harness).envelope && e.agent.enabled);
   const actors = [...(data.agents || []).map((e) => e.agent), ...(data.elsewhere || [])].filter((a) => a.enabled);
   if (!fetchers.length) {
     return `<div class="card"><p class="meta">A Claude Code agent on this machine can fetch for another agent: the
@@ -969,7 +973,7 @@ function orderRow(o) {
 function ordersSection(agent) {
   const list = (data.orders || []).filter((o) => o.order.agent_id === agent.id);
   const adding = ui.addingOrder === agent.id;
-  const claude = agent.harness === "claude_code";
+  const claude = Boolean(harnessOf(agent.harness).envelope);
   const needs = (data.classes || []).filter((c) => c !== "other").map((c) => `
     <label class="meta"><input type="checkbox" class="order-need" value="${esc(c)}" ${c === "read" ? "checked" : ""}>
       ${esc(CLASS_LABEL[c] || c)}</label>`).join("");
@@ -1106,7 +1110,7 @@ function agentCard(entry) {
   const field = (key, label, placeholder, type = "text") => `
     <label class="meta agent-field">${esc(label)}
       <input class="agent-cfg" data-key="${key}" type="${type}" value="${esc(cfg[key] ?? "")}" placeholder="${esc(placeholder)}"></label>`;
-  const fields = a.harness === "claude_code"
+  const fields = harnessOf(a.harness).local_folder
     ? field("workdir", "working folder", "/Users/you/agent-work") + field("model", "model (optional)", "default")
       + field("timeout_secs", "time limit, seconds", "1800", "number")
     : field("url", a.harness === "hermes" ? "API server address" : "gateway address",
@@ -1120,7 +1124,7 @@ function agentCard(entry) {
       <b>${esc(a.name)}</b><span class="meta">${esc(h.label)}</span>${depthBadge(entry.depth)}
       <span class="meta">${a.enabled ? "on" : "off"} · ${entry.clearance?.memory === "none" ? "reads none of your record"
         : entry.has_key ? (entry.clearance?.memory === "compartments" ? "reads what you chose" : "reads your record") : "no record access yet"}${
-        a.harness !== "claude_code" ? (entry.has_token ? " · token saved" : " · no token yet") : ""} · ${
+        !harnessOf(a.harness).local_folder ? (entry.has_token ? " · token saved" : " · no token yet") : ""} · ${
         entry.charter?.ask_may_use ? "Ask may use it" : "Ask doesn't use it"}</span>
       <button class="btn btn-quiet agent-open">${open ? "close" : "set up…"}</button>
     </div>
@@ -1139,12 +1143,12 @@ function agentCard(entry) {
         <button class="btn btn-quiet agent-test">test the connection</button>
       </div>
       <p class="meta agent-status" hidden></p>
-      ${a.harness === "claude_code" ? poolSection() : ""}
+      ${harnessOf(a.harness).account_pool ? poolSection() : ""}
       ${charterSection(a.id, entry.charter, a.harness)}
       ${envelopeSection(entry)}
       ${clearanceSection(entry)}
       ${talkSection(entry)}
-      ${a.harness !== "claude_code" ? `
+      ${!harnessOf(a.harness).local_folder ? `
       <div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s2)">
         <label class="meta agent-field">${a.harness === "hermes" ? "API key" : "webhook token"}
           <input class="agent-token" type="password" autocomplete="off" placeholder="${entry.has_token ? "saved — paste to replace" : "paste it here"}"></label>
@@ -1396,8 +1400,8 @@ function addAgent() {
         <span class="meta">${esc(h.blurb)}</span><span class="meta">runs ${esc(h.runs)}</span></button>`).join("")}</div>
     ${pick ? `<div class="searchbar" style="margin-top:var(--s2); flex-wrap:wrap; align-items:end">
       <label class="meta agent-field">name
-        <input id="agent-new-name" placeholder="e.g. ${pick === "claude_code" ? "Desk hand" : "Assistant"}" maxlength="60"></label>
-      ${pick === "claude_code"
+        <input id="agent-new-name" placeholder="e.g. ${harnessOf(pick).local_folder ? "Desk hand" : "Assistant"}" maxlength="60"></label>
+      ${harnessOf(pick).local_folder
         ? `<label class="meta agent-field">working folder — where it works on this machine
             <input id="agent-new-where" placeholder="~/agents/desk-hand"></label>`
         : `<label class="meta agent-field">${pick === "hermes" ? "API server address" : "gateway address"}
@@ -1481,8 +1485,9 @@ function wire(body) {
     let name = body.querySelector("#agent-new-name").value.trim();
     let where = body.querySelector("#agent-new-where")?.value.trim() || "";
     // a path typed into the name box is the folder (it happened)
-    if (harness === "claude_code" && !where && /^[~/]/.test(name)) { where = name; name = ""; }
-    const config = where ? { [harness === "claude_code" ? "workdir" : "url"]: where } : {};
+    const local = harnessOf(harness).local_folder;
+    if (local && !where && /^[~/]/.test(name)) { where = name; name = ""; }
+    const config = where ? { [local ? "workdir" : "url"]: where } : {};
     const noteEl = body.querySelector("#agent-add-note");
     const res = await post("/v1/agents", { action: "save", agent: { name: name || label, harness, config } }, noteEl);
     if (res) {

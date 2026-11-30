@@ -2287,6 +2287,26 @@ the design log 2026-07-14.
   which is in `RAISED_BY_RUNS_ORIGINS` (no trigger may name it — a run
   would start itself). Nodes publish `roles.agent_checks`
   (`CHECKS_ROLE`); a draft says when the agent's host doesn't.
+- **THE ACP BRIDGE: HEARTHLOOM IS THE CLIENT, EVERY PERMISSION IS DECIDED,
+  NEVER "ALWAYS" (0.5.102, daemon `agents/acp.rs`, catalog `antigravity`).**
+  A harness that speaks the Agent Client Protocol is started per run
+  (`acp::Profile`: `agy acp --disable-telemetry --sandbox` — never its
+  skip-permissions flag) with `child_env::inherited()` only, in a session
+  of its own killed before it is waited on at every end (a stop seen on the
+  1.5 s tick sends `session/cancel` first, then the kill; the time limit;
+  the end of the turn). The client offers NO file or terminal methods and
+  the session NO MCP servers (an agent's request for anything but a
+  permission is answered "not supported"). Every `session/request_permission`
+  goes through `tool_permission` under `acp:<kind>:<tool>` (`decided_as`),
+  classed by the KIND the agent gives the call (`classify_tool`'s `acp:`
+  arm), never its tool's name; the answer is the agent's own `allow_once`
+  or `reject_once` option (`option_for` — never an `*_always`, which would
+  let later calls skip Hearthloom; a reject falls back to `reject_always`,
+  an allow to nothing: cancelled). Its depth is `partial` (it reads and
+  runs its own hooks unasked): tainted from the start (`taint_if_unseen`)
+  and judged at dispatch on everything it can do (`dispatch_classes`). The
+  dashboard reads a harness's properties from the catalog (`local_folder`,
+  `envelope`, `account_pool`) — never its id.
 - **THE TOOL BRIDGE: A TOOL SERVER IS THE DAEMON'S PROCESS, EVERY CALL IS
   DECIDED WHERE IT ARRIVES, EVERY RESULT TAINTS (0.5.102, daemon
   `agents/tools.rs`).** Servers are registered in a node-local setting

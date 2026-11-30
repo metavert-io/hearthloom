@@ -61,7 +61,13 @@ pub const TAINT_SENSITIVE: &[&str] = &[
     "other",
 ];
 
-pub const HARNESSES: &[&str] = &["claude_code", "hermes", "openclaw", "internal"];
+pub const HARNESSES: &[&str] = &[
+    "claude_code",
+    "hermes",
+    "openclaw",
+    "antigravity",
+    "internal",
+];
 
 pub const MODES: &[&str] = &["auto", "ask", "never"];
 
@@ -428,6 +434,7 @@ const CONFIG_KEYS: &[&str] = &[
     "allowed_tools",
     "notes",
     "claude_path",
+    "agy_path",
     "timeout_secs",
     "areas",
 ];

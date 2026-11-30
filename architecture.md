@@ -1323,6 +1323,17 @@ questions by the owner (store `checks.rs`, daemon `agents/checks.rs`).
 Answers merge across nodes; a failed check notifies and escalates an
 order like a failed run.
 
+### Agents: the ACP bridge
+
+A harness that speaks the Agent Client Protocol runs with Hearthloom as
+its client (daemon `agents/acp.rs`; first profile Antigravity's `agy
+acp`). The daemon starts it in the agent's working folder, opens a
+session, sends the brief as one prompt and keeps the agent's reply; every
+permission the agent asks for goes through `tool_permission`, answered
+with the agent's own once-only option. What it does without asking is
+invisible, so the catalog marks it partial: its tasks are tainted when they
+start, as Hermes's and OpenClaw's are.
+
 ### Agents: tool servers and skills in runs
 
 A Claude Code run can be handed tool servers and skills (daemon

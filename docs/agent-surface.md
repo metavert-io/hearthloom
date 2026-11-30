@@ -649,6 +649,33 @@ All of these are the owner's (`require_owner`), off the ember read list,
 and in no key's table: no agent, ember, friend, peer or scoped key reaches
 them.
 
+## Agents through the Agent Client Protocol (Antigravity)
+
+An agent of harness `antigravity` runs Google's Gemini coding agent on this
+machine through the Agent Client Protocol (`agy acp --disable-telemetry
+--sandbox`), with Hearthloom as the client (daemon `agents/acp.rs`). Its
+config: `workdir` (required), `model` (optional, one of the models its
+session lists), `timeout_secs`, `agy_path` (the program, if it isn't on
+the PATH). A run:
+
+- starts the agent in the working folder with a clean environment (none
+  of the run's secrets), in a session of its own, killed with everything
+  it started at every end;
+- opens one ACP session with no MCP servers, sends the preamble and the
+  brief as one prompt, and keeps the agent's message chunks as the task's
+  result (its thoughts and tool calls are not the result);
+- decides every `session/request_permission` with `tool_permission`
+  under `acp:<kind>:<tool>`: the kind the agent gives the call decides
+  its class (`read`/`search`/`think` → read, `fetch` → web,
+  `edit`/`delete`/`move`/`execute` → files, anything else → other), and
+  the answer is the agent's own "allow once" or "reject once" option,
+  never an "always" one;
+- offers no file or terminal methods of the client's own.
+
+Depth is **partial**: the agent reads files and runs its own hooks and
+settings without asking, so its tasks are tainted from the start and
+dispatch judges every kind of action it can take. There is no envelope.
+
 ## Tool servers and skills in runs
 
 A **tool server** is an MCP server Hearthloom starts over stdio for a

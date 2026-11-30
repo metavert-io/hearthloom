@@ -19,6 +19,9 @@
 //!
 //! The Agents page and every task card say which.
 
+pub mod acp;
+#[cfg(test)]
+mod acp_tests;
 pub mod chain;
 #[cfg(test)]
 mod charter_tests;
@@ -87,6 +90,9 @@ pub struct Harness {
     /// What a stop can't end on this harness (the stop card says it); None
     /// when the daemon ends every process of a run itself.
     pub stop_reach: Option<&'static str>,
+    /// It runs on this machine, in a working folder the owner chooses (no
+    /// address, no token).
+    pub local_folder: bool,
     /// What runs a task on it.
     pub bridge: &'static dyn HarnessBridge,
 }
@@ -238,6 +244,24 @@ impl HarnessBridge for OpenClawBridge {
     }
 }
 
+struct AntigravityBridge;
+impl HarnessBridge for AntigravityBridge {
+    fn run<'a>(
+        &'a self,
+        run: BridgeRun<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
+    {
+        Box::pin(acp::run(run.state, run.agent, run.task, &acp::ANTIGRAVITY))
+    }
+
+    fn check<'a>(
+        &'a self,
+        agent: &'a AgentRow,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
+        Box::pin(acp::check(agent, &acp::ANTIGRAVITY))
+    }
+}
+
 /// The harness an agent runs on, when this build has a bridge for it.
 pub fn harness_of(agent: &AgentRow) -> Option<&'static Harness> {
     harness(&agent.harness)
@@ -262,6 +286,7 @@ pub const CATALOG: &[Harness] = &[
         account_pool: true,
         reports_later: false,
         stop_reach: None,
+        local_folder: true,
         bridge: &ClaudeCodeBridge,
     },
     Harness {
@@ -279,6 +304,7 @@ pub const CATALOG: &[Harness] = &[
             "Hearthloom closes its connection to Hermes and refuses every command Hermes routes \
              back, but a turn Hermes already started may run on there until Hermes ends it",
         ),
+        local_folder: false,
         bridge: &HermesBridge,
     },
     Harness {
@@ -297,7 +323,28 @@ pub const CATALOG: &[Harness] = &[
             "OpenClaw runs a turn it was sent on its own: Hearthloom refuses its report and \
              anything it asks, but only OpenClaw can end a turn already sent — stop it there too",
         ),
+        local_folder: false,
         bridge: &OpenClawBridge,
+    },
+    // THE ACP BRIDGE (acp.rs): Hearthloom is the client of an agent that
+    // speaks the Agent Client Protocol. Partial: every permission it asks for
+    // is decided here, but it reads and runs its own hooks unasked, so its
+    // runs are tainted from the start and dispatch judges all it can do.
+    Harness {
+        id: "antigravity",
+        label: "Antigravity (Gemini)",
+        depth: "partial",
+        runs: "on this Mac, in a folder you choose",
+        good_for: &["read", "files", "web"],
+        blurb: "Google's Gemini coding agent, through the Agent Client Protocol. Every action it \
+                asks permission for comes back to Hearthloom; what it reads, and its own hooks, it \
+                does without asking — so every action of its tasks asks you first.",
+        envelope: false,
+        account_pool: false,
+        reports_later: false,
+        stop_reach: None,
+        local_folder: true,
+        bridge: &AntigravityBridge,
     },
 ];
 
@@ -1122,6 +1169,13 @@ pub fn classify_tool(tool: &str) -> &'static str {
         // the tool bridge's tools are decided when they arrive, under the
         // classes the owner declared (tools.rs); never by their names
         t if t.starts_with(tools::MCP_PREFIX) => "other",
+        // an ACP agent's call, by the kind it gives it (acp.rs `decided_as`)
+        t if t.starts_with("acp:") => match t.split(':').nth(1).unwrap_or("") {
+            "read" | "search" | "think" => "read",
+            "fetch" => "web",
+            "edit" | "delete" | "move" | "execute" => "files",
+            _ => "other",
+        },
         t => {
             let t = t.to_lowercase();
             let has = |words: &[&str]| words.iter().any(|w| t.contains(w));

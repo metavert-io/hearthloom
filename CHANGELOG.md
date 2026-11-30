@@ -43,6 +43,14 @@ A node's database moves from schema v81 to v83 when it first starts.
   first. A recipe can name the tools and skills it needs (`tool:`,
   `skill:`), and a draft says what the agent isn't given. Adopted ember
   skills reach a run the same way (`hearthloom agents skills grant`).
+- **Antigravity (Gemini) agents.** A new kind of agent: Google's Gemini
+  coding agent, run on this Mac through the Agent Client Protocol (`agy
+  acp`, its terminal sandbox on). Every permission it asks for is decided
+  by your rules — answered with its own "allow once" or "reject once",
+  never "always" — and a stop ends it and everything it started. It reads
+  and runs its own hooks without asking, so it is "partial": its tasks
+  count as having read things you didn't write from the start, and every
+  action asks you first unless you turn that rule off.
 - **Acceptance checks.** A task or standing order can carry checks, fixed
   when it's made: a file its run must leave in its working folder, not
   empty, and questions for you. When a run ends well its node checks the
