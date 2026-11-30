@@ -216,11 +216,6 @@ pub fn class_of_call(tool: &str, input: &Value) -> Option<&'static str> {
 /// the owner twice. Reading the inbox or a board is a read, decided at the
 /// prompt like any other (`class_of_call`).
 pub fn decided_on_arrival(tool: &str, input: &Value) -> bool {
-    // a tool server's call is decided where it arrives (`/mcp/tools`,
-    // tools.rs) under the classes the owner declared
-    if tool.starts_with(super::tools::MCP_PREFIX) {
-        return true;
-    }
     match tool {
         "mcp__hearthloom__send" => true,
         "mcp__hearthloom__board" => input

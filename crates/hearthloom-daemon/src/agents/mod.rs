@@ -2020,6 +2020,21 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
         Ok(Some(t)) if t.status == "running" => t,
         _ => return (false, "that task is no longer running".into()),
     };
+    // a granted run's call to the tool bridge passes the prompt unasked and
+    // uncounted: it is decided — and counted — where it arrives (tools.rs
+    // `call`), so the owner is asked once and the limit counts it once
+    if tools::passes_prompt(state, &task, tool) {
+        let _ = state.store.add_approval(
+            task_id,
+            "tool",
+            Some("other"),
+            &format!("{tool}: decided where it arrives"),
+            &json!({"tool": tool, "reason": "decided by Hearthloom when it reaches the tool bridge"}),
+            "auto",
+            Some("system:governance"),
+        );
+        return (true, String::new());
+    }
     // judged by the agent's ENVELOPE (envelope.rs): a Bash call by what it
     // could cross, decided under the strictest of its classes
     let judgement = envelope::judge(state, &task, tool, input);

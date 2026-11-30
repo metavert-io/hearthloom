@@ -2300,18 +2300,39 @@ the design log 2026-07-14.
   run a tool server's own `--mcp-config` entry. Every call is decided by
   `tool_permission` under the name `tool:<server>/<tool>` (`CALL_PREFIX`:
   never an `mcp__` name), classed by `tools::judge` from the classes the
-  owner declared (none: `other`; outside the sandbox: `other` too) —
-  never by the tool's name. Claude Code's permission prompt lets
-  `mcp__hearthloom_tools__*` through (`decided_on_arrival`) and must not
-  taint for it (`outside_content` returns None for it): the result taints
-  the task at the endpoint, AFTER the call is allowed and run, BEFORE the
-  model reads it, inside `<tool_output>` tags (`tools::fenced`); a taint
-  that can't be recorded withholds the result. A server starts with
+  owner declared (none: `other`; network allowed: + `web`; working-folder
+  writes allowed: + `files`; outside the sandbox: + `other`) — never by
+  the tool's name — and a server allowed the network is refused to an
+  agent whose envelope isn't open. Claude Code's permission prompt lets
+  `mcp__hearthloom_tools__*` through, uncounted, ONLY for a run that was
+  handed the bridge (`tools::passes_prompt`, in `decide_tool` before the
+  count — never by name alone, which any harness or MCP server could use)
+  and must not taint for it (`outside_content` returns None for it): the
+  result taints the task at the endpoint, AFTER the call is allowed and
+  run, BEFORE the model reads it, inside `<tool_output>` tags
+  (`tools::fenced`); a taint that can't be recorded withholds the result.
+  A server's own error text is its words (`ServerSaid`): from a start or a
+  listing it is never shown to the model (a fixed message), from a call
+  it is fenced and tainting like a result. Agent callbacks (`/mcp/tools`,
+  `/mcp/governance`, hooks) are outside `store_gate`: they wait on the
+  owner for up to 15 minutes, and two such waits held its two permits.
+  Sessions live in `Slot`s: KILLED BY PID WITHOUT THEIR LOCK (`end_task`
+  — a call holds the lock while it waits), retired when the server's
+  settings or the grant changed or its process died, never kept when its
+  task ended while it started (`ended`, checked under the map's lock);
+  started from ONE long-lived thread (`spawn_from_keeper`; bubblewrap's
+  parent-death signal follows the starting thread — never a pool thread);
+  writes through a thread of their own and a bounded queue, output read
+  into a bounded queue, every wait checked before each message. A server starts with
   `child_env::inherited()` only (never the run's secrets or the seat's), a
   session of its own killed at the run's end (`revoke_tokens` →
   `end_task`), inside `seatbelt_profile`/`bwrap_args` where the machine
-  has a sandbox (data home hidden, writes to its scratch folder and the
-  working folder only if allowed, network only if allowed). Runs that have
+  has a sandbox (data home hidden and unwritable even where the working
+  folder holds it — bwrap binds the working folder FIRST, then the tmpfs;
+  writes to its scratch folder and the working folder only if allowed,
+  never its `.claude`; network only if allowed); never on a hosted node
+  (`unreviewed_install_allowed`: registering, granting and starting all
+  refuse); the working folder probed with `mount_alive` first. Runs that have
   tools get `MCP_TOOL_TIMEOUT` past the 15-minute approval wait, or Claude
   Code gives up first. Fetch tasks and procedures get no tools or skills
   (`bridge_for`). SKILLS reach a run only as a plugin folder of its own

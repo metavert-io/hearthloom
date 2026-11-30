@@ -40,7 +40,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -79,6 +79,9 @@ const CALL_WAIT: Duration = Duration::from_secs(120);
 pub const MCP_TOOL_TIMEOUT_MS: u64 = (15 * 60 + 15 + 120 + 45) * 1000;
 /// The most of a result handed back to the model.
 const RESULT_CHARS: usize = 60_000;
+/// The most a tool's input schema may hold (it is shown to the model, and
+/// to the owner when granting).
+const SCHEMA_BYTES: usize = 16 * 1024;
 
 /// One registered tool server.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -156,13 +159,22 @@ impl ToolServer {
     }
 
     /// The classes its calls are decided under: as declared (`other` when
-    /// none), and `other` too when it runs outside the sandbox.
+    /// none), `web` when it may reach the network, `files` when it may write
+    /// the working folder, and `other` too when it runs outside the sandbox.
     pub fn decided_as(&self) -> Vec<&'static str> {
         let mut out: Vec<&'static str> = self
             .classes
             .iter()
             .filter_map(|c| ACTION_CLASSES.iter().copied().find(|k| *k == c.as_str()))
             .collect();
+        // what it may reach counts whatever it declares: the model chooses
+        // its arguments
+        if self.network {
+            out.push("web");
+        }
+        if self.writes_workdir {
+            out.push("files");
+        }
         if out.is_empty() || !self.sandboxed() {
             out.push("other");
         }
@@ -190,6 +202,11 @@ pub fn server(state: &AppState, name: &str) -> Option<ToolServer> {
 /// Replace the registered servers (the owner's, vault open — the routes
 /// check), each checked.
 pub fn set_servers(state: &AppState, list: &[ToolServer]) -> Result<()> {
+    // a hosted node runs only reviewed code (`unreviewed_install_allowed`):
+    // a tool server is a program of the owner's choosing
+    if !list.is_empty() && !crate::registry_client::unreviewed_install_allowed() {
+        bail!("a hosted node runs no tool servers");
+    }
     if list.len() > MAX_SERVERS {
         bail!("at most {MAX_SERVERS} tool servers");
     }
@@ -293,7 +310,8 @@ fn tools_from(listed: &Value) -> (Vec<ToolInfo>, Vec<String>) {
     let mut left_out = Vec::new();
     for t in listed["tools"].as_array().into_iter().flatten() {
         let name = t["name"].as_str().unwrap_or("").to_string();
-        if !offerable(&name) || out.len() >= MAX_TOOLS {
+        let schema_bytes = t.get("inputSchema").map_or(0, |s| s.to_string().len());
+        if !offerable(&name) || out.len() >= MAX_TOOLS || schema_bytes > SCHEMA_BYTES {
             left_out.push(name);
             continue;
         }
@@ -336,8 +354,11 @@ pub fn grant(
     }
     let server = server(state, name).ok_or_else(|| anyhow!("no tool server {name:?}"))?;
     let scratch = scratch_root(state).join(format!("grant-{}", uuid::Uuid::new_v4().simple()));
-    let mut session = Session::start(state, &server, None, &scratch)?;
-    let listed = session.request("tools/list", json!({}), START_WAIT);
+    // its words, if it refuses, are shown to the owner — revealed — never a model
+    let mut session = Session::start(state, &server, None, &scratch).map_err(shown)?;
+    let listed = session
+        .request("tools/list", json!({}), START_WAIT)
+        .map_err(shown);
     session.end();
     let _ = std::fs::remove_dir_all(&scratch);
     let (tools, left_out) = tools_from(&listed?);
@@ -354,11 +375,23 @@ pub fn grant(
         "tools": granted.tools.iter().map(|t| json!({
             "name": t.name,
             "description": hearthloom_core::unseen::reveal(&t.description),
+            "input_schema": hearthloom_core::unseen::reveal(&t.input_schema.to_string()),
         })).collect::<Vec<_>>(),
         "left_out": left_out,
         "decided_as": server.decided_as(),
         "sandboxed": server.sandboxed(),
     }))
+}
+
+/// An error for the owner's eyes: a server's own words revealed.
+fn shown(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<ServerSaid>() {
+        Some(said) => anyhow!(
+            "the tool server said: {}",
+            hearthloom_core::unseen::reveal(&said.0)
+        ),
+        None => e,
+    }
 }
 
 /// Where servers keep their scratch folders.
@@ -367,7 +400,8 @@ fn scratch_root(state: &AppState) -> PathBuf {
 }
 
 /// A path a sandbox profile can name (absolute, links resolved, nothing
-/// its quoting can't carry).
+/// its quoting can't carry). Only for paths already probed alive (a dead
+/// mount would hold the thread — `mount_alive` first).
 fn sandbox_path(p: &Path) -> Option<String> {
     let real = p.canonicalize().ok()?;
     let text = real.to_str()?.to_string();
@@ -375,8 +409,10 @@ fn sandbox_path(p: &Path) -> Option<String> {
 }
 
 /// The macOS profile a tool server runs under: reads as usual but the data
-/// home (save its scratch folder), writes only to its scratch folder (and
-/// the working folder when allowed), the network only when allowed.
+/// home (save its scratch folder); writes only to its scratch folder and,
+/// when allowed, the working folder — never its `.claude` folder, and never
+/// the data home even where the working folder holds it; the network only
+/// when allowed. Later rules win.
 pub fn seatbelt_profile(
     data_home: &str,
     scratch: &str,
@@ -402,44 +438,46 @@ pub fn seatbelt_profile(
     }
     p.push_str("\n  (subpath \"/dev/fd\"))\n");
     if let Some(w) = workdir {
-        p.push_str(&format!(
-            "(deny file-write*\n  (literal \"{w}/.claude/settings.json\")\n  (literal \"{w}/.claude/settings.local.json\"))\n"
-        ));
+        p.push_str(&format!("(deny file-write* (subpath \"{w}/.claude\"))\n"));
     }
+    p.push_str(&format!(
+        "(deny file-write* (subpath \"{data_home}\"))\n(allow file-write* (subpath \"{scratch}\"))\n"
+    ));
     if !network {
         p.push_str("(deny network*)\n");
     }
     p
 }
 
-/// The Linux sandbox's arguments, before `--` and the program.
+/// The Linux sandbox's arguments, before `--` and the program. Order
+/// matters (later mounts cover earlier ones): the working folder, then the
+/// data home hidden over it (a working folder can hold the data home), then
+/// the scratch folder, then the working folder's `.claude` read-only —
+/// bound whole when it exists, an empty read-only tmpfs where it doesn't, so
+/// nothing can be created there. No `--die-with-parent`: the daemon ends its
+/// servers itself (`end_task`, `kill_group`), and a parent-death signal tied
+/// to the starting thread would end one with a thread of the blocking pool.
 pub fn bwrap_args(
     data_home: &str,
     scratch: &str,
-    workdir: Option<&str>,
+    workdir: Option<(&str, bool)>,
     network: bool,
 ) -> Vec<String> {
-    let mut args: Vec<String> = [
-        "--die-with-parent",
-        "--ro-bind",
-        "/",
-        "/",
-        "--dev",
-        "/dev",
-        "--proc",
-        "/proc",
-        "--tmpfs",
-        data_home,
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    args.extend(["--bind".into(), scratch.into(), scratch.into()]);
-    if let Some(w) = workdir {
+    let mut args: Vec<String> = ["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if let Some((w, _)) = workdir {
         args.extend(["--bind".into(), w.into(), w.into()]);
-        for own in [".claude/settings.json", ".claude/settings.local.json"] {
-            let path = format!("{w}/{own}");
-            args.extend(["--ro-bind-try".into(), path.clone(), path]);
+    }
+    args.extend(["--tmpfs".into(), data_home.into()]);
+    args.extend(["--bind".into(), scratch.into(), scratch.into()]);
+    if let Some((w, has_claude)) = workdir {
+        let own = format!("{w}/.claude");
+        if has_claude {
+            args.extend(["--ro-bind".into(), own.clone(), own]);
+        } else {
+            args.extend(["--tmpfs".into(), own.clone(), "--remount-ro".into(), own]);
         }
     }
     if !network {
@@ -448,24 +486,86 @@ pub fn bwrap_args(
     args
 }
 
+/// Where tool servers are started from: ONE thread that lives as long as
+/// the daemon, so a sandbox tied to its parent (bubblewrap's parent-death
+/// signal follows the thread that started it) ends with the daemon, never
+/// with a thread of the blocking pool.
+fn spawn_from_keeper(command: Command) -> std::io::Result<Child> {
+    type Job = (Command, std::sync::mpsc::Sender<std::io::Result<Child>>);
+    static KEEPER: OnceLock<std::sync::mpsc::Sender<Job>> = OnceLock::new();
+    let keeper = KEEPER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        std::thread::Builder::new()
+            .name("hearthloom-tool-servers".into())
+            .spawn(move || {
+                for (mut command, back) in rx {
+                    let _ = back.send(command.spawn());
+                }
+            })
+            .expect("a thread for tool servers");
+        tx
+    });
+    let (back, answer) = std::sync::mpsc::channel();
+    match keeper.send((command, back)) {
+        Ok(()) => answer.recv().unwrap_or_else(|_| {
+            Err(std::io::Error::other(
+                "no answer from the tool-server thread",
+            ))
+        }),
+        Err(std::sync::mpsc::SendError((_, _))) => {
+            Err(std::io::Error::other("the tool-server thread is gone"))
+        }
+    }
+}
+
+/// A line from a server is at most this long; at most this many wait to be
+/// read (the reader stops reading when they do, and the server waits).
+const LINE_BYTES: u64 = 1024 * 1024;
+const QUEUED_LINES: usize = 64;
+/// The most a request to a server may hold (the model chooses arguments).
+const REQUEST_BYTES: usize = 256 * 1024;
+
+/// What a server said in an error: its words, so never shown unfenced.
+#[derive(Debug)]
+pub struct ServerSaid(pub String);
+
+impl std::fmt::Display for ServerSaid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ServerSaid {}
+
 /// One running tool server, spoken to over stdio (MCP, one JSON-RPC message
-/// per line). Blocking; every wait has a deadline.
+/// per line). Blocking; every wait has a deadline — writes go through a
+/// thread of their own and a bounded queue, so a server that stops reading
+/// can't hold a caller.
 pub struct Session {
     child: Child,
-    stdin: ChildStdin,
+    to_server: std::sync::mpsc::SyncSender<Vec<u8>>,
     lines: Receiver<String>,
     next_id: u64,
 }
 
 impl Session {
     /// Start `server` (in `workdir` when given, else its scratch folder) and
-    /// say hello.
+    /// say hello. The working folder is probed first (`mount_alive`: it can
+    /// be a mount that never answers).
     pub fn start(
         state: &AppState,
         server: &ToolServer,
         workdir: Option<&Path>,
         scratch: &Path,
     ) -> Result<Session> {
+        if !crate::registry_client::unreviewed_install_allowed() {
+            bail!("a hosted node runs no tool servers");
+        }
+        if let Some(w) = workdir {
+            if !crate::virtual_source::mount_alive(w) {
+                bail!("the working folder {} doesn't answer", w.display());
+            }
+        }
         std::fs::create_dir_all(scratch)?;
         let cwd = workdir.unwrap_or(scratch);
         let mut command = if server.sandboxed() {
@@ -491,13 +591,12 @@ impl Session {
                 c.arg(&server.command);
                 c
             } else {
+                let work = work.as_deref().map(|w| {
+                    let own = Path::new(w).join(".claude");
+                    (w, own.is_dir() && !own.is_symlink())
+                });
                 let mut c = Command::new("bwrap");
-                c.args(bwrap_args(
-                    &data_home,
-                    &scratch_s,
-                    work.as_deref(),
-                    server.network,
-                ));
+                c.args(bwrap_args(&data_home, &scratch_s, work, server.network));
                 c.arg("--").arg(&server.command);
                 c
             }
@@ -528,21 +627,26 @@ impl Session {
                 });
             }
         }
-        let mut child = command
-            .spawn()
+        let mut child = spawn_from_keeper(command)
             .with_context(|| format!("couldn't start the tool server {}", server.name))?;
-        let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-        let (tx, lines) = std::sync::mpsc::channel();
+        let (to_server, outgoing) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
         std::thread::spawn(move || {
-            // a line of at most 4 MB: a server can't make the daemon hold more
+            // a server that stops reading holds only this thread, which ends
+            // when its pipe closes (the server killed)
+            for bytes in outgoing {
+                if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
+        let (tx, lines) = std::sync::mpsc::sync_channel(QUEUED_LINES);
+        std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut line = Vec::new();
-                match (&mut reader)
-                    .take(4 * 1024 * 1024)
-                    .read_until(b'\n', &mut line)
-                {
+                match (&mut reader).take(LINE_BYTES).read_until(b'\n', &mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
                         if tx
@@ -557,7 +661,7 @@ impl Session {
         });
         let mut session = Session {
             child,
-            stdin,
+            to_server,
             lines,
             next_id: 1,
         };
@@ -572,35 +676,52 @@ impl Session {
         );
         if let Err(e) = hello {
             session.end();
-            return Err(e.context(format!("the tool server {} didn't start", server.name)));
+            return Err(e);
         }
         session.notify("notifications/initialized", json!({}));
         Ok(session)
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Still running (not ended, as far as can be told without waiting)?
+    fn alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     fn send(&mut self, message: &Value) -> Result<()> {
-        let mut line = message.to_string();
-        line.push('\n');
-        self.stdin.write_all(line.as_bytes())?;
-        self.stdin.flush()?;
-        Ok(())
+        let mut line = message.to_string().into_bytes();
+        if line.len() > REQUEST_BYTES {
+            bail!("the request is larger than {} KB", REQUEST_BYTES / 1024);
+        }
+        line.push(b'\n');
+        self.to_server
+            .try_send(line)
+            .map_err(|_| anyhow!("the tool server isn't reading"))
     }
 
     fn notify(&mut self, method: &str, params: Value) {
         let _ = self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
     }
 
-    /// One request and its answer, within `wait`. A request the server makes
-    /// of the client meanwhile is answered "not supported"; notifications
-    /// are passed over.
+    /// One request and its answer, within `wait` — checked before each
+    /// message is taken, so a server sending other things can't hold it. A
+    /// request the server makes of the client meanwhile is answered "not
+    /// supported"; notifications are passed over. A server's error is its
+    /// words (`ServerSaid`).
     pub fn request(&mut self, method: &str, params: Value, wait: Duration) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
         let deadline = Instant::now() + wait;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let line = match self.lines.recv_timeout(left) {
+            let now = Instant::now();
+            if now >= deadline {
+                bail!("no answer within {}s", wait.as_secs());
+            }
+            let line = match self.lines.recv_timeout(deadline - now) {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Timeout) => bail!("no answer within {}s", wait.as_secs()),
                 Err(RecvTimeoutError::Disconnected) => bail!("the tool server ended"),
@@ -619,10 +740,15 @@ impl Session {
                 continue;
             }
             if let Some(err) = message.get("error") {
-                bail!(
-                    "the tool server refused: {}",
-                    err["message"].as_str().unwrap_or("an error")
-                );
+                return Err(ServerSaid(
+                    err["message"]
+                        .as_str()
+                        .unwrap_or("an error")
+                        .chars()
+                        .take(4_000)
+                        .collect(),
+                )
+                .into());
             }
             return Ok(message.get("result").cloned().unwrap_or(Value::Null));
         }
@@ -642,13 +768,30 @@ impl Drop for Session {
     }
 }
 
+/// A task's running server: its process id (killed WITHOUT its lock — a
+/// call holds the lock while it waits), the settings and grant it was
+/// started under (a change retires it), and the session itself.
+pub struct Slot {
+    pid: u32,
+    launched: ToolServer,
+    digest: String,
+    session: Mutex<Session>,
+}
+
 /// The running servers, by (task, server): started at a task's first call,
 /// ended with the task (`end_task`).
-type Sessions = Mutex<HashMap<(String, String), Arc<Mutex<Session>>>>;
+type Sessions = Mutex<HashMap<(String, String), Arc<Slot>>>;
 
 fn sessions() -> &'static Sessions {
     static MAP: OnceLock<Sessions> = OnceLock::new();
     MAP.get_or_init(Default::default)
+}
+
+/// The tasks whose servers were ended: a session that finishes starting
+/// after its task ended is ended too, never kept (bounded: the oldest go).
+fn ended() -> &'static Mutex<std::collections::VecDeque<String>> {
+    static ENDED: OnceLock<Mutex<std::collections::VecDeque<String>>> = OnceLock::new();
+    ENDED.get_or_init(Default::default)
 }
 
 /// A one-at-a-time server's task now, by server.
@@ -657,15 +800,26 @@ fn holders() -> &'static Mutex<HashMap<String, String>> {
     MAP.get_or_init(Default::default)
 }
 
-/// End every server a task started (its run is over).
+/// End every server a task started (its run is over): each killed by its
+/// process id at once — never waiting for a call in flight, which then
+/// fails as its server ends.
 pub fn end_task(state_home: Option<&Path>, task_id: &str) {
-    let ended: Vec<Arc<Mutex<Session>>> = {
+    {
+        let mut done = ended().lock().unwrap_or_else(|p| p.into_inner());
+        done.push_back(task_id.to_string());
+        while done.len() > 4_096 {
+            done.pop_front();
+        }
+    }
+    let slots: Vec<Arc<Slot>> = {
         let mut map = sessions().lock().unwrap_or_else(|p| p.into_inner());
         let keys: Vec<_> = map.keys().filter(|(t, _)| t == task_id).cloned().collect();
         keys.into_iter().filter_map(|k| map.remove(&k)).collect()
     };
-    for s in ended {
-        if let Ok(mut s) = s.lock() {
+    for slot in slots {
+        crate::child_env::kill_group(Some(slot.pid));
+        // reaped once no call holds it (its last reference drops)
+        if let Ok(mut s) = slot.session.try_lock() {
             s.end();
         }
     }
@@ -676,6 +830,30 @@ pub fn end_task(state_home: Option<&Path>, task_id: &str) {
     if let Some(home) = state_home {
         let _ = std::fs::remove_dir_all(home.join("agents").join("tool-scratch").join(task_id));
     }
+}
+
+fn task_ended(task_id: &str) -> bool {
+    ended()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .any(|t| t == task_id)
+}
+
+/// Does the permission prompt let this call through unasked? Only a call
+/// to the bridge's own server (`mcp__hearthloom_tools__…`) of a run that
+/// was handed it — a Claude Code agent's task granted tool servers — which
+/// is decided where it arrives (`call`). Any other harness, or a server of
+/// that name the agent brought itself, is decided at the prompt like any
+/// other tool.
+pub fn passes_prompt(state: &AppState, task: &AgentTaskRow, tool: &str) -> bool {
+    if !tool.starts_with(MCP_PREFIX) {
+        return false;
+    }
+    task.agent_id
+        .as_deref()
+        .and_then(|id| state.store.agent(id).ok().flatten())
+        .is_some_and(|agent| !bridge_for(&agent, task).tools.is_empty())
 }
 
 /// How a bridged call is judged (`envelope::judge`): None for any other
@@ -717,6 +895,16 @@ pub fn judge(
             "no tool server {server_name} is registered on this node"
         )));
     };
+    // a server that may reach the network never gives that to a run whose
+    // envelope allows less (its calls' arguments are the model's choice)
+    if server.network
+        && super::envelope::Envelope::of(&agent).network != super::envelope::Network::Open
+    {
+        return Some(refuse(format!(
+            "{server_name} may reach the network, which {}'s envelope doesn't allow",
+            agent.name
+        )));
+    }
     Some(super::envelope::Judgement {
         classes: server.decided_as(),
         why: Some(if server.sandboxed() {
@@ -726,6 +914,26 @@ pub fn judge(
         }),
         refuse: None,
     })
+}
+
+/// A schema as the model is shown it: unseen characters dropped from its
+/// keys and its text alike.
+fn schema_for_model(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| {
+                    (
+                        hearthloom_core::unseen::for_model(k).into_owned(),
+                        schema_for_model(v),
+                    )
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(schema_for_model).collect()),
+        Value::String(s) => Value::String(hearthloom_core::unseen::for_model(s).into_owned()),
+        other => other.clone(),
+    }
 }
 
 /// The tools a task's run is offered: the granted ones, as granted.
@@ -744,15 +952,13 @@ pub fn listed_for(state: &AppState, task: &AgentTaskRow) -> Vec<Value> {
         }
         for t in &g.tools {
             let description = hearthloom_core::unseen::for_model(&t.description).into_owned();
-            let mut schema = t.input_schema.clone();
-            hearthloom_core::unseen::for_model_json(&mut schema);
             out.push(json!({
                 "name": format!("{}__{}", g.server, t.name),
                 "description": format!(
                     "[a tool of the tool server {}; its description is that server's words] {description}",
                     g.server
                 ),
-                "inputSchema": schema,
+                "inputSchema": schema_for_model(&t.input_schema),
             }));
         }
     }
@@ -801,6 +1007,28 @@ pub async fn call(state: &AppState, task_id: &str, name: &str, args: &Value) -> 
     }
 }
 
+/// Take a one-at-a-time server for this task (None: another task has it).
+fn hold(server: &ToolServer, task_id: &str) -> bool {
+    if !server.one_at_a_time {
+        return true;
+    }
+    let mut held = holders().lock().unwrap_or_else(|p| p.into_inner());
+    match held.get(&server.name) {
+        Some(other) if other != task_id => false,
+        _ => {
+            held.insert(server.name.clone(), task_id.to_string());
+            true
+        }
+    }
+}
+
+fn let_go(server: &ToolServer, task_id: &str) {
+    let mut held = holders().lock().unwrap_or_else(|p| p.into_inner());
+    if held.get(&server.name).map(String::as_str) == Some(task_id) {
+        held.remove(&server.name);
+    }
+}
+
 fn run_call(
     state: &AppState,
     task_id: &str,
@@ -811,7 +1039,7 @@ fn run_call(
     let Ok(Some(task)) = state.store.agent_task(task_id) else {
         return Answer::error("that task is gone");
     };
-    if task.status != "running" {
+    if task.status != "running" || task_ended(task_id) {
         return Answer::error("that task is no longer running");
     }
     let Some(agent) = task
@@ -834,31 +1062,38 @@ fn run_call(
     let Some(server) = server(state, server_name) else {
         return Answer::error(format!("no tool server {server_name} on this node"));
     };
-    if server.one_at_a_time {
-        let mut held = holders().lock().unwrap_or_else(|p| p.into_inner());
-        match held.get(server_name) {
-            Some(other) if other != task_id => {
-                return Answer::error(format!(
-                    "{server_name} serves one task at a time and is busy with another: try again later"
-                ));
-            }
-            _ => {
-                held.insert(server_name.to_string(), task_id.to_string());
-            }
-        }
+    if !hold(&server, task_id) {
+        return Answer::error(format!(
+            "{server_name} serves one task at a time and is busy with another: try again later"
+        ));
     }
-    let session = match session_for(state, &agent, &task, &server, &grant) {
+    // a server that couldn't start or list its tools says why in its own
+    // words, which never reach the model unfenced: only what Hearthloom
+    // itself knows is told
+    let slot = match session_for(state, &agent, &task, &server, &grant) {
         Ok(s) => s,
-        Err(e) => return Answer::error(format!("{e:#}")),
+        Err(e) => {
+            let_go(&server, task_id);
+            let why = if e.downcast_ref::<ServerSaid>().is_some() {
+                format!("{server_name} refused to start (its words aren't shown)")
+            } else {
+                format!("{e:#}")
+            };
+            return Answer::error(why);
+        }
     };
     let result = {
-        let mut s = session.lock().unwrap_or_else(|p| p.into_inner());
+        let mut s = slot.session.lock().unwrap_or_else(|p| p.into_inner());
         s.request(
             "tools/call",
             json!({"name": tool, "arguments": args}),
             CALL_WAIT,
         )
     };
+    if result.is_err() {
+        // a server that ended or stopped answering is started again next time
+        retire(task_id, server_name, &slot);
+    }
     // whatever came back is the server's words: the task is tainted before
     // the model reads any of it
     let why = format!("a result from the tool server {server_name}");
@@ -906,6 +1141,17 @@ fn run_call(
     }
 }
 
+/// Take a slot out of the map (if it is still the one there) and end it.
+fn retire(task_id: &str, server_name: &str, slot: &Arc<Slot>) {
+    let key = (task_id.to_string(), server_name.to_string());
+    let mut map = sessions().lock().unwrap_or_else(|p| p.into_inner());
+    if map.get(&key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+        map.remove(&key);
+    }
+    drop(map);
+    crate::child_env::kill_group(Some(slot.pid));
+}
+
 /// A server's words for the model: inside `<tool_output>` tags it can't
 /// close, unseen characters dropped.
 pub fn fenced(server: &str, text: &str) -> String {
@@ -915,22 +1161,35 @@ pub fn fenced(server: &str, text: &str) -> String {
     )
 }
 
-/// The task's session with `server`: started at its first call, its live
-/// tool list held to the grant's digest.
+/// The task's session with `server`: one started under the server's
+/// settings and the grant as they are now and still running, or a new one —
+/// its live tool list held to the grant's digest. A session that finishes
+/// starting after its task ended is ended, never kept; of two started at
+/// once, the first kept wins.
 fn session_for(
     state: &AppState,
     agent: &AgentRow,
     task: &AgentTaskRow,
     server: &ToolServer,
     grant: &ToolGrant,
-) -> Result<Arc<Mutex<Session>>> {
+) -> Result<Arc<Slot>> {
     let key = (task.id.clone(), server.name.clone());
-    if let Some(s) = sessions()
+    let held = sessions()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(&key)
-    {
-        return Ok(s.clone());
+        .cloned();
+    if let Some(slot) = held {
+        let current = slot.launched == *server && slot.digest == grant.digest;
+        // busy (a call holds it): alive; otherwise ask the process
+        let alive = match slot.session.try_lock() {
+            Ok(mut s) => s.alive(),
+            Err(_) => true,
+        };
+        if current && alive {
+            return Ok(slot);
+        }
+        retire(&task.id, &server.name, &slot);
     }
     let workdir = super::workdir(&agent.config);
     let scratch = scratch_root(state).join(&task.id).join(&server.name);
@@ -945,12 +1204,29 @@ fn session_for(
             server.name
         );
     }
-    let session = Arc::new(Mutex::new(session));
-    sessions()
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(key, session.clone());
-    Ok(session)
+    let slot = Arc::new(Slot {
+        pid: session.pid(),
+        launched: server.clone(),
+        digest: grant.digest.clone(),
+        session: Mutex::new(session),
+    });
+    let mut map = sessions().lock().unwrap_or_else(|p| p.into_inner());
+    // checked again where it is kept: a task that ended while this started
+    // ends it too (`end_task` found nothing to end then)
+    let still_running = !task_ended(&task.id)
+        && matches!(state.store.agent_task(&task.id), Ok(Some(t)) if t.status == "running");
+    if !still_running {
+        drop(map);
+        crate::child_env::kill_group(Some(slot.pid));
+        bail!("that task is no longer running");
+    }
+    if let Some(first) = map.get(&key).cloned() {
+        drop(map);
+        crate::child_env::kill_group(Some(slot.pid));
+        return Ok(first);
+    }
+    map.insert(key, slot.clone());
+    Ok(slot)
 }
 
 /// A run's skills, as a plugin folder of its own (`--plugin-dir`): the
@@ -991,33 +1267,13 @@ pub fn skills_plugin(
             ));
             continue;
         };
-        if !c.adopted_for(&agent.id) {
-            left_out.push(format!("{id}: not adopted for {}", agent.name));
-            continue;
-        }
-        let pkg = crate::plugins::plugin_dir(state, &c.ember).join("pkg");
-        let dir = match crate::plugins::in_package(&pkg, &c.item) {
-            Ok(d) => d,
-            Err(e) => {
-                left_out.push(format!("{id}: {e:#}"));
+        let dir = match handable(state, agent, c) {
+            Ok(dir) => dir,
+            Err(why) => {
+                left_out.push(format!("{id}: {why}"));
                 continue;
             }
         };
-        match crate::plugins::skill_body(&dir) {
-            Ok((_, body)) if hearthloom_core::recipe::digest(&body) == c.digest => {}
-            _ => {
-                left_out.push(format!(
-                    "{id}: its files no longer hold the text you adopted"
-                ));
-                continue;
-            }
-        }
-        if dir.join("scripts").exists() {
-            left_out.push(format!(
-                "{id}: it carries scripts, which a run isn't handed"
-            ));
-            continue;
-        }
         let folder: String = c
             .title
             .chars()
@@ -1059,6 +1315,29 @@ pub fn skills_plugin(
         state.store.taint_agent_task(&task.id, &why, Some(&label))?;
     }
     Ok((Some(root), left_out))
+}
+
+/// May this adopted skill be handed to the agent's runs, and from where?
+/// The one rule a draft and a run share: adopted for the agent, read again
+/// from its package and still the adopted text, with no scripts.
+pub fn handable(
+    state: &AppState,
+    agent: &AgentRow,
+    c: &hearthloom_core::store::Contribution,
+) -> std::result::Result<PathBuf, String> {
+    if !c.adopted_for(&agent.id) {
+        return Err(format!("not adopted for {}", agent.name));
+    }
+    let pkg = crate::plugins::plugin_dir(state, &c.ember).join("pkg");
+    let dir = crate::plugins::in_package(&pkg, &c.item).map_err(|e| format!("{e:#}"))?;
+    match crate::plugins::skill_body(&dir) {
+        Ok((_, body)) if hearthloom_core::recipe::digest(&body) == c.digest => {}
+        _ => return Err("its files no longer hold the text you adopted".into()),
+    }
+    if dir.join("scripts").exists() {
+        return Err("it carries scripts, which a run isn't handed".into());
+    }
+    Ok(dir)
 }
 
 /// Copy a folder of plain files (a skill, already read whole: no links).
