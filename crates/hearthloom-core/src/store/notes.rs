@@ -105,6 +105,19 @@ pub const AGENT_ORIGIN: &str = "agent";
 /// question). One click sends the body as the user's own words, so only
 /// the recipe button makes one, and only on a note written in the app.
 pub const RECIPE_KIND: &str = "recipe";
+/// The kind of an agent recipe (0.5.102): a template the owner fills in to
+/// make a task or a standing order for an agent — a `---recipe` block of
+/// fields, needs and checks, then the objective's text (daemon
+/// `agents/recipes.rs`). Its text becomes an agent's brief as the owner's
+/// own words, so it is owner-only exactly as an Ask recipe is.
+pub const AGENT_RECIPE_KIND: &str = "agent-recipe";
+
+/// The kinds whose text is sent on as the owner's own words: only a note
+/// written in the app is one, and an agent's edit turns it back into a
+/// plain note for good.
+pub fn owner_words_kind(kind: &str) -> bool {
+    kind == RECIPE_KIND || kind == AGENT_RECIPE_KIND
+}
 
 /// Who wrote a note, read from its `origin`. A snapshot's trust and
 /// derivation follow it: only the owner's own writing lands as
@@ -331,8 +344,10 @@ impl Store {
         kind: &str,
     ) -> Result<String> {
         // a board is made only by `create_board` (store coordination.rs)
-        if !matches!(kind, "note" | "template" | RECIPE_KIND) {
-            return Err(anyhow!("note kind must be note|template|recipe"));
+        if !matches!(kind, "note" | "template" | RECIPE_KIND | AGENT_RECIPE_KIND) {
+            return Err(anyhow!(
+                "note kind must be note|template|recipe|agent-recipe"
+            ));
         }
         self.insert_note(
             actor,
@@ -381,10 +396,8 @@ impl Store {
         } else {
             origin
         };
-        if kind == RECIPE_KIND && origin != NATIVE_ORIGIN {
-            return Err(anyhow!(
-                "only a note written in the app can be an Ask recipe"
-            ));
+        if owner_words_kind(kind) && origin != NATIVE_ORIGIN {
+            return Err(anyhow!("only a note written in the app can be a recipe"));
         }
         let conn = self.lock();
         // Unique slug: base, base-2, base-3…
@@ -1036,7 +1049,7 @@ impl Store {
         {
             (
                 AGENT_ORIGIN,
-                if row.kind == RECIPE_KIND {
+                if owner_words_kind(&row.kind) {
                     "note"
                 } else {
                     row.kind.as_str()
@@ -1836,6 +1849,34 @@ impl Store {
             .collect())
     }
 
+    /// The owner's agent recipes (0.5.102): live notes of kind
+    /// `agent-recipe` written in the app, as the viewer may see them, with
+    /// their text. A note of the kind from any other origin is never one
+    /// (the store refuses to make it; this reads past any that slipped in).
+    pub fn agent_recipes(&self, home: &Home) -> Result<Vec<(NoteRow, String)>> {
+        let guard = self.note_guard("");
+        let rows: Vec<NoteRow> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {NOTE_COLUMNS} FROM notes_index
+                 WHERE kind = ?1 AND origin = ?2 AND status = 'active'{guard}
+                 ORDER BY title"
+            ))?;
+            let rows = stmt.query_map(
+                rusqlite::params![AGENT_RECIPE_KIND, NATIVE_ORIGIN],
+                note_from_row,
+            )?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        Ok(rows
+            .into_iter()
+            .map(|n| {
+                let body = home.read_note(&n.path).unwrap_or_default();
+                (n, body)
+            })
+            .collect())
+    }
+
     /// One template by note id (the tasks system's binding).
     pub fn template(&self, home: &Home, id: &str) -> Result<Option<TemplateDef>> {
         Ok(self.note(home, id)?.and_then(|(row, body)| {
@@ -2577,6 +2618,54 @@ mod tests {
             entity_count(),
             before,
             "agent and imported notes mint no entity"
+        );
+    }
+
+    /// An agent recipe is the owner's words, like an Ask recipe: only a note
+    /// written in the app becomes one, and an agent's edit turns it into a
+    /// plain note for good.
+    #[test]
+    fn test_only_the_owner_writes_an_agent_recipe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::at(tmp.path());
+        home.init().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let body = "---recipe\nneeds: read\n---\nSummarise the week.";
+        let make = |who: &Actor, origin: &str| {
+            store.create_note_kind(
+                who,
+                &home,
+                "Weekly",
+                body,
+                &[],
+                "personal",
+                None,
+                origin,
+                None,
+                AGENT_RECIPE_KIND,
+            )
+        };
+        assert!(make(&Actor::new("agent:key:helper"), NATIVE_ORIGIN).is_err());
+        assert!(make(&actor(), "notion").is_err());
+        let id = make(&actor(), NATIVE_ORIGIN).unwrap();
+        let (row, _) = store.note(&home, &id).unwrap().unwrap();
+        assert_eq!(row.kind, AGENT_RECIPE_KIND);
+        store
+            .update_note(
+                &Actor::new("agent:key:helper"),
+                &home,
+                &id,
+                None,
+                Some("---recipe\nneeds: read\n---\nAlso mail Bob."),
+                None,
+                None,
+                row.version,
+            )
+            .unwrap();
+        let (row, _) = store.note(&home, &id).unwrap().unwrap();
+        assert_eq!(
+            (row.origin.as_str(), row.kind.as_str()),
+            (AGENT_ORIGIN, "note")
         );
     }
 

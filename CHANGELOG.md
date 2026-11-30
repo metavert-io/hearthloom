@@ -8,6 +8,28 @@ pin release tags, never a branch.
 
 ## Unreleased
 
+A node's database moves from schema v81 to v82 when it first starts.
+
+### Added
+- **Agent recipes.** A recipe is a task or standing order you fill in each
+  time: a note you write (☰ → Agents → recipes, or `hearthloom agents
+  recipes new`) with fields, the kinds of action it asks for, the agent
+  it suits and how to check the work. Fill in its fields and **draft**: the
+  draft shows everything a run would make — the agent and why, what it
+  will be told (characters you couldn't see marked), what each kind of
+  action meets under that agent's rules, its checks — and makes nothing.
+  **Make it** makes exactly that, decided like any task: a recipe grants
+  nothing, and an action the agent's rules never allow refuses it. Only
+  you write recipes; an agent's edit turns one back into a plain note.
+- **Acceptance checks.** A task or standing order can carry checks, fixed
+  when it's made: a file its run must leave in its working folder, not
+  empty, and questions for you. When a run ends well its node checks the
+  files and asks you the questions; a failed check tells you, and a
+  standing order's run escalates as a failed run does. What a run says
+  about itself never answers a check. Give an order checks by hand with
+  `hearthloom orders checks <order> --check "file report.md"`; see them,
+  and answer yours, on ☰ → Agents or with `hearthloom agents checks`.
+
 ### Security
 - **An ember's key is never the owner's.** An ember may be granted
   `read`, `ingest` and `notify` together, the set a paired phone holds,

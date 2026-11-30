@@ -89,7 +89,7 @@ pub const TRIGGER_TOPICS: &[&str] = &[
 /// turn — for ever, once per interval. So no trigger names them: refused
 /// when the owner sets one (`Trigger::check`), and one saved before never
 /// fires (`trigger_hits`) and says why.
-pub const RAISED_BY_RUNS_ORIGINS: &[&str] = &[ORIGIN, "system:governance"];
+pub const RAISED_BY_RUNS_ORIGINS: &[&str] = &[ORIGIN, "system:governance", "system:checks"];
 pub const RAISED_BY_RUNS_TOPICS: &[&str] = &["operational.changed", "notification.created"];
 
 /* ————— the schedule ————— */
@@ -1744,6 +1744,7 @@ pub fn escalate(state: &AppState, order: &OrderRow, kind: &str, reason: &str) {
         "timeout" => format!("Standing order \"{}\" ran out of time", order.name),
         "waiting" => format!("Standing order \"{}\" is waiting for you", order.name),
         "missed" => format!("Standing order \"{}\" missed a run", order.name),
+        "check" => format!("Standing order \"{}\" failed a check", order.name),
         "commit" => format!(
             "Standing order \"{}\" waits for you to approve its procedure",
             order.name

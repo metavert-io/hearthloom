@@ -14,6 +14,7 @@ mod brain_fs;
 mod browse;
 mod cascades;
 mod charters;
+mod checks;
 mod clearance;
 mod compartments;
 mod connections;
@@ -86,6 +87,7 @@ pub use browse::{
 };
 pub use cascades::{CascadeContext, CascadeSeed};
 pub use charters::{check_read_command, plain_command_words, read_command_match, Charter};
+pub use checks::{merge_results, CheckResult, TaskChecks};
 pub use clearance::{
     agent_id_shaped, board_check, board_shaped, flow_check, talk_shaped, Channel, Clearance,
     ContentLabel, MemoryLevel, ReadAccess, ResolvedClearance, WrittenUnder, AGENT_WORDS,
@@ -123,7 +125,10 @@ pub use movements::{
 };
 pub use network::{GrantRow, NetworkHit, GRANTABLE_SPHERES};
 pub use notes::{note_prefill_for_task, parse_template, render_template, NoteRow, TemplateDef};
-pub use notes::{NoteImport, NoteWriter, AGENT_ORIGIN, NATIVE_ORIGIN, RECIPE_KIND};
+pub use notes::{
+    owner_words_kind, NoteImport, NoteWriter, AGENT_ORIGIN, AGENT_RECIPE_KIND, NATIVE_ORIGIN,
+    RECIPE_KIND,
+};
 pub use notifications::{validate_link, NotificationRow};
 pub use observations::{ObservationIn, StoredObservation};
 pub use opportunities::OpportunityRow;
@@ -382,7 +387,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 81;
+const SCHEMA_VERSION: i64 = 82;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3100,6 +3105,28 @@ impl Store {
                 &conn,
                 "agent_tasks_synced_at_upd",
                 supervision::MOVE_HELD_NOTES,
+            )?;
+        }
+        if version < 82 {
+            // v82 (0.5.102): agent recipes and acceptance checks
+            // (store/checks.rs). `agent_tasks.recipe` — the recipe a task
+            // was made from, `{id, title, digest}`; `agent_tasks.checks` —
+            // its acceptance checks, frozen when it is made (the agents
+            // leg keeps the first a node holds); `agent_tasks.check_results`
+            // — their answers, which only fill in and are merged from both
+            // copies (`checks::merge_results`); `orders.recipe` and
+            // `orders.checks` — what each of an order's runs is made with
+            // (the operational mirror carries every column). All NULL for
+            // what was made before. Made only where missing.
+            add_missing_columns(
+                &conn,
+                &[
+                    ("agent_tasks", "recipe", "TEXT"),
+                    ("agent_tasks", "checks", "TEXT"),
+                    ("agent_tasks", "check_results", "TEXT"),
+                    ("orders", "recipe", "TEXT"),
+                    ("orders", "checks", "TEXT"),
+                ],
             )?;
         }
         if version < SCHEMA_VERSION {
