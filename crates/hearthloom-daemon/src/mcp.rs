@@ -178,7 +178,7 @@ fn call_tool(
     if let Some(c) = auth
         .0
         .as_ref()
-        .filter(|c| c.grants.is_none() && !crate::http::is_owner_key(&c.scopes, false))
+        .filter(|c| c.grants.is_none() && !crate::http::is_owner_claims(c, false))
     {
         let has = |s: &str| c.scopes.iter().any(|x| x == s);
         let commit = args.get("mode").and_then(|m| m.as_str()) == Some("commit");

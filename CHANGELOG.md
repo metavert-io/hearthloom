@@ -6,6 +6,16 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+### Security
+- **An ember's key is never the owner's.** An ember may be granted
+  `read`, `ingest` and `notify` together, the set a paired phone holds,
+  and was then treated as the owner's own device: what it ingested could
+  keep the owner's trust, and the owner-only routes within its reach let
+  it through. Every owner check now refuses a key minted for an ember,
+  whatever it holds. Embers holding fewer scopes were never affected.
+
 ## 0.5.101 — 2026-11-29
 
 Agent orchestration, plus a round of import, mail and privacy hardening.
