@@ -8,6 +8,23 @@ pin release tags, never a branch.
 
 ## Unreleased
 
+### Added
+- **Publishing tools in the CLI.** `hearthloom ember keygen` makes a
+  publisher key (the private part goes to a file only you can read, never
+  replacing one), and `hearthloom ember sign <zip>` prints the release
+  record a registry takes: name, version, scopes, sha256 and the Ed25519
+  signature every node checks. Keys from the older `ember-sign` tool work
+  as they are, and signatures are byte-for-byte the same.
+- **The registry protocol is published** in `docs/registry-protocol.md`:
+  discovery, the read API, the signatures, and newer optional files —
+  root-signed registry keys, a signed expiring snapshot, signed removals
+  and per-version approvals — that a registry may serve and older nodes
+  ignore.
+
+### Fixed
+- `hearthloom ember pack --out name.zip` (a file name with no folder)
+  failed with "No such file or directory".
+
 ### Changed
 - **The registry setting is split in three.** `HEARTHLOOM_EMBER_REGISTRY`
   picks where the ember gallery, search and installs come from (`public`

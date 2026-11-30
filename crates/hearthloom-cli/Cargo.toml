@@ -27,3 +27,7 @@ ed25519-dalek = "2"
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+zip = { version = "9", default-features = false, features = ["deflate"] }

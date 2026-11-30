@@ -1244,8 +1244,12 @@ pub fn ember_pack(dir: &std::path::Path, out: Option<std::path::PathBuf>) -> Res
     let out = out.unwrap_or_else(|| {
         std::path::PathBuf::from(format!("{}-{}.zip", manifest.name, manifest.version))
     });
-    let out_abs = std::fs::canonicalize(out.parent().unwrap_or(std::path::Path::new(".")))?
-        .join(out.file_name().unwrap_or_default());
+    // a bare file name has an empty parent, which canonicalize refuses
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let out_abs = std::fs::canonicalize(parent)?.join(out.file_name().unwrap_or_default());
     // the same packer `ember install <folder>` uses: dotfiles left out,
     // file modes kept, no `zip` tool needed (and not last run's zip)
     let _ = std::fs::remove_file(&out_abs);
