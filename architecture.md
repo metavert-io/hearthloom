@@ -1326,13 +1326,20 @@ order like a failed run.
 ### Agents: the ACP bridge
 
 A harness that speaks the Agent Client Protocol runs with Hearthloom as
-its client (daemon `agents/acp.rs`; first profile Antigravity's `agy
-acp`). The daemon starts it in the agent's working folder, opens a
+its client (daemon `agents/acp.rs`; profiles Antigravity's `agy acp` and
+Codex — codex-acp under Node, run only from its vetted, pinned install,
+`agents/codex.rs`, in its required read-only mode). The daemon starts it in the agent's working folder, opens a
 session, sends the brief as one prompt and keeps the agent's reply; every
 permission the agent asks for goes through `tool_permission`, answered
 with the agent's own once-only option. What it does without asking is
 invisible, so the catalog marks it partial: its tasks are tainted when they
-start, as Hermes's and OpenClaw's are.
+start, as Hermes's and OpenClaw's are. A profile can also require a session
+mode, refuse a working folder holding certain entries, decide kinds whose
+approval leaves the harness's own sandbox as `other`, and refuse calls
+outright (`acp::judge`, asked by `envelope::judge`). Every run ends with
+`session/cancel`, closed input, a short grace, then every descendant noted
+while the harness was alive — those it started in sessions of their own
+too (`child_env::Descendants`) — and its group are killed.
 
 ### Agents: tool servers and skills in runs
 

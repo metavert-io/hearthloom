@@ -2314,13 +2314,20 @@ the design log 2026-07-14.
   would start itself). Nodes publish `roles.agent_checks`
   (`CHECKS_ROLE`); a draft says when the agent's host doesn't.
 - **THE ACP BRIDGE: HEARTHLOOM IS THE CLIENT, EVERY PERMISSION IS DECIDED,
-  NEVER "ALWAYS" (0.5.102, daemon `agents/acp.rs`, catalog `antigravity`).**
+  NEVER "ALWAYS" (0.5.102, daemon `agents/acp.rs`, catalog `antigravity`, `codex`).**
   A harness that speaks the Agent Client Protocol is started per run
-  (`acp::Profile`: `agy acp --disable-telemetry --sandbox` — never its
-  skip-permissions flag) with `child_env::inherited()` only, in a session
-  of its own killed before it is waited on at every end (a stop seen on the
-  1.5 s tick sends `session/cancel` first, then the kill; the time limit;
-  the end of the turn). The client offers NO file or terminal methods and
+  (`acp::Profile`, named by its catalog entry's `acp`: `agy acp
+  --disable-telemetry --sandbox` — never its skip-permissions flag — or
+  Codex, below) with `child_env::inherited()` plus only its profile's
+  variables, in a session of its own, and ended the same way at EVERY end
+  (`acp::end`: the turn's end, a stop seen on the 1.5 s tick, the time
+  limit, a failure): `session/cancel`, stdin closed, `GRACE`, noting its
+  descendants meanwhile, then each descendant noted and its own group
+  killed (`child_env::Descendants` — a harness that starts commands with
+  `setsid` leaves them outside its group and, once it ends, orphaned; only
+  a walk noted while it was alive finds them, matched by start time so a
+  reused pid is never signalled), then `kill_group` — all before it is
+  waited on. The client offers NO file or terminal methods and
   the session NO MCP servers (an agent's request for anything but a
   permission is answered "not supported"). Its output is read by ONE
   reader task that is never cancelled, into a bounded queue (`converse`:
@@ -2346,6 +2353,32 @@ the design log 2026-07-14.
   it. A harness that runs in a folder of this machine is `local_folder` in
   the catalog — file and script checks, the missing-folder warning and the
   dashboard key on that, never on `envelope` or the harness's id.
+  CODEX (catalog `codex`, daemon `agents/codex.rs`) RUNS ONLY THE VETTED
+  FILES: Node by absolute path running codex-acp's `dist/index.js` from
+  one install folder (`adapter_dir`, default
+  `~/.local/lib/hearthloom-codex/current`, made read-only by
+  `scripts/install-codex-acp.sh`), whose script and Codex binary are hashed
+  against `codex::PINS` before every start and in the test (off the
+  runtime), and whose wrapper (`codex-app-server`, adds `--strict-config`)
+  must read exactly `wrapper_text`; `CODEX_HOME` (`codex_home`, default
+  `~/.codex-hearthloom`) must hold `config.toml` and none of
+  `HOME_REFUSED`; `codex::FORBIDDEN_ENV` is dropped whatever adds it
+  (`acp::run_env`). Its profile requires the `read-only` mode
+  (`required_mode`: checked on `session/new` before the prompt, and on
+  every `current_mode_update` — a missing mode refuses: the adapter falls
+  back to "Auto review", a model approving in the owner's place), refuses
+  a working folder holding `.codex` (`refused_entries`, looked for with
+  `acp::present` in a child process, never following a link), decides
+  `acp:execute:*` as `other` with a card note (`unsandboxed_kinds`: an
+  approved Codex command runs outside its sandbox, with network) and
+  refuses `request_permissions` before any policy (`refused_tools`) — all
+  through `acp::judge`, which `envelope::judge` asks first; never match
+  the harness by name for these. Commands it runs unasked inside its
+  read-only, no-network sandbox can read the whole disk — the owner
+  accepted that; the deny-read permission profile is NOT in the install
+  until a supervised test. A new version is vetted first, then `PINS` and
+  the install script change together. `check()` looks for `auth.json`,
+  never opens it.
 - **THE TOOL BRIDGE: A TOOL SERVER IS THE DAEMON'S PROCESS, EVERY CALL IS
   DECIDED WHERE IT ARRIVES, EVERY RESULT TAINTS (0.5.102, daemon
   `agents/tools.rs`).** Servers are registered in a node-local setting
