@@ -148,6 +148,8 @@ async function load() {
       // their recipes with the others
       data.contributions = (await api("/v1/plugins/contributions").catch(() => ({ contributions: [] }))).contributions || [];
       data.checks = (await api("/v1/agents/checks").catch(() => ({ tasks: [] }))).tasks || [];
+      // tool servers and what each agent is given (0.5.102)
+      data.tools = await api("/v1/agents/tools").catch(() => null);
     }
   } catch (err) {
     view.querySelector("#agents-body").innerHTML = `<div class="card"><p class="meta">${esc(err.message)}</p></div>`;
@@ -356,12 +358,14 @@ function paint() {
     <div class="section-title" style="margin-top:var(--s5)">recipes</div>
     ${recipesCard()}
     ${(d.checks || []).length ? `<div class="section-title" style="margin-top:var(--s5)">checks</div>${checksCard()}` : ""}
+    ${data.tools ? `<div class="section-title" style="margin-top:var(--s5)">tools</div>${toolsCard()}` : ""}
     <div class="section-title" style="margin-top:var(--s5)">fetch first, then act</div>
     ${chainCard()}
     <div class="section-title" style="margin-top:var(--s5)">activity</div>
     ${activity()}`;
   wire(body);
   wireRecipes(body);
+  wireTools(body);
 }
 
 /* ————— agent recipes (0.5.102) —————
@@ -410,6 +414,8 @@ function draftView(d) {
     ${shownBlock("what it will be told", d.objective_shown || "")}
     <p class="meta">what each kind of action meets under its rules: ${chips}</p>
     ${d.refused ? `<p class="meta"><b>Its rules never allow this</b> (${esc(d.refused)}): nothing can be made from it.</p>` : ""}
+    ${(d.missing || []).length ? `<p class="meta"><b>It isn't given what this recipe needs</b>, so nothing can be made
+      until it is (tools and skills, below): ${(d.missing || []).map(esc).join("; ")}</p>` : ""}
     ${checks ? `<p class="meta">checks, fixed when it's made:</p><ul class="meta">${checks}</ul>` : ""}
     ${order}
     ${(d.notes || []).map((n) => `<p class="meta">${esc(n)}</p>`).join("")}
@@ -432,7 +438,7 @@ function recipeForm(r) {
       <label class="meta agent-field" style="flex:1">order's name <input data-recipe-name value="${esc(input.name || "")}" placeholder="${esc(r.title)}"></label>
     </div>
     <button class="btn btn-quiet recipe-draft">draft</button>
-    ${draft ? `${draftView(draft)}${draft.refused ? "" : `<button class="btn recipe-run">make it</button>`}` : ""}
+    ${draft ? `${draftView(draft)}${draft.refused || (draft.missing || []).length ? "" : `<button class="btn recipe-run">make it</button>`}` : ""}
   </div>`;
 }
 
@@ -458,7 +464,134 @@ function skillsCard() {
     ${skills.map((s) => `<div class="card"><div class="task-row" style="align-items:baseline; flex-wrap:wrap">
       <b>${esc(s.title)}</b><span class="meta">from ${esc(s.ember)}${s.owners_own ? " · signed with your own key" : ""}
       · ${s.adopted ? "adopted" : "not adopted"}</span></div>
-      ${adoptControls(s.ember, "skill", s.item, s.adopted, s.body, s.digest)}</div>`).join("")}`;
+      ${adoptControls(s.ember, "skill", s.item, s.adopted, s.body, s.digest)}
+      ${s.adopted ? skillHandTo(`${s.ember}:${s.item}`) : ""}</div>`).join("")}`;
+}
+// which Claude Code agents' runs get an adopted skill, and handing it on
+function skillHandTo(id) {
+  const agents = (data.tools?.agents || []);
+  if (!agents.length) return "";
+  return `<div class="tend-actions" style="flex-wrap:wrap">${agents.map((a) => {
+    const has = (a.skills || []).includes(id);
+    return `<button class="btn btn-quiet skill-grant" data-for-agent="${esc(a.id)}" data-skill="${esc(id)}"
+      data-grant="${has ? "0" : "1"}">${has ? `${esc(a.name)}'s runs get it · take back` : `hand to ${esc(a.name)}'s runs`}</button>`;
+  }).join("")}</div>`;
+}
+
+/* ————— tool servers (0.5.102, agents/tools.rs): programs Hearthloom starts
+   for a Claude Code agent's run, every call decided by Hearthloom under the
+   kinds of action you declare, its result fenced and the task tainted ————— */
+function toolsCard() {
+  const t = data.tools || {};
+  const agents = t.agents || [];
+  const servers = (t.servers || []).map((row) => {
+    const s = row.server;
+    const grants = agents.map((a) => {
+      const g = (a.tools || []).find((x) => x.server === s.name);
+      return g
+        ? `<details class="meta"><summary>granted to <b>${esc(a.name)}</b> — ${g.tools.length} tool${g.tools.length === 1 ? "" : "s"}</summary>
+            <ul class="meta">${g.tools.map((x) => `<li><code>${esc(x.name)}</code> — ${esc(x.description || "")}</li>`).join("")}</ul>
+            <button class="btn btn-quiet tool-grant" data-for-agent="${esc(a.id)}" data-server="${esc(s.name)}" data-grant="0">take it back</button></details>`
+        : `<button class="btn btn-quiet tool-grant" data-for-agent="${esc(a.id)}" data-server="${esc(s.name)}" data-grant="1">grant to ${esc(a.name)}</button>`;
+    }).join(" ");
+    return `<div class="card"><div class="task-row" style="align-items:baseline; flex-wrap:wrap">
+        <b>${esc(s.name)}</b><code class="meta">${esc([s.command, ...(s.args || [])].join(" "))}</code>
+        <button class="btn btn-quiet tool-remove" data-server="${esc(s.name)}">remove</button></div>
+      <p class="meta">each call counts as ${(row.decided_as || []).map((c) => esc(CLASS_LABEL[c] || c)).join(", ")}
+        and is decided by your rules · ${row.sandboxed
+          ? `inside the sandbox${s.network ? ", with the network" : ", no network"}${s.writes_workdir ? ", may write in the working folder" : ""}`
+          : "<b>outside any sandbox</b>: it runs as your account does"}${s.one_at_a_time ? " · one task at a time" : ""}</p>
+      ${agents.length ? `<div class="tend-actions" style="flex-wrap:wrap">${grants}</div>`
+        : `<p class="meta">Only Claude Code agents use tool servers through Hearthloom.</p>`}</div>`;
+  }).join("");
+  const classes = Object.keys(CLASS_LABEL).map((c) => `<label class="meta"><input type="checkbox" data-tool-class="${esc(c)}"> ${esc(CLASS_LABEL[c])}</label>`).join(" ");
+  return `<div class="card"><p class="meta">A tool server is a program Hearthloom starts for an agent's run (an MCP
+      server over stdio). The run sees only the tools you granted, as they were when you granted them; Hearthloom decides
+      every call by your rules under the kinds of action you say it is (none: "anything else"), and what it answers is
+      treated as words you didn't write — from then on the task asks before every action.${t.sandbox && !t.sandbox.sandbox
+        ? ` <b>This machine has no sandbox</b> (${esc(t.sandbox.why || "")}): every server runs outside one.` : ""}</p></div>
+    ${servers}
+    <details class="card"><summary class="meta">add a tool server…</summary>
+      <label class="meta agent-field" style="display:block">name <input id="tool-new-name" placeholder="tests"></label>
+      <label class="meta agent-field" style="display:block">program (its full path) <input id="tool-new-command" placeholder="/usr/local/bin/my-mcp-server"></label>
+      <label class="meta agent-field" style="display:block">arguments, one per line <textarea id="tool-new-args" rows="3" style="width:100%; font-family:var(--mono)"></textarea></label>
+      <p class="meta">its calls count as: ${classes}</p>
+      <label class="meta"><input type="checkbox" id="tool-new-network"> it may reach the network</label>
+      <label class="meta"><input type="checkbox" id="tool-new-workdir"> it may write in the agent's working folder</label>
+      <label class="meta"><input type="checkbox" id="tool-new-one"> one task at a time</label>
+      <label class="meta"><input type="checkbox" id="tool-new-outside"> run it outside the sandbox (its calls then count as "anything else" too)</label>
+      <div class="tend-actions"><button class="btn" id="tool-new-save">add it</button></div></details>
+    <p class="meta" id="tools-note" hidden></p>`;
+}
+
+function wireTools(body) {
+  const say = (text) => {
+    const note = body.querySelector("#tools-note") || body.querySelector("#recipe-note");
+    if (note) { note.hidden = false; note.textContent = text; }
+  };
+  const servers = () => ((data.tools || {}).servers || []).map((r) => r.server);
+  const save = async (list, done) => {
+    await apiPost("/v1/agents/tools", { servers: list });
+    await load();
+    say(done);
+  };
+  body.querySelector("#tool-new-save")?.addEventListener("click", async (ev) => {
+    ev.target.disabled = true;
+    const s = {
+      name: body.querySelector("#tool-new-name").value.trim(),
+      command: body.querySelector("#tool-new-command").value.trim(),
+      args: body.querySelector("#tool-new-args").value.split("\n").map((a) => a.trim()).filter(Boolean),
+      classes: [...body.querySelectorAll("[data-tool-class]:checked")].map((c) => c.dataset.toolClass),
+      network: body.querySelector("#tool-new-network").checked,
+      writes_workdir: body.querySelector("#tool-new-workdir").checked,
+      one_at_a_time: body.querySelector("#tool-new-one").checked,
+      sandbox: !body.querySelector("#tool-new-outside").checked,
+    };
+    try {
+      await save([...servers().filter((x) => x.name !== s.name), s], `✓ added ${s.name} — grant it to an agent below`);
+    } catch (e) {
+      ev.target.disabled = false;
+      say(`couldn't add it: ${e.message}`);
+    }
+  });
+  body.querySelectorAll(".tool-remove").forEach((btn) => btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      await save(servers().filter((x) => x.name !== btn.dataset.server), `✓ removed ${btn.dataset.server}`);
+    } catch (e) {
+      btn.disabled = false;
+      say(`couldn't remove it: ${e.message}`);
+    }
+  }));
+  body.querySelectorAll(".tool-grant").forEach((btn) => btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      const res = await apiPost("/v1/agents/tools/grant", {
+        agent: btn.dataset.forAgent, server: btn.dataset.server, grant: btn.dataset.grant === "1",
+      });
+      await load();
+      say(btn.dataset.grant === "1"
+        ? `✓ granted ${btn.dataset.server}, with ${(res.tools || []).length} tool(s) as they are now${(res.left_out || []).length
+          ? ` (left out, names Hearthloom can't offer: ${res.left_out.join(", ")})` : ""}`
+        : `✓ took ${btn.dataset.server} back`);
+    } catch (e) {
+      btn.disabled = false;
+      say(`couldn't change it: ${e.message}`);
+    }
+  }));
+  body.querySelectorAll(".skill-grant").forEach((btn) => btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      await apiPost("/v1/agents/skills/grant", {
+        agent: btn.dataset.forAgent, skill: btn.dataset.skill, grant: btn.dataset.grant === "1",
+      });
+      await load();
+      say(btn.dataset.grant === "1" ? "✓ its runs get the skill (a publisher's skill makes them ask before every action)" : "✓ taken back");
+    } catch (e) {
+      btn.disabled = false;
+      say(`couldn't change it: ${e.message}`);
+    }
+  }));
 }
 function recipesCard() {
   const rows = (data.recipes || []).map((r) => {

@@ -71,8 +71,8 @@ mod verdicts;
 
 pub use agents::{
     decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, Policy, TaskStart,
-    ACTION_CLASSES, CHAIN_CLAIMED, ENVELOPE_KEY, HARNESSES, MAX_BRIEF_LABELS, MOVES_OUT_KEY,
-    PRESETS, PRESET_FETCH, TASK_BRIEF_CHARS,
+    ACTION_CLASSES, BRIDGE_KEY, CHAIN_CLAIMED, ENVELOPE_KEY, HARNESSES, MAX_BRIEF_LABELS,
+    MOVES_OUT_KEY, PRESETS, PRESET_FETCH, TASK_BRIEF_CHARS,
 };
 pub use api_keys::{
     Access, ApiKeyClaims, ApiKeyRow, GrantVerdict, KeyGrants, API_KEY_SCOPES, REQUEST_WINDOW_SECS,

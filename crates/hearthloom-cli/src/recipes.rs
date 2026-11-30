@@ -141,6 +141,12 @@ fn print_draft(d: &Value) {
     if let Some(why) = d["refused"].as_str() {
         println!("  ✗ its rules never allow {why}: nothing can be made from it");
     }
+    for m in d["missing"].as_array().into_iter().flatten() {
+        println!(
+            "  ✗ it isn't given {} — nothing can be made until it is (`hearthloom agents tools …`)",
+            m.as_str().unwrap_or("?")
+        );
+    }
     for c in d["checks"].as_array().into_iter().flatten() {
         match c["kind"].as_str() {
             Some("file") => println!(

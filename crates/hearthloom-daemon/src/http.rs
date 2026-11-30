@@ -488,6 +488,13 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/relationships/{id}/resolve", post(relationship_resolve))
         .route("/mcp", post(mcp::handle))
         .route("/mcp/governance", post(agents_governance_mcp))
+        .route("/mcp/tools", post(agents_tools_mcp))
+        .route(
+            "/v1/agents/tools",
+            get(agents_tools_view).post(agents_tools_set),
+        )
+        .route("/v1/agents/tools/grant", post(agents_tools_grant))
+        .route("/v1/agents/skills/grant", post(agents_skills_grant))
         .route("/v1/agents", get(agents_view).post(agents_mutate))
         .route("/v1/nodes", get(nodes_view).post(nodes_set))
         .route("/v1/agents/policy", post(agents_policy_set))
@@ -716,6 +723,7 @@ fn session_cookie(req: &axum::extract::Request) -> Option<String> {
 /// Routes an agent harness calls back on with a token of its own.
 fn is_agent_callback(path: &str) -> bool {
     path == "/mcp/governance"
+        || path == "/mcp/tools"
         || (path.starts_with("/v1/agents/tasks/") && path.ends_with("/report"))
         || path.starts_with("/v1/agents/hook/")
 }
@@ -16826,6 +16834,194 @@ async fn agents_governance_mcp(
         }
     };
     Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+}
+
+/// THE TOOL BRIDGE (agents/tools.rs): a run's tool servers, behind the
+/// task's own token. Every call is decided here (`tools::call` →
+/// `tool_permission`), its result fenced and the task tainted first.
+async fn agents_tools_mcp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    let Some(task_id) = bearer(&headers).and_then(|t| crate::agents::task_for_token(&t)) else {
+        return ApiError(StatusCode::UNAUTHORIZED, "invalid token".into()).into_response();
+    };
+    let Some(id) = request.get("id").cloned() else {
+        return StatusCode::ACCEPTED.into_response();
+    };
+    let result = match request["method"].as_str().unwrap_or("") {
+        "initialize" => json!({
+            "protocolVersion": crate::mcp::negotiate_version(&request["params"]),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "hearthloom-tools", "version": env!("CARGO_PKG_VERSION")},
+        }),
+        "ping" => json!({}),
+        "tools/list" => {
+            let st = state.clone();
+            let task = task_id.clone();
+            let tools = crate::scoped::spawn_blocking(move || {
+                st.store
+                    .agent_task(&task)
+                    .ok()
+                    .flatten()
+                    .map(|t| crate::agents::tools::listed_for(&st, &t))
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            json!({"tools": tools})
+        }
+        "tools/call" => {
+            let name = request["params"]["name"].as_str().unwrap_or("");
+            let args = request["params"]
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let answer = crate::agents::tools::call(&state, &task_id, name, &args).await;
+            json!({"content": [{"type": "text", "text": answer.text}], "isError": answer.is_error})
+        }
+        other => {
+            return Json(json!({"jsonrpc": "2.0", "id": id,
+                "error": {"code": -32601, "message": format!("method not found: {other}")}}))
+            .into_response();
+        }
+    };
+    Json(json!({"jsonrpc": "2.0", "id": id, "result": result})).into_response()
+}
+
+/// The registered tool servers, and what each agent here is given. Owner.
+async fn agents_tools_view(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your tool servers")?;
+    let servers: Vec<Value> = crate::agents::tools::servers(&state)
+        .into_iter()
+        .map(|s| json!({"server": s, "sandboxed": s.sandboxed(), "decided_as": s.decided_as()}))
+        .collect();
+    let agents: Vec<Value> = state
+        .store
+        .agents()?
+        .into_iter()
+        .filter(crate::agents::has_envelope)
+        .map(|a| {
+            let b = crate::agents::tools::bridge_of(&a);
+            json!({
+                "id": a.id, "name": a.name,
+                "tools": b.tools.iter().map(|g| json!({
+                    "server": g.server, "digest": g.digest, "at": g.at,
+                    "tools": g.tools.iter().map(|t| json!({
+                        "name": t.name,
+                        "description": hearthloom_core::unseen::reveal(&t.description),
+                    })).collect::<Vec<_>>(),
+                })).collect::<Vec<_>>(),
+                "skills": b.skills,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "servers": servers,
+        "agents": agents,
+        "sandbox": crate::agents::envelope::sandbox_support(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct ToolServersBody {
+    servers: Vec<crate::agents::tools::ToolServer>,
+}
+
+/// Replace the registered tool servers. ONLY THE OWNER WITH THE VAULT OPEN:
+/// they are programs the daemon starts.
+async fn agents_tools_set(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<ToolServersBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "change your tool servers")?;
+    agents_vault_open(&state)?;
+    crate::agents::tools::set_servers(&state, &body.servers)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(
+        json!({"servers": crate::agents::tools::servers(&state)}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct ToolGrantBody {
+    /// the agent's id, or a name only one agent has
+    agent: String,
+    server: String,
+    #[serde(default = "yes")]
+    grant: bool,
+}
+
+/// Grant a tool server to an agent (its tools listed and kept as you see
+/// them) or take it back. Owner with the vault open.
+async fn agents_tools_grant(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<ToolGrantBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "grant tool servers")?;
+    agents_vault_open(&state)?;
+    let found = agent_by_id_or_name(&state, &body.agent)?;
+    let agent = state
+        .store
+        .agent(&found.id)?
+        .ok_or_else(|| bad_request("that agent lives on another node — grant it there"))?;
+    let st = state.clone();
+    let out = crate::scoped::spawn_blocking(move || {
+        crate::agents::tools::grant(
+            &st,
+            &Actor::new("human:dashboard"),
+            &agent,
+            &body.server,
+            body.grant,
+        )
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(out))
+}
+
+#[derive(Deserialize)]
+struct SkillGrantBody {
+    agent: String,
+    /// `<ember>:<item>`
+    skill: String,
+    #[serde(default = "yes")]
+    grant: bool,
+}
+
+/// Hand an adopted ember skill to an agent's runs, or take it back. Owner
+/// with the vault open.
+async fn agents_skills_grant(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<SkillGrantBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "hand skills to your agents")?;
+    agents_vault_open(&state)?;
+    let found = agent_by_id_or_name(&state, &body.agent)?;
+    let agent = state
+        .store
+        .agent(&found.id)?
+        .ok_or_else(|| bad_request("that agent lives on another node — set it there"))?;
+    let bridge = crate::agents::tools::grant_skill(
+        &state,
+        &Actor::new("human:dashboard"),
+        &agent,
+        &body.skill,
+        body.grant,
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(json!({"skills": bridge.skills})))
 }
 
 /* ————— reversible retirement (D.12) ————— */

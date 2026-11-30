@@ -383,9 +383,51 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
             agent.name
         ));
     }
-    if !r.skills.is_empty() || !r.tools.is_empty() {
-        notes.push("the skills and tools this recipe names aren't handed to runs yet".to_string());
+    // what it asks the agent to be given: each skill and tool server must be
+    // granted to it (☰ → Agents → tools), or the draft says what's missing
+    // and nothing is made (tools.rs)
+    let given = super::tools::bridge_of(&agent);
+    let mut missing = Vec::new();
+    for tool in &r.tools {
+        let server = super::tools::server(state, tool);
+        if server.is_none() {
+            missing.push(format!(
+                "the tool server {tool} (not registered on this node)"
+            ));
+        } else if !given.tools.iter().any(|g| &g.server == tool) {
+            missing.push(format!(
+                "the tool server {tool} (not granted to {})",
+                agent.name
+            ));
+        }
     }
+    let usable = state.store.usable_ember_contributions().unwrap_or_default();
+    for skill in &r.skills {
+        // named by its id (`<ember>:<item>`) or its name
+        let found = usable.iter().find(|c| {
+            c.kind == "skill"
+                && (format!("{}:{}", c.ember, c.item) == *skill
+                    || c.title.eq_ignore_ascii_case(skill))
+        });
+        match found {
+            None => missing.push(format!("the skill {skill} (no ember here brings it)")),
+            Some(c) if !c.adopted_for(&agent.id) => missing.push(format!(
+                "the skill {skill} (not adopted for {})",
+                agent.name
+            )),
+            Some(c) if !given.skills.contains(&format!("{}:{}", c.ember, c.item)) => missing.push(
+                format!("the skill {skill} (not handed to {}'s runs)", agent.name),
+            ),
+            Some(_) => {}
+        }
+    }
+    if (!r.tools.is_empty() || !r.skills.is_empty()) && !super::has_envelope(&agent) {
+        missing.push(format!(
+            "skills and tool servers, which only Claude Code agents are given ({} isn't one)",
+            agent.name
+        ));
+    }
+
     let tz = input.tz.clone().unwrap_or_else(|| "UTC".into());
     let order = input.order.then(|| {
         json!({
@@ -414,6 +456,8 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
         "needs": needs,
         "decisions": decisions,
         "refused": refused,
+        // what it needs the agent to be given and isn't: nothing is made
+        "missing": missing,
         "checks": r.checks,
         "order": order,
         "skills": r.skills,
@@ -429,6 +473,17 @@ pub fn run(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
     let d = draft(state, recipe_id, input)?;
     if let Some(why) = d["refused"].as_str() {
         bail!("this agent's rules never allow {why}");
+    }
+    if let Some(missing) = d["missing"].as_array().filter(|m| !m.is_empty()) {
+        bail!(
+            "{} isn't given what this recipe needs: {}",
+            d["agent"]["name"].as_str().unwrap_or("the agent"),
+            missing
+                .iter()
+                .filter_map(|m| m.as_str())
+                .collect::<Vec<_>>()
+                .join("; ")
+        );
     }
     let differs = |expected: &Option<String>, now: &Value| {
         expected.as_deref().is_some_and(|e| Some(e) != now.as_str())

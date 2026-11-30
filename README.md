@@ -435,6 +435,14 @@ has the details.
   that it's done never counts. Embers can bring recipes and skills too:
   you read each one and adopt it before it reaches an agent, and a task
   from someone else's recipe asks you before every action.
+- **Tool servers for agents.** Register an MCP server (☰ → Agents →
+  tools, or `hearthloom agents tools add`) and grant it to a Claude Code
+  agent. Hearthloom starts it inside a sandbox, with none of the run's
+  secrets. Its runs see the tools you granted, as they were when you
+  granted them, and Hearthloom decides every call by your rules, under the
+  kinds of action you say it is. What a tool server answers is never your
+  words: the task asks before every action after that. Adopted ember
+  skills can be handed to an agent's runs the same way.
 - **Ask as coordinator.** Ask can find your agents, see what they're
   doing, hand them work, and draft a plan across several of them on a
   board.

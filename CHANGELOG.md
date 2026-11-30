@@ -31,6 +31,18 @@ A node's database moves from schema v81 to v83 when it first starts.
   unless your node checked its release signature under a publisher key you
   registered as your own (`hearthloom ember own-keys`, by public key or
   fingerprint). The schema moves on to v83.
+- **Tool servers for agents.** Register an MCP server Hearthloom starts
+  over stdio (☰ → Agents → tools, `hearthloom agents tools add`) and grant
+  it to a Claude Code agent: Hearthloom starts it inside the sandbox (writes
+  only to a scratch folder, the data home hidden, no network unless you
+  allow it) with none of the run's secrets. The run sees the tools you
+  granted, as they were when you granted them (a server whose tools changed
+  offers nothing until you grant it again). Every call is decided by your
+  rules, under the kinds of action you say the server's calls are, and what
+  it answers is fenced and taints the task, so every later action asks you
+  first. A recipe can name the tools and skills it needs (`tool:`,
+  `skill:`), and a draft says what the agent isn't given. Adopted ember
+  skills reach a run the same way (`hearthloom agents skills grant`).
 - **Acceptance checks.** A task or standing order can carry checks, fixed
   when it's made: a file its run must leave in its working folder, not
   empty, and questions for you. When a run ends well its node checks the
