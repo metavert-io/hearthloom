@@ -21,6 +21,12 @@ const OTHER_PORT = Number(process.env.OTHER_PORT || 47902);
 const NODE = `http://127.0.0.1:${NODE_PORT}`; // the node: dashboard + ember pages
 const OTHER = `http://127.0.0.1:${OTHER_PORT}`; // somewhere else
 
+// The header the node serves ember pages with, read from the daemon's own
+// source so this harness never tests a copy of it.
+const EMBER_PAGE_CSP = fs
+  .readFileSync(path.resolve(here, "../../crates/hearthloom-daemon/src/http.rs"), "utf8")
+  .match(/const EMBER_PAGE_CSP: &str = "([^"]+)";/)[1];
+
 const forged = `{ type: "hearthloom", token: "FORGED", base: "${OTHER}" }`;
 const emberPage = `<!doctype html><title>ember</title>
 <a id="out" href="${OTHER}/article.html">a link to another site</a>
@@ -29,17 +35,29 @@ const emberPage = `<!doctype html><title>ember</title>
   window.__got = null;
   window.hearth.then((h) => { window.__got = { base: h.base, hasToken: h.hasToken, version: h.version }; });
 </script>`;
-const dashboard = (body) => `<!doctype html><title>dashboard</title>
+// A page whose script tries the node and another site: only the node may
+// answer (connect-src), whatever its key could read.
+const netPage = `<!doctype html><title>ember</title>
+<script>
+  window.__net = null;
+  const reach = (u) => fetch(u).then((r) => (r.ok ? "ok" : "status " + r.status), () => "blocked");
+  Promise.all([reach(location.origin + "/ping"), reach("${OTHER}/ping")])
+    .then(([node, other]) => { window.__net = { node, other }; });
+</script>`;
+const dashboard = (body, src = "/plugins/demo/ui/index.html") => `<!doctype html><title>dashboard</title>
 <iframe id="ember" sandbox="allow-scripts"></iframe>
 <script type="module">
   import { handOver, openLinks } from "/assets/ember-shell.js";
   const frame = document.getElementById("ember");
   ${body}
-  frame.src = "/plugins/demo/ui/index.html";
+  frame.src = "${src}";
 </script>`;
 
 const nodePages = {
-  "/plugins/demo/ui/index.html": [emberPage, { "content-security-policy": "frame-ancestors 'self'" }],
+  "/plugins/demo/ui/index.html": [emberPage, { "content-security-policy": EMBER_PAGE_CSP }],
+  "/plugins/demo/ui/net.html": [netPage, { "content-security-policy": EMBER_PAGE_CSP }],
+  "/ping": ["pong", { "access-control-allow-origin": "*" }, "text/plain"],
+  "/dash-net.html": [dashboard(``, "/plugins/demo/ui/net.html"), {}],
   "/plugins/demo/ui/nocsp.html": [emberPage, {}],
   // the real handshake
   "/dash.html": [dashboard(`handOver(frame, { token: "EMBER-TOKEN" }); openLinks(frame);`), {}],
@@ -51,6 +69,7 @@ const nodePages = {
 <iframe sandbox="allow-scripts" src="${OTHER}/sibling.html"></iframe>`), {}],
 };
 const otherPages = {
+  "/ping": "pong",
   "/article.html": `<!doctype html><p>another site</p>
 <script>window.__msgs = []; addEventListener("message", (e) => window.__msgs.push(e.data));</script>`,
   "/sibling.html": `<script>setTimeout(() => parent.frames[0].postMessage(${forged}, "*"), 300);</script>`,
@@ -79,7 +98,8 @@ const nodeServer = await serve(NODE_PORT, (url) => {
   }
   return nodePages[url];
 });
-const otherServer = await serve(OTHER_PORT, (url) => otherPages[url] && [otherPages[url], {}]);
+// the other site answers anyone (CORS *), so only the page's own policy can stop the call
+const otherServer = await serve(OTHER_PORT, (url) => otherPages[url] && [otherPages[url], { "access-control-allow-origin": "*" }]);
 
 const browser = await chromium.launch({ headless: true, channel: process.env.PW_CHANNEL || undefined });
 const context = await browser.newContext();
@@ -166,6 +186,18 @@ try {
     const f = emberFrame(page);
     const loaded = f ? await f.evaluate(() => typeof window.hearth).catch(() => "blocked") : "blocked";
     check("frame-ancestors keeps the page out of other sites", loaded !== "object", loaded);
+    await page.close();
+  }
+  // 9 · an ember page reaches only the node: its script can't send what
+  // its key reads to another site
+  {
+    const page = await context.newPage();
+    await page.goto(`${NODE}/dash-net.html`);
+    await sleep(1200);
+    const f = emberFrame(page);
+    const net = f ? await f.evaluate(() => window.__net) : "no ember frame";
+    check("an ember page reaches the node", net?.node === "ok", JSON.stringify(net));
+    check("an ember page can't reach another site", net?.other === "blocked", JSON.stringify(net));
     await page.close();
   }
 } finally {

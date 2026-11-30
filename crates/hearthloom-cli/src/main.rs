@@ -1101,11 +1101,16 @@ enum EmberCmd {
         /// Skip the confirmation prompt (scripting).
         #[arg(long)]
         yes: bool,
-        /// Scopes to grant an ember from a path, comma-separated
-        /// (read,ingest,notify). Needed with --yes for a first install,
-        /// and for an upgrade that asks for more than it holds.
+        /// Scopes to grant, comma-separated (read,ingest,notify). Needed
+        /// with --yes for a first install, and for an upgrade that asks for
+        /// more than it holds.
         #[arg(long, value_delimiter = ',')]
         grant: Vec<String>,
+        /// With --yes: also take an upgrade that starts a program where the
+        /// installed version ran none, or publishes new files (exit 4
+        /// `needs_review` without it).
+        #[arg(long)]
+        accept_changes: bool,
         /// If the ember needs a newer hearthloom, upgrade the host first.
         #[arg(long)]
         upgrade_host: bool,
@@ -1134,9 +1139,17 @@ enum EmberCmd {
         check: bool,
         #[arg(long, env = "HEARTHLOOM_REGISTRY_URL")]
         registry: Option<String>,
-        /// Skip prompts — EXCEPT when an update wants wider scopes.
+        /// Answer for a script: an update keeps what it holds, and gets
+        /// wider scopes only when --grant names them.
         #[arg(long)]
         yes: bool,
+        /// Scopes an update may add, comma-separated.
+        #[arg(long, value_delimiter = ',')]
+        grant: Vec<String>,
+        /// With --yes: also take an update that starts a program where the
+        /// installed version ran none, or publishes new files.
+        #[arg(long)]
+        accept_changes: bool,
     },
     /// Stop, revoke, and remove an ember (its data folder stays).
     Uninstall {
@@ -2574,6 +2587,7 @@ async fn main() -> Result<()> {
                 registry,
                 yes,
                 grant,
+                accept_changes,
                 upgrade_host,
             } => {
                 let client = Client::with_url(home, url.clone())?;
@@ -2587,6 +2601,7 @@ async fn main() -> Result<()> {
                             path: &name,
                             grant,
                             yes,
+                            accept_changes,
                             upgrade_host,
                             as_json,
                             url: url.as_deref(),
@@ -2608,12 +2623,14 @@ async fn main() -> Result<()> {
                     }
                     return Ok(());
                 }
-                if !grant.is_empty() {
-                    anyhow::bail!("--grant is for installs from a path; a registry install shows its scopes and asks");
-                }
+                let opts = registry::Approve {
+                    yes,
+                    grant,
+                    accept_changes,
+                };
                 let installed = async {
                     let reg = registry::Registry::connect(registry).await?;
-                    reg.install(&client, &name, version, yes, upgrade_host)
+                    reg.install(&client, &name, version, &opts, upgrade_host)
                         .await
                 }
                 .await;
@@ -2649,10 +2666,17 @@ async fn main() -> Result<()> {
                 check,
                 registry,
                 yes,
+                grant,
+                accept_changes,
             } => {
                 let client = Client::with_url(home, url.clone())?;
                 let reg = registry::Registry::connect(registry).await?;
-                reg.update(&client, name, check, yes).await?;
+                let opts = registry::Approve {
+                    yes,
+                    grant,
+                    accept_changes,
+                };
+                reg.update(&client, name, check, &opts).await?;
             }
             EmberCmd::Uninstall { name, yes } => {
                 let client = Client::with_url(home, url.clone())?;

@@ -153,6 +153,40 @@ pub struct Staged {
     pub requires_host: Option<String>,
     /// Public addresses the ember will serve (manifest `publish`).
     pub publishes: Vec<String>,
+    /// What's installed under the name now (version, granted scopes).
+    pub installed: Option<serde_json::Value>,
+    /// What this package changes against it (`plugins::changes`).
+    pub changes: crate::plugins::Changes,
+}
+
+/// What the publisher signed is what the package asks for (0.5.102): the
+/// consent screens show the signed record's scopes and version, and the
+/// install grants from the package's own manifest — so the two must agree.
+pub fn matches_signed_release(
+    manifest: &crate::plugins::Manifest,
+    version: &str,
+    scopes: &[String],
+) -> Result<()> {
+    if manifest.version != version {
+        bail!(
+            "the package says it's version {:?}, but its signed release is {version:?} — refusing",
+            manifest.version
+        );
+    }
+    let set = |list: &[String]| {
+        let mut s = list.to_vec();
+        s.sort();
+        s.dedup();
+        s
+    };
+    if set(&manifest.scopes) != set(scopes) {
+        bail!(
+            "the package asks for {}, but its signed release names {} — refusing",
+            set(&manifest.scopes).join(", "),
+            set(scopes).join(", ")
+        );
+    }
+    Ok(())
 }
 
 /// Download + verify + extract to .staging. The caller (dashboard/CLI)
@@ -328,6 +362,7 @@ pub async fn stage(
             manifest.name
         );
     }
+    matches_signed_release(&manifest, &version, &scopes)?;
     let placement = manifest.effective_placement().to_string();
     let requires_host = manifest.host_requirement();
     if is_cloud() && placement == "local" {
@@ -337,7 +372,14 @@ pub async fn stage(
         verified_stages().lock().unwrap().insert(canon);
     }
     let publishes = manifest.publish.iter().map(|p| p.path.clone()).collect();
+    let row = state.store.plugin(&manifest.name)?;
+    let changes = crate::plugins::changes(row.as_ref(), &manifest);
+    let installed = row.map(
+        |row| serde_json::json!({"version": row.version, "granted_scopes": row.granted_scopes}),
+    );
     Ok(Staged {
+        installed,
+        changes,
         path,
         name: name.into(),
         version,
@@ -487,6 +529,41 @@ fn valid_version(version: &str) -> bool {
 mod tests {
     use super::valid_version;
     use crate::plugins::valid_ember_name;
+
+    #[test]
+    fn test_a_package_must_ask_for_what_its_release_signed() {
+        let manifest = |v: &str, scopes: &[&str]| crate::plugins::Manifest {
+            version: v.into(),
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+            ..serde_json::from_value(
+                serde_json::json!({"protocol": 1, "name": "x", "version": "0"}),
+            )
+            .unwrap()
+        };
+        let signed = vec!["ingest".to_string(), "notify".to_string()];
+        assert!(super::matches_signed_release(
+            &manifest("1.0.0", &["notify", "ingest"]),
+            "1.0.0",
+            &signed
+        )
+        .is_ok());
+        assert!(super::matches_signed_release(
+            &manifest("1.0.0", &["ingest", "notify", "read"]),
+            "1.0.0",
+            &signed
+        )
+        .is_err());
+        assert!(
+            super::matches_signed_release(&manifest("1.0.0", &["ingest"]), "1.0.0", &signed)
+                .is_err()
+        );
+        assert!(super::matches_signed_release(
+            &manifest("1.0.1", &["ingest", "notify"]),
+            "1.0.0",
+            &signed
+        )
+        .is_err());
+    }
 
     #[test]
     fn test_only_plain_names_and_versions_reach_a_registry_url() {

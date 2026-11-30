@@ -4138,7 +4138,10 @@ mod key_ceiling_tests {
         // /plugins/ is static for the browser rule, so this header is what
         // keeps another site from framing an ember page and answering its
         // handshake as the parent window.
-        assert_eq!(super::EMBER_PAGE_CSP, "frame-ancestors 'self'");
+        assert_eq!(
+            super::EMBER_PAGE_CSP,
+            "frame-ancestors 'self'; connect-src 'self'"
+        );
         assert!(axum::http::HeaderValue::from_str(super::EMBER_PAGE_CSP).is_ok());
         assert!(super::is_static_path("/plugins/x/ui/index.html"));
     }
@@ -19386,7 +19389,7 @@ struct PluginPathParams {
 /// Parse a package's manifest for the approve-scopes step — no side
 /// effects.
 async fn plugins_inspect(
-    State(_state): State<AppState>,
+    State(state): State<AppState>,
     Query(params): Query<PluginPathParams>,
 ) -> Result<Json<Value>, ApiError> {
     let dir = std::path::PathBuf::from(params.path);
@@ -19394,7 +19397,13 @@ async fn plugins_inspect(
         .await
         .map_err(anyhow::Error::from)?
         .map_err(|e| bad_request(format!("{e:#}")))?;
+    let row = state.store.plugin(&manifest.name)?;
+    let changes = crate::plugins::changes(row.as_ref(), &manifest);
+    let installed =
+        row.map(|row| json!({"version": row.version, "granted_scopes": row.granted_scopes}));
     Ok(Json(json!({
+        "installed": installed,
+        "changes": changes,
         "name": manifest.name, "version": manifest.version,
         "publisher": manifest.publisher, "description": manifest.description,
         "requested_scopes": manifest.scopes,
@@ -19454,8 +19463,11 @@ async fn plugins_upload(
     .map_err(|e| bad_request(format!("{e:#}")))?;
     let (dir, manifest) = staged;
     // what the CLI's consent screen shows (0.5.84): the same facts the
-    // dashboard's card does, plus what's installed under that name now
-    let installed = state.store.plugin(&manifest.name)?.map(|row| {
+    // dashboard's card does, plus what's installed under that name now and
+    // what this package changes against it (0.5.102)
+    let row = state.store.plugin(&manifest.name)?;
+    let changes = crate::plugins::changes(row.as_ref(), &manifest);
+    let installed = row.map(|row| {
         json!({"version": row.version, "granted_scopes": row.granted_scopes, "enabled": row.enabled})
     });
     Ok(Json(json!({
@@ -19470,6 +19482,7 @@ async fn plugins_upload(
         "requires_host": manifest.host_requirement(),
         "reviewed": false,
         "installed": installed,
+        "changes": changes,
         "hosted_refuses_unreviewed": !crate::registry_client::unreviewed_install_allowed(),
     })))
 }
@@ -19625,9 +19638,13 @@ async fn plugin_ui_asset(
         .into_response()
 }
 
-/// The CSP on every file under /plugins/{name}/ui/: framing only, so an
-/// ember's own scripts and styles keep working as they are.
-const EMBER_PAGE_CSP: &str = "frame-ancestors 'self'";
+/// The CSP on every file under /plugins/{name}/ui/: framed only by the
+/// dashboard, and its script calls only this node (0.5.102: `connect-src`,
+/// so a page can't send what its key reads anywhere else — the program,
+/// not the page, talks to other services). Scripts, styles and images are
+/// left as they are; tests/ember-handshake reads this constant and checks
+/// both halves in a browser.
+const EMBER_PAGE_CSP: &str = "frame-ancestors 'self'; connect-src 'self'";
 
 /// Serve a public file an enabled ember declared under `publish` (the
 /// address → a file in its own data store). Pre-auth by design and
@@ -20540,6 +20557,8 @@ async fn plugins_registry_stage(
         "placement": staged.placement,
         "requires_host": staged.requires_host,
         "publishes": staged.publishes,
+        "installed": staged.installed,
+        "changes": staged.changes,
     })))
 }
 

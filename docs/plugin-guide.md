@@ -167,7 +167,18 @@ covers it — unless the new version asks for more. Then it installs
 without the extra scopes, warns that the ember may not work properly
 without them, and prints the exact command that grants them. Nothing is
 ever granted that nobody named. A first install with `--yes` and no
-`--grant` installs nothing.
+`--grant` installs nothing. The same rules hold for an install or
+`ember update` from a registry (host 0.5.102).
+
+Every consent screen — this one, a registry install, `ember update` and
+the dashboard's update button — lists what an upgrade changes against the
+installed version: scopes added and dropped, a program it now starts,
+files it now publishes, dashboard pages added and removed. Two of those
+never ride `--yes` alone: **a program where the installed version ran
+none, and new public files**. A script that means to take them adds
+`--accept-changes`; without it nothing is upgraded (exit 4,
+`needs_review`). A new build of the program you already run is just an
+upgrade.
 
 Exit codes, for scripts (with `--json`, one object on stdout whose
 `status` says the same, plus `name`, `version`, `from_version`,
@@ -178,7 +189,7 @@ is something to re-run, `rerun`):
 |---|---|---|
 | 0 | `installed`, `upgraded` | done (`upgraded` also covers a reinstall of the same version) |
 | 3 | `installed_scopes_withheld`, `upgraded_scopes_withheld` | done, but it runs without `withheld`; `rerun` grants them |
-| 4 | `needs_grant`, `needs_yes` | nothing installed: no scope it asks for was granted, or no one was at a terminal and `--yes` wasn't given |
+| 4 | `needs_grant`, `needs_yes`, `needs_review` | nothing installed: no scope it asks for was granted, no one was at a terminal and `--yes` wasn't given, or an upgrade would start a program where none ran or publish new files and `--accept-changes` wasn't given |
 | 5 | `refused_hosted` | nothing installed: a hosted node takes only embers reviewed through a registry |
 | 1 | `declined`, `error` | anything else |
 
@@ -500,6 +511,12 @@ every ember with the next Hearthloom release. `hearthloom ember
 validate` warns about a page that listens for messages itself; if you
 truly must, accept a message only when `ev.source === window.parent &&
 ev.origin === location.origin`.
+
+Your page's script calls only the node that served it (the node serves
+ember pages with `connect-src 'self'`, host 0.5.102): `fetch` to another
+site fails. Talk to other services from your program, which keeps what it
+fetches in your storage for the page to read, and open other sites for
+the person with `h.open(url)`.
 
 The page stays put: the dashboard hands the key over once, on the first
 load, so a page that navigates inside its frame (to another of your

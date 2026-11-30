@@ -21,6 +21,20 @@ pin release tags, never a branch.
   are closed to embers until added, and a few owner views that the old
   list missed (the change log, the node list, retirements, Ask's history,
   the sharing views) are out of reach.
+- **Every ember consent screen shows what an upgrade changes** — scopes
+  added and dropped, a program it now starts, files it now publishes,
+  pages added and removed — in the CLI and on the dashboard's update
+  button. An unattended upgrade (`--yes`) never takes a program where none
+  ran or new public files without `--accept-changes` (exit 4,
+  `needs_review`). Registry installs and `ember update` follow the
+  path-install rule: `--yes` grants only what `--grant` names (a first
+  install from a registry with `--yes` used to grant everything asked for,
+  and an update's wider scopes now wait for `--grant`).
+- **A registry package must ask for what its release signed.** A package
+  whose manifest names other scopes or another version than its signed
+  release is refused.
+- **Ember pages call only their node** (`connect-src 'self'`): a page's
+  script can no longer send what its key reads to another site.
 
 ## 0.5.101 — 2026-11-29
 
