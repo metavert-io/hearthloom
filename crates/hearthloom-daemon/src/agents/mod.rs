@@ -45,6 +45,9 @@ pub mod recipes;
 pub mod supervision;
 #[cfg(test)]
 mod supervision_tests;
+pub mod tools;
+#[cfg(test)]
+mod tools_tests;
 
 pub use clearance::{may_read_memory, AskReads};
 
@@ -1030,6 +1033,8 @@ pub(crate) fn revoke_tokens(task_id: &str) {
     if let Some(map) = TOKENS.lock().unwrap().as_mut() {
         map.retain(|_, task| task != task_id);
     }
+    // the tool servers it started end with it (tools.rs)
+    tools::end_task(None, task_id);
 }
 
 /// TAKE BACK THE CALLBACK TOKENS OF A STOPPED AGENT'S TASKS, whatever their
@@ -1114,6 +1119,9 @@ pub fn classify_tool(tool: &str) -> &'static str {
         "mcp__hearthloom__send" => "communicate",
         "mcp__hearthloom__board" => "write_record",
         t if t.starts_with("mcp__hearthloom__") => "read",
+        // the tool bridge's tools are decided when they arrive, under the
+        // classes the owner declared (tools.rs); never by their names
+        t if t.starts_with(tools::MCP_PREFIX) => "other",
         t => {
             let t = t.to_lowercase();
             let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
@@ -1860,6 +1868,11 @@ pub fn outside_content(tool: &str, input: &Value) -> Option<String> {
                 )
             }),
         t if t.starts_with("mcp__hearthloom__") || t.starts_with("mcp__hearthloom_gov__") => None,
+        // a tool server's call is let through here and decided where it
+        // arrives; what it brings back taints the task THERE, once allowed
+        // and run (tools.rs) — tainting at the prompt would make its own
+        // decision ask before anything came in
+        t if t.starts_with(tools::MCP_PREFIX) => None,
         t if t.starts_with("mcp__") => Some(format!("results from another tool ({t})")),
         t => match classify_tool(t) {
             "web" => Some(format!("a web page ({t})")),

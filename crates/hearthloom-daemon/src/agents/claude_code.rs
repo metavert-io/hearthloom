@@ -193,6 +193,18 @@ fn write_mcp_config(
             "headers": {"Authorization": format!("Bearer {token}")},
         }),
     );
+    // the tool bridge (tools.rs): one more server, at the task's own
+    // endpoint, when the agent is granted tool servers (never a fetch)
+    if !super::tools::bridge_for(agent, task).tools.is_empty() {
+        servers.insert(
+            "hearthloom_tools".into(),
+            json!({
+                "type": "http",
+                "url": format!("{base}/mcp/tools"),
+                "headers": {"Authorization": format!("Bearer {token}")},
+            }),
+        );
+    }
     // An agent cleared for none of the record gets no memory server, even
     // if a key was left behind (its key is refused anyway — clearance.rs)
     if let Some(key) = super::secret(&agent.id, "KEY")
@@ -222,6 +234,7 @@ pub fn command_args(
     prompt: &str,
     mcp_config: &std::path::Path,
     settings: &std::path::Path,
+    skills: Option<&std::path::Path>,
 ) -> Vec<String> {
     let mut args = vec![
         "-p".into(),
@@ -245,6 +258,13 @@ pub fn command_args(
         "--permission-prompt-tool".into(),
         "mcp__hearthloom_gov__approve".into(),
     ];
+    // the run's own skills (tools.rs `skills_plugin`): a plugin folder for
+    // this session only — the owner's own skills never load
+    // (`--setting-sources project`)
+    if let Some(dir) = skills {
+        args.push("--plugin-dir".into());
+        args.push(dir.display().to_string());
+    }
     if let Some(model) = agent.config["model"]
         .as_str()
         .filter(|m| !m.trim().is_empty())
@@ -457,6 +477,22 @@ pub async fn run(
     let claude = find_claude(agent)?;
     let config_path = write_mcp_config(state, agent, task, token, plan.memory)?;
     cleanup.0.push(config_path.clone());
+    // its tool servers' scratch folders, and its skills, go with it
+    cleanup.0.push(
+        state
+            .home
+            .root()
+            .join("agents")
+            .join("tool-scratch")
+            .join(&task.id),
+    );
+    let (skills, skills_left_out) = super::tools::skills_plugin(state, agent, task)?;
+    if let Some(dir) = &skills {
+        cleanup.0.push(dir.clone());
+    }
+    for why in &skills_left_out {
+        tracing::info!(task = %task.id, "a skill wasn't handed to the run: {why}");
+    }
     let settings_path = write_private(
         state,
         &format!("{}.settings.json", task.id),
@@ -493,7 +529,24 @@ pub async fn run(
         .envs(plan.secrets.iter().cloned())
         .envs(plan.temp_env.iter().cloned())
         .envs(seat.env())
-        .args(command_args(agent, &prompt, &config_path, &settings_path))
+        // a tool server's call waits on Hearthloom's decision — the owner's
+        // answer can take up to 15 minutes (`tool_permission`) — then on the
+        // server (`tools::CALL_WAIT`): Claude Code mustn't give up first
+        .envs(
+            (!super::tools::bridge_for(agent, task).tools.is_empty()).then(|| {
+                (
+                    "MCP_TOOL_TIMEOUT".to_string(),
+                    super::tools::MCP_TOOL_TIMEOUT_MS.to_string(),
+                )
+            }),
+        )
+        .args(command_args(
+            agent,
+            &prompt,
+            &config_path,
+            &settings_path,
+            skills.as_deref(),
+        ))
         .current_dir(workdir)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -717,6 +770,7 @@ mod tests {
             "do it",
             std::path::Path::new("/tmp/x.json"),
             std::path::Path::new("/tmp/s.json"),
+            Some(std::path::Path::new("/tmp/skills")),
         );
         let joined = args.join(" ");
         for must in [
@@ -727,6 +781,7 @@ mod tests {
             "--permission-prompt-tool mcp__hearthloom_gov__approve",
             "--no-session-persistence",
             "--model claude-sonnet-5-5",
+            "--plugin-dir /tmp/skills",
         ] {
             assert!(joined.contains(must), "{must} missing from {joined}");
         }

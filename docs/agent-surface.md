@@ -649,6 +649,55 @@ All of these are the owner's (`require_owner`), off the ember read list,
 and in no key's table: no agent, ember, friend, peer or scoped key reaches
 them.
 
+## Tool servers and skills in runs
+
+A **tool server** is an MCP server Hearthloom starts over stdio for a
+Claude Code agent's run. The owner registers it (`GET`/`POST
+/v1/agents/tools`, ☰ → Agents → tools, `hearthloom agents tools add`) with
+its program (an absolute path), arguments, the action classes its calls
+count as (none: `other`), and whether it may reach the network, write in
+the agent's working folder, or serve more than one task at a time.
+Changing the list needs the owner and an open vault.
+
+**Granting** a server to an agent (`POST /v1/agents/tools/grant {agent,
+server, grant}`) starts it once, lists its tools and keeps them with the
+grant: names, descriptions, input schemas and their digest. A tool whose
+name can't be offered is left out and said so.
+
+**A run** of a granted agent gets one more MCP server, `hearthloom_tools`
+(`/mcp/tools`, the task's own token). Behind it:
+
+- the tools listed are the granted ones (`<server>__<tool>`), as granted,
+  unseen characters dropped and each description marked as the server's
+  words. A server whose live tool list no longer matches the grant offers
+  nothing until it is granted again;
+- every call is decided by Hearthloom (`tool_permission`): the stop switch,
+  the limits, the agent's policy and the taint rule, under the classes
+  declared for the server. A server run outside the sandbox counts as
+  `other` too. Claude Code's own permission prompt lets these calls
+  through, so the owner is asked once;
+- the server runs with a clean environment (none of the run's secrets),
+  in a session of its own that ends with the run. Where this machine has a
+  sandbox (macOS `sandbox-exec`, Linux bubblewrap), it writes only to a
+  scratch folder (and the working folder if allowed), can't read the data
+  home, and has no network unless allowed;
+- what it answers comes back inside `<tool_output>` tags it can't close,
+  and taints the task first: from then on every action asks.
+
+Fetch tasks and procedures get no tools and no skills.
+
+**Skills.** An adopted ember skill can be handed to an agent's runs
+(`POST /v1/agents/skills/grant {agent, skill: "<ember>:<item>"}`, owner +
+vault). A run gets each one that is still adopted for it, from an ember
+installed and switched on, read again from the package and identical to
+the adopted text, without scripts, in a plugin folder of its own
+(`--plugin-dir`). The owner's own Claude Code skills never load in a run.
+A publisher's skill taints the task before it starts.
+
+A recipe's `tool:` and `skill:` lines name what it needs: a draft lists
+what the chosen agent isn't given (`missing`), and nothing is made until
+it is.
+
 ## Recipes and acceptance checks (schema v82)
 
 An **agent recipe** is a note only the owner writes (kind `agent-recipe`,

@@ -703,7 +703,11 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   [--settles]`, `board [list|show [--before]|new --compartment|add [--section]|decide
   <entry> approve|refuse|posted|dismissed|trim [--before]]` (v79, cli
   coordinate.rs — the owner's side of coordination through the HTTP API;
-  `--json` everywhere), `agents roster [--json]`, `agents stop <agent>
+  `--json` everywhere), `agents roster [--json]`, `agents recipes list|new|draft|run` and
+  `agents checks [answer]` (0.5.102, cli recipes.rs — a run as an order
+  needs the vault open), `agents tools [list|add|remove|grant|revoke]`
+  and `agents skills grant|revoke` (0.5.102, cli tools.rs — reads owner,
+  changes owner + vault open), `agents stop <agent>
   [--why …]|start <agent>` (v80, cli supervision.rs — the roster and a
   stop need the owner, a start the vault open too), `repair mail|calendar
   --file <ics>…|chatgpt --export <path>|health --export <path>|copies|
@@ -2283,6 +2287,39 @@ the design log 2026-07-14.
   which is in `RAISED_BY_RUNS_ORIGINS` (no trigger may name it — a run
   would start itself). Nodes publish `roles.agent_checks`
   (`CHECKS_ROLE`); a draft says when the agent's host doesn't.
+- **THE TOOL BRIDGE: A TOOL SERVER IS THE DAEMON'S PROCESS, EVERY CALL IS
+  DECIDED WHERE IT ARRIVES, EVERY RESULT TAINTS (0.5.102, daemon
+  `agents/tools.rs`).** Servers are registered in a node-local setting
+  (`tools::SERVERS_KEY`, owner + vault) and granted per agent in its config
+  (`BRIDGE_KEY`, kept by a save like the envelope, `set_agent_bridge`,
+  owner + vault); a grant keeps the tool list the owner saw and its
+  DIGEST, and a run's server whose live list differs offers nothing
+  (`session_for`) — a description never changes under a grant. A run gets
+  ONE extra MCP server, `hearthloom_tools` at `/mcp/tools` (the task's
+  token; `is_agent_callback`), never the servers themselves: never hand a
+  run a tool server's own `--mcp-config` entry. Every call is decided by
+  `tool_permission` under the name `tool:<server>/<tool>` (`CALL_PREFIX`:
+  never an `mcp__` name), classed by `tools::judge` from the classes the
+  owner declared (none: `other`; outside the sandbox: `other` too) —
+  never by the tool's name. Claude Code's permission prompt lets
+  `mcp__hearthloom_tools__*` through (`decided_on_arrival`) and must not
+  taint for it (`outside_content` returns None for it): the result taints
+  the task at the endpoint, AFTER the call is allowed and run, BEFORE the
+  model reads it, inside `<tool_output>` tags (`tools::fenced`); a taint
+  that can't be recorded withholds the result. A server starts with
+  `child_env::inherited()` only (never the run's secrets or the seat's), a
+  session of its own killed at the run's end (`revoke_tokens` →
+  `end_task`), inside `seatbelt_profile`/`bwrap_args` where the machine
+  has a sandbox (data home hidden, writes to its scratch folder and the
+  working folder only if allowed, network only if allowed). Runs that have
+  tools get `MCP_TOOL_TIMEOUT` past the 15-minute approval wait, or Claude
+  Code gives up first. Fetch tasks and procedures get no tools or skills
+  (`bridge_for`). SKILLS reach a run only as a plugin folder of its own
+  (`skills_plugin`, `--plugin-dir`): adopted for the agent, its ember
+  usable, re-read from the package and equal to the adopted digest, no
+  `scripts/`; a publisher's skill taints the task before the run starts.
+  `--setting-sources project` keeps the owner's own skills out (checked
+  with Claude Code 2.1.330).
 - **WHAT AN EMBER BRINGS REACHES AN AGENT ONLY ADOPTED, AND STAYS ITS
   PUBLISHER'S WORDS (v83, 0.5.102; daemon plugins.rs `contributes`,
   `read_contributions`, `with_contributions`; core `store/plugins.rs`

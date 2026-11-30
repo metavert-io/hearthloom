@@ -1323,6 +1323,24 @@ questions by the owner (store `checks.rs`, daemon `agents/checks.rs`).
 Answers merge across nodes; a failed check notifies and escalates an
 order like a failed run.
 
+### Agents: tool servers and skills in runs
+
+A Claude Code run can be handed tool servers and skills (daemon
+`agents/tools.rs`). A tool server is an MCP server the owner registers
+(a node-local setting) and grants to an agent; the grant keeps the tool
+list the owner saw and its digest (in the agent's config, `bridge`,
+beside the envelope). The daemon starts each server for a run as a
+process of its own — a clean environment, a session of its own, the
+macOS or Linux sandbox where available — and offers the run one MCP
+server, `hearthloom_tools` at `/mcp/tools`, behind the task's token.
+Every call there goes through `tool_permission` (the stop switch, limits,
+policy, taint rule, the owner's approval) under the classes declared for
+the server; the result is fenced and taints the task before it is
+returned. Adopted ember skills granted to the agent are copied, checked
+against the adopted digest, into a plugin folder for the run
+(`--plugin-dir`); a publisher's skill taints the task when the run
+starts.
+
 ### Agents: coordination — messages, talk lists and boards
 
 Agents never talk to each other directly (v79; core

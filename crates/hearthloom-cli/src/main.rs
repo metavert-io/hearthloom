@@ -19,6 +19,7 @@ mod recipes;
 mod registry;
 mod repair;
 mod supervision;
+mod tools;
 
 use std::path::PathBuf;
 
@@ -1015,6 +1016,66 @@ enum AgentsCmd {
         #[command(subcommand)]
         command: Option<ChecksCmd>,
     },
+    /// Tool servers your Claude Code agents may use through Hearthloom,
+    /// which decides every call (0.5.102). Changing them needs the vault open.
+    Tools {
+        #[command(subcommand)]
+        command: Option<ToolsCmd>,
+    },
+    /// Hand an adopted ember skill to an agent's runs, or take it back
+    /// (vault open).
+    Skills {
+        #[command(subcommand)]
+        command: SkillsCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolsCmd {
+    /// The tool servers, and what each agent is granted (the default).
+    List,
+    /// Register a tool server: an MCP server Hearthloom starts over stdio.
+    Add {
+        /// 1–16 of a-z, 0-9 and -.
+        name: String,
+        /// Its program, by absolute path.
+        #[arg(long)]
+        command: String,
+        /// An argument (repeat it).
+        #[arg(long = "arg")]
+        args: Vec<String>,
+        /// The kinds of action its calls count as (comma-separated; none =
+        /// other).
+        #[arg(long, value_delimiter = ',')]
+        classes: Vec<String>,
+        /// It may reach the network.
+        #[arg(long)]
+        network: bool,
+        /// It may write in the agent's working folder.
+        #[arg(long)]
+        writes_workdir: bool,
+        /// It serves one task at a time.
+        #[arg(long)]
+        one_at_a_time: bool,
+        /// Run it outside the sandbox (its calls then count as `other` too).
+        #[arg(long)]
+        no_sandbox: bool,
+    },
+    /// Remove a tool server.
+    Remove { name: String },
+    /// Grant a tool server to an agent: its tools are listed and kept as you
+    /// see them; if they change, grant it again.
+    Grant { agent: String, server: String },
+    /// Take a tool server back from an agent.
+    Revoke { agent: String, server: String },
+}
+
+#[derive(Subcommand)]
+enum SkillsCmd {
+    /// Hand an adopted skill (`<ember>:<item>`) to an agent's runs.
+    Grant { agent: String, skill: String },
+    /// Take it back.
+    Revoke { agent: String, skill: String },
 }
 
 #[derive(Subcommand)]
@@ -2722,6 +2783,51 @@ async fn main() -> Result<()> {
                 }
                 RecipesCmd::Run { recipe, ask: a } => {
                     recipes::run(&client, &recipe, &ask(a)?, as_json).await?
+                }
+            }
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Tools { command },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            match command.unwrap_or(ToolsCmd::List) {
+                ToolsCmd::List => tools::list(&client, as_json).await?,
+                ToolsCmd::Add {
+                    name,
+                    command,
+                    args,
+                    classes,
+                    network,
+                    writes_workdir,
+                    one_at_a_time,
+                    no_sandbox,
+                } => {
+                    let server = serde_json::json!({
+                        "name": name, "command": command, "args": args, "classes": classes,
+                        "network": network, "writes_workdir": writes_workdir,
+                        "one_at_a_time": one_at_a_time, "sandbox": !no_sandbox,
+                    });
+                    tools::add(&client, server, as_json).await?
+                }
+                ToolsCmd::Remove { name } => tools::remove(&client, &name, as_json).await?,
+                ToolsCmd::Grant { agent, server } => {
+                    tools::grant(&client, &agent, &server, true, as_json).await?
+                }
+                ToolsCmd::Revoke { agent, server } => {
+                    tools::grant(&client, &agent, &server, false, as_json).await?
+                }
+            }
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Skills { command },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            match command {
+                SkillsCmd::Grant { agent, skill } => {
+                    tools::skill(&client, &agent, &skill, true, as_json).await?
+                }
+                SkillsCmd::Revoke { agent, skill } => {
+                    tools::skill(&client, &agent, &skill, false, as_json).await?
                 }
             }
         }

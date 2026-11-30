@@ -451,13 +451,22 @@ fn clean_config(config: &Value) -> Value {
 /// daemon first), kept by an ordinary save, carried when the agent moves.
 pub const ENVELOPE_KEY: &str = "envelope";
 
-/// `clean` with the envelope `from` held (an object), if any.
+/// The config key that holds what a Claude Code agent is GIVEN for its
+/// runs (0.5.102; daemon `agents/tools.rs`): the tool servers it may use,
+/// each with the tool list the owner saw when granting it, and the adopted
+/// skills its runs get. Node-local like the envelope, written only through
+/// `set_agent_bridge` (owner + vault), kept by an ordinary save, carried
+/// when the agent moves.
+pub const BRIDGE_KEY: &str = "bridge";
+
+/// `clean` with the envelope and the bridge `from` held (objects), if any.
 fn with_envelope(mut clean: Value, from: &Value) -> Value {
-    if let (Some(map), Some(envelope)) = (
-        clean.as_object_mut(),
-        from.get(ENVELOPE_KEY).filter(|e| e.is_object()),
-    ) {
-        map.insert(ENVELOPE_KEY.into(), envelope.clone());
+    if let Some(map) = clean.as_object_mut() {
+        for key in [ENVELOPE_KEY, BRIDGE_KEY] {
+            if let Some(held) = from.get(key).filter(|e| e.is_object()) {
+                map.insert(key.into(), held.clone());
+            }
+        }
     }
     clean
 }
@@ -564,6 +573,18 @@ impl Store {
             .ok_or_else(|| anyhow!("agent vanished after write"))
     }
 
+    /// Set (Some) or clear (None) what an agent's runs are given — tool
+    /// servers and skills (`BRIDGE_KEY`); the daemon checks it first
+    /// (`agents/tools.rs`); only the owner with the vault open reaches this.
+    pub fn set_agent_bridge(
+        &self,
+        actor: &Actor,
+        id: &str,
+        bridge: Option<&Value>,
+    ) -> Result<AgentRow> {
+        self.set_agent_config_key(actor, id, BRIDGE_KEY, bridge, "agent_bridge_set")
+    }
+
     /// Set (Some) or clear (None) an agent's capability envelope — the
     /// daemon checks it first (`agents/envelope.rs`); only the owner with
     /// the vault open reaches this. Journaled with the agent's row.
@@ -573,18 +594,29 @@ impl Store {
         id: &str,
         envelope: Option<&Value>,
     ) -> Result<AgentRow> {
+        self.set_agent_config_key(actor, id, ENVELOPE_KEY, envelope, "agent_envelope_set")
+    }
+
+    fn set_agent_config_key(
+        &self,
+        actor: &Actor,
+        id: &str,
+        key: &str,
+        value: Option<&Value>,
+        mutation: &str,
+    ) -> Result<AgentRow> {
         let agent = self.agent(id)?.ok_or_else(|| anyhow!("no such agent"))?;
         let mut config = agent.config.clone();
         let map = config
             .as_object_mut()
             .ok_or_else(|| anyhow!("that agent's settings can't be read"))?;
-        match envelope {
+        match value {
             Some(e) if e.is_object() => {
-                map.insert(ENVELOPE_KEY.into(), e.clone());
+                map.insert(key.into(), e.clone());
             }
-            Some(_) => return Err(anyhow!("an envelope is an object")),
+            Some(_) => return Err(anyhow!("{key} is an object")),
             None => {
-                map.remove(ENVELOPE_KEY);
+                map.remove(key);
             }
         }
         let now = now_utc();
@@ -597,9 +629,9 @@ impl Store {
         record_mutation(
             &conn,
             actor,
-            "agent_envelope_set",
-            &format!("agent_envelope_set:{id}:{now}"),
-            &json!({"id": id, "envelope": envelope}),
+            mutation,
+            &format!("{mutation}:{id}:{now}"),
+            &json!({"id": id, key: value}),
         )?;
         drop(conn);
         self.agent(id)?

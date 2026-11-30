@@ -1580,6 +1580,10 @@ fn web_tool_outside(tool: &str, input: &Value, env: &Envelope) -> Option<String>
 /// How a task's tool call is judged. Only Claude Code agents have
 /// envelopes; any other harness's calls keep `classify_tool`'s class.
 pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -> Judgement {
+    // a tool server's call: by the classes declared for it (tools.rs)
+    if let Some(bridged) = super::tools::judge(state, task, tool) {
+        return bridged;
+    }
     let base = super::classify_call(tool, input);
     let Some(agent) = task
         .agent_id

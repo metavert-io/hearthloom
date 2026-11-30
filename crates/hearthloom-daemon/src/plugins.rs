@@ -1102,7 +1102,7 @@ pub fn knowledge_only(manifest: &Manifest, src: &Path) -> bool {
 /// Where a contribution's path leads in the package, refused unless it is
 /// a clean relative path (`Manifest::validate`) reached through folders of
 /// the package itself — no link on the way, so it can't lead out.
-fn in_package(src: &Path, rel: &str) -> Result<PathBuf> {
+pub(crate) fn in_package(src: &Path, rel: &str) -> Result<PathBuf> {
     if safe_rel_path(rel).ok() != Some(rel) {
         bail!("{rel:?} isn't a path inside the package");
     }
@@ -1141,7 +1141,7 @@ fn read_limited(path: &Path) -> Result<String> {
 /// A skill's text as the owner reviews it and its hash covers: SKILL.md,
 /// then every other file of the folder with its size and sha256 (a changed
 /// script is a changed skill).
-fn skill_body(dir: &Path) -> Result<(String, String)> {
+pub(crate) fn skill_body(dir: &Path) -> Result<(String, String)> {
     use sha2::{Digest, Sha256};
     let skill = read_limited(&dir.join("SKILL.md"))?;
     let front = skill
