@@ -325,9 +325,23 @@ while IFS= read -r line; do
         agent) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","modes":{"currentModeId":"agent","availableModes":[]}}}\n' "$id" ;;
         *) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","modes":{"currentModeId":"read-only","availableModes":[]}}}\n' "$id" ;;
       esac ;;
+    *'"method":"session/set_model"'*)
+      if [ "$mode" = modelswitch ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"current_mode_update","currentModeId":"agent"}}}\n'
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
       : > prompted
       case "$mode" in
+        midrun)
+          # a command whose parent ends mid-run, leaving it orphaned in a
+          # session of its own while the turn goes on
+          ( /usr/bin/perl -e 'use POSIX (); POSIX::setsid() or die; exec "sleep", "30"' >/dev/null 2>&1 </dev/null &
+            echo $! > orphan.pid
+            sleep 2.5 ) &
+          sleep 5
+          chunk "started"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
         switch)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"current_mode_update","currentModeId":"agent"}}}\n'
           sleep 30 ;;
@@ -377,7 +391,7 @@ fn fake_codex_install(root: &Path) -> (PathBuf, PathBuf, &'static codex::Pins) {
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o555)).unwrap();
     let home = root.join("codex-home");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.toml"), "# the stand-in's settings\n").unwrap();
+    std::fs::write(home.join("config.toml"), codex::VETTED_CONFIG).unwrap();
     let pins: &'static codex::Pins = Box::leak(Box::new(codex::Pins {
         adapter_version: "9.9.9-test",
         adapter_sha256: Box::leak(codex::sha256_file(&script).unwrap().into_boxed_str()),
@@ -738,7 +752,9 @@ async fn test_codex_check_says_what_it_found() {
     assert!(lines
         .iter()
         .any(|l| l.contains("the adapter says: @agentclientprotocol/codex-acp 9.9.9-test")));
-    assert!(lines.iter().any(|l| l.contains("with config.toml")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("holds the vetted settings")));
     assert!(lines.iter().any(|l| l.contains("login --device-auth")));
     assert_eq!(res["version"], "@agentclientprotocol/codex-acp 9.9.9-test");
 
@@ -840,4 +856,150 @@ async fn test_the_installed_codex_checks_out() {
     ] {
         assert!(lines.iter().any(|l| l.contains(want)), "missing: {want}");
     }
+}
+
+/// A process orphaned in the middle of a run — its parent ended while the
+/// turn went on — was noted while it was a descendant, and dies with the run.
+#[tokio::test]
+async fn test_a_process_orphaned_mid_run_dies_with_the_run() {
+    if !Path::new("/usr/bin/perl").is_file() {
+        eprintln!("skipped: no /usr/bin/perl to call setsid with");
+        return;
+    }
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "midrun");
+    everything_auto(&state, &agent);
+    let task = running_task(&state, &agent);
+    let out = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap();
+    assert_eq!(out, "started");
+    let pid: i32 = std::fs::read_to_string(tmp.path().join("work/orphan.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = |pid: i32| {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        out.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    };
+    let mut gone = false;
+    for _ in 0..40 {
+        if !alive(pid) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if !gone {
+        // SAFETY: the test's own leftover process
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(gone, "a process orphaned mid-run outlived the run");
+}
+
+/// A mode change that arrives while a model is being chosen ends the run
+/// before the task is sent.
+#[tokio::test]
+async fn test_a_mode_change_while_choosing_a_model_ends_the_run() {
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    let base = codex_agent(&state, tmp.path(), &dir, &home, "modelswitch");
+    let mut config = base.config.clone();
+    config["model"] = json!("some-model");
+    let agent = state
+        .store
+        .save_agent(
+            &owner(),
+            Some(&base.id),
+            &hearthloom_core::store::AgentIn {
+                name: base.name.clone(),
+                harness: "codex".into(),
+                config,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+    everything_auto(&state, &agent);
+    let task = running_task(&state, &agent);
+    let err = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains("switched to"), "{err}");
+    assert!(
+        !tmp.path().join("work/prompted").exists(),
+        "the task was sent"
+    );
+}
+
+/// A call is judged by the harness its run STARTED on: switching the agent
+/// to another harness mid-run changes nothing for the run going on.
+#[test]
+fn test_a_running_call_is_judged_by_the_harness_it_started_on() {
+    let (state, tmp) = fresh();
+    let (dir, home, _) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "plain");
+    let task = state
+        .store
+        .create_agent_task(&owner(), None, Some(&agent.id), "r", "b", &[], None, false)
+        .unwrap();
+    state
+        .store
+        .start_agent_task_run(&owner(), &task.id, "codex", None, None)
+        .unwrap();
+    state
+        .store
+        .save_agent(
+            &owner(),
+            Some(&agent.id),
+            &hearthloom_core::store::AgentIn {
+                name: agent.name.clone(),
+                harness: "antigravity".into(),
+                config: agent.config.clone(),
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+    let task = state.store.agent_task(&task.id).unwrap().unwrap();
+    let judged = acp::judge(&state, &task, "acp:execute:shell").expect("judged");
+    assert_eq!(judged.classes, vec!["other"]);
+    // and a widening request is refused whatever its title says around it
+    assert!(
+        acp::judge_with(&acp::CODEX, "other", "Request_permissions_for_sandbox")
+            .and_then(|j| j.refuse)
+            .is_some()
+    );
+}
+
+/// A form save that doesn't name a program path keeps the one held.
+#[test]
+fn test_a_save_keeps_paths_it_doesnt_name() {
+    let (state, tmp) = fresh();
+    let (dir, home, _) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "plain");
+    let save = |config: serde_json::Value| {
+        state
+            .store
+            .save_agent(
+                &owner(),
+                Some(&agent.id),
+                &hearthloom_core::store::AgentIn {
+                    name: agent.name.clone(),
+                    harness: "codex".into(),
+                    config,
+                    enabled: Some(true),
+                },
+            )
+            .unwrap()
+    };
+    let kept = save(json!({"workdir": agent.config["workdir"]}));
+    assert_eq!(kept.config["adapter_dir"], agent.config["adapter_dir"]);
+    assert_eq!(kept.config["node_path"], json!("/bin/sh"));
+    let cleared = save(json!({"workdir": agent.config["workdir"], "node_path": ""}));
+    assert_eq!(cleared.config["node_path"].as_str().unwrap_or(""), "");
 }

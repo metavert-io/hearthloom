@@ -472,6 +472,30 @@ pub const ENVELOPE_KEY: &str = "envelope";
 pub const BRIDGE_KEY: &str = "bridge";
 
 /// `clean` with the envelope and the bridge `from` held (objects), if any.
+/// Program paths the dashboard's agent form never shows (set through the
+/// API): a save that doesn't name one keeps the one held — a form save
+/// would otherwise wipe it. Naming it (`""` to clear) changes it.
+const KEPT_UNLESS_NAMED: &[&str] = &[
+    "claude_path",
+    "agy_path",
+    "node_path",
+    "adapter_dir",
+    "codex_home",
+];
+
+fn keep_unnamed(mut clean: Value, input: &Value, held: &Value) -> Value {
+    if let Some(map) = clean.as_object_mut() {
+        for key in KEPT_UNLESS_NAMED {
+            if input.get(*key).is_none() {
+                if let Some(v) = held.get(*key).filter(|v| v.is_string()) {
+                    map.insert((*key).into(), v.clone());
+                }
+            }
+        }
+    }
+    clean
+}
+
 fn with_envelope(mut clean: Value, from: &Value) -> Value {
     if let Some(map) = clean.as_object_mut() {
         for key in [ENVELOPE_KEY, BRIDGE_KEY] {
@@ -534,7 +558,11 @@ impl Store {
                     .agent(id)?
                     .map(|a| a.config)
                     .unwrap_or_else(|| json!({}));
-                let config = with_envelope(clean_config(&input.config), &held).to_string();
+                let config = with_envelope(
+                    keep_unnamed(clean_config(&input.config), &input.config, &held),
+                    &held,
+                )
+                .to_string();
                 let conn = self.lock();
                 let changed = conn.execute(
                     "UPDATE agents SET name = ?2, harness = ?3, config = ?4,
@@ -1054,6 +1082,21 @@ impl Store {
         let rows = stmt.query_map(rusqlite::params![at, id, limit as i64], row_to_task)?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(Into::into)
+    }
+
+    /// The harness a task's run STARTED on (kept when it starts, never
+    /// changed by the agent's setting since). None: not started, or kept
+    /// by no build that recorded it.
+    pub fn agent_task_harness(&self, id: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .lock()
+            .query_row("SELECT harness FROM agent_tasks WHERE id = ?1", [id], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .optional()?
+            .flatten()
+            .filter(|h| !h.is_empty()))
     }
 
     pub fn agent_task(&self, id: &str) -> Result<Option<AgentTaskRow>> {

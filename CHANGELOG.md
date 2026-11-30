@@ -23,13 +23,23 @@ pin release tags, never a branch.
   having read outside words from the start. Approving one of its command
   cards runs that command outside the sandbox, so it is decided as
   "anything else" and the card says so. It never runs in a folder holding
-  a `.codex` folder, nor in any mode but Codex's read-only one. The Agents
-  page's test lists what it found, one line each, including whether
-  you're signed in. Not available on hosted nodes.
+  a `.codex` folder, nor in any mode but Codex's read-only one (a switch
+  reported at any point, even while a model is being chosen, ends the
+  run), nor unless its `config.toml` holds every vetted setting (it may
+  add a model choice, and keep the sign-in in the keychain instead). Its
+  calls are judged by the harness the run started on, whatever the agent
+  is switched to meanwhile. The Agents page's test lists what it found,
+  one line each, including whether you're signed in. Not available on
+  hosted nodes.
 - **Agents that speak the Agent Client Protocol end with everything they
   started.** At the end of every run Hearthloom cancels the session, gives
   the agent a few seconds, then kills every process it started — also
-  ones it started in sessions of their own, which used to outlive it.
+  ones it started in sessions of their own, which used to outlive it. What
+  it starts is noted every second while it runs, so a process orphaned
+  mid-run is found too (one that leaves its parent within the second can
+  still slip by).
+- Saving an agent from the dashboard keeps the program paths the form
+  doesn't show (set through the API), instead of wiping them.
 
 ## 0.5.102 — 2026-11-30
 

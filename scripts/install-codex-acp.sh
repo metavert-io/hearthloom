@@ -155,83 +155,8 @@ if [ -e "$CODEX_HOME_DIR/config.toml" ] || [ -L "$CODEX_HOME_DIR/config.toml" ];
 else
   (
     umask 077
-    cat >"$CODEX_HOME_DIR/config.toml" <<'TOML'
-# Hearthloom's Codex home: codex-acp 2.12.1 + Codex 0.172.0, read with --strict-config.
-cli_auth_credentials_store = "file"      # the sign-in lives in auth.json here
-
-# Defaults for threads the adapter opens without a mode (its title thread).
-# Each turn's own mode comes from INITIAL_AGENT_MODE=read-only.
-approval_policy = "on-request"           # "untrusted" is refused by Codex 0.172
-approvals_reviewer = "user"
-sandbox_mode = "read-only"
-
-web_search = "disabled"
-allow_login_shell = false
-check_for_update_on_startup = false
-notify = []
-project_root_markers = []                # project config only from the folder's own .codex
-
-[history]
-persistence = "none"
-
-[analytics]
-enabled = false
-
-[feedback]
-enabled = false
-
-[otel]
-exporter = "none"
-trace_exporter = "none"
-metrics_exporter = "none"
-
-[agents]
-enabled = false
-
-[cloud.skills]
-enabled = false
-
-[skills]
-include_instructions = false
-
-[skills.bundled]
-enabled = false
-
-[memories]
-generate_memories = false
-use_memories = false
-
-[shell_environment_policy]
-inherit = "core"
-
-[features]
-apps = false
-plugins = false
-remote_plugin = false
-plugin_sharing = false
-recommended_plugins = false
-tool_suggest = false
-skill_mcp_dependency_install = false
-skill_search = false
-hooks = false
-multi_agent = false
-multi_agent_v2 = false
-runtime_agent_instances = false
-goals = false
-memories = false
-external_agent_memory_import = false
-image_generation = false
-browser_use = false
-browser_use_external = false
-browser_use_full_cdp_access = false
-computer_use = false
-in_app_browser = false
-shell_snapshot = false
-shell_snapshot_v2 = false
-unified_exec = false
-request_permissions_tool = false
-exec_permission_approvals = false
-TOML
+    cp "$(dirname "$0")/../crates/hearthloom-daemon/src/agents/codex-config.toml" "$CODEX_HOME_DIR/config.toml"
+    chmod 600 "$CODEX_HOME_DIR/config.toml"
   )
   echo "Wrote $CODEX_HOME_DIR/config.toml (the vetted profile)."
 fi
