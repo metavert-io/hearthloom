@@ -372,6 +372,128 @@ pub async fn index(root: Option<String>, q: &str) -> Result<Value> {
     Ok(value)
 }
 
+/// What a registry publishes beyond its read API, checked: its snapshot
+/// (every file the install reads must match it), its removals, and the keys
+/// its v2 approvals are signed with. A registry pinned by its root must
+/// publish a valid snapshot and removals list, or nothing installs from it.
+pub struct RegistryChecks {
+    pub snapshot: Option<crate::registry_trust::Snapshot>,
+    pub revocations: Option<crate::registry_trust::Revocations>,
+    pub public_keys: Vec<String>,
+    pub hosted_keys: Vec<String>,
+}
+
+async fn signed_file(root: &str, doc: &Value, field: &str) -> Option<Value> {
+    let url = doc.get(field).and_then(|v| v.as_str())?;
+    if !same_origin(url, root) {
+        return None;
+    }
+    match http().get(url).send().await {
+        Ok(res) if res.status().is_success() => res.json::<Value>().await.ok(),
+        _ => None,
+    }
+}
+
+/// Load and check a registry's snapshot and removals for an install.
+pub async fn registry_checks(
+    state: &AppState,
+    root: &str,
+    doc: &Value,
+    standing: &crate::registry_trust::KeyStanding,
+) -> Result<RegistryChecks> {
+    use crate::registry_trust::{self as trust, KeyStanding};
+    let root = root.trim_end_matches('/');
+    let discovered: Vec<String> = counter_sign_key(doc).into_iter().collect();
+    let (public_keys, hosted_keys, snapshot_keys, root_pinned) = match standing {
+        KeyStanding::PinnedRoot(keys) => (
+            keys.approval.clone(),
+            Vec::new(),
+            keys.snapshot.clone(),
+            true,
+        ),
+        KeyStanding::PinnedKey | KeyStanding::Unpinned => {
+            (discovered.clone(), discovered.clone(), Vec::new(), false)
+        }
+        KeyStanding::Refused(_) => (Vec::new(), Vec::new(), Vec::new(), false),
+    };
+    let mut saved: Value = state
+        .store
+        .consolidation_state(&trust_state_key(root))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+    let snapshot = if root_pinned {
+        let doc = signed_file(root, doc, "snapshot").await.ok_or_else(|| {
+            anyhow!("the registry publishes no snapshot this node can read — refusing")
+        })?;
+        let snapshot = trust::verify_snapshot(
+            &doc,
+            &snapshot_keys,
+            root,
+            saved.get("snapshot").and_then(|v| v.as_u64()),
+            chrono::Utc::now(),
+        )
+        .map_err(|e| anyhow!("{e:#} — refusing"))?;
+        saved["snapshot"] = json!(snapshot.version);
+        let _ = state
+            .store
+            .set_consolidation_state(&trust_state_key(root), &saved.to_string());
+        Some(snapshot)
+    } else {
+        None
+    };
+    // removals count only under a key this node pinned
+    let removal_keys = match standing {
+        KeyStanding::PinnedRoot(keys) => keys.approval.clone(),
+        KeyStanding::PinnedKey => discovered,
+        _ => Vec::new(),
+    };
+    let revocations = if removal_keys.is_empty() {
+        None
+    } else {
+        match signed_file(root, doc, "revocations").await {
+            Some(file) => match trust::verify_revocations(&file, &removal_keys, root) {
+                Ok(r) => Some(r),
+                Err(e) if root_pinned => bail!("{e:#} — refusing"),
+                Err(_) => None,
+            },
+            None if root_pinned => {
+                bail!("the registry publishes no removals list this node can read — refusing")
+            }
+            None => None,
+        }
+    };
+    Ok(RegistryChecks {
+        snapshot,
+        revocations,
+        public_keys,
+        hosted_keys,
+    })
+}
+
+/// GET a read-API file and parse it, checked against the snapshot when the
+/// registry publishes one (`path` relative to the base, as the snapshot
+/// lists it).
+async fn read_api(
+    http: &reqwest::Client,
+    base: &str,
+    path: &str,
+    snapshot: Option<&crate::registry_trust::Snapshot>,
+) -> Result<Value> {
+    let res = http
+        .get(format!("{base}/{path}"))
+        .send()
+        .await
+        .with_context(|| format!("couldn't reach the registry at {base}"))?
+        .error_for_status()?;
+    let bytes = res.bytes().await?;
+    if let Some(snapshot) = snapshot {
+        snapshot.vouches(path, &bytes)?;
+    }
+    serde_json::from_slice(&bytes).map_err(|_| anyhow!("{path} isn't JSON"))
+}
+
 pub struct Staged {
     pub path: std::path::PathBuf,
     pub name: String,
@@ -394,6 +516,9 @@ pub struct Staged {
     /// What the consent screen says about the registry's approval key
     /// (not pinned, or pinned and not matching), when anything.
     pub registry_note: Option<String>,
+    /// `human` (a person at the registry reviewed this version — a v2
+    /// approval), `approved` (the registry approved these bytes) or `none`.
+    pub review: &'static str,
 }
 
 /// What the publisher signed is what the package asks for (0.5.102): the
@@ -454,16 +579,19 @@ pub async fn stage(
     let org_key = standing
         .approval_key(discovered.as_deref())
         .map(String::from);
+    let checks = registry_checks(state, &root, &doc, &standing).await?;
     let http = http();
-    let page: Value = http
-        .get(format!("{base}/embers/{name}"))
-        .send()
-        .await
-        .with_context(|| format!("couldn't reach the registry at {base}"))?
-        .error_for_status()
-        .map_err(|_| anyhow!("{name} isn't in this registry"))?
-        .json()
-        .await?;
+    let page = read_api(
+        &http,
+        &base,
+        &format!("embers/{name}"),
+        checks.snapshot.as_ref(),
+    )
+    .await
+    .map_err(|e| match e.downcast_ref::<reqwest::Error>() {
+        Some(r) if r.status().is_some() => anyhow!("{name} isn't in this registry"),
+        _ => e,
+    })?;
     let cloud_eligible = page
         .pointer("/ember/cloudEligible")
         .and_then(|v| v.as_bool())
@@ -482,13 +610,13 @@ pub async fn stage(
     if !valid_version(&version) {
         bail!("{version:?} isn't a version");
     }
-    let record: Value = http
-        .get(format!("{base}/embers/{name}/{version}"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let record = read_api(
+        &http,
+        &base,
+        &format!("embers/{name}/{version}"),
+        checks.snapshot.as_ref(),
+    )
+    .await?;
 
     let download = record
         .get("download")
@@ -524,13 +652,13 @@ pub async fn stage(
     }
     let sig = record.get("signature").cloned().unwrap_or_default();
     let key_id = sig.get("keyId").and_then(|v| v.as_str()).unwrap_or("");
-    let pub_doc: Value = http
-        .get(format!("{base}/publishers/{publisher}"))
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
+    let pub_doc = read_api(
+        &http,
+        &base,
+        &format!("publishers/{publisher}"),
+        checks.snapshot.as_ref(),
+    )
+    .await?;
     let pubkey = publisher_key(
         &pub_doc,
         &publisher,
@@ -588,10 +716,50 @@ pub async fn stage(
         }
         _ => false,
     };
-    if is_cloud() && !reviewed {
-        bail!(
-            "{name} {version} isn't counter-signed — hosted instances install only reviewed embers"
-        );
+    // what the registry withdrew, and keys it revoked, install nowhere
+    let signer = key_fingerprint(&pubkey).unwrap_or_default();
+    if let Some(removals) = &checks.revocations {
+        if let Some(e) = removals.covering(name, &version, Some(&digest)) {
+            bail!(
+                "the registry withdrew {name} {version} ({}): {} — refusing",
+                e.action,
+                if e.reason.is_empty() {
+                    "no reason given"
+                } else {
+                    &e.reason
+                }
+            );
+        }
+        if removals.key_revoked(&publisher, &signer) {
+            bail!("the registry revoked the key {name} {version} is signed with — refusing");
+        }
+    }
+    let approvals = crate::registry_trust::check_approvals(
+        &record,
+        &digest,
+        &signer,
+        &checks.public_keys,
+        &checks.hosted_keys,
+    );
+    let reviewed = reviewed || approvals.public.is_some();
+    let review = if approvals.public == Some(true) {
+        "human"
+    } else if reviewed {
+        "approved"
+    } else {
+        "none"
+    };
+    if is_cloud() {
+        // a registry that approves per version for hosted instances is
+        // held to that; one that doesn't, to its v1 approval
+        if approvals.present && !approvals.hosted {
+            bail!("{name} {version} isn't approved for hosted instances — refusing");
+        }
+        if !approvals.present && !reviewed {
+            bail!(
+                "{name} {version} isn't counter-signed — hosted instances install only reviewed embers"
+            );
+        }
     }
 
     // extract + parse with the real loader; placement gate on cloud
@@ -641,6 +809,7 @@ pub async fn stage(
     );
     Ok(Staged {
         registry_note: standing.note(),
+        review,
         installed,
         changes,
         contributions,
