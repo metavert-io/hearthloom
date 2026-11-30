@@ -413,7 +413,39 @@ fn gate(staged: &Value, grants: &Grants, from_version: Option<&str>) -> String {
         lines.push(format!("  needs hearthloom {}", field("requires_host")));
     }
     lines.extend(describe_changes(staged));
+    lines.extend(describe_contributions(staged));
     lines.join("\n")
+}
+
+/// What a package brings besides a program — its recipes and skills, text
+/// in full (characters you couldn't see shown as ⟦U+…⟧): nothing reaches an
+/// agent until you adopt it (`hearthloom ember adopt`).
+pub fn describe_contributions(staged: &Value) -> Vec<String> {
+    let items = staged
+        .get("contributions")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if items.is_empty() {
+        return vec![];
+    }
+    let mut lines = vec![format!(
+        "  it brings {} recipe(s) and skill(s) — none reaches an agent until you adopt it:",
+        items.len()
+    )];
+    for i in items {
+        lines.push(format!(
+            "  ── {} {} ({}):",
+            i["kind"].as_str().unwrap_or("?"),
+            i["title"].as_str().unwrap_or("?"),
+            i["item"].as_str().unwrap_or("?")
+        ));
+        let body = hearthloom_core::unseen::reveal(i["body"].as_str().unwrap_or(""));
+        for line in body.lines() {
+            lines.push(format!("     {line}"));
+        }
+    }
+    lines
 }
 
 /// What the node says an upgrade can't take unattended (`plugins::changes`).
@@ -449,6 +481,34 @@ pub fn describe_changes(staged: &Value) -> Vec<String> {
     }
     if c["program_removed"] == true {
         lines.push("    it no longer starts a program here".to_string());
+    }
+    for (key, what) in [
+        ("contributions_added", "new recipes or skills"),
+        ("contributions_removed", "recipes or skills gone"),
+    ] {
+        let items = list(key);
+        if !items.is_empty() {
+            lines.push(format!("    {what}: {}", items.join(", ")));
+        }
+    }
+    for changed in c
+        .get("contributions_changed")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        lines.push(format!(
+            "    text changed in {}{}:",
+            changed["item"].as_str().unwrap_or("?"),
+            if changed["adopted"] == true {
+                " (you adopted the old text: it isn't adopted any more)"
+            } else {
+                ""
+            }
+        ));
+        for d in changed["diff"].as_array().into_iter().flatten() {
+            lines.push(format!("      {}", d.as_str().unwrap_or("")));
+        }
     }
     for item in list("needs_review") {
         lines.push(format!("    needs your OK: {item}"));
@@ -637,6 +697,120 @@ pub async fn config(
         println!("✓ cleared {key} — back to its default; {name} picks it up within a few minutes");
     } else {
         println!("✓ saved {key} = {new} — {name} picks it up within a few minutes");
+    }
+    Ok(())
+}
+
+/// What installed embers bring, with whether each is adopted.
+pub async fn contributions(client: &Client, ember: Option<&str>, as_json: bool) -> Result<()> {
+    let res = client.get("/v1/plugins/contributions", &[]).await?;
+    let items: Vec<Value> = res["contributions"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| ember.is_none_or(|e| c["ember"] == e))
+        .collect();
+    if as_json {
+        println!("{}", json!({"contributions": items}));
+        return Ok(());
+    }
+    if items.is_empty() {
+        println!("no installed ember brings recipes or skills");
+    }
+    for c in items {
+        println!(
+            "{} {} {} — {}{}",
+            c["ember"].as_str().unwrap_or("?"),
+            c["kind"].as_str().unwrap_or("?"),
+            c["item"].as_str().unwrap_or("?"),
+            if c["adopted"] == true {
+                "adopted"
+            } else {
+                "not adopted"
+            },
+            if c["owners_own"] == true {
+                " · signed with your own key"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Adopt one item at the text it holds now (or let it go). With `show`
+/// unset, the text is printed first: adopting is reading.
+pub async fn adopt(
+    client: &Client,
+    ember: &str,
+    item: &str,
+    adopt: bool,
+    agents: Vec<String>,
+    as_json: bool,
+) -> Result<()> {
+    let res = client.get("/v1/plugins/contributions", &[]).await?;
+    let found = res["contributions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|c| c["ember"] == ember && c["item"] == item)
+        .cloned()
+        .ok_or_else(|| {
+            anyhow!("{ember} brings nothing at {item:?} (see `hearthloom ember contributions`)")
+        })?;
+    if adopt && !as_json {
+        println!(
+            "{} {} — the text you adopt:",
+            found["kind"].as_str().unwrap_or("?"),
+            item
+        );
+        for line in found["body"].as_str().unwrap_or("").lines() {
+            println!("  {line}");
+        }
+    }
+    let out = client
+        .post(
+            &format!("/v1/plugins/{ember}/adopt"),
+            &json!({"kind": found["kind"], "item": item, "adopt": adopt, "agents": agents}),
+        )
+        .await?;
+    if as_json {
+        println!("{out}");
+    } else if adopt {
+        println!("✓ adopted at this text — a new version with other text isn't adopted until you adopt it again");
+    } else {
+        println!("✓ let go — it reaches no agent now");
+    }
+    Ok(())
+}
+
+/// The publisher keys whose embers' text counts as your own words.
+pub async fn own_keys(
+    client: &Client,
+    add: Vec<String>,
+    remove: Vec<String>,
+    as_json: bool,
+) -> Result<()> {
+    let mut keys: Vec<String> = strings(client.get("/v1/plugins/own-keys", &[]).await?.get("keys"));
+    if !add.is_empty() || !remove.is_empty() {
+        keys.extend(add);
+        keys.retain(|k| !remove.contains(k));
+        keys = strings(
+            client
+                .post("/v1/plugins/own-keys", &json!({"keys": keys}))
+                .await?
+                .get("keys"),
+        );
+    }
+    if as_json {
+        println!("{}", json!({"keys": keys}));
+    } else if keys.is_empty() {
+        println!(
+            "no publisher keys of yours yet — an ember's text is always its publisher's words"
+        );
+    } else {
+        println!("your publisher keys: {}", keys.join(", "));
     }
     Ok(())
 }

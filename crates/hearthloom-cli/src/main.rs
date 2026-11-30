@@ -1151,6 +1151,35 @@ enum AccountsCmd {
 
 #[derive(Subcommand)]
 enum EmberCmd {
+    /// What installed embers bring besides a program — recipes and skills —
+    /// and whether each is adopted (0.5.102).
+    Contributions {
+        /// One ember's only.
+        ember: Option<String>,
+    },
+    /// Adopt one of an ember's recipes or skills at the text it holds now
+    /// (it's printed first): only an adopted item reaches an agent, and a
+    /// version with other text needs adopting again. Needs the vault open.
+    Adopt {
+        ember: String,
+        /// Its path in the package, as `contributions` lists it.
+        item: String,
+        /// Only for these agents (ids or names, comma-separated); any agent
+        /// otherwise.
+        #[arg(long, value_delimiter = ',')]
+        agents: Vec<String>,
+    },
+    /// Let an adopted recipe or skill go: it reaches no agent.
+    Unadopt { ember: String, item: String },
+    /// Your own publisher keys (registry key ids): an ember signed with one
+    /// counts as your own words; any other ember's text is its publisher's.
+    /// Changing them needs the vault open.
+    OwnKeys {
+        #[arg(long)]
+        add: Vec<String>,
+        #[arg(long)]
+        remove: Vec<String>,
+    },
     /// Search the ember registry (--registry or HEARTHLOOM_REGISTRY_URL).
     Search {
         query: Vec<String>,
@@ -2723,6 +2752,26 @@ async fn main() -> Result<()> {
             EmberCmd::Info { name, registry } => {
                 let reg = registry::Registry::connect(registry).await?;
                 reg.info(&name).await?;
+            }
+            EmberCmd::Contributions { ember } => {
+                let client = Client::with_url(home, url.clone())?;
+                embers::contributions(&client, ember.as_deref(), as_json).await?;
+            }
+            EmberCmd::Adopt {
+                ember,
+                item,
+                agents,
+            } => {
+                let client = Client::with_url(home, url.clone())?;
+                embers::adopt(&client, &ember, &item, true, agents, as_json).await?;
+            }
+            EmberCmd::Unadopt { ember, item } => {
+                let client = Client::with_url(home, url.clone())?;
+                embers::adopt(&client, &ember, &item, false, vec![], as_json).await?;
+            }
+            EmberCmd::OwnKeys { add, remove } => {
+                let client = Client::with_url(home, url.clone())?;
+                embers::own_keys(&client, add, remove, as_json).await?;
             }
             EmberCmd::Install {
                 name,

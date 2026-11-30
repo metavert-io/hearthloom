@@ -109,7 +109,10 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v82**: v82 agent recipes and acceptance checks
+  **currently v83**: v83 `ember_contributions` (what an installed ember
+  brings — recipes, skills — with each item's text, digest, the key its
+  release was signed with, and the digest the owner adopted it at;
+  node-local like `plugins` — see WHAT AN EMBER BRINGS), v82 agent recipes and acceptance checks
   (`agent_tasks.recipe` — `{id, title, digest}` of the recipe a task was
   made from; `agent_tasks.checks` — its checks, frozen when it is made;
   `agent_tasks.check_results` — their answers, merged from both copies;
@@ -2280,6 +2283,34 @@ the design log 2026-07-14.
   which is in `RAISED_BY_RUNS_ORIGINS` (no trigger may name it — a run
   would start itself). Nodes publish `roles.agent_checks`
   (`CHECKS_ROLE`); a draft says when the agent's host doesn't.
+- **WHAT AN EMBER BRINGS REACHES AN AGENT ONLY ADOPTED, AND STAYS ITS
+  PUBLISHER'S WORDS (v83, 0.5.102; daemon plugins.rs `contributes`,
+  `read_contributions`, `with_contributions`; core `store/plugins.rs`
+  `ember_contributions`).** A manifest's `contributes` lists recipe files
+  and Agent Skills folders, read whole at install (a recipe that can't be
+  read refuses the package; a skill needs SKILL.md front matter with name
+  and description; no links; a skill's hash covers every file, scripts
+  included). A package with no `launch`, `ui`, `publish` and no skill
+  `scripts/` is text only (`knowledge_only`) and installs with NO KEY
+  (`api_key_id` ""; uninstall revokes nothing). Contributions are
+  node-local, like the `plugins` row. ADOPTION IS A GATE AT A HASH:
+  `adopt_contribution` records the digest it adopted (and the agents it's
+  for), and only `adopted()` — the held digest equals it — counts; a new
+  version's text is a new digest. An update that changes adopted text
+  needs review (`needs_review`, never `--yes` alone) and shows a line diff.
+  AN EMBER'S TEXT IS NEVER THE OWNER'S WORDS: a task from an adopted ember
+  recipe is created TAINTED (every action asks — the taint rule, never
+  relaxed for it) with brief labels `PACKAGE_WORDS` (+ the owner's field
+  values as `OWNER_WORDS`), and makes no standing order (an order's
+  objective is replayed as the owner's words every run). `PACKAGE_WORDS`
+  passes `flow_check` at every clearance (fixed text, none of the record;
+  never the vault) — that is all it relaxes. The ONE exception: a
+  contribution whose verified release was signed with a key in the
+  owner's `embers.own_keys` (`owners_own`; owner + vault to change, the
+  key id from the node's registry stage, `verified_signer`, or the owner's
+  CLI's verified install, `signed_by` on the owner's install route) is the
+  owner's own words. Never let a copy, a fork, a path install's claimed
+  publisher or an edit make an ember's text the owner's.
 - **SUPERVISION AND THE STOP SWITCH: A STOP ENDS EVERYTHING AND HOLDS
   EVERYWHERE, IN THE SAME STORE OPERATION AS EACH START (v80, core
   `store/supervision.rs`, daemon `agents/supervision.rs`).** Only the

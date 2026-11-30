@@ -466,6 +466,47 @@ search, Ask, the timeline and everything else.
 - Set `"requires": {"host": ">=0.5.82"}` in your manifest if you rely on
   this; older hosts keep both copies.
 
+## Recipes and skills (`contributes`, host 0.5.102)
+
+An ember can bring agent recipes and Agent Skills as text, with or without
+a program:
+
+```json
+{
+  "protocol": 1, "name": "release-hygiene", "version": "0.1.0", "publisher": "you",
+  "scopes": [],
+  "requires": { "host": ">=0.5.102" },
+  "contributes": {
+    "recipes": [{ "path": "recipes/dependency-check.md" }],
+    "skills":  [{ "path": "skills/changelog-writing" }]
+  }
+}
+```
+
+- A **recipe** is a file in the agent-recipe format (a `---recipe` block,
+  then the objective; see `docs/agent-surface.md`). It must read whole, or
+  the package is refused. Its title is its file name.
+- A **skill** is an [Agent Skills](https://agentskills.io/) folder: a
+  `SKILL.md` whose front matter has `name` and `description`, and any other
+  files. No links or special files.
+- At most 50 items, 64 KB each.
+
+An ember with no program, no pages, no public files and no skill that
+carries `scripts/` is **text only**: it asks for no scopes (`"scopes": []`)
+and installs with no key at all.
+
+Nothing an ember brings reaches an agent until the owner **adopts** it, at
+the text it holds now (☰ → Agents, or `hearthloom ember adopt <ember>
+<item>`). A new version with other text isn't adopted until the owner
+adopts it again: the update screen shows a diff of the text, and an
+unattended update (`--yes`) that changes adopted text needs
+`--accept-changes`. Even adopted, your text is your words, not the owner's:
+a task made from your recipe is treated like anything the owner didn't
+write (every action asks first), and your recipe makes one task at a time,
+never a standing order. The exception is the owner's own embers: a release
+signed with a publisher key the owner registered as theirs (`hearthloom
+ember own-keys --add <keyId>`) counts as their words.
+
 ## Replication (`"sync": "mirror"`)
 
 If the user runs a paired always-on node, a mirror-sync'd plugin's KV

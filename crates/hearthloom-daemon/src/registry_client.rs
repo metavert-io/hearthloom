@@ -79,18 +79,31 @@ fn is_cloud() -> bool {
 /// a hosted node). A hosted node installs only from these — a marker
 /// file inside the staged package would be forgeable by the zip
 /// itself, an in-memory set is not. Lost on restart: re-stage.
-fn verified_stages() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+fn verified_stages(
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Option<String>>> {
     static SET: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Option<String>>>,
     > = std::sync::OnceLock::new();
-    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
 pub fn is_verified_stage(path: &std::path::Path) -> bool {
     let Ok(canon) = path.canonicalize() else {
         return false;
     };
-    verified_stages().lock().unwrap().contains(&canon)
+    verified_stages().lock().unwrap().contains_key(&canon)
+}
+
+/// The publisher key a staged package's release was verified under in this
+/// process (`keyId`), if it was.
+pub fn verified_signer(path: &std::path::Path) -> Option<String> {
+    let canon = path.canonicalize().ok()?;
+    verified_stages()
+        .lock()
+        .unwrap()
+        .get(&canon)
+        .cloned()
+        .flatten()
 }
 
 /// May a package that did NOT come through the registry install here?
@@ -157,6 +170,10 @@ pub struct Staged {
     pub installed: Option<serde_json::Value>,
     /// What this package changes against it (`plugins::changes`).
     pub changes: crate::plugins::Changes,
+    /// Its recipes and skills, text in full, for the consent screen.
+    pub contributions: Vec<serde_json::Value>,
+    /// Text only: no program, pages or public files (installs keyless).
+    pub knowledge_only: bool,
 }
 
 /// What the publisher signed is what the package asks for (0.5.102): the
@@ -369,17 +386,28 @@ pub async fn stage(
         bail!("{name} reads the user's own machine (placement: local) — it can't run on a hosted instance");
     }
     if let Ok(canon) = path.canonicalize() {
-        verified_stages().lock().unwrap().insert(canon);
+        verified_stages()
+            .lock()
+            .unwrap()
+            .insert(canon, Some(key_id.to_string()).filter(|k| !k.is_empty()));
     }
     let publishes = manifest.publish.iter().map(|p| p.path.clone()).collect();
     let row = state.store.plugin(&manifest.name)?;
-    let changes = crate::plugins::changes(row.as_ref(), &manifest);
+    let (changes, contributions) = crate::plugins::with_contributions(
+        state,
+        crate::plugins::changes(row.as_ref(), &manifest),
+        &manifest,
+        &path,
+    )?;
+    let knowledge_only = crate::plugins::knowledge_only(&manifest, &path);
     let installed = row.map(
         |row| serde_json::json!({"version": row.version, "granted_scopes": row.granted_scopes}),
     );
     Ok(Staged {
         installed,
         changes,
+        contributions,
+        knowledge_only,
         path,
         name: name.into(),
         version,

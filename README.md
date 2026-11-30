@@ -432,7 +432,9 @@ has the details.
   anything is made. A task or order can also carry acceptance checks: a
   file its run must leave, and questions for you. When the run ends,
   Hearthloom checks the files and asks you the rest; a run's own word
-  that it's done never counts.
+  that it's done never counts. Embers can bring recipes and skills too:
+  you read each one and adopt it before it reaches an agent, and a task
+  from someone else's recipe asks you before every action.
 - **Ask as coordinator.** Ask can find your agents, see what they're
   doing, hand them work, and draft a plan across several of them on a
   board.

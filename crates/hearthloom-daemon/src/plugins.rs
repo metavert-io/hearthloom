@@ -108,8 +108,32 @@ pub struct Manifest {
     /// path. See serve_well_known().
     #[serde(default)]
     pub publish: Vec<PublishEntry>,
+    /// What it brings besides a program (0.5.102): agent recipes and Agent
+    /// Skills, as text in its package. They reach an agent only once the
+    /// owner adopts each at its text (store `ember_contributions`).
+    #[serde(default)]
+    pub contributes: Contributes,
     // "signature" is reserved (additive) for a registry's countersignature.
 }
+
+/// `contributes`: package paths of agent recipes (a `---recipe` file each)
+/// and Agent Skills (a folder with SKILL.md each).
+#[derive(Debug, Clone, Default, Deserialize, serde::Serialize, PartialEq)]
+pub struct Contributes {
+    #[serde(default)]
+    pub recipes: Vec<ContributionPath>,
+    #[serde(default)]
+    pub skills: Vec<ContributionPath>,
+}
+
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+pub struct ContributionPath {
+    pub path: String,
+}
+
+/// The most a package may contribute, and the most one item may hold.
+const MAX_CONTRIBUTIONS: usize = 50;
+const CONTRIBUTION_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Deserialize, serde::Serialize)]
 pub struct PublishEntry {
@@ -168,7 +192,19 @@ impl Manifest {
                 self.name
             );
         }
-        if self.name == "self" || self.name == "ui" {
+        // names the node's own /v1/plugins/<word> routes use
+        if [
+            "self",
+            "ui",
+            "contributions",
+            "own-keys",
+            "registry",
+            "inspect",
+            "upload",
+            "install",
+        ]
+        .contains(&self.name.as_str())
+        {
             bail!("{:?} is a reserved name", self.name);
         }
         if self.version.trim().is_empty() {
@@ -242,6 +278,19 @@ impl Manifest {
             if !seen.insert(p.path.as_str()) {
                 bail!("{:?} is published twice", p.path);
             }
+        }
+        let n = self.contributes.recipes.len() + self.contributes.skills.len();
+        if n > MAX_CONTRIBUTIONS {
+            bail!("an ember contributes at most {MAX_CONTRIBUTIONS} recipes and skills");
+        }
+        for c in self
+            .contributes
+            .recipes
+            .iter()
+            .chain(self.contributes.skills.iter())
+        {
+            safe_rel_path(&c.path)
+                .map_err(|e| anyhow!("contributes names a path outside the package: {e:#}"))?;
         }
         Ok(())
     }
@@ -687,6 +736,18 @@ pub fn install_from_dir(
     src: &Path,
     granted_scopes: Option<Vec<String>>,
 ) -> Result<(hearthloom_core::store::PluginRow, Option<String>)> {
+    install_signed(state, src, granted_scopes, None)
+}
+
+/// `install_from_dir`, with the publisher key the owner's CLI verified the
+/// release under (a registry install it fetched itself). The node's own
+/// registry stages say theirs (`registry_client::verified_signer`).
+pub fn install_signed(
+    state: &AppState,
+    src: &Path,
+    granted_scopes: Option<Vec<String>>,
+    signed_by: Option<String>,
+) -> Result<(hearthloom_core::store::PluginRow, Option<String>)> {
     let manifest = load_manifest(src)?;
     // A hosted node installs only what the registry verified in this
     // process (stage → install). The zip-upload and local-path routes
@@ -732,28 +793,43 @@ pub fn install_from_dir(
         .filter(|s| hearthloom_core::store::API_KEY_SCOPES.contains(&s.as_str()))
         .cloned()
         .collect();
-    if key_scopes.is_empty() {
+    // An ember that runs nothing and shows nothing — text only — takes no
+    // key at all (0.5.102): it never calls the node.
+    let keyless = key_scopes.is_empty() && granted.is_empty() && knowledge_only(&manifest, src);
+    if key_scopes.is_empty() && !keyless {
         bail!(
             "{name} needs read, ingest or notify granted too: the mail and calendar permissions alone give its key nothing to hold"
         );
     }
+    // what it brings besides a program, read whole before anything moves
+    let contributions = read_contributions(&manifest, src)?;
+    let signed_by = signed_by.or_else(|| crate::registry_client::verified_signer(src));
 
     // Upgrade keeps the existing key (the sidecar's key file stays
     // valid); fresh install mints one.
     let existing = state.store.plugin(&name)?;
     let existing_row_present = existing.is_some();
     let (api_key_id, secret) = match existing {
+        // text only now: a key it held goes
+        Some(row) if keyless => {
+            if !row.api_key_id.is_empty() {
+                let _ = state.store.revoke_api_key(&actor, &row.api_key_id);
+            }
+            (String::new(), None)
+        }
+        None if keyless => (String::new(), None),
         // An upgrade keeps the key id and secret (the program's key file
         // stays valid) but the key may do exactly what was granted now:
         // narrower, or wider when the owner approved it (0.5.84 — before,
         // the key kept its first scopes whatever the upgrade granted).
-        Some(row) => {
+        Some(row) if !row.api_key_id.is_empty() => {
             state
                 .store
                 .set_api_key_scopes(&actor, &row.api_key_id, &key_scopes)?;
             (row.api_key_id, None)
         }
-        None => {
+        // a first install, or text only before and a program now
+        _ => {
             let (row, secret) =
                 state
                     .store
@@ -799,6 +875,9 @@ pub fn install_from_dir(
         &api_key_id,
         &sync,
     )?;
+    state
+        .store
+        .set_ember_contributions(&actor, &name, &contributions, signed_by.as_deref())?;
 
     // Placement gates: a local-placement ember can't even INSTALL on a
     // cloud node; otherwise the sidecar launches only where it belongs
@@ -815,6 +894,267 @@ pub fn install_from_dir(
     Ok((row, secret))
 }
 
+/// Lines one text drops and the other adds, in order: `- old` / `+ new`
+/// (enough to see what changed in a recipe or a skill).
+fn line_diff(old: &str, new: &str) -> Vec<String> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    // longest common subsequence, then walk it
+    let mut lcs = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i][j] = if a[i] == b[j] {
+                lcs[i + 1][j + 1] + 1
+            } else {
+                lcs[i + 1][j].max(lcs[i][j + 1])
+            };
+        }
+    }
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] {
+            i += 1;
+            j += 1;
+        } else if j < b.len() && (i == a.len() || lcs[i][j + 1] >= lcs[i + 1][j]) {
+            out.push(format!("+ {}", b[j]));
+            j += 1;
+        } else {
+            out.push(format!("- {}", a[i]));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// What a package's recipes and skills change against what `name` holds
+/// now (none held for a first install), added to `changes`; and the
+/// package's items as the consent screens show them, text in full. A
+/// change to an item the owner ADOPTED needs review: its adoption ends with
+/// the old text, and an unattended upgrade never takes that silently.
+pub fn with_contributions(
+    state: &AppState,
+    mut changes: Changes,
+    manifest: &Manifest,
+    src: &Path,
+) -> Result<(Changes, Vec<Value>)> {
+    let new = read_contributions(manifest, src)?;
+    let held = state.store.ember_contributions(Some(&manifest.name))?;
+    let key = |kind: &str, item: &str| format!("{kind} {item}");
+    let mut adopted_changed = Vec::new();
+    for n in &new {
+        let digest = hearthloom_core::recipe::digest(&n.body);
+        match held.iter().find(|h| h.kind == n.kind && h.item == n.item) {
+            None if changes.upgrade => changes.contributions_added.push(key(&n.kind, &n.item)),
+            None => {}
+            Some(h) if h.digest != digest => {
+                if h.adopted() {
+                    adopted_changed.push(key(&n.kind, &n.item));
+                }
+                changes.contributions_changed.push(json!({
+                    "item": key(&n.kind, &n.item),
+                    "adopted": h.adopted(),
+                    "diff": line_diff(&h.body, &n.body),
+                }));
+            }
+            Some(_) => {}
+        }
+    }
+    for h in &held {
+        if !new.iter().any(|n| n.kind == h.kind && n.item == h.item) {
+            changes.contributions_removed.push(key(&h.kind, &h.item));
+        }
+    }
+    if changes.upgrade && !adopted_changed.is_empty() {
+        changes.needs_review.push(format!(
+            "text you adopted changed: {}",
+            adopted_changed.join(", ")
+        ));
+    }
+    let shown = new
+        .iter()
+        .map(|n| {
+            json!({"kind": n.kind, "item": n.item, "title": n.title, "body": n.body,
+                   "digest": hearthloom_core::recipe::digest(&n.body)})
+        })
+        .collect();
+    Ok((changes, shown))
+}
+
+/// THE OWNER'S OWN PUBLISHER KEYS (0.5.102): the registry key ids
+/// (`keyId`) the owner signs their own embers with. A recipe from an ember
+/// whose verified release was signed with one is the owner's own words; any
+/// other ember's text is its publisher's, and a task carrying it is
+/// tainted. Node-local (`consolidation_state`), changed only by the owner
+/// with the vault open — it relaxes the taint rule.
+pub const OWN_KEYS: &str = "embers.own_keys";
+
+pub fn own_keys(state: &AppState) -> Vec<String> {
+    state
+        .store
+        .consolidation_state(OWN_KEYS)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+pub fn set_own_keys(state: &AppState, keys: &[String]) -> Result<()> {
+    for k in keys {
+        if k.trim().is_empty() || k.len() > 128 || k.contains(char::is_whitespace) {
+            bail!("a key id is one word of up to 128 characters, not {k:?}");
+        }
+    }
+    let mut keys: Vec<String> = keys.to_vec();
+    keys.sort();
+    keys.dedup();
+    state
+        .store
+        .set_consolidation_state(OWN_KEYS, &serde_json::to_string(&keys)?)
+}
+
+/// Is this contribution the owner's own words (signed with one of their
+/// own publisher keys)?
+pub fn owners_own(state: &AppState, c: &hearthloom_core::store::Contribution) -> bool {
+    c.signed_by
+        .as_deref()
+        .is_some_and(|k| own_keys(state).iter().any(|o| o == k))
+}
+
+/// A package that runs nothing and shows nothing: no program, no
+/// dashboard pages, no public files, and no skill that carries scripts — only
+/// text (recipes, skills). It may be installed with no key at all.
+pub fn knowledge_only(manifest: &Manifest, src: &Path) -> bool {
+    manifest.launch.is_empty()
+        && manifest.ui.is_none()
+        && manifest.publish.is_empty()
+        && !manifest
+            .contributes
+            .skills
+            .iter()
+            .any(|s| src.join(&s.path).join("scripts").exists())
+}
+
+fn read_limited(path: &Path) -> Result<String> {
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("{} isn't in the package", path.display()))?;
+    if !meta.is_file() {
+        bail!("{} isn't a plain file", path.display());
+    }
+    if meta.len() > CONTRIBUTION_BYTES {
+        bail!(
+            "{} is larger than {} KB",
+            path.display(),
+            CONTRIBUTION_BYTES / 1024
+        );
+    }
+    Ok(std::fs::read_to_string(path)?)
+}
+
+/// A skill's text as the owner reviews it and its hash covers: SKILL.md,
+/// then every other file of the folder with its size and sha256 (a changed
+/// script is a changed skill).
+fn skill_body(dir: &Path) -> Result<(String, String)> {
+    use sha2::{Digest, Sha256};
+    let skill = read_limited(&dir.join("SKILL.md"))?;
+    let front = skill
+        .strip_prefix("---")
+        .and_then(|r| r.split_once("\n---"))
+        .map(|(f, _)| f)
+        .ok_or_else(|| {
+            anyhow!(
+                "{}: SKILL.md opens with a --- front matter block",
+                dir.display()
+            )
+        })?;
+    let field = |k: &str| {
+        front.lines().find_map(|l| {
+            l.trim()
+                .strip_prefix(k)
+                .and_then(|r| r.strip_prefix(':'))
+                .map(|v| v.trim().trim_matches('"').to_string())
+        })
+    };
+    let name = field("name")
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| anyhow!("{}: SKILL.md's front matter names no `name`", dir.display()))?;
+    if field("description").is_none_or(|d| d.is_empty()) {
+        bail!(
+            "{}: SKILL.md's front matter has no `description`",
+            dir.display()
+        );
+    }
+    let mut files = Vec::new();
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let kind = e.file_type()?;
+            if kind.is_dir() {
+                walk(root, &e.path(), out)?;
+            } else if kind.is_file() {
+                out.push(e.path().strip_prefix(root)?.to_path_buf());
+            } else {
+                bail!("{} holds a link or a special file", e.path().display());
+            }
+        }
+        Ok(())
+    }
+    walk(dir, dir, &mut files)?;
+    let mut body = skill;
+    let listed: Vec<String> = files
+        .iter()
+        .filter(|f| f.as_os_str() != "SKILL.md")
+        .map(|f| {
+            let bytes = std::fs::read(dir.join(f)).unwrap_or_default();
+            format!(
+                "{} ({} bytes, sha256 {:x})",
+                f.display(),
+                bytes.len(),
+                Sha256::digest(&bytes)
+            )
+        })
+        .collect();
+    if !listed.is_empty() {
+        body.push_str("\n\n[files in this skill]\n");
+        body.push_str(&listed.join("\n"));
+    }
+    Ok((name, body))
+}
+
+/// What a package brings besides a program, read whole from its folder:
+/// each recipe parsed (one that can't be read refuses the package), each
+/// skill's SKILL.md and file list.
+pub fn read_contributions(
+    manifest: &Manifest,
+    src: &Path,
+) -> Result<Vec<hearthloom_core::store::ContributionIn>> {
+    let mut out = Vec::new();
+    for c in &manifest.contributes.recipes {
+        let body = read_limited(&src.join(&c.path))?;
+        hearthloom_core::recipe::Recipe::parse(&body, hearthloom_core::store::ACTION_CLASSES)
+            .map_err(|e| anyhow!("the recipe {} can't be read: {e:#}", c.path))?;
+        let stem = Path::new(&c.path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().replace(['-', '_'], " "))
+            .unwrap_or_else(|| c.path.clone());
+        out.push(hearthloom_core::store::ContributionIn {
+            kind: "recipe".into(),
+            item: c.path.clone(),
+            title: stem,
+            body,
+        });
+    }
+    for c in &manifest.contributes.skills {
+        let (name, body) = skill_body(&src.join(&c.path))?;
+        out.push(hearthloom_core::store::ContributionIn {
+            kind: "skill".into(),
+            item: c.path.clone(),
+            title: name,
+            body,
+        });
+    }
+    Ok(out)
+}
+
 /// Uninstall: stop + remove the unit, revoke the key (and any live UI
 /// tokens), drop the registry row. The data dir is REPORTED, never
 /// deleted — it's the user's.
@@ -825,7 +1165,9 @@ pub fn uninstall(state: &AppState, name: &str) -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("no installed plugin {name:?}"))?;
     sidecar_stop(name);
     let actor = Actor::new("human:dashboard");
-    let _ = state.store.revoke_api_key(&actor, &row.api_key_id);
+    if !row.api_key_id.is_empty() {
+        let _ = state.store.revoke_api_key(&actor, &row.api_key_id);
+    }
     revoke_ui_tokens(state, name);
     // its mail watches and queue go with it (the removal syncs)
     let _ = state.store.mail_watches_forget(&actor, name);
@@ -1030,6 +1372,11 @@ pub struct Changes {
     pub publish_removed: Vec<String>,
     pub pages_added: Vec<String>,
     pub pages_removed: Vec<String>,
+    /// Recipes and skills (`kind item`): new, gone, or with other text —
+    /// each changed one with a line diff of its text.
+    pub contributions_added: Vec<String>,
+    pub contributions_removed: Vec<String>,
+    pub contributions_changed: Vec<Value>,
     pub needs_review: Vec<String>,
 }
 

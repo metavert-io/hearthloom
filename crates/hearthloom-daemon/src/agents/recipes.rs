@@ -52,7 +52,9 @@ pub struct RunIn {
     pub expect_agent: Option<String>,
 }
 
-/// One of the owner's recipes, read whole, or why it can't be.
+/// One recipe, read whole: the owner's own (a note), or one an installed
+/// ember brings (0.5.102) — its publisher's words, usable only once the
+/// owner adopted it at its text.
 struct Loaded {
     id: String,
     title: String,
@@ -60,6 +62,19 @@ struct Loaded {
     recipe: Recipe,
     /// a recipe in the vault: what's made of it is too
     private: bool,
+    from_ember: Option<FromEmber>,
+}
+
+struct FromEmber {
+    ember: String,
+    /// Signed with one of the owner's own publisher keys: their words.
+    owners_own: bool,
+    contribution: hearthloom_core::store::Contribution,
+}
+
+/// An ember recipe's id: `ember:<ember>:<package path>`.
+fn ember_id(c: &hearthloom_core::store::Contribution) -> String {
+    format!("ember:{}:{}", c.ember, c.item)
 }
 
 fn parse(body: &str) -> Result<Recipe> {
@@ -68,7 +83,36 @@ fn parse(body: &str) -> Result<Recipe> {
 
 fn load(state: &AppState, wanted: &str) -> Result<Loaded> {
     let wanted = wanted.trim();
+    let embers: Vec<_> = state
+        .store
+        .ember_contributions(None)?
+        .into_iter()
+        .filter(|c| c.kind == "recipe")
+        .collect();
     let all = state.store.agent_recipes(&state.home)?;
+    let ember_hit = embers.iter().find(|c| ember_id(c) == wanted).or_else(|| {
+        // by title only when no note of the owner's has it
+        (!all
+            .iter()
+            .any(|(n, _)| n.title.eq_ignore_ascii_case(wanted)))
+        .then(|| embers.iter().find(|c| c.title.eq_ignore_ascii_case(wanted)))
+        .flatten()
+    });
+    if let Some(c) = ember_hit {
+        return Ok(Loaded {
+            id: ember_id(c),
+            title: c.title.clone(),
+            digest: c.digest.clone(),
+            recipe: parse(&c.body)
+                .map_err(|e| anyhow!("the recipe {:?} can't be read: {e:#}", c.title))?,
+            private: false,
+            from_ember: Some(FromEmber {
+                ember: c.ember.clone(),
+                owners_own: crate::plugins::owners_own(state, c),
+                contribution: c.clone(),
+            }),
+        });
+    }
     let hits: Vec<_> = all
         .iter()
         .filter(|(n, _)| n.id == wanted || n.title.eq_ignore_ascii_case(wanted))
@@ -85,13 +129,40 @@ fn load(state: &AppState, wanted: &str) -> Result<Loaded> {
         recipe: parse(body)
             .map_err(|e| anyhow!("the recipe {:?} can't be read: {e:#}", note.title))?,
         private: note.scope == "private",
+        from_ember: None,
     })
 }
 
 /// The owner's recipes for the Agents page and the CLI: each read whole,
 /// or with the reason it can't be.
 pub fn list(state: &AppState) -> Result<Vec<Value>> {
-    Ok(state
+    let from_embers: Vec<Value> = state
+        .store
+        .ember_contributions(None)?
+        .into_iter()
+        .filter(|c| c.kind == "recipe")
+        .map(|c| {
+            let owners_own = crate::plugins::owners_own(state, &c);
+            let mut v = match parse(&c.body) {
+                Ok(r) => json!({
+                    "summary": r.summary, "needs": r.needs, "agent": r.agent,
+                    "fields": r.fields, "checks": r.checks, "report": r.report,
+                    "schedule": r.schedule, "skills": r.skills, "tools": r.tools,
+                }),
+                Err(e) => json!({"problem": format!("{e:#}")}),
+            };
+            v["id"] = json!(ember_id(&c));
+            v["title"] = json!(c.title);
+            v["digest"] = json!(c.digest);
+            v["ember"] = json!(c.ember);
+            v["adopted"] = json!(c.adopted());
+            v["adopted_agents"] = json!(c.adopted_agents);
+            v["owners_own"] = json!(owners_own);
+            v["text"] = json!(hearthloom_core::unseen::reveal(&c.body));
+            v
+        })
+        .collect();
+    let mut out: Vec<Value> = state
         .store
         .agent_recipes(&state.home)?
         .into_iter()
@@ -105,7 +176,9 @@ pub fn list(state: &AppState) -> Result<Vec<Value>> {
             }),
             Err(e) => json!({"id": note.id, "title": note.title, "problem": format!("{e:#}")}),
         })
-        .collect())
+        .collect();
+    out.extend(from_embers);
+    Ok(out)
 }
 
 /// The agent a recipe goes to: the owner's pick, else the recipe's
@@ -186,6 +259,24 @@ fn schedule_json(s: &Suggested, tz: &str) -> Value {
 pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
     let loaded = load(state, recipe_id)?;
     let r = &loaded.recipe;
+    if let Some(e) = &loaded.from_ember {
+        if !e.contribution.adopted() {
+            bail!(
+                "this recipe comes from the ember {} and isn't adopted yet: read it and adopt it \
+                 first (☰ → Agents → recipes, or `hearthloom ember adopt {} {}`)",
+                e.ember,
+                e.ember,
+                e.contribution.item
+            );
+        }
+        if input.order && !e.owners_own {
+            bail!(
+                "a recipe from the ember {} makes one task at a time: a standing order would carry \
+                 its publisher's words as yours on every run",
+                e.ember
+            );
+        }
+    }
     if input.order && r.schedule.is_none() {
         bail!(
             "this recipe suggests no schedule, and a standing order needs one: run it as one task, \
@@ -200,6 +291,14 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
     }
     let objective = r.fill(&input.fields)?;
     let (agent, why) = choose(state, r, input.agent.as_deref())?;
+    if let Some(e) = &loaded.from_ember {
+        if !e.contribution.adopted_for(&agent.id) {
+            bail!(
+                "you adopted this recipe for other agents, not {}",
+                agent.name
+            );
+        }
+    }
     let policy = state.store.effective_policy(Some(&agent.id))?;
     let needs = if r.needs.is_empty() {
         vec!["other".to_string()]
@@ -226,6 +325,20 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
         })
         .collect();
     let mut notes = Vec::new();
+    if let Some(e) = &loaded.from_ember {
+        notes.push(if e.owners_own {
+            format!(
+                "from the ember {}, signed with your own publisher key: your own words",
+                e.ember
+            )
+        } else {
+            format!(
+                "from the ember {}: its publisher's words, so the task is treated like anything \
+                 you didn't write — every action it takes asks you first",
+                e.ember
+            )
+        });
+    }
     if !super::host_announces(state, &agent.id, super::CHECKS_ROLE) && !r.checks.is_empty() {
         notes.push(format!(
             "{}'s node runs an older Hearthloom: its file checks will wait for you",
@@ -254,9 +367,14 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
             "the recipe is in your vault: the task shows only while your vault is open".into(),
         );
     }
+    let source = loaded
+        .from_ember
+        .as_ref()
+        .map(|e| json!({"ember": e.ember, "owners_own": e.owners_own}));
     Ok(json!({
         "recipe": {"id": loaded.id, "title": loaded.title, "digest": loaded.digest},
         "private": loaded.private,
+        "source": source,
         "agent": {"id": agent.id, "name": agent.name, "harness": agent.harness, "why": why},
         "objective": objective,
         "objective_shown": hearthloom_core::unseen::reveal(&objective),
@@ -331,6 +449,42 @@ pub fn run(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
                 .find(|a| a.id == agent_id)
         })
         .ok_or_else(|| anyhow!("that agent is gone"))?;
+    // whose words the brief is: the owner's (their recipe, or one signed
+    // with their own key), or an ember publisher's — fixed text that every
+    // clearance may carry (`package_words`), but that taints the task, so
+    // every action it takes asks first (the taint rule)
+    let from_publisher = d["source"]["ember"]
+        .as_str()
+        .filter(|_| d["source"]["owners_own"] != json!(true))
+        .map(String::from);
+    let (tainted, taint_labels, brief_labels) = match &from_publisher {
+        None => (None, vec![], vec![ContentLabel::owner_words(&objective)]),
+        Some(ember) => {
+            let mut labels = vec![ContentLabel::package_words(
+                ember,
+                d["recipe"]["digest"].as_str().unwrap_or(""),
+            )];
+            let values: Vec<String> = input
+                .fields
+                .values()
+                .filter(|v| !v.trim().is_empty())
+                .cloned()
+                .collect();
+            if !values.is_empty() {
+                labels.push(ContentLabel::owner_words(&values.join("\n")));
+            }
+            (
+                Some(format!(
+                    "a recipe from the ember {ember} — its publisher's words"
+                )),
+                vec![ContentLabel::outside(
+                    &format!("a recipe from the ember {ember}"),
+                    true,
+                )],
+                labels,
+            )
+        }
+    };
     let task = state.store.create_agent_task_labelled(
         &actor,
         None,
@@ -338,11 +492,11 @@ pub fn run(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
         &objective,
         &objective,
         &needs,
-        None,
+        tainted.as_deref(),
         d["private"].as_bool().unwrap_or(true),
-        &[],
+        &taint_labels,
         None,
-        &[ContentLabel::owner_words(&objective)],
+        &brief_labels,
     )?;
     state
         .store

@@ -50,6 +50,15 @@ use super::{record_mutation, Actor, Store};
 /// `none` included, lets through.
 pub const OWNER_WORDS: &str = "owner_words";
 
+/// The kind of label the text of a recipe from an installed ember carries
+/// (0.5.102): its publisher's words, fixed by the content hash the owner
+/// adopted it at. It holds nothing of the owner's record, so every
+/// clearance lets it through as it does the owner's words — but a task
+/// carrying it is TAINTED (its publisher's words, not the owner's), which
+/// the label never decides: `decide`'s taint rule does. Never the vault.
+/// An older node reads it as record content and fails closed.
+pub const PACKAGE_WORDS: &str = "package_words";
+
 /// The kind of label record content with no id to label carries (a raw
 /// query, graph names, a result cut short): it can't be read again later.
 const UNLABELED: &str = "unlabeled";
@@ -474,6 +483,17 @@ impl ContentLabel {
         }
     }
 
+    /// The fixed text of an adopted recipe from an installed ember:
+    /// `ember@version`, and the hash it was adopted at.
+    pub fn package_words(ember: &str, digest: &str) -> Self {
+        ContentLabel {
+            kind: PACKAGE_WORDS.into(),
+            writer: Some(format!("ember:{ember}")),
+            what: Some(clip(&format!("a recipe from the ember {ember} ({digest})"))),
+            ..Default::default()
+        }
+    }
+
     /// Something read from outside the record.
     pub fn outside(what: &str, locked: bool) -> Self {
         ContentLabel {
@@ -538,6 +558,7 @@ impl ContentLabel {
     pub fn describe(&self) -> String {
         let mut out = match self.kind.as_str() {
             OWNER_WORDS => "your own words".to_string(),
+            PACKAGE_WORDS => "an adopted recipe's text".to_string(),
             "episode" => "a memory".to_string(),
             "entity" => "a person, place or thing in your record".to_string(),
             "note" => "a note".to_string(),
@@ -838,7 +859,7 @@ pub fn flow_check(
                 label.describe()
             ));
         }
-        if label.kind == OWNER_WORDS {
+        if label.kind == OWNER_WORDS || label.kind == PACKAGE_WORDS {
             continue;
         }
         if matches!(via, Channel::Brief) && label.kind == UNLABELED {

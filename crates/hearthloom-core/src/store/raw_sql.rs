@@ -459,12 +459,17 @@ pub const RAW_SQL_CLASSES: &[(&str, RawSqlClass, &str)] = &[
         "cars and the people who drive them",
     ),
     ("visit_day", Vault, "how much each day's places held"),
-    // — never: credentials, secrets, sessions —
+    // — never: credentials, secrets, sessions, others' words with no label —
     ("api_keys", Never, "key hashes and scopes"),
     (
         "key_requests",
         Never,
         "holds a minted secret until it is collected",
+    ),
+    (
+        "ember_contributions",
+        Never,
+        "an ember publisher's recipes and skills: words the owner didn't write, which raw SQL would hand Ask without the taint a memory carries",
     ),
     ("sessions", Never, "session token hashes"),
     ("users", Never, "the owner's login and password hash"),

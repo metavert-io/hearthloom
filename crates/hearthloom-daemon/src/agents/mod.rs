@@ -26,6 +26,8 @@ pub mod checks;
 pub mod claude_code;
 pub mod claude_pool;
 pub mod clearance;
+#[cfg(test)]
+mod contribution_tests;
 pub mod coordination;
 pub mod coordinator;
 pub mod envelope;

@@ -367,6 +367,15 @@ pub fn router(state: AppState) -> Router {
         // plugins: the registry gallery (session-authed; policy in registry_client)
         .route("/v1/plugins/registry/index", get(plugins_registry_index))
         .route("/v1/plugins/registry/stage", post(plugins_registry_stage))
+        // what installed embers bring (recipes, skills), adopting one at its
+        // text, and the owner's own publisher keys (0.5.102): the owner's,
+        // the changes with the vault open
+        .route("/v1/plugins/contributions", get(plugins_contributions))
+        .route("/v1/plugins/{name}/adopt", post(plugins_adopt))
+        .route(
+            "/v1/plugins/own-keys",
+            get(plugins_own_keys).post(plugins_own_keys_set),
+        )
         .route("/v1/version", get(version_get))
         .route("/v1/upgrade", post(upgrade_post))
         // plugins: the peering leg (peer scope)
@@ -19642,17 +19651,26 @@ async fn plugins_inspect(
     Query(params): Query<PluginPathParams>,
 ) -> Result<Json<Value>, ApiError> {
     let dir = std::path::PathBuf::from(params.path);
-    let manifest = crate::scoped::spawn_blocking(move || crate::plugins::load_manifest(&dir))
+    let at = dir.clone();
+    let manifest = crate::scoped::spawn_blocking(move || crate::plugins::load_manifest(&at))
         .await
         .map_err(anyhow::Error::from)?
         .map_err(|e| bad_request(format!("{e:#}")))?;
     let row = state.store.plugin(&manifest.name)?;
-    let changes = crate::plugins::changes(row.as_ref(), &manifest);
+    let (changes, contributions) = crate::plugins::with_contributions(
+        &state,
+        crate::plugins::changes(row.as_ref(), &manifest),
+        &manifest,
+        &dir,
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
     let installed =
         row.map(|row| json!({"version": row.version, "granted_scopes": row.granted_scopes}));
     Ok(Json(json!({
         "installed": installed,
         "changes": changes,
+        "contributions": contributions,
+        "knowledge_only": crate::plugins::knowledge_only(&manifest, &dir),
         "name": manifest.name, "version": manifest.version,
         "publisher": manifest.publisher, "description": manifest.description,
         "requested_scopes": manifest.scopes,
@@ -19669,6 +19687,10 @@ struct PluginInstallBody {
     path: String,
     #[serde(default)]
     scopes: Option<Vec<String>>,
+    /// The publisher key the owner's CLI verified a registry release under
+    /// (0.5.102): the owner's own word, on the owner's route.
+    #[serde(default)]
+    signed_by: Option<String>,
 }
 
 async fn plugins_install(
@@ -19678,7 +19700,7 @@ async fn plugins_install(
     let dir = std::path::PathBuf::from(body.path);
     let st = state.clone();
     let (row, secret) = crate::scoped::spawn_blocking(move || {
-        crate::plugins::install_from_dir(&st, &dir, body.scopes)
+        crate::plugins::install_signed(&st, &dir, body.scopes, body.signed_by)
     })
     .await
     .map_err(anyhow::Error::from)?
@@ -19690,6 +19712,101 @@ async fn plugins_install(
         // shown once, like every key; the sidecar reads its key file
         "key": secret,
     })))
+}
+
+/// What installed embers bring, with adoption state, text in full (unseen
+/// characters revealed). Owner only.
+async fn plugins_contributions(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see what your embers bring")?;
+    let items: Vec<Value> = state
+        .store
+        .ember_contributions(None)?
+        .into_iter()
+        .map(|c| {
+            json!({
+                "ember": c.ember, "kind": c.kind, "item": c.item, "title": c.title,
+                "digest": c.digest, "adopted": c.adopted(),
+                "adopted_agents": c.adopted_agents,
+                "owners_own": crate::plugins::owners_own(&state, &c),
+                "signed_by": c.signed_by,
+                "body": hearthloom_core::unseen::reveal(&c.body),
+                "hidden": hearthloom_core::unseen::count(&c.body),
+            })
+        })
+        .collect();
+    Ok(Json(json!({"contributions": items})))
+}
+
+#[derive(Deserialize)]
+struct AdoptBody {
+    kind: String,
+    item: String,
+    #[serde(default = "yes")]
+    adopt: bool,
+    /// The agents it's for (ids); none = any.
+    #[serde(default)]
+    agents: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Adopt one of an ember's recipes or skills at its text — or let it go.
+/// Owner with the vault open: only an adopted item reaches an agent.
+async fn plugins_adopt(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(name): Path<String>,
+    Json(body): Json<AdoptBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "adopt what an ember brings")?;
+    agents_vault_open(&state)?;
+    let row = state
+        .store
+        .adopt_contribution(
+            &Actor::new("human:dashboard"),
+            &name,
+            &body.kind,
+            &body.item,
+            body.adopt,
+            &body.agents,
+        )
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(
+        json!({"ember": row.ember, "kind": row.kind, "item": row.item,
+                   "adopted": row.adopted(), "agents": row.adopted_agents}),
+    ))
+}
+
+async fn plugins_own_keys(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your publisher keys")?;
+    Ok(Json(json!({"keys": crate::plugins::own_keys(&state)})))
+}
+
+#[derive(Deserialize)]
+struct OwnKeysBody {
+    keys: Vec<String>,
+}
+
+/// The publisher keys whose embers' text counts as the owner's own words.
+/// Owner with the vault open: it relaxes the taint rule.
+async fn plugins_own_keys_set(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<OwnKeysBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "change your publisher keys")?;
+    agents_vault_open(&state)?;
+    crate::plugins::set_own_keys(&state, &body.keys).map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({"keys": crate::plugins::own_keys(&state)})))
 }
 
 /// Stage an uploaded package zip; returns the staged dir + its parsed
@@ -19715,11 +19832,19 @@ async fn plugins_upload(
     // dashboard's card does, plus what's installed under that name now and
     // what this package changes against it (0.5.102)
     let row = state.store.plugin(&manifest.name)?;
-    let changes = crate::plugins::changes(row.as_ref(), &manifest);
+    let (changes, contributions) = crate::plugins::with_contributions(
+        &state,
+        crate::plugins::changes(row.as_ref(), &manifest),
+        &manifest,
+        &dir,
+    )
+    .map_err(|e| bad_request(format!("{e:#}")))?;
     let installed = row.map(|row| {
         json!({"version": row.version, "granted_scopes": row.granted_scopes, "enabled": row.enabled})
     });
     Ok(Json(json!({
+        "contributions": contributions,
+        "knowledge_only": crate::plugins::knowledge_only(&manifest, &dir),
         "path": dir.display().to_string(),
         "name": manifest.name, "version": manifest.version,
         "requested_scopes": manifest.scopes,
@@ -20815,6 +20940,8 @@ async fn plugins_registry_stage(
         "publishes": staged.publishes,
         "installed": staged.installed,
         "changes": staged.changes,
+        "contributions": staged.contributions,
+        "knowledge_only": staged.knowledge_only,
     })))
 }
 

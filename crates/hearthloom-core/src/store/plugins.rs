@@ -125,6 +125,7 @@ impl Store {
             return Err(anyhow!("no installed plugin {name:?}"));
         }
         conn.execute("DELETE FROM plugin_kv WHERE plugin = ?1", [name])?;
+        conn.execute("DELETE FROM ember_contributions WHERE ember = ?1", [name])?;
         record_mutation(
             &conn,
             actor,
@@ -318,6 +319,198 @@ impl Store {
 /// prepare() → anyhow bridge that keeps the call sites one-liners.
 fn stmt_ok(r: rusqlite::Result<rusqlite::Statement<'_>>) -> Result<rusqlite::Statement<'_>> {
     r.map_err(Into::into)
+}
+
+/// One recipe or skill an installed ember brings (v83): its text, the
+/// hash of it, and whether the owner adopted it at that hash — for which
+/// agents (none named = any). Only an adopted item reaches an agent; a new
+/// version with other text is a new hash, which the adoption doesn't name.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Contribution {
+    pub ember: String,
+    pub kind: String,
+    pub item: String,
+    pub title: String,
+    pub digest: String,
+    pub body: String,
+    /// The publisher key a verified registry release was signed with
+    /// (`keyId`), if it came that way.
+    pub signed_by: Option<String>,
+    pub adopted_digest: Option<String>,
+    pub adopted_at: Option<String>,
+    pub adopted_agents: Vec<String>,
+}
+
+impl Contribution {
+    /// Adopted at the text it holds now.
+    pub fn adopted(&self) -> bool {
+        self.adopted_digest.as_deref() == Some(self.digest.as_str())
+    }
+
+    /// Adopted for this agent (an adoption that names none is for any).
+    pub fn adopted_for(&self, agent_id: &str) -> bool {
+        self.adopted()
+            && (self.adopted_agents.is_empty() || self.adopted_agents.iter().any(|a| a == agent_id))
+    }
+}
+
+/// What an install says an ember brings (daemon plugins.rs reads it from
+/// the package).
+pub struct ContributionIn {
+    pub kind: String,
+    pub item: String,
+    pub title: String,
+    pub body: String,
+}
+
+fn row_to_contribution(r: &rusqlite::Row) -> rusqlite::Result<Contribution> {
+    Ok(Contribution {
+        ember: r.get(0)?,
+        kind: r.get(1)?,
+        item: r.get(2)?,
+        title: r.get(3)?,
+        digest: r.get(4)?,
+        body: r.get(5)?,
+        signed_by: r.get(6)?,
+        adopted_digest: r.get(7)?,
+        adopted_at: r.get(8)?,
+        adopted_agents: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+    })
+}
+
+const CONTRIBUTION_COLS: &str = "ember, kind, item, title, digest, body, signed_by,
+     adopted_digest, adopted_at, adopted_agents";
+
+impl Store {
+    /// Record what an install (or upgrade) of `ember` brings: each item's
+    /// text and hash replace what was held, an item no longer brought goes,
+    /// and adoptions stay as they were — an adoption names a hash, so a
+    /// changed text is simply no longer adopted.
+    pub fn set_ember_contributions(
+        &self,
+        actor: &Actor,
+        ember: &str,
+        items: &[ContributionIn],
+        signed_by: Option<&str>,
+    ) -> Result<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let now = now_utc();
+        let keep: Vec<String> = items
+            .iter()
+            .map(|i| format!("{}\u{0}{}", i.kind, i.item))
+            .collect();
+        {
+            let mut stmt =
+                tx.prepare("SELECT kind, item FROM ember_contributions WHERE ember = ?1")?;
+            let held: Vec<(String, String)> = stmt
+                .query_map([ember], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            for (kind, item) in held {
+                if !keep.contains(&format!("{kind}\u{0}{item}")) {
+                    tx.execute(
+                        "DELETE FROM ember_contributions WHERE ember = ?1 AND kind = ?2 AND item = ?3",
+                        rusqlite::params![ember, kind, item],
+                    )?;
+                }
+            }
+        }
+        for i in items {
+            tx.execute(
+                "INSERT INTO ember_contributions
+                     (ember, kind, item, title, digest, body, signed_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(ember, kind, item) DO UPDATE SET
+                     title = excluded.title, digest = excluded.digest,
+                     body = excluded.body, signed_by = excluded.signed_by,
+                     updated_at = excluded.updated_at",
+                rusqlite::params![
+                    ember,
+                    i.kind,
+                    i.item,
+                    i.title,
+                    crate::recipe::digest(&i.body),
+                    i.body,
+                    signed_by,
+                    now,
+                ],
+            )?;
+        }
+        record_mutation(
+            &tx,
+            actor,
+            "ember_contributions",
+            &format!("ember_contributions:{ember}:{now}"),
+            &serde_json::json!({"ember": ember, "items": items.len(), "signed_by": signed_by}),
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// What installed embers bring (one ember's, or every one's).
+    pub fn ember_contributions(&self, ember: Option<&str>) -> Result<Vec<Contribution>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CONTRIBUTION_COLS} FROM ember_contributions
+             WHERE (?1 IS NULL OR ember = ?1) ORDER BY ember, kind, item"
+        ))?;
+        let rows = stmt.query_map([ember], row_to_contribution)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Adopt (at the text it holds now) or let go of one item. Adopting
+    /// names the agents it's for (none = any).
+    pub fn adopt_contribution(
+        &self,
+        actor: &Actor,
+        ember: &str,
+        kind: &str,
+        item: &str,
+        adopt: bool,
+        agents: &[String],
+    ) -> Result<Contribution> {
+        let conn = self.lock();
+        let now = now_utc();
+        let changed = if adopt {
+            conn.execute(
+                "UPDATE ember_contributions SET adopted_digest = digest, adopted_at = ?4,
+                     adopted_agents = ?5
+                 WHERE ember = ?1 AND kind = ?2 AND item = ?3",
+                rusqlite::params![ember, kind, item, now, serde_json::to_string(agents)?],
+            )?
+        } else {
+            conn.execute(
+                "UPDATE ember_contributions SET adopted_digest = NULL, adopted_at = NULL,
+                     adopted_agents = '[]'
+                 WHERE ember = ?1 AND kind = ?2 AND item = ?3",
+                rusqlite::params![ember, kind, item],
+            )?
+        };
+        if changed == 0 {
+            return Err(anyhow!("{ember} brings no {kind} {item:?}"));
+        }
+        let row = conn.query_row(
+            &format!(
+                "SELECT {CONTRIBUTION_COLS} FROM ember_contributions
+                 WHERE ember = ?1 AND kind = ?2 AND item = ?3"
+            ),
+            rusqlite::params![ember, kind, item],
+            row_to_contribution,
+        )?;
+        record_mutation(
+            &conn,
+            actor,
+            if adopt {
+                "contribution_adopted"
+            } else {
+                "contribution_released"
+            },
+            &format!("contribution:{ember}:{kind}:{item}:{now}"),
+            &serde_json::json!({"ember": ember, "kind": kind, "item": item,
+                                "digest": row.digest, "agents": agents}),
+        )?;
+        Ok(row)
+    }
 }
 
 #[cfg(test)]
