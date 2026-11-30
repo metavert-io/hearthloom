@@ -3564,6 +3564,7 @@ mod tests {
         let checks = vec![
             Check::File {
                 path: "out.md".into(),
+                any_age: false,
             },
             Check::Owner {
                 question: "Right?".into(),

@@ -160,8 +160,13 @@ fn print_draft(d: &Value) {
                     .collect::<String>()
             ),
             Some("file") => println!(
-                "  check: {} is there, not empty, and written since the task was made",
-                c["path"].as_str().unwrap_or("?")
+                "  check: {} is there, not empty{}",
+                c["path"].as_str().unwrap_or("?"),
+                if c["any_age"].as_bool() == Some(true) {
+                    " (a file already there counts too)"
+                } else {
+                    ", and written since the task was made"
+                }
             ),
             _ => println!(
                 "  check: you're asked \"{}\"",

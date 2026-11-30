@@ -1347,6 +1347,7 @@ mod tests {
         hosted(&s, NODE);
         let first_checks = vec![Check::File {
             path: "digest.md".into(),
+            any_age: false,
         }];
         s.set_order_checks(&owner, &order.id, None, &first_checks)
             .unwrap();
