@@ -72,6 +72,12 @@ struct FromEmber {
     contribution: hearthloom_core::store::Contribution,
 }
 
+/// Why a task from an ember's recipe is tainted (the draft judges with the
+/// same words the run records).
+fn publisher_taint(ember: &str) -> String {
+    format!("a recipe from the ember {ember} — its publisher's words")
+}
+
 /// An ember recipe's id: `ember:<ember>:<package path>`.
 fn ember_id(c: &hearthloom_core::store::Contribution) -> String {
     format!("ember:{}:{}", c.ember, c.item)
@@ -85,19 +91,38 @@ fn load(state: &AppState, wanted: &str) -> Result<Loaded> {
     let wanted = wanted.trim();
     let embers: Vec<_> = state
         .store
-        .ember_contributions(None)?
+        .usable_ember_contributions()?
         .into_iter()
         .filter(|c| c.kind == "recipe")
         .collect();
     let all = state.store.agent_recipes(&state.home)?;
-    let ember_hit = embers.iter().find(|c| ember_id(c) == wanted).or_else(|| {
-        // by title only when no note of the owner's has it
-        (!all
-            .iter()
-            .any(|(n, _)| n.title.eq_ignore_ascii_case(wanted)))
-        .then(|| embers.iter().find(|c| c.title.eq_ignore_ascii_case(wanted)))
-        .flatten()
-    });
+    let ember_hit =
+        match embers.iter().find(|c| ember_id(c) == wanted) {
+            Some(c) => Some(c),
+            // by title only when no note of the owner's has it, and only one
+            // ember recipe does (titles come from file names: two embers can
+            // both ship `deps-check.md`)
+            None if all
+                .iter()
+                .any(|(n, _)| n.title.eq_ignore_ascii_case(wanted)) =>
+            {
+                None
+            }
+            None => {
+                let named: Vec<_> = embers
+                    .iter()
+                    .filter(|c| c.title.eq_ignore_ascii_case(wanted))
+                    .collect();
+                match named.as_slice() {
+                    [] => None,
+                    [one] => Some(*one),
+                    _ => bail!(
+                    "more than one ember brings a recipe called {wanted:?}: name it by its id ({})",
+                    named.iter().map(|c| ember_id(c)).collect::<Vec<_>>().join(", ")
+                ),
+                }
+            }
+        };
     if let Some(c) = ember_hit {
         return Ok(Loaded {
             id: ember_id(c),
@@ -138,7 +163,7 @@ fn load(state: &AppState, wanted: &str) -> Result<Loaded> {
 pub fn list(state: &AppState) -> Result<Vec<Value>> {
     let from_embers: Vec<Value> = state
         .store
-        .ember_contributions(None)?
+        .usable_ember_contributions()?
         .into_iter()
         .filter(|c| c.kind == "recipe")
         .map(|c| {
@@ -308,11 +333,17 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
     // what dispatch will judge: for a harness that can't show every action,
     // everything it can do (`dispatch_classes`)
     let judged = super::dispatch_classes(&agent, &needs);
+    // judged as the run will be: an ember's text not the owner's taints it
+    let taint = loaded
+        .from_ember
+        .as_ref()
+        .filter(|e| !e.owners_own)
+        .map(|e| publisher_taint(&e.ember));
     let mut refused = None;
     let decisions: Vec<Value> = judged
         .iter()
         .map(|class| {
-            let (said, reason) = match decide(&policy, class, None) {
+            let (said, reason) = match decide(&policy, class, taint.as_deref()) {
                 Decision::Auto => ("auto", String::new()),
                 Decision::Ask(why) => ("ask", why),
                 Decision::Never(why) => {
@@ -341,7 +372,8 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
     }
     if !super::host_announces(state, &agent.id, super::CHECKS_ROLE) && !r.checks.is_empty() {
         notes.push(format!(
-            "{}'s node runs an older Hearthloom: its file checks will wait for you",
+            "{}'s node runs an older Hearthloom, which answers no check: its file checks can't \
+             be told there (answered so), and its questions wait for you",
             agent.name
         ));
     }
@@ -474,9 +506,7 @@ pub fn run(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
                 labels.push(ContentLabel::owner_words(&values.join("\n")));
             }
             (
-                Some(format!(
-                    "a recipe from the ember {ember} — its publisher's words"
-                )),
+                Some(publisher_taint(ember)),
                 vec![ContentLabel::outside(
                     &format!("a recipe from the ember {ember}"),
                     true,
@@ -501,6 +531,21 @@ pub fn run(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
     state
         .store
         .set_task_checks(&actor, &task.id, Some(&recipe), &checks)?;
+    // a host that runs no checks never answers a file check, and the owner
+    // can't: said now, so the task's checks don't wait for good
+    if !super::host_announces(state, &agent.id, super::CHECKS_ROLE) {
+        for (index, check) in checks.iter().enumerate() {
+            if matches!(check, Check::File { .. }) {
+                state.store.answer_task_check(
+                    &Actor::new("system:checks"),
+                    &task.id,
+                    index,
+                    None,
+                    "its node runs an older Hearthloom, which can't look",
+                )?;
+            }
+        }
+    }
     super::dispatch(state, &actor, &agent, &task, false)?;
     crate::bus::touch(state, "operational.changed");
     let task = state.store.agent_task(&task.id)?.unwrap_or(task);

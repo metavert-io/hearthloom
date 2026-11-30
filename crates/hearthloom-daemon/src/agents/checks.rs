@@ -273,10 +273,22 @@ pub fn card(state: &AppState, task_id: &str) -> serde_json::Value {
             })
         })
         .collect();
+    // a run that didn't end well is never checked: what's left unanswered
+    // is "not checked", not something to wait for
+    let ended_badly = state
+        .store
+        .agent_task(task_id)
+        .ok()
+        .flatten()
+        .is_some_and(|t| ["failed", "cancelled", "refused"].contains(&t.status.as_str()));
+    let verdict = match held.verdict() {
+        Some("waiting") if ended_badly => Some("not checked"),
+        v => v,
+    };
     serde_json::json!({
         "recipe": held.recipe,
         "checks": items,
-        "verdict": held.verdict(),
+        "verdict": verdict,
     })
 }
 

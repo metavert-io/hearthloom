@@ -53,6 +53,28 @@ fn fields() -> RunIn {
 
 const ID: &str = "ember:deps-pack:recipes/deps-check.md";
 
+/// The digest of the recipe's text as the node holds it now (what the
+/// owner is shown, and adopts at).
+fn read(state: &AppState) -> String {
+    state
+        .store
+        .ember_contributions(Some("deps-pack"))
+        .unwrap()
+        .into_iter()
+        .find(|c| c.kind == "recipe")
+        .unwrap()
+        .digest
+}
+
+/// A test publisher key: its public key (base64) and its fingerprint.
+fn test_key() -> (ed25519_dalek::SigningKey, String, String) {
+    use base64::Engine;
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[7u8; 32]);
+    let public = base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_bytes());
+    let fingerprint = crate::registry_client::key_fingerprint(&public).unwrap();
+    (sk, public, fingerprint)
+}
+
 /// Text only installs with no key; a program needs one. What it brings is
 /// listed, and nothing of it is adopted.
 #[tokio::test]
@@ -110,6 +132,7 @@ async fn test_an_adopted_ember_recipe_runs_as_its_publishers_words() {
             "recipe",
             "recipes/deps-check.md",
             true,
+            &read(&state),
             &[],
         )
         .unwrap();
@@ -160,6 +183,7 @@ async fn test_changed_adopted_text_needs_review_and_is_no_longer_adopted() {
             "recipe",
             "recipes/deps-check.md",
             true,
+            &read(&state),
             &[],
         )
         .unwrap();
@@ -200,6 +224,7 @@ async fn test_changed_adopted_text_needs_review_and_is_no_longer_adopted() {
         "the adoption named the old text"
     );
     // signed with the owner's own key: their words, untainted
+    let (_, own_public, own_fp) = test_key();
     let held = state.store.ember_contributions(Some("deps-pack")).unwrap();
     let items: Vec<hearthloom_core::store::ContributionIn> = held
         .iter()
@@ -212,9 +237,15 @@ async fn test_changed_adopted_text_needs_review_and_is_no_longer_adopted() {
         .collect();
     state
         .store
-        .set_ember_contributions(&owner, "deps-pack", &items, Some("k_owner"))
+        .set_ember_contributions(&owner, "deps-pack", &items, Some(&own_fp))
         .unwrap();
-    crate::plugins::set_own_keys(&state, &["k_owner".to_string()]).unwrap();
+    // named by its public key, kept by its fingerprint
+    crate::plugins::set_own_keys(&state, &[own_public]).unwrap();
+    assert_eq!(crate::plugins::own_keys(&state), vec![own_fp.clone()]);
+    assert!(
+        crate::plugins::set_own_keys(&state, &["k_owner".to_string()]).is_err(),
+        "a key id is no key"
+    );
     state
         .store
         .adopt_contribution(
@@ -223,6 +254,7 @@ async fn test_changed_adopted_text_needs_review_and_is_no_longer_adopted() {
             "recipe",
             "recipes/deps-check.md",
             true,
+            &read(&state),
             &[],
         )
         .unwrap();
@@ -233,4 +265,211 @@ async fn test_changed_adopted_text_needs_review_and_is_no_longer_adopted() {
         .unwrap()
         .unwrap();
     assert!(task.tainted.is_none(), "the owner's own key");
+}
+
+/// A contributed path is a path inside the package, reached through the
+/// package's own folders: a leading `/`, or a link, leads nowhere.
+#[tokio::test]
+async fn test_what_an_ember_brings_stays_inside_its_package() {
+    let (_state, tmp) = state();
+    let dir = package(tmp.path(), "1.0.0", RECIPE, false);
+    let manifest_at = dir.join("hearthember.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_at).unwrap()).unwrap();
+    manifest["contributes"]["recipes"][0]["path"] = json!("/etc/hosts");
+    std::fs::write(&manifest_at, manifest.to_string()).unwrap();
+    assert!(crate::plugins::load_manifest(&dir).is_err(), "a leading /");
+    // a folder that is a link out of the package
+    let outside = tmp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("deps-check.md"), RECIPE).unwrap();
+    manifest["contributes"]["recipes"][0]["path"] = json!("linked/deps-check.md");
+    std::fs::write(&manifest_at, manifest.to_string()).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, dir.join("linked")).unwrap();
+        let m = crate::plugins::load_manifest(&dir).unwrap();
+        assert!(crate::plugins::read_contributions(&m, &dir).is_err());
+        // a skill reached through a link isn't text the package holds
+        std::fs::create_dir_all(outside.join("skill")).unwrap();
+        manifest["contributes"]["recipes"][0]["path"] = json!("recipes/deps-check.md");
+        manifest["contributes"]["skills"][0]["path"] = json!("linked/skill");
+        std::fs::write(&manifest_at, manifest.to_string()).unwrap();
+        let m = crate::plugins::load_manifest(&dir).unwrap();
+        assert!(!crate::plugins::knowledge_only(&m, &dir));
+    }
+}
+
+/// WHO SIGNED IT IS WHAT THE NODE CHECKED: a release proof that verifies
+/// over the bytes that arrived records the key's fingerprint; one over
+/// other bytes records nothing.
+#[tokio::test]
+async fn test_a_release_proof_counts_only_when_the_node_checks_it() {
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+    let (_state, tmp) = state();
+    let dir = package(tmp.path(), "1.0.0", RECIPE, false);
+    let manifest = crate::plugins::load_manifest(&dir).unwrap();
+    let (sk, public, fingerprint) = test_key();
+    let bytes = b"the package's bytes".to_vec();
+    let payload = crate::registry_client::release_payload(
+        &manifest.name,
+        &manifest.version,
+        manifest.protocol,
+        &[],
+        &format!("{:x}", Sha256::digest(&bytes)),
+        "someone",
+    );
+    let sig =
+        base64::engine::general_purpose::STANDARD.encode(sk.sign(payload.as_bytes()).to_bytes());
+    let other = tmp.path().join("other");
+    let other = package(&other, "1.0.0", RECIPE, false);
+    assert_eq!(
+        crate::registry_client::check_upload_proof(
+            &other,
+            &manifest,
+            b"other bytes",
+            "someone",
+            &public,
+            &sig,
+            None
+        ),
+        None,
+        "signed over other bytes"
+    );
+    assert_eq!(crate::registry_client::verified_signer(&other), None);
+    assert_eq!(
+        crate::registry_client::check_upload_proof(
+            &dir, &manifest, &bytes, "someone", &public, &sig, None
+        ),
+        Some(fingerprint.clone())
+    );
+    assert_eq!(
+        crate::registry_client::verified_signer(&dir),
+        Some(fingerprint)
+    );
+}
+
+/// An ember switched off brings nothing to a run, and one taken off the
+/// list leaves nothing behind; adopting is at the text the owner read.
+#[tokio::test]
+async fn test_only_a_live_embers_text_is_used_and_only_as_read() {
+    let (state, tmp) = state();
+    new_agent(
+        &state,
+        "Desk hand",
+        json!({"workdir": tmp.path().display().to_string()}),
+    );
+    crate::plugins::install_from_dir(&state, &package(tmp.path(), "1.0.0", RECIPE, false), None)
+        .unwrap();
+    let owner = Actor::new("human:dashboard");
+    assert!(
+        state
+            .store
+            .adopt_contribution(
+                &owner,
+                "deps-pack",
+                "recipe",
+                "recipes/deps-check.md",
+                true,
+                "sha256:not-it",
+                &[]
+            )
+            .is_err(),
+        "a text changed since it was read"
+    );
+    state
+        .store
+        .adopt_contribution(
+            &owner,
+            "deps-pack",
+            "recipe",
+            "recipes/deps-check.md",
+            true,
+            &read(&state),
+            &[],
+        )
+        .unwrap();
+    assert!(recipes::draft(&state, ID, &fields()).is_ok());
+    state
+        .store
+        .set_plugin_enabled(&owner, "deps-pack", false)
+        .unwrap();
+    assert!(
+        recipes::draft(&state, ID, &fields()).is_err(),
+        "switched off"
+    );
+    assert!(recipes::list(&state).unwrap().iter().all(|r| r["id"] != ID));
+    state
+        .store
+        .set_plugin_enabled(&owner, "deps-pack", true)
+        .unwrap();
+    assert!(recipes::draft(&state, ID, &fields()).is_ok());
+    state.store.unlist_plugin(&owner, "deps-pack").unwrap();
+    assert!(state
+        .store
+        .ember_contributions(Some("deps-pack"))
+        .unwrap()
+        .is_empty());
+}
+
+/// A draft judges an ember's recipe as the run will — tainted, so an action
+/// the policy does on its own is asked first; and a title two embers bring
+/// names neither.
+#[tokio::test]
+async fn test_a_draft_of_an_ember_recipe_is_judged_as_its_run_and_titles_are_unique() {
+    let (state, tmp) = state();
+    let agent = new_agent(
+        &state,
+        "Desk hand",
+        json!({"workdir": tmp.path().display().to_string()}),
+    );
+    state
+        .store
+        .set_policy(
+            &super::order_tests::owner(),
+            &agent.id,
+            &json!({"modes": {"read": "auto"}}),
+        )
+        .unwrap();
+    crate::plugins::install_from_dir(&state, &package(tmp.path(), "1.0.0", RECIPE, false), None)
+        .unwrap();
+    let owner = Actor::new("human:dashboard");
+    state
+        .store
+        .adopt_contribution(
+            &owner,
+            "deps-pack",
+            "recipe",
+            "recipes/deps-check.md",
+            true,
+            &read(&state),
+            &[],
+        )
+        .unwrap();
+    let d = recipes::draft(&state, ID, &fields()).unwrap();
+    let read_class = d["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["class"] == "read")
+        .unwrap()
+        .clone();
+    assert_eq!(read_class["decision"], "ask", "{d}");
+    // a second ember bringing a recipe of the same title
+    let second = tmp.path().join("second");
+    std::fs::create_dir_all(&second).unwrap();
+    let other = package(&second, "1.0.0", RECIPE, false);
+    let at = other.join("hearthember.json");
+    let mut m: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&at).unwrap()).unwrap();
+    m["name"] = json!("deps-pack-two");
+    std::fs::write(&at, m.to_string()).unwrap();
+    crate::plugins::install_from_dir(&state, &other, None).unwrap();
+    let by_title = recipes::draft(&state, "deps check", &fields()).unwrap_err();
+    assert!(
+        format!("{by_title:#}").contains("more than one"),
+        "{by_title:#}"
+    );
 }

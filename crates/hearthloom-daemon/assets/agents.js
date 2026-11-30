@@ -398,7 +398,7 @@ function draftView(d) {
   const chips = (d.decisions || []).map((x) => `<span class="chip" title="${esc(x.why || "")}">${esc(CLASS_LABEL[x.class] || x.class)}:
     ${esc(MODE_LABEL[x.decision] || x.decision)}</span>`).join(" ");
   const checks = (d.checks || []).map((c) => c.kind === "file"
-    ? `<li>the file <code>${esc(c.path)}</code> is there and isn't empty when it's done</li>`
+    ? `<li>the file <code>${esc(c.path)}</code> is there, not empty, and written since the task was made, when it's done</li>`
     : `<li>you're asked: ${esc(c.question)}</li>`).join("");
   const order = d.order ? `<p class="meta">a standing order <b>${esc(d.order.name)}</b>${d.order.schedule
     ? `, ${esc(d.order.schedule.kind === "hours" ? `every ${d.order.schedule.every} hours`
@@ -441,13 +441,15 @@ function recipeForm(r) {
 // reaches an agent; a task from it asks before every action unless it's
 // signed with your own publisher key.
 const itemOf = (r) => r.id.slice(`ember:${r.ember}:`.length);
-function adoptControls(ember, kind, item, adopted, text) {
+// adopting sends the digest of the text shown: the node refuses it if the
+// text changed since (an update landed while it was on screen)
+function adoptControls(ember, kind, item, adopted, text, digest) {
   return adopted
     ? `<button class="btn btn-quiet contribution-adopt" data-ember="${esc(ember)}" data-kind="${esc(kind)}"
         data-item="${esc(item)}" data-adopt="0">let go</button>`
     : `<details class="meta"><summary>read it to adopt it</summary><pre>${marked(text || "")}</pre>
         <button class="btn contribution-adopt" data-ember="${esc(ember)}" data-kind="${esc(kind)}"
-          data-item="${esc(item)}" data-adopt="1">adopt this text</button></details>`;
+          data-item="${esc(item)}" data-digest="${esc(digest || "")}" data-adopt="1">adopt this text</button></details>`;
 }
 function skillsCard() {
   const skills = (data.contributions || []).filter((c) => c.kind === "skill");
@@ -456,7 +458,7 @@ function skillsCard() {
     ${skills.map((s) => `<div class="card"><div class="task-row" style="align-items:baseline; flex-wrap:wrap">
       <b>${esc(s.title)}</b><span class="meta">from ${esc(s.ember)}${s.owners_own ? " · signed with your own key" : ""}
       · ${s.adopted ? "adopted" : "not adopted"}</span></div>
-      ${adoptControls(s.ember, "skill", s.item, s.adopted, s.body)}</div>`).join("")}`;
+      ${adoptControls(s.ember, "skill", s.item, s.adopted, s.body, s.digest)}</div>`).join("")}`;
 }
 function recipesCard() {
   const rows = (data.recipes || []).map((r) => {
@@ -469,7 +471,7 @@ function recipesCard() {
         <div class="task-row" style="align-items:baseline; flex-wrap:wrap"><b>${esc(r.title)}</b>
           <span class="meta">${esc(r.summary || "")}</span>
           ${r.adopted ? `<button class="btn btn-quiet recipe-use">${open ? "close" : "use…"}</button>` : ""}</div>
-        ${from}${adoptControls(r.ember, "recipe", itemOf(r), r.adopted, r.text)}
+        ${from}${adoptControls(r.ember, "recipe", itemOf(r), r.adopted, r.text, r.digest)}
         ${open && r.adopted ? recipeForm(r) : ""}</div>`;
     }
     if (r.problem) {
@@ -615,6 +617,7 @@ function wireRecipes(body) {
     try {
       await apiPost(`/v1/plugins/${encodeURIComponent(btn.dataset.ember)}/adopt`, {
         kind: btn.dataset.kind, item: btn.dataset.item, adopt: btn.dataset.adopt === "1",
+        digest: btn.dataset.digest || null,
       });
       await load();
       say(btn.dataset.adopt === "1" ? "✓ adopted at this text" : "✓ let go — it reaches no agent now");

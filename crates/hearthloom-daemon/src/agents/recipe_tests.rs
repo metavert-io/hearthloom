@@ -273,3 +273,23 @@ async fn test_a_run_makes_only_what_was_drafted_and_names_pick_one_agent() {
         first.id
     );
 }
+
+/// A run that didn't end well is never checked: its checks read "not
+/// checked", never something waiting for the owner.
+#[tokio::test]
+async fn test_a_run_that_failed_reads_not_checked() {
+    let (state, tmp) = state();
+    new_agent(
+        &state,
+        "Desk hand",
+        json!({"workdir": tmp.path().display().to_string()}),
+    );
+    let made = recipes::create(&state, "Weekly deps", RECIPE, false).unwrap();
+    let ran = recipes::run(&state, made["id"].as_str().unwrap(), &fields("a")).unwrap();
+    let id = ran["task"]["task"]["id"].as_str().unwrap().to_string();
+    state
+        .store
+        .set_agent_task_status(&owner(), &id, "failed", None, Some("it broke"), None)
+        .unwrap();
+    assert_eq!(checks::card(&state, &id)["verdict"], "not checked");
+}

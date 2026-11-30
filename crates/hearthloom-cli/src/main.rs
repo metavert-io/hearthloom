@@ -1171,9 +1171,11 @@ enum EmberCmd {
     },
     /// Let an adopted recipe or skill go: it reaches no agent.
     Unadopt { ember: String, item: String },
-    /// Your own publisher keys (registry key ids): an ember signed with one
-    /// counts as your own words; any other ember's text is its publisher's.
-    /// Changing them needs the vault open.
+    /// Your own publisher keys: an ember whose release signature the node
+    /// checked under one counts as your own words; any other ember's text is
+    /// its publisher's. Name a key by its public key (base64, as the
+    /// registry lists it) or its fingerprint (ed25519:…); the node keeps
+    /// fingerprints. Changing them needs the vault open.
     OwnKeys {
         #[arg(long)]
         add: Vec<String>,

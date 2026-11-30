@@ -2289,14 +2289,24 @@ the design log 2026-07-14.
   `ember_contributions`).** A manifest's `contributes` lists recipe files
   and Agent Skills folders, read whole at install (a recipe that can't be
   read refuses the package; a skill needs SKILL.md front matter with name
-  and description; no links; a skill's hash covers every file, scripts
-  included). A package with no `launch`, `ui`, `publish` and no skill
+  and description; no links, a bounded folder; a skill's hash covers every
+  file, scripts included). Each path is clean and relative AS WRITTEN
+  (`Manifest::validate`: never through `safe_rel_path`'s trimming — a
+  leading `/` joined to the package is a path on the machine) and reached
+  through no link (`in_package`). The diff an update shows is bounded
+  (`line_diff`: lined up only within `DIFF_CELLS`, `DIFF_LINES` shown) and
+  made on the blocking pool (`with_contributions_blocking`) — it runs
+  before the owner has said yes. A package with no `launch`, `ui`, `publish` and no skill
   `scripts/` is text only (`knowledge_only`) and installs with NO KEY
   (`api_key_id` ""; uninstall revokes nothing). Contributions are
-  node-local, like the `plugins` row. ADOPTION IS A GATE AT A HASH:
-  `adopt_contribution` records the digest it adopted (and the agents it's
-  for), and only `adopted()` — the held digest equals it — counts; a new
-  version's text is a new digest. An update that changes adopted text
+  node-local, like the `plugins` row, and go with it when it is unlisted
+  (a restore: `unlist_plugin`); only an ember installed AND switched on
+  brings anything to a run (`usable_ember_contributions`). ADOPTION IS A
+  GATE AT A HASH, AT THE TEXT THE OWNER READ: `adopt_contribution` takes
+  the digest the owner was shown and refuses a text changed since (the
+  route needs it; agents are stored by id, names resolved), records the
+  digest it adopted (and the agents it's for), and only `adopted()` — the
+  held digest equals it — counts; a new version's text is a new digest. An update that changes adopted text
   needs review (`needs_review`, never `--yes` alone) and shows a line diff.
   AN EMBER'S TEXT IS NEVER THE OWNER'S WORDS: a task from an adopted ember
   recipe is created TAINTED (every action asks — the taint rule, never
@@ -2305,12 +2315,17 @@ the design log 2026-07-14.
   objective is replayed as the owner's words every run). `PACKAGE_WORDS`
   passes `flow_check` at every clearance (fixed text, none of the record;
   never the vault) — that is all it relaxes. The ONE exception: a
-  contribution whose verified release was signed with a key in the
-  owner's `embers.own_keys` (`owners_own`; owner + vault to change, the
-  key id from the node's registry stage, `verified_signer`, or the owner's
-  CLI's verified install, `signed_by` on the owner's install route) is the
-  owner's own words. Never let a copy, a fork, a path install's claimed
-  publisher or an edit make an ember's text the owner's.
+  contribution whose release signature THIS NODE verified under a key in
+  the owner's `embers.own_keys` (`owners_own`; owner + vault to change) is
+  the owner's own words. Keys are compared by FINGERPRINT
+  (`registry_client::key_fingerprint`, `ed25519:` + SHA-256 of the public
+  key) — never by key id, a publisher's own name for a key that another
+  publisher can reuse. The signer is only what this process checked
+  (`verified_signer`: its own registry stage, or `check_upload_proof` over
+  the bytes an upload brought, which the CLI's registry install sends with
+  the release signature it checked) — the install route takes no
+  `signed_by`. Never let a request, a copy, a fork, a path install's
+  claimed publisher or an edit make an ember's text the owner's.
 - **SUPERVISION AND THE STOP SWITCH: A STOP ENDS EVERYTHING AND HOLDS
   EVERYWHERE, IN THE SAME STORE OPERATION AS EACH START (v80, core
   `store/supervision.rs`, daemon `agents/supervision.rs`).** Only the

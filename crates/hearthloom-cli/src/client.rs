@@ -164,6 +164,23 @@ impl Client {
         Self::decode(resp).await
     }
 
+    pub async fn post_bytes_query(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+        body: Vec<u8>,
+    ) -> Result<Value> {
+        self.ensure_daemon().await?;
+        let resp = self
+            .http
+            .post(format!("{}{}", self.base_url, path))
+            .query(query)
+            .body(body)
+            .send()
+            .await?;
+        Self::decode(resp).await
+    }
+
     pub async fn delete(&self, path: &str, query: &[(&str, String)]) -> Result<Value> {
         self.ensure_daemon().await?;
         let resp = self

@@ -368,12 +368,14 @@ impl Registry {
             return Ok(0);
         }
         // One ember that can't be updated never stops the rest: each is
-        // settled on its own, and the exit code is the worst of them (4
-        // over 3 over 0), as a script reads an install's.
+        // settled on its own, and the exit code is the worst of them,
+        // whatever order they came in — needs approval (4) over refused on
+        // a hosted node (5) over an error (1) over scopes withheld (3) over
+        // done (0) — as a script reads an install's.
         let mut worst = 0;
         let mut fold = |code: i32| {
-            if code == crate::embers::EXIT_NEEDS_APPROVAL || worst == 0 {
-                worst = worst.max(code);
+            if update_rank(code) > update_rank(worst) {
+                worst = code;
             }
         };
         for (name, _have, latest, held) in outdated {
@@ -533,7 +535,13 @@ impl Registry {
             bytes: bytes.to_vec(),
             scopes,
             publisher,
-            key_id: key_id.to_string(),
+            public_key: pubkey.to_string(),
+            sig: sig
+                .get("sig")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            protocol: record.get("protocol").and_then(|v| v.as_i64()).unwrap_or(1),
             reviewed,
             requires_host,
         })
@@ -543,8 +551,20 @@ impl Registry {
     /// what its signed release names (the node checks the same for what it
     /// fetches itself, `registry_client::matches_signed_release`).
     async fn upload(client: &Client, v: &Verified, name: &str, version: &str) -> Result<Value> {
+        // the release signature this CLI checked goes with the bytes: the
+        // node checks it again itself, and only then records who signed it
+        // (the key's fingerprint) — it takes no one's word for that
         let staged = client
-            .post_bytes("/v1/plugins/upload", v.bytes.clone())
+            .post_bytes_query(
+                "/v1/plugins/upload",
+                &[
+                    ("publisher", v.publisher.clone()),
+                    ("public_key", v.public_key.clone()),
+                    ("sig", v.sig.clone()),
+                    ("protocol", v.protocol.to_string()),
+                ],
+                v.bytes.clone(),
+            )
             .await?;
         // the name its release was signed under, or the package would be
         // installed over whatever ember carries the name it gives itself
@@ -568,10 +588,6 @@ impl Registry {
                 signed.join(", ")
             );
         }
-        let mut staged = staged;
-        if !v.key_id.is_empty() {
-            staged["signed_by"] = json!(v.key_id);
-        }
         Ok(staged)
     }
 
@@ -581,12 +597,10 @@ impl Registry {
             .get("path")
             .and_then(|x| x.as_str())
             .ok_or_else(|| anyhow!("staging failed: {staged}"))?;
-        // the key this CLI verified the release under, so the node can tell
-        // the owner's own embers (their publisher keys) from others'
         let res = client
             .post(
                 "/v1/plugins/install",
-                &json!({"path": path, "scopes": granted, "signed_by": staged.get("signed_by")}),
+                &json!({"path": path, "scopes": granted}),
             )
             .await?;
         let field = |k: &str, from: &Value| {
@@ -596,9 +610,10 @@ impl Registry {
                 .to_string()
         };
         println!(
-            "✓ installed {} v{} — reload the dashboard for its pages",
+            "✓ installed {} v{} — {}",
             field("installed", &res),
             field("version", &res),
+            crate::embers::after_install(staged),
         );
         Ok(())
     }
@@ -679,6 +694,10 @@ impl Registry {
             }
         );
         println!("  {trust}");
+        // what it brings besides a program, in full — on a first install too
+        for line in crate::embers::describe_contributions(staged) {
+            println!("{line}");
+        }
         for line in crate::embers::describe_changes(staged) {
             println!("{line}");
         }
@@ -834,8 +853,12 @@ struct Verified {
     bytes: Vec<u8>,
     scopes: Vec<String>,
     publisher: String,
-    /// The publisher key the release's signature was checked with.
-    key_id: String,
+    /// The public key (base64) the release's signature was checked with,
+    /// the signature, and the release's protocol: sent with the upload so
+    /// the node can check it again.
+    public_key: String,
+    sig: String,
+    protocol: i64,
     reviewed: bool,
     requires_host: Option<String>,
 }
@@ -970,6 +993,17 @@ fn verify_ed25519(pubkey_b64: &str, payload: &str, sig_b64: &str) -> Result<()> 
         .map_err(|_| anyhow!("signature does not match the payload"))
 }
 
+/// How bad one ember's update outcome is, for the worst of several.
+fn update_rank(code: i32) -> u8 {
+    match code {
+        0 => 0,
+        crate::embers::EXIT_WITHHELD => 1,
+        crate::embers::EXIT_REFUSED_HOSTED => 3,
+        crate::embers::EXIT_NEEDS_APPROVAL => 4,
+        _ => 2,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,6 +1086,24 @@ mod tests {
             approve(&disjoint, &yes(&[], false), None),
             Answer::NeedsApproval(_)
         ));
+    }
+
+    /// The worst of several updates is the same whatever order they came in.
+    #[test]
+    fn test_the_worst_update_outcome_wins_in_any_order() {
+        let worst = |codes: &[i32]| {
+            let mut w = 0;
+            for &c in codes {
+                if update_rank(c) > update_rank(w) {
+                    w = c;
+                }
+            }
+            w
+        };
+        assert_eq!(worst(&[3, 1]), 1);
+        assert_eq!(worst(&[1, 3]), 1);
+        assert_eq!(worst(&[0, 3, 4, 1]), 4);
+        assert_eq!(worst(&[5, 1]), 5);
     }
 
     #[test]

@@ -289,8 +289,13 @@ impl Manifest {
             .iter()
             .chain(self.contributes.skills.iter())
         {
-            safe_rel_path(&c.path)
-                .map_err(|e| anyhow!("contributes names a path outside the package: {e:#}"))?;
+            // as written: a leading `/` would make it a path on the machine
+            if safe_rel_path(&c.path).ok() != Some(c.path.as_str()) || c.path.contains('\\') {
+                bail!(
+                    "contributes names {:?}: a path inside the package, no leading /, no . or .. parts",
+                    c.path
+                );
+            }
         }
         Ok(())
     }
@@ -731,22 +736,14 @@ fn check_publish_free(state: &AppState, manifest: &Manifest) -> Result<()> {
 /// Install (or upgrade) from a package directory. Blocking: call from
 /// spawn_blocking. Returns (registry row, plaintext key or None on
 /// re-key-less upgrade).
+///
+/// Who signed what it brings is only what this process checked
+/// (`registry_client::verified_signer`: its own registry stage, or the
+/// release proof an upload carried) — never a request's word.
 pub fn install_from_dir(
     state: &AppState,
     src: &Path,
     granted_scopes: Option<Vec<String>>,
-) -> Result<(hearthloom_core::store::PluginRow, Option<String>)> {
-    install_signed(state, src, granted_scopes, None)
-}
-
-/// `install_from_dir`, with the publisher key the owner's CLI verified the
-/// release under (a registry install it fetched itself). The node's own
-/// registry stages say theirs (`registry_client::verified_signer`).
-pub fn install_signed(
-    state: &AppState,
-    src: &Path,
-    granted_scopes: Option<Vec<String>>,
-    signed_by: Option<String>,
 ) -> Result<(hearthloom_core::store::PluginRow, Option<String>)> {
     let manifest = load_manifest(src)?;
     // A hosted node installs only what the registry verified in this
@@ -803,7 +800,7 @@ pub fn install_signed(
     }
     // what it brings besides a program, read whole before anything moves
     let contributions = read_contributions(&manifest, src)?;
-    let signed_by = signed_by.or_else(|| crate::registry_client::verified_signer(src));
+    let signed_by = crate::registry_client::verified_signer(src);
 
     // Upgrade keeps the existing key (the sidecar's key file stays
     // valid); fresh install mints one.
@@ -898,31 +895,77 @@ pub fn install_signed(
 /// (enough to see what changed in a recipe or a skill).
 fn line_diff(old: &str, new: &str) -> Vec<String> {
     let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
-    // longest common subsequence, then walk it
-    let mut lcs = vec![vec![0usize; b.len() + 1]; a.len() + 1];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            lcs[i][j] = if a[i] == b[j] {
-                lcs[i + 1][j + 1] + 1
+    // the lines both keep at either end aren't part of the change; what's
+    // between is diffed line by line only while that stays small — two
+    // texts of up to 64 KB can hold tens of thousands of lines each, and a
+    // full table of them is gigabytes
+    let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let tail = a[head..]
+        .iter()
+        .rev()
+        .zip(b[head..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a, b) = (&a[head..a.len() - tail], &b[head..b.len() - tail]);
+    let mut out = Vec::new();
+    if a.len().saturating_mul(b.len()) > DIFF_CELLS {
+        // too much changed to line up: what went, then what came
+        out.extend(a.iter().map(|l| format!("- {l}")));
+        out.extend(b.iter().map(|l| format!("+ {l}")));
+    } else {
+        // longest common subsequence, then walk it
+        let w = b.len() + 1;
+        let mut lcs = vec![0u32; (a.len() + 1) * w];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                lcs[i * w + j] = if a[i] == b[j] {
+                    lcs[(i + 1) * w + j + 1] + 1
+                } else {
+                    lcs[(i + 1) * w + j].max(lcs[i * w + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() || j < b.len() {
+            if i < a.len() && j < b.len() && a[i] == b[j] {
+                i += 1;
+                j += 1;
+            } else if i < a.len() && (j == b.len() || lcs[(i + 1) * w + j] >= lcs[i * w + j + 1]) {
+                // what went before what came, where either would do
+                out.push(format!("- {}", a[i]));
+                i += 1;
             } else {
-                lcs[i + 1][j].max(lcs[i][j + 1])
-            };
+                out.push(format!("+ {}", b[j]));
+                j += 1;
+            }
         }
     }
-    let (mut i, mut j, mut out) = (0, 0, Vec::new());
-    while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && a[i] == b[j] {
-            i += 1;
-            j += 1;
-        } else if j < b.len() && (i == a.len() || lcs[i][j + 1] >= lcs[i + 1][j]) {
-            out.push(format!("+ {}", b[j]));
-            j += 1;
-        } else {
-            out.push(format!("- {}", a[i]));
-            i += 1;
-        }
+    if out.len() > DIFF_LINES {
+        let more = out.len() - DIFF_LINES;
+        out.truncate(DIFF_LINES);
+        out.push(format!(
+            "… and {more} more changed line(s): the whole new text is shown with it"
+        ));
     }
     out
+}
+
+/// The most table cells a contribution diff lines up (a few MB); past it
+/// the changed stretch is shown as removed, then added.
+const DIFF_CELLS: usize = 1_000_000;
+/// The most lines a contribution diff shows; the whole new text is beside it.
+const DIFF_LINES: usize = 2_000;
+
+/// `with_contributions` on the blocking pool: it reads the package from
+/// disk and diffs text, never on a runtime thread.
+pub async fn with_contributions_blocking(
+    state: &AppState,
+    changes: Changes,
+    manifest: &Manifest,
+    src: &Path,
+) -> Result<(Changes, Vec<Value>)> {
+    let (st, m, p) = (state.clone(), manifest.clone(), src.to_path_buf());
+    crate::scoped::spawn_blocking(move || with_contributions(&st, changes, &m, &p)).await?
 }
 
 /// What a package's recipes and skills change against what `name` holds
@@ -952,7 +995,11 @@ pub fn with_contributions(
                 changes.contributions_changed.push(json!({
                     "item": key(&n.kind, &n.item),
                     "adopted": h.adopted(),
-                    "diff": line_diff(&h.body, &n.body),
+                    // characters a reader can't see, shown (⟦U+…⟧)
+                    "diff": line_diff(&h.body, &n.body)
+                        .iter()
+                        .map(|l| hearthloom_core::unseen::reveal(l))
+                        .collect::<Vec<_>>(),
                 }));
             }
             Some(_) => {}
@@ -972,18 +1019,20 @@ pub fn with_contributions(
     let shown = new
         .iter()
         .map(|n| {
-            json!({"kind": n.kind, "item": n.item, "title": n.title, "body": n.body,
+            json!({"kind": n.kind, "item": n.item, "title": n.title,
+                   "body": hearthloom_core::unseen::reveal(&n.body),
+                   "hidden": hearthloom_core::unseen::count(&n.body),
                    "digest": hearthloom_core::recipe::digest(&n.body)})
         })
         .collect();
     Ok((changes, shown))
 }
 
-/// THE OWNER'S OWN PUBLISHER KEYS (0.5.102): the registry key ids
-/// (`keyId`) the owner signs their own embers with. A recipe from an ember
-/// whose verified release was signed with one is the owner's own words; any
-/// other ember's text is its publisher's, and a task carrying it is
-/// tainted. Node-local (`consolidation_state`), changed only by the owner
+/// THE OWNER'S OWN PUBLISHER KEYS (0.5.102): the fingerprints of the
+/// public keys the owner signs their own embers with. A recipe from an
+/// ember whose release signature THIS NODE verified under one of them is the
+/// owner's own words; any other ember's text is its publisher's, and a task
+/// carrying it is tainted. Node-local (`consolidation_state`), changed only by the owner
 /// with the vault open — it relaxes the taint rule.
 pub const OWN_KEYS: &str = "embers.own_keys";
 
@@ -997,13 +1046,25 @@ pub fn own_keys(state: &AppState) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// THE OWNER'S OWN PUBLISHER KEYS, by fingerprint: each entry is a key's
+/// fingerprint (`ed25519:…`) or its public key (base64), stored as the
+/// fingerprint — never a key id, which is only a publisher's name for it.
 pub fn set_own_keys(state: &AppState, keys: &[String]) -> Result<()> {
-    for k in keys {
-        if k.trim().is_empty() || k.len() > 128 || k.contains(char::is_whitespace) {
-            bail!("a key id is one word of up to 128 characters, not {k:?}");
-        }
-    }
-    let mut keys: Vec<String> = keys.to_vec();
+    let mut keys: Vec<String> = keys
+        .iter()
+        .map(|k| {
+            let k = k.trim();
+            if crate::registry_client::is_fingerprint(k) {
+                Ok(k.to_string())
+            } else {
+                crate::registry_client::key_fingerprint(k).ok_or_else(|| {
+                    anyhow!(
+                        "{k:?} is neither a public key (base64, 32 bytes) nor a key fingerprint (ed25519:…)"
+                    )
+                })
+            }
+        })
+        .collect::<Result<_>>()?;
     keys.sort();
     keys.dedup();
     state
@@ -1011,8 +1072,9 @@ pub fn set_own_keys(state: &AppState, keys: &[String]) -> Result<()> {
         .set_consolidation_state(OWN_KEYS, &serde_json::to_string(&keys)?)
 }
 
-/// Is this contribution the owner's own words (signed with one of their
-/// own publisher keys)?
+/// Is this contribution the owner's own words (its release signature
+/// verified, in this process, under one of their own publisher keys —
+/// compared by the key's fingerprint)?
 pub fn owners_own(state: &AppState, c: &hearthloom_core::store::Contribution) -> bool {
     c.signed_by
         .as_deref()
@@ -1030,8 +1092,35 @@ pub fn knowledge_only(manifest: &Manifest, src: &Path) -> bool {
             .contributes
             .skills
             .iter()
-            .any(|s| src.join(&s.path).join("scripts").exists())
+            .any(|s| match in_package(src, &s.path) {
+                Ok(dir) => dir.join("scripts").exists(),
+                // a skill that can't be read in the package isn't text
+                Err(_) => true,
+            })
 }
+
+/// Where a contribution's path leads in the package, refused unless it is
+/// a clean relative path (`Manifest::validate`) reached through folders of
+/// the package itself — no link on the way, so it can't lead out.
+fn in_package(src: &Path, rel: &str) -> Result<PathBuf> {
+    if safe_rel_path(rel).ok() != Some(rel) {
+        bail!("{rel:?} isn't a path inside the package");
+    }
+    let mut at = src.to_path_buf();
+    for part in rel.split('/') {
+        at.push(part);
+        let meta = std::fs::symlink_metadata(&at)
+            .with_context(|| format!("{rel} isn't in the package"))?;
+        if meta.file_type().is_symlink() {
+            bail!("{rel} passes through a link in the package");
+        }
+    }
+    Ok(at)
+}
+
+/// How many files a skill folder may hold, and how much in all.
+const SKILL_FILES: usize = 200;
+const SKILL_BYTES: u64 = 16 * 1024 * 1024;
 
 fn read_limited(path: &Path) -> Result<String> {
     let meta = std::fs::symlink_metadata(path)
@@ -1083,22 +1172,32 @@ fn skill_body(dir: &Path) -> Result<(String, String)> {
         );
     }
     let mut files = Vec::new();
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    // bounded: a skill is a few files of text, and this runs before the
+    // owner has said yes to anything
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, bytes: &mut u64) -> Result<()> {
         let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<std::io::Result<_>>()?;
         entries.sort_by_key(|e| e.file_name());
         for e in entries {
             let kind = e.file_type()?;
             if kind.is_dir() {
-                walk(root, &e.path(), out)?;
+                walk(root, &e.path(), out, bytes)?;
             } else if kind.is_file() {
+                *bytes += e.metadata()?.len();
                 out.push(e.path().strip_prefix(root)?.to_path_buf());
             } else {
                 bail!("{} holds a link or a special file", e.path().display());
             }
+            if out.len() > SKILL_FILES || *bytes > SKILL_BYTES {
+                bail!(
+                    "{} holds more than {SKILL_FILES} files or {} MB",
+                    root.display(),
+                    SKILL_BYTES / (1024 * 1024)
+                );
+            }
         }
         Ok(())
     }
-    walk(dir, dir, &mut files)?;
+    walk(dir, dir, &mut files, &mut 0)?;
     let mut body = skill;
     let listed: Vec<String> = files
         .iter()
@@ -1129,7 +1228,7 @@ pub fn read_contributions(
 ) -> Result<Vec<hearthloom_core::store::ContributionIn>> {
     let mut out = Vec::new();
     for c in &manifest.contributes.recipes {
-        let body = read_limited(&src.join(&c.path))?;
+        let body = read_limited(&in_package(src, &c.path)?)?;
         hearthloom_core::recipe::Recipe::parse(&body, hearthloom_core::store::ACTION_CLASSES)
             .map_err(|e| anyhow!("the recipe {} can't be read: {e:#}", c.path))?;
         let stem = Path::new(&c.path)
@@ -1144,7 +1243,7 @@ pub fn read_contributions(
         });
     }
     for c in &manifest.contributes.skills {
-        let (name, body) = skill_body(&src.join(&c.path))?;
+        let (name, body) = skill_body(&in_package(src, &c.path)?)?;
         out.push(hearthloom_core::store::ContributionIn {
             kind: "skill".into(),
             item: c.path.clone(),
@@ -1937,6 +2036,24 @@ mod handshake_warning_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// A diff of two large texts stays small: changes are lined up only
+    /// while the table is a few MB, and what's shown is capped.
+    #[test]
+    fn test_a_contribution_diff_is_bounded() {
+        let old: String = (0..30_000).map(|i| format!("a{i}\n")).collect();
+        let new: String = (0..30_000).map(|i| format!("b{i}\n")).collect();
+        let started = std::time::Instant::now();
+        let out = super::line_diff(&old, &new);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(out.len(), super::DIFF_LINES + 1);
+        // a small change in a large text is still lined up exactly
+        let edited = old.replacen("a15000\n", "a15000 changed\n", 1);
+        assert_eq!(
+            super::line_diff(&old, &edited),
+            vec!["- a15000".to_string(), "+ a15000 changed".to_string()]
+        );
+    }
     use super::*;
 
     /// 0.5.84: before, an upgrade kept the key's FIRST scopes whatever it

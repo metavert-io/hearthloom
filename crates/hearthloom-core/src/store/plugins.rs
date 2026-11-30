@@ -141,18 +141,24 @@ impl Store {
     /// `after_restore`), until the registry installs it again under the
     /// same name. The caller revokes its key.
     pub fn unlist_plugin(&self, actor: &Actor, name: &str) -> Result<()> {
-        let conn = self.lock();
-        let changed = conn.execute("DELETE FROM plugins WHERE name = ?1", [name])?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let changed = tx.execute("DELETE FROM plugins WHERE name = ?1", [name])?;
         if changed == 0 {
             return Err(anyhow!("no installed plugin {name:?}"));
         }
+        // what it brought goes with it, adoptions too: a restore unlists
+        // embers until they're installed again from the registry, and their
+        // text must not be run meanwhile (or adopted again unread after)
+        tx.execute("DELETE FROM ember_contributions WHERE ember = ?1", [name])?;
         record_mutation(
-            &conn,
+            &tx,
             actor,
             "plugin_unlisted",
             &format!("plugin_unlisted:{name}:{}", now_utc()),
             &serde_json::json!({"name": name}),
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -458,8 +464,25 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
-    /// Adopt (at the text it holds now) or let go of one item. Adopting
-    /// names the agents it's for (none = any).
+    /// What an agent may use of what embers bring: the items of embers
+    /// installed AND switched on — an ember switched off brings nothing to
+    /// a run, and one unlisted has none left (`unlist_plugin`).
+    pub fn usable_ember_contributions(&self) -> Result<Vec<Contribution>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {CONTRIBUTION_COLS} FROM ember_contributions
+             WHERE ember IN (SELECT name FROM plugins WHERE enabled = 1)
+             ORDER BY ember, kind, item"
+        ))?;
+        let rows = stmt.query_map([], row_to_contribution)?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    /// Adopt or let go of one item. ADOPTING IS AT THE TEXT THE OWNER READ:
+    /// `read` is the digest they were shown, and an item whose text changed
+    /// since (an update landed in between) is refused, never adopted unread.
+    /// Adopting names the agents it's for (none = any).
+    #[allow(clippy::too_many_arguments)]
     pub fn adopt_contribution(
         &self,
         actor: &Actor,
@@ -467,17 +490,32 @@ impl Store {
         kind: &str,
         item: &str,
         adopt: bool,
+        read: &str,
         agents: &[String],
     ) -> Result<Contribution> {
         let conn = self.lock();
         let now = now_utc();
         let changed = if adopt {
-            conn.execute(
+            let changed = conn.execute(
                 "UPDATE ember_contributions SET adopted_digest = digest, adopted_at = ?4,
                      adopted_agents = ?5
-                 WHERE ember = ?1 AND kind = ?2 AND item = ?3",
-                rusqlite::params![ember, kind, item, now, serde_json::to_string(agents)?],
-            )?
+                 WHERE ember = ?1 AND kind = ?2 AND item = ?3 AND digest = ?6",
+                rusqlite::params![ember, kind, item, now, serde_json::to_string(agents)?, read],
+            )?;
+            let held: bool = conn
+                .query_row(
+                    "SELECT 1 FROM ember_contributions WHERE ember = ?1 AND kind = ?2 AND item = ?3",
+                    rusqlite::params![ember, kind, item],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if changed == 0 && held {
+                return Err(anyhow!(
+                    "the text of {kind} {item:?} changed since you read it: read it again"
+                ));
+            }
+            changed
         } else {
             conn.execute(
                 "UPDATE ember_contributions SET adopted_digest = NULL, adopted_at = NULL,

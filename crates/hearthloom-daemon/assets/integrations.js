@@ -1214,7 +1214,8 @@ async function paintPlugins(host) {
   const contributionsBlock = (items) => (items || []).length ? `<p class="meta">it brings
       ${items.length} recipe${items.length > 1 ? "s and skills" : " or skill"} — none reaches an agent until you
       adopt it on the Agents page:</p>${items.map((i) => `<details class="meta"><summary>${esc(i.kind)}
-      <b>${esc(i.title)}</b> <code>${esc(i.item)}</code></summary><pre>${esc(i.body)}</pre></details>`).join("")}` : "";
+      <b>${esc(i.title)}</b> <code>${esc(i.item)}</code>${i.hidden
+        ? ` · <b>${i.hidden} character${i.hidden > 1 ? "s" : ""} you couldn't see</b>, marked ⟦U+…⟧` : ""}</summary><pre>${esc(i.body)}</pre></details>`).join("")}` : "";
   const approveAndInstall = (info, path) => {
     // the human gate: what it can see, then one deliberate click
     const scopes = info.scopes || info.requested_scopes || [];
