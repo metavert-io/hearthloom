@@ -45,9 +45,10 @@ pub struct Registry {
     /// Why nothing installs from this registry, when that's so (a pinned
     /// registry whose snapshot or removals didn't check out).
     refused: Option<String>,
-    /// Pinned by its root (the public registry): its installs go through the
-    /// node's own stage, which remembers the snapshot, removals and key list
-    /// versions it has seen (this CLI keeps no such memory).
+    /// The public registry (pinned by its root): its installs go through the
+    /// node's own stage, which remembers the key list (a rotation), snapshot
+    /// and removals versions it has seen — this CLI keeps no such memory, so
+    /// its own verdict never decides them.
     root_pinned: bool,
     http: reqwest::Client,
 }
@@ -221,6 +222,7 @@ impl Registry {
         {
             bail!("the registry's read API isn't on its own address — refusing");
         }
+        let root_pinned = hearthloom_core::registry::is_public(&root);
         Ok(Registry {
             root,
             base,
@@ -230,10 +232,9 @@ impl Registry {
             removals,
             public_keys,
             refused,
-            root_pinned: matches!(
-                standing,
-                hearthloom_daemon::registry_trust::KeyStanding::PinnedRoot(_)
-            ),
+            // by the registry, not by this CLI's own check: it remembers no
+            // rotation, so after one it can refuse what the node accepts
+            root_pinned,
             http,
         })
     }
