@@ -321,7 +321,9 @@ on the same page.
 **The vault is per viewer.** Unlocking it shows private material to
 whoever unlocked — that browser session, or that key — and to no one
 else: your phone, MCP clients and agents keep the locked view until they
-unlock for themselves. Unlocking, and turning a key into a signed-in
+unlock for themselves. (An MCP client that sends no key, on a node with
+no login, is the owner at the dashboard's own address and shares its
+view.) Unlocking, and turning a key into a signed-in
 session, are the owner's alone (a signed-in session, an admin key, or a
 paired phone's key). While your view is locked you can move things into
 the vault but not out of it. A key minted for a connected friend reaches

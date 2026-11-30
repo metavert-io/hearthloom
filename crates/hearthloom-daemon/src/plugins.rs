@@ -8,9 +8,10 @@
 //!   unknown fields ignored, capability strings)
 //! - install/uninstall/enable (mint the PAT, copy the package under
 //!   ~/.hearthloom/plugins/<name>/pkg, write/remove the launchd unit,
-//!   registry row) — NO central index, NO signature verification here:
-//!   distribution is deferred to the provisioner; every install is local and
-//!   labeled "unreviewed" in the UI
+//!   registry row). Packages come from a folder or zip (labeled
+//!   "unreviewed") or from a registry, whose releases registry_client.rs
+//!   verifies (sha256, the publisher's Ed25519 signature, the registry's
+//!   counter-signature) before they reach `install_from_dir`
 //! - THE DEFAULT-DENY ROUTE TABLE for plugin-bound keys: an ordinary
 //!   key passes the blanket auth on unscoped routes (the trusted-
 //!   integration posture), but a key bound to a plugin reaches ONLY
