@@ -731,6 +731,11 @@ app-server`. Hearthloom runs it only from a vetted, pinned install
   sandbox, with network and write access, so `acp:execute:*` is decided as
   `other` for Codex and the card says so. Codex's whole-turn permission
   request (`acp:other:request_permissions`) is refused before any policy.
+- **A refusal ends the task**: Codex offers no "no, go on" for a command
+  or an edit, only an abort, so when Hearthloom refuses one Codex ends its
+  turn. The task stops there, and its result names the request that was
+  refused and what Codex had said by then. Give a Codex task one step that
+  needs approval at a time.
 - **Not available** on a hosted node (an agent's own program paths are
   ignored there) or anywhere but an Apple silicon Mac.
 - **Still traffic you can't turn off**: Codex's account lookup at start, a
@@ -745,7 +750,10 @@ The Agents page's **test** lists each finding on its own line: Node, both
 files matching their pins, the wrapper, the adapter's own `--version`
 (run only when its script matched), Codex's home, and whether it is
 signed in. Updating Codex means vetting the new versions, then changing
-the pins in `codex.rs` and the install script together.
+the pins in `codex.rs` and the install script together, then the
+supervised first run on the real install (`cargo test -p hearthloom-daemon
+first_supervised_codex -- --ignored --nocapture`): a read, a write and a
+network command, each in a throwaway task with every approval denied.
 
 ## Tool servers and skills in runs
 

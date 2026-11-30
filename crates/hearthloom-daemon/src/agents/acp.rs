@@ -738,6 +738,9 @@ async fn converse(
         )
         .await?;
     let mut reply = String::new();
+    // the last request Hearthloom refused: Codex offers no "no, go on" for
+    // a command or an edit, only an abort, so a refusal ends its turn
+    let mut refused: Option<String> = None;
     let ended = loop {
         let line = match watch.next_line(lines).await {
             Ok(line) => line,
@@ -749,10 +752,10 @@ async fn converse(
         if let Some(method) = message.get("method").and_then(|m| m.as_str()) {
             match message.get("id").cloned() {
                 Some(id) => {
-                    if let Err(e) =
-                        answer_request(&watch, task, wire, method, id, &message["params"]).await
-                    {
-                        break Err(e);
+                    match answer_request(&watch, task, wire, method, id, &message["params"]).await {
+                        Ok(Some(what)) => refused = Some(what),
+                        Ok(None) => {}
+                        Err(e) => break Err(e),
                     }
                 }
                 None => {
@@ -786,7 +789,10 @@ async fn converse(
             break match message["result"]["stopReason"].as_str().unwrap_or("") {
                 "end_turn" => Ok(()),
                 "refusal" => Err(anyhow!("it refused the task")),
-                "cancelled" => Err(anyhow!("it stopped before finishing")),
+                "cancelled" => Err(match refused.take() {
+                    Some(what) => anyhow!("{}", stopped_on_refusal(&what, &reply)),
+                    None => anyhow!("it stopped before finishing"),
+                }),
                 "max_tokens" | "max_turn_requests" => Err(anyhow!(
                     "it ran out of room before finishing ({})",
                     message["result"]["stopReason"].as_str().unwrap_or("")
@@ -884,7 +890,7 @@ impl std::error::Error for Declined {}
 /// What the agent asks of the client during the turn: a permission is
 /// decided by Hearthloom — within the run's deadline (the owner's answer can
 /// take minutes; a stop is seen by `tool_permission` itself) — and nothing
-/// else is offered.
+/// else is offered. Says which request it refused, if it refused one.
 async fn answer_request(
     watch: &Watch<'_>,
     task: &AgentTaskRow,
@@ -892,12 +898,12 @@ async fn answer_request(
     method: &str,
     id: Value,
     params: &Value,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if method != "session/request_permission" {
-        return wire
-            .send(&json!({"jsonrpc": "2.0", "id": id,
-                "error": {"code": -32601, "message": "not supported"}}))
-            .await;
+        wire.send(&json!({"jsonrpc": "2.0", "id": id,
+            "error": {"code": -32601, "message": "not supported"}}))
+            .await?;
+        return Ok(None);
     }
     let (tool, input) = decided_as(&params["toolCall"]);
     let decided = tokio::time::timeout_at(
@@ -919,7 +925,42 @@ async fn answer_request(
     wire.send(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}))
         .await?;
     // a stop seen while the owner was asked ends the run now
-    watch.check()
+    watch.check()?;
+    Ok((!allowed).then(|| request_label(params, &tool)))
+}
+
+/// Why a run that ended its turn right after a refusal stopped, with what
+/// it had said by then (its words, cut short): the refusal ended the task,
+/// not a fault.
+fn stopped_on_refusal(what: &str, reply: &str) -> String {
+    let said = reply.trim();
+    let mut out =
+        format!("it stopped when its request ({what}) was refused: it ends its turn on a refusal");
+    if !said.is_empty() {
+        let cut: String = said.chars().take(REFUSAL_REPLY_CHARS).collect();
+        let more = if said.chars().count() > REFUSAL_REPLY_CHARS {
+            "…"
+        } else {
+            ""
+        };
+        out.push_str(&format!(". It had said: {cut}{more}"));
+    }
+    out
+}
+
+/// How much of what it had said a refusal's stop keeps.
+const REFUSAL_REPLY_CHARS: usize = 1500;
+
+/// A request named for the owner in one short line: its title, else the
+/// tool it was decided as.
+fn request_label(params: &Value, tool: &str) -> String {
+    let title = params["toolCall"]["title"].as_str().unwrap_or(tool);
+    let line: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(120)
+        .collect();
+    line.trim().to_string()
 }
 
 /// Keep the agent's reply as it streams (its message chunks only — its

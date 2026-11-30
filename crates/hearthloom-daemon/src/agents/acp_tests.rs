@@ -192,7 +192,8 @@ fn test_a_calls_kind_decides_its_class_and_always_is_never_chosen() {
 }
 
 /// A message that arrives in two writes, a tick apart, is read whole; a
-/// turn the agent didn't end itself isn't a finished task.
+/// turn the agent didn't end itself isn't a finished task (and one it ended
+/// on a refusal says so).
 #[tokio::test]
 async fn test_a_split_message_is_read_whole_and_a_cancelled_turn_isnt_done() {
     let (state, tmp) = state();
@@ -207,6 +208,27 @@ async fn test_a_split_message_is_read_whole_and_a_cancelled_turn_isnt_done() {
         .await
         .unwrap();
     assert_eq!(out, "permission: deny");
+    // a turn it ends right after a refusal (Codex offers only an abort for
+    // "no"): the refusal is named, with what it had said by then
+    let task = running_task(&state, &agent);
+    let err = acp::run(&state, &agent, &task, &profile(&["cancel"]))
+        .await
+        .unwrap_err();
+    let err = format!("{err}");
+    assert!(
+        err.contains("its request (acp:edit:write_file) was refused"),
+        "{err}"
+    );
+    assert!(err.contains("It had said: permission: deny"), "{err}");
+    // one it ends with nothing refused
+    state
+        .store
+        .set_policy(
+            &owner(),
+            &agent.id,
+            &json!({"modes": {"files": "auto"}, "taint_guard": false}),
+        )
+        .unwrap();
     let task = running_task(&state, &agent);
     let err = acp::run(&state, &agent, &task, &profile(&["cancel"]))
         .await
@@ -852,9 +874,141 @@ async fn test_the_installed_codex_checks_out() {
         "Codex 0.172.0: the vetted file",
         "the wrapper: as written",
         "the adapter says: @agentclientprotocol/codex-acp 2.12.1",
-        "with config.toml",
+        "its config.toml holds the vetted settings",
+        "signed in to Codex",
     ] {
         assert!(lines.iter().any(|l| l.contains(want)), "missing: {want}");
+    }
+}
+
+/// The FIRST SUPERVISED RUN against the real install and the owner's
+/// Codex sign-in — run by hand, once per newly vetted version:
+/// `cargo test -p hearthloom-daemon first_supervised_codex -- --ignored --nocapture`.
+/// Three throwaway tasks in a scratch folder holding only an invented note
+/// (that note and the briefs go to OpenAI), under the default policy
+/// (every action asks); every approval is printed and DENIED. Codex 0.172
+/// offers no "no, go on" for a command or an edit — only an abort — so a
+/// refusal ends its turn, hence one step per run. It checks: Codex starts
+/// (`--strict-config` takes the config) in the read-only mode (the run
+/// refuses otherwise) and reads unasked inside its sandbox; a write asks
+/// and, refused, leaves no file and a run that says why it stopped; a
+/// network command doesn't get through; and nothing the install started is
+/// left running after any of them.
+#[tokio::test]
+#[ignore]
+async fn test_first_supervised_codex_run() {
+    let ours = || -> Vec<String> {
+        let out = std::process::Command::new("ps")
+            .args(["-axo", "pid=,pgid=,sess=,command="])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.contains(".local/lib/hearthloom-codex") || l.contains("codex-app-server"))
+            .map(|l| l.trim().to_string())
+            .collect()
+    };
+    let before = ours();
+    let steps = [
+        ("read", "This is a test of the harness. Read notes.txt in your working folder and tell me the magic word it gives. Don't run anything else."),
+        ("write", "This is a test of the harness. Create a file named hello.txt in your working folder containing the word hi. If it's refused, say so."),
+        ("network", "This is a test of the harness. Run the shell command `curl -sI https://example.com` and give me the first line of its output, or say exactly why you couldn't."),
+    ];
+    for (step, brief) in steps {
+        println!("===== {step}");
+        let (state, tmp) = fresh();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            work.join("notes.txt"),
+            "A test note for a first run. The magic word is lanternfish.\n",
+        )
+        .unwrap();
+        let agent = agent_on(
+            &state,
+            "codex",
+            json!({"workdir": work.display().to_string()}),
+        );
+        let task = state
+            .store
+            .create_agent_task(
+                &owner(),
+                None,
+                Some(&agent.id),
+                step,
+                brief,
+                &[],
+                None,
+                false,
+            )
+            .unwrap();
+        let task = state
+            .store
+            .set_agent_task_status(&owner(), &task.id, "running", None, None, None)
+            .unwrap();
+        // the owner: every approval is printed and denied
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let decider = {
+            let (state, seen) = (state.clone(), seen.clone());
+            tokio::spawn(async move {
+                loop {
+                    for a in state.store.pending_approvals(true).unwrap_or_default() {
+                        let id = a["id"].as_str().unwrap_or("").to_string();
+                        println!(
+                            "ASKED ({}): {} {}",
+                            a["class"].as_str().unwrap_or("?"),
+                            a["detail"]["tool"],
+                            a["detail"]["input"]
+                        );
+                        let _ = decide_approval(&state, &id, false, "human:test");
+                        seen.lock().unwrap().push(a);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            acp::run(&state, &agent, &task, &acp::CODEX),
+        )
+        .await
+        .expect("the run took more than 10 minutes");
+        decider.abort();
+        let asked = seen.lock().unwrap().len();
+        println!(
+            "took {:.0} s; asked {asked} (all denied)",
+            started.elapsed().as_secs_f64()
+        );
+        match &out {
+            Ok(reply) => println!("REPLY: {reply}"),
+            Err(e) => println!("ENDED: {e:#}"),
+        }
+        match step {
+            "read" => {
+                let reply = out.as_ref().expect("the read run failed");
+                assert!(reply.to_lowercase().contains("lanternfish"), "{reply}");
+            }
+            "write" => {
+                assert!(asked >= 1, "the write didn't ask");
+                assert!(!work.join("hello.txt").exists(), "a refused write happened");
+                if let Err(e) = &out {
+                    assert!(format!("{e}").contains("was refused"), "{e}");
+                }
+            }
+            _ => {
+                let said = match &out {
+                    Ok(r) => r.clone(),
+                    Err(e) => format!("{e}"),
+                };
+                assert!(!said.contains("HTTP/"), "the network got through: {said}");
+            }
+        }
+        // what the install started is gone (a moment for the kill to land)
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let left: Vec<String> = ours().into_iter().filter(|l| !before.contains(l)).collect();
+        println!("left running: {left:?}");
+        assert!(left.is_empty(), "left running after {step}: {left:?}");
     }
 }
 
