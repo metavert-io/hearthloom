@@ -8,7 +8,7 @@ pin release tags, never a branch.
 
 ## Unreleased
 
-A node's database moves from schema v81 to v82 when it first starts.
+A node's database moves from schema v81 to v83 when it first starts.
 
 ### Added
 - **Agent recipes.** A recipe is a task or standing order you fill in each
@@ -21,6 +21,15 @@ A node's database moves from schema v81 to v82 when it first starts.
   **Make it** makes exactly that, decided like any task: a recipe grants
   nothing, and an action the agent's rules never allow refuses it. Only
   you write recipes; an agent's edit turns one back into a plain note.
+- **Embers that bring recipes and skills.** An ember's manifest can list
+  agent recipes and Agent Skills (`contributes`); one that carries only
+  that text installs with no key. Nothing it brings reaches an agent until
+  you adopt it, at the text it holds now (☰ → Agents, `hearthloom ember
+  adopt`); an update shows a diff of the text, and a changed text needs
+  adopting again. A task from an ember's recipe is its publisher's words:
+  every action it takes asks you first, and it makes no standing order —
+  unless the ember is signed with a publisher key you registered as your
+  own (`hearthloom ember own-keys`). The schema moves on to v83.
 - **Acceptance checks.** A task or standing order can carry checks, fixed
   when it's made: a file its run must leave in its working folder, not
   empty, and questions for you. When a run ends well its node checks the

@@ -91,7 +91,7 @@ pub use checks::{merge_results, CheckResult, TaskChecks};
 pub use clearance::{
     agent_id_shaped, board_check, board_shaped, flow_check, talk_shaped, Channel, Clearance,
     ContentLabel, MemoryLevel, ReadAccess, ResolvedClearance, WrittenUnder, AGENT_WORDS,
-    BOARD_WORDS, OWNER_WORDS, READ_IN_PLACE, TALK_OWNER,
+    BOARD_WORDS, OWNER_WORDS, PACKAGE_WORDS, READ_IN_PLACE, TALK_OWNER,
 };
 pub use compartments::{
     check_compartments, enter_area_filter, enter_compartments, Compartment, CompartmentFilter,
@@ -146,7 +146,7 @@ pub use photo::{
     keys_hash as photo_keys_hash, photo_day_lines, photos_missing, HeldPhoto, PhotoDayRecord,
     PhotoPointIn, StoredPhotoPoint,
 };
-pub use plugins::PluginRow;
+pub use plugins::{Contribution, ContributionIn, PluginRow};
 pub use privacy::{rules_match_text, PrivacyRule, PrivateMemory};
 pub use provenance::{others_words, trust_for, Hop, Origin, OTHERS_WORDS_SOURCES};
 pub use quarantine::{outside_proposal, QuarantineEntry, PROPOSAL_KINDS};
@@ -387,7 +387,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 82;
+const SCHEMA_VERSION: i64 = 83;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3127,6 +3127,31 @@ impl Store {
                     ("orders", "recipe", "TEXT"),
                     ("orders", "checks", "TEXT"),
                 ],
+            )?;
+        }
+        if version < 83 {
+            // v83 (0.5.102): what an installed ember contributes besides a
+            // program — recipes and skills, as text — each with its content
+            // hash and whether the owner ADOPTED it at that hash (store
+            // plugins.rs `ember_contributions`). Node-local, as the
+            // `plugins` row it belongs to: an ember is installed per node,
+            // and so is what it brings and what the owner let through. A
+            // change of text is a new hash, which no adoption names.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS ember_contributions (
+                     ember TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     item TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     digest TEXT NOT NULL,
+                     body TEXT NOT NULL,
+                     signed_by TEXT,
+                     adopted_digest TEXT,
+                     adopted_at TEXT,
+                     adopted_agents TEXT NOT NULL DEFAULT '[]',
+                     updated_at TEXT NOT NULL,
+                     PRIMARY KEY (ember, kind, item)
+                 );",
             )?;
         }
         if version < SCHEMA_VERSION {

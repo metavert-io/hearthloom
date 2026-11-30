@@ -144,6 +144,9 @@ async function load() {
       data.boards = (boards.boards || []).map((b) => b.board);
       // agent recipes and the latest tasks' checks (0.5.102)
       data.recipes = (await api("/v1/agents/recipes").catch(() => ({ recipes: [] }))).recipes || [];
+      // what installed embers bring (0.5.102): their skills are listed here,
+      // their recipes with the others
+      data.contributions = (await api("/v1/plugins/contributions").catch(() => ({ contributions: [] }))).contributions || [];
       data.checks = (await api("/v1/agents/checks").catch(() => ({ tasks: [] }))).tasks || [];
     }
   } catch (err) {
@@ -433,8 +436,42 @@ function recipeForm(r) {
   </div>`;
 }
 
+// One of an ember's recipes or skills (0.5.102): its publisher's words,
+// read in full before it's adopted at that text. Only an adopted one
+// reaches an agent; a task from it asks before every action unless it's
+// signed with your own publisher key.
+const itemOf = (r) => r.id.slice(`ember:${r.ember}:`.length);
+function adoptControls(ember, kind, item, adopted, text) {
+  return adopted
+    ? `<button class="btn btn-quiet contribution-adopt" data-ember="${esc(ember)}" data-kind="${esc(kind)}"
+        data-item="${esc(item)}" data-adopt="0">let go</button>`
+    : `<details class="meta"><summary>read it to adopt it</summary><pre>${marked(text || "")}</pre>
+        <button class="btn contribution-adopt" data-ember="${esc(ember)}" data-kind="${esc(kind)}"
+          data-item="${esc(item)}" data-adopt="1">adopt this text</button></details>`;
+}
+function skillsCard() {
+  const skills = (data.contributions || []).filter((c) => c.kind === "skill");
+  if (!skills.length) return "";
+  return `<div class="section-title" style="margin-top:var(--s4)">skills from your embers</div>
+    ${skills.map((s) => `<div class="card"><div class="task-row" style="align-items:baseline; flex-wrap:wrap">
+      <b>${esc(s.title)}</b><span class="meta">from ${esc(s.ember)}${s.owners_own ? " · signed with your own key" : ""}
+      · ${s.adopted ? "adopted" : "not adopted"}</span></div>
+      ${adoptControls(s.ember, "skill", s.item, s.adopted, s.body)}</div>`).join("")}`;
+}
 function recipesCard() {
   const rows = (data.recipes || []).map((r) => {
+    if (r.ember && !r.problem) {
+      const from = `<p class="meta">from the ember <b>${esc(r.ember)}</b> — ${r.owners_own
+        ? "signed with your own publisher key: your own words"
+        : "its publisher's words: a task from it asks before every action"} · ${r.adopted ? "adopted" : "not adopted"}</p>`;
+      const open = ui.recipeOpen === r.id;
+      return `<div class="card recipe" data-recipe="${esc(r.id)}">
+        <div class="task-row" style="align-items:baseline; flex-wrap:wrap"><b>${esc(r.title)}</b>
+          <span class="meta">${esc(r.summary || "")}</span>
+          ${r.adopted ? `<button class="btn btn-quiet recipe-use">${open ? "close" : "use…"}</button>` : ""}</div>
+        ${from}${adoptControls(r.ember, "recipe", itemOf(r), r.adopted, r.text)}
+        ${open && r.adopted ? recipeForm(r) : ""}</div>`;
+    }
     if (r.problem) {
       return `<div class="card recipe" data-recipe="${esc(r.id)}"><b>${esc(r.title)}</b>
         <p class="meta">This recipe can't be read: ${esc(r.problem)}. Fix it in Notes.</p></div>`;
@@ -458,7 +495,7 @@ function recipesCard() {
     : `<button class="btn btn-quiet" id="recipe-new">new recipe…</button>`;
   return `${rows || `<p class="meta">No recipes yet. A recipe is a task or standing order you fill in each time:
     fields, what it asks for, how to check the work. Only you write them.</p>`}
-    ${create}<p class="meta" id="recipe-note" hidden></p>`;
+    ${create}<p class="meta" id="recipe-note" hidden></p>${skillsCard()}`;
 }
 
 /* ————— checks (0.5.102): what a run was to leave, answered by its host
@@ -573,6 +610,19 @@ function wireRecipes(body) {
       say(`couldn't save it: ${e.message}`);
     }
   });
+  body.querySelectorAll(".contribution-adopt").forEach((btn) => btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      await apiPost(`/v1/plugins/${encodeURIComponent(btn.dataset.ember)}/adopt`, {
+        kind: btn.dataset.kind, item: btn.dataset.item, adopt: btn.dataset.adopt === "1",
+      });
+      await load();
+      say(btn.dataset.adopt === "1" ? "✓ adopted at this text" : "✓ let go — it reaches no agent now");
+    } catch (e) {
+      btn.disabled = false;
+      say(`couldn't change it: ${e.message}`);
+    }
+  }));
   body.querySelectorAll(".check-answer").forEach((btn) => btn.addEventListener("click", async () => {
     btn.disabled = true;
     try {

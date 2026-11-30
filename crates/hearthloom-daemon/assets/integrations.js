@@ -1197,13 +1197,24 @@ async function paintPlugins(host) {
     list(c.publish_removed, "no longer publishes");
     list(c.pages_added, "new dashboard pages");
     list(c.pages_removed, "pages removed");
+    list(c.contributions_added, "new recipes or skills");
+    list(c.contributions_removed, "recipes or skills gone");
     if (c.new_program) rows.push("<b>it now starts a program on this machine</b>");
     if (c.program_removed) rows.push("it no longer starts a program here");
     const review = (c.needs_review || []).length
       ? `<p class="meta"><b>Needs your OK:</b> ${c.needs_review.map(esc).join("; ")}.</p>` : "";
+    const diffs = (c.contributions_changed || []).map((d) => `<details class="meta"><summary>text changed in
+      <code>${esc(d.item)}</code>${d.adopted ? " — you adopted the old text, so it isn't adopted any more" : ""}</summary>
+      <pre>${esc((d.diff || []).join("\n"))}</pre></details>`).join("");
     return `<p class="meta">changes from the installed version: ${
-      rows.length ? rows.join(" \u00b7 ") : "nothing it may do or show changes"}</p>${review}`;
+      rows.length ? rows.join(" \u00b7 ") : "nothing it may do or show changes"}</p>${diffs}${review}`;
   };
+  // What a package brings besides a program (0.5.102): its recipes and
+  // skills, text in full — none reaches an agent until you adopt it.
+  const contributionsBlock = (items) => (items || []).length ? `<p class="meta">it brings
+      ${items.length} recipe${items.length > 1 ? "s and skills" : " or skill"} — none reaches an agent until you
+      adopt it on the Agents page:</p>${items.map((i) => `<details class="meta"><summary>${esc(i.kind)}
+      <b>${esc(i.title)}</b> <code>${esc(i.item)}</code></summary><pre>${esc(i.body)}</pre></details>`).join("")}` : "";
   const approveAndInstall = (info, path) => {
     // the human gate: what it can see, then one deliberate click
     const scopes = info.scopes || info.requested_scopes || [];
@@ -1228,6 +1239,7 @@ async function paintPlugins(host) {
       ${scopes.includes("mail.watch") ? `<p class="meta">With <b>mail.watch</b> it sees the mail its watches match: who sent it, the subject and the first 300 characters, unless you change that (<code>hearthloom mail embers</code>). Private mail never reaches it.</p>` : ""}
       ${scopes.includes("mail.draft") ? `<p class="meta">With <b>mail.draft</b> it can leave a reply in your Gmail Drafts to mail its watches matched, to the sender only, up to 20 a day. Nothing is sent: you review and send it yourself.</p>` : ""}
       ${changesBlock(info.changes)}
+      ${contributionsBlock(info.contributions)}
       ${(info.publishes || []).length ? `<p class="meta">it will publish ${
         info.publishes.length === 1 ? "this file" : "these files"} openly at your address (anyone can read ${
         info.publishes.length === 1 ? "it" : "them"}): ${

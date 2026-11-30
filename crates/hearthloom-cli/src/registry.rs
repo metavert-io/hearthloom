@@ -533,6 +533,7 @@ impl Registry {
             bytes: bytes.to_vec(),
             scopes,
             publisher,
+            key_id: key_id.to_string(),
             reviewed,
             requires_host,
         })
@@ -567,6 +568,10 @@ impl Registry {
                 signed.join(", ")
             );
         }
+        let mut staged = staged;
+        if !v.key_id.is_empty() {
+            staged["signed_by"] = json!(v.key_id);
+        }
         Ok(staged)
     }
 
@@ -576,10 +581,12 @@ impl Registry {
             .get("path")
             .and_then(|x| x.as_str())
             .ok_or_else(|| anyhow!("staging failed: {staged}"))?;
+        // the key this CLI verified the release under, so the node can tell
+        // the owner's own embers (their publisher keys) from others'
         let res = client
             .post(
                 "/v1/plugins/install",
-                &json!({"path": path, "scopes": granted}),
+                &json!({"path": path, "scopes": granted, "signed_by": staged.get("signed_by")}),
             )
             .await?;
         let field = |k: &str, from: &Value| {
@@ -827,6 +834,8 @@ struct Verified {
     bytes: Vec<u8>,
     scopes: Vec<String>,
     publisher: String,
+    /// The publisher key the release's signature was checked with.
+    key_id: String,
     reviewed: bool,
     requires_host: Option<String>,
 }

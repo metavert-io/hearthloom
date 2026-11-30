@@ -145,6 +145,8 @@ pub const TABLE_CLASSES: &[(&str, TableClass)] = &[
     ("notifications", TableClass::Exported),
     ("plugins", TableClass::Exported),
     ("plugin_kv", TableClass::Exported),
+    // v83: what an ember brings (recipes, skills) and what the owner adopted
+    ("ember_contributions", TableClass::Exported),
     ("extraction_verdicts", TableClass::Exported),
     ("syslog", TableClass::Exported),
     ("goal_projects", TableClass::Exported),
