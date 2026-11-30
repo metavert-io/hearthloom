@@ -134,51 +134,80 @@ impl Registry {
         let (snapshot, removals, public_keys, refused) = {
             use hearthloom_daemon::registry_trust::{self as trust, KeyStanding};
             let doc = well_known_doc.clone().unwrap_or_default();
+            // a signed file discovery names: Ok(None) when it names none (an
+            // older registry), Err when it names one that can't be read
             let fetch = |field: &'static str| {
-                let url = doc
-                    .get(field)
-                    .and_then(|v| v.as_str())
-                    .filter(|u| hearthloom_daemon::registry_client::same_origin(u, &root))
-                    .map(String::from);
+                let url = doc.get(field).and_then(|v| v.as_str()).map(String::from);
+                let root = root.clone();
                 let http = http.clone();
                 async move {
-                    match url {
-                        Some(url) => match http.get(&url).send().await {
-                            Ok(res) if res.status().is_success() => res.json::<Value>().await.ok(),
-                            _ => None,
-                        },
-                        None => None,
+                    let Some(url) = url else {
+                        return Ok::<_, String>(None);
+                    };
+                    if !hearthloom_daemon::registry_client::same_origin(&url, &root) {
+                        return Err(format!("it names its {field} file on another address"));
                     }
+                    let res = http
+                        .get(&url)
+                        .send()
+                        .await
+                        .map_err(|_| format!("its {field} file couldn't be read"))?;
+                    if !res.status().is_success() {
+                        return Err(format!("its {field} file couldn't be read"));
+                    }
+                    let bytes = res.bytes().await.map_err(|e| e.to_string())?.to_vec();
+                    let value: Value = serde_json::from_slice(&bytes)
+                        .map_err(|_| format!("its {field} file isn't JSON"))?;
+                    Ok(Some((bytes, value)))
                 }
             };
             let now = chrono::Utc::now();
             match &standing {
                 KeyStanding::PinnedRoot(keys) => {
                     let snapshot = match fetch("snapshot").await {
-                        Some(d) => trust::verify_snapshot(&d, &keys.snapshot, &root, None, now)
-                            .map_err(|e| format!("{e:#}")),
-                        None => Err("it publishes no snapshot this CLI can read".to_string()),
+                        Ok(Some((_, d))) => {
+                            trust::verify_snapshot(&d, &keys.snapshot, &root, None, now)
+                                .map_err(|e| format!("{e:#}"))
+                        }
+                        Ok(None) => Err("it publishes no snapshot".to_string()),
+                        Err(e) => Err(e),
                     };
                     let removals = match fetch("revocations").await {
-                        Some(d) => trust::verify_revocations(&d, &keys.approval, &root)
-                            .map_err(|e| format!("{e:#}")),
-                        None => Err("it publishes no removals list this CLI can read".to_string()),
+                        Ok(Some((bytes, d))) => {
+                            let vouched = match &snapshot {
+                                Ok(s) => s
+                                    .vouches("revocations.json", &bytes)
+                                    .map_err(|e| format!("{e:#}")),
+                                Err(_) => Ok(()),
+                            };
+                            vouched.and_then(|_| {
+                                trust::verify_revocations(&d, &keys.approval, &root)
+                                    .map_err(|e| format!("{e:#}"))
+                            })
+                        }
+                        Ok(None) => Err("it publishes no removals list".to_string()),
+                        Err(e) => Err(e),
                     };
                     let refused = snapshot.as_ref().err().or(removals.as_ref().err()).cloned();
                     (snapshot.ok(), removals.ok(), keys.approval.clone(), refused)
                 }
                 KeyStanding::PinnedKey => {
                     let keys: Vec<String> = countersign_key.iter().cloned().collect();
-                    let removals = match fetch("revocations").await {
-                        Some(d) => trust::verify_revocations(&d, &keys, &root).ok(),
-                        None => None,
-                    };
-                    (None, removals, keys, None)
+                    // under a pin, removals the registry names must verify
+                    match fetch("revocations").await {
+                        Ok(Some((_, d))) => match trust::verify_revocations(&d, &keys, &root) {
+                            Ok(r) => (None, Some(r), keys, None),
+                            Err(e) => (None, None, keys, Some(format!("{e:#}"))),
+                        },
+                        Ok(None) => (None, None, keys, None),
+                        Err(e) => (None, None, keys, Some(e)),
+                    }
                 }
                 KeyStanding::Unpinned => {
                     (None, None, countersign_key.iter().cloned().collect(), None)
                 }
-                KeyStanding::Refused(_) => (None, None, Vec::new(), None),
+                // a pinned registry whose keys don't check out: nothing from it
+                KeyStanding::Refused(why) => (None, None, Vec::new(), Some(why.clone())),
             }
         };
         if matches!(

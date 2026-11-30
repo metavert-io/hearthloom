@@ -383,18 +383,38 @@ pub struct RegistryChecks {
     pub hosted_keys: Vec<String>,
 }
 
-async fn signed_file(root: &str, doc: &Value, field: &str) -> Option<Value> {
-    let url = doc.get(field).and_then(|v| v.as_str())?;
+/// A signed registry file discovery names (on the registry's own origin):
+/// None when discovery names none — an older registry; Err when it names
+/// one that can't be read or parsed.
+async fn signed_file(root: &str, doc: &Value, field: &str) -> Result<Option<(Vec<u8>, Value)>> {
+    let Some(url) = doc.get(field).and_then(|v| v.as_str()) else {
+        return Ok(None);
+    };
     if !same_origin(url, root) {
-        return None;
+        bail!("the registry names its {field} file on another address");
     }
-    match http().get(url).send().await {
-        Ok(res) if res.status().is_success() => res.json::<Value>().await.ok(),
-        _ => None,
+    let res = http()
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| anyhow!("the registry's {field} file couldn't be read"))?;
+    if !res.status().is_success() {
+        bail!(
+            "the registry's {field} file couldn't be read ({})",
+            res.status()
+        );
     }
+    let bytes = res.bytes().await?.to_vec();
+    let value = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow!("the registry's {field} file isn't JSON"))?;
+    Ok(Some((bytes, value)))
 }
 
-/// Load and check a registry's snapshot and removals for an install.
+/// Load and check a registry's snapshot and removals for an install. A
+/// registry whose keys don't check out (a pinned root or key that doesn't
+/// verify) is refused outright; one pinned by its root must publish both
+/// files; under any pin, removals it names must verify, never go back in
+/// version, and (with a snapshot) match it.
 pub async fn registry_checks(
     state: &AppState,
     root: &str,
@@ -403,18 +423,31 @@ pub async fn registry_checks(
 ) -> Result<RegistryChecks> {
     use crate::registry_trust::{self as trust, KeyStanding};
     let root = root.trim_end_matches('/');
+    if let KeyStanding::Refused(why) = standing {
+        bail!("this registry's keys don't check out here: {why} — refusing");
+    }
     let discovered: Vec<String> = counter_sign_key(doc).into_iter().collect();
+    // hosted approvals: the hosted provider's own key — the pinned one when
+    // set; else, as before, the key an unpinned/pinned-key registry names
+    let pin: Vec<String> = trust::configured_pin().into_iter().collect();
     let (public_keys, hosted_keys, snapshot_keys, root_pinned) = match standing {
         KeyStanding::PinnedRoot(keys) => (
             keys.approval.clone(),
-            Vec::new(),
+            pin.clone(),
             keys.snapshot.clone(),
             true,
         ),
-        KeyStanding::PinnedKey | KeyStanding::Unpinned => {
-            (discovered.clone(), discovered.clone(), Vec::new(), false)
-        }
-        KeyStanding::Refused(_) => (Vec::new(), Vec::new(), Vec::new(), false),
+        KeyStanding::PinnedKey | KeyStanding::Unpinned => (
+            discovered.clone(),
+            if pin.is_empty() {
+                discovered.clone()
+            } else {
+                pin.clone()
+            },
+            Vec::new(),
+            false,
+        ),
+        KeyStanding::Refused(_) => unreachable!("refused above"),
     };
     let mut saved: Value = state
         .store
@@ -422,11 +455,13 @@ pub async fn registry_checks(
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str(&raw).ok())
+        .filter(|v: &Value| v.is_object())
         .unwrap_or_else(|| json!({}));
     let snapshot = if root_pinned {
-        let doc = signed_file(root, doc, "snapshot").await.ok_or_else(|| {
-            anyhow!("the registry publishes no snapshot this node can read — refusing")
-        })?;
+        let (_, doc) = signed_file(root, doc, "snapshot")
+            .await
+            .map_err(|e| anyhow!("{e:#} — refusing"))?
+            .ok_or_else(|| anyhow!("the registry publishes no snapshot — refusing"))?;
         let snapshot = trust::verify_snapshot(
             &doc,
             &snapshot_keys,
@@ -436,9 +471,6 @@ pub async fn registry_checks(
         )
         .map_err(|e| anyhow!("{e:#} — refusing"))?;
         saved["snapshot"] = json!(snapshot.version);
-        let _ = state
-            .store
-            .set_consolidation_state(&trust_state_key(root), &saved.to_string());
         Some(snapshot)
     } else {
         None
@@ -452,18 +484,37 @@ pub async fn registry_checks(
     let revocations = if removal_keys.is_empty() {
         None
     } else {
-        match signed_file(root, doc, "revocations").await {
-            Some(file) => match trust::verify_revocations(&file, &removal_keys, root) {
-                Ok(r) => Some(r),
-                Err(e) if root_pinned => bail!("{e:#} — refusing"),
-                Err(_) => None,
-            },
-            None if root_pinned => {
-                bail!("the registry publishes no removals list this node can read — refusing")
+        match signed_file(root, doc, "revocations")
+            .await
+            .map_err(|e| anyhow!("{e:#} — refusing"))?
+        {
+            Some((bytes, file)) => {
+                if let Some(snapshot) = &snapshot {
+                    snapshot
+                        .vouches("revocations.json", &bytes)
+                        .map_err(|e| anyhow!("{e:#} — refusing"))?;
+                }
+                let removals = trust::verify_revocations(&file, &removal_keys, root)
+                    .map_err(|e| anyhow!("{e:#} — refusing"))?;
+                if let Some(last) = saved.get("removals").and_then(|v| v.as_u64()) {
+                    if removals.version < last {
+                        bail!(
+                            "the registry's removals list went back from version {last} to {} — refusing",
+                            removals.version
+                        );
+                    }
+                }
+                saved["removals"] = json!(removals.version);
+                Some(removals)
             }
+            None if root_pinned => bail!("the registry publishes no removals list — refusing"),
+            // an older registry that publishes none
             None => None,
         }
     };
+    let _ = state
+        .store
+        .set_consolidation_state(&trust_state_key(root), &saved.to_string());
     Ok(RegistryChecks {
         snapshot,
         revocations,

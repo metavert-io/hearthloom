@@ -457,7 +457,7 @@ pub fn verify_snapshot(
 ) -> Result<Snapshot> {
     let payload = verify_envelope(doc, SNAPSHOT_TYPE, snapshot_keys)?;
     if let Some(named) = payload.get("registry").and_then(|v| v.as_str()) {
-        if named.trim_end_matches('/') != registry.trim_end_matches('/') {
+        if !hearthloom_core::registry::same_registry(named, registry) {
             bail!("the registry's snapshot is for {named}, not {registry}");
         }
     }
@@ -547,7 +547,7 @@ impl Revocations {
 pub fn verify_revocations(doc: &Value, keys: &[String], registry: &str) -> Result<Revocations> {
     let payload = verify_envelope(doc, REVOCATIONS_TYPE, keys)?;
     if let Some(named) = payload.get("registry").and_then(|v| v.as_str()) {
-        if named.trim_end_matches('/') != registry.trim_end_matches('/') {
+        if !hearthloom_core::registry::same_registry(named, registry) {
             bail!("the registry's removals are for {named}, not {registry}");
         }
     }
