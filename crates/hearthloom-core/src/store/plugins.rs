@@ -1,8 +1,8 @@
 //! The LOCAL plugin registry (v42) — which plugins are installed on
 //! THIS node, what the user actually granted them, and their KV store.
-//! This is not a marketplace: distribution/signing is deferred to
-//! the provisioner (docs/plugins.md); install here means "the user pointed
-//! at a package directory and approved its scopes".
+//! Where a package came from (a folder, a zip, a verified registry
+//! release) is the daemon's business (plugins.rs, registry_client.rs);
+//! a row here means the owner approved its scopes.
 //!
 //! Two tables, both exported:
 //! - `plugins` — one row per installed plugin: the manifest as

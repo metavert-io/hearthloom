@@ -6,8 +6,9 @@ the same thing; on the wire and on disk the identifiers say `plugins`
 (routes like `/v1/plugins`, the `~/.hearthloom/plugins/` directory) and
 those are frozen — the brand is embers, the protocol is plugins.
 
-A practical guide for third-party developers. Everything here shipped in
-Hearthloom 0.5.11; the architecture rationale lives in
+A practical guide for third-party developers. Embers shipped in
+Hearthloom 0.5.11; what came later names the host version it needs (ask
+for it with `requires.host`). The architecture rationale lives in
 `docs/plugins.md`. The reference plugin is
 [hpresence](https://github.com/metavert-io/hpresence) — a complete working
 example in about 500 lines with no SDK and one dependency.
@@ -389,10 +390,15 @@ With `notify`: `POST /v1/notifications` — your origin is forced to
 `plugin:<your-key-name>`; you cannot impersonate the system or another
 plugin. Links must pass the node's allowlist.
 
-With `read`: most `GET /v1/*` surfaces (search, recall, traverse,
-day, stats, timeline, entities…). Denied regardless: auth, keys,
-export, users, vault, plugins admin, sync, peering, provisioner,
-privacy, integrations, monitoring.
+With `read`: the record's read routes — search, recall, traverse,
+entities, episodes, the timeline and its views (Galaxy, Atlas, Ribbons,
+on this day), Memories, connections, stats, the Desk (tasks, notes,
+goals, templates, Projects), the self-model, metrics and the ingest
+audit — and nothing else (host 0.5.102: a list of what an ember may
+read, so a route added later stays closed until it is listed). Never the
+owner's views: keys, export, the vault, sync and peering, agents, orders,
+boards, Ask, mail, the calendar, mounted sources, sharing, the change log,
+the node list, retirements, repairs, review queues, spend.
 
 ### Writing episodes
 

@@ -1777,9 +1777,10 @@ are decided but not built:
   minted with trust `agent` regardless of what they summarised. Nothing
   carries the lowest input trust forward (their recorded inputs are shown
   under "How it got here").
-- Git commits stay `self` whoever wrote them: telling the user's commits
-  from a collaborator's needs an author check against the claimed
-  identities. Episodes that reached a node by sync before v61 have no
+- Git commits are stored as `imported` (v73 relabelled the ones an
+  earlier build stored as `self`): whose words a commit is gets decided
+  when it's read, by the owner's "this source is mine" list and the
+  commit's author check (see THIS SOURCE IS MINE in CLAUDE.md). Episodes that reached a node by sync before v61 have no
   origin beyond the node that sent them; the origin node knows, but no
   leg back-fills it.
 - Ask's conversation is one growing string, so only the system prompt

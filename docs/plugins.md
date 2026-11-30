@@ -12,11 +12,17 @@ distribution deliberately deferred. What shipped, beyond this design:
 - **v42**: `plugins` registry (installed manifests, GRANTED scopes, PAT
   binding, enabled) + `plugin_kv` (daemon-mediated storage; watermarked).
 - **Package format**: a dir (or zip) of `hearthember.json` + `bin/<os>`
-  + `ui/`. Install is LOCAL-ONLY (Integrations → plugins → review the
-  requested scopes → grant): **no central index, no CLI installer, no
-  signature verification** — that whole layer is a provisioner's, later,
-  against this package format (Jon 2026-07-20). `signature` stays a
-  reserved manifest field.
+  + `ui/`. Installed from a folder or zip (Integrations → embers, or
+  `hearthloom ember install <path>`), or by name from a configured
+  **registry** (any server speaking the registry protocol; off by
+  default): the CLI and the node check the release's sha256, the
+  publisher's Ed25519 signature and, when present, the registry's
+  counter-signature, and hosted nodes take only counter-signed packages.
+  Signatures live on the registry's release record, not in the manifest:
+  the manifest has no `signature` field (nor the `kind` or capability
+  strings sketched below). The 2026-07-20 status said "no central index,
+  no CLI installer, no signature verification"; all three shipped since
+  (0.5.71–0.5.84).
 - **Self-storage**: `/v1/plugins/self/kv/*` + `/files/*` → the daemon
   writes under `~/.hearthloom/plugins/<name>/` (law #4 intact). Exported
   (minus each plugin's `key` file — carved out in export.rs::walk).
