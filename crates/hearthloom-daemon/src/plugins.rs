@@ -909,6 +909,7 @@ pub const EMBER_READABLE: &[&str] = &[
     "/v1/atlas",
     "/v1/browse",
     "/v1/connections",
+    "/v1/relationships",
     "/v1/stats",
     "/v1/version",
     "/v1/health",
@@ -927,9 +928,14 @@ pub const EMBER_READABLE: &[&str] = &[
     "/v1/ingest/recent",
 ];
 
-/// Inside a readable prefix, still not an ember's: the vault's own list of
-/// notes.
-pub const EMBER_UNREADABLE_WITHIN: &[&str] = &["/v1/notes/vaulted"];
+/// Inside a readable prefix, still not an ember's.
+pub const EMBER_UNREADABLE_WITHIN: &[&str] = &[
+    "/v1/notes/vaulted",
+    // the journal's copies of deleted tasks and the vault's counts per
+    // origin: the owner's (their handlers check, 0.5.102)
+    "/v1/tasks/deleted",
+    "/v1/notes/origins",
+];
 
 /// `path` is `prefix` or below it, on a segment boundary (`/v1/notes`
 /// covers `/v1/notes/x`, never `/v1/notesx`).
@@ -978,9 +984,6 @@ pub fn plugin_route_allowed(path: &str, method: &str, scopes: &[String]) -> bool
     false
 }
 
-/// The chrome contributions of enabled plugins, shaped for app.js:
-/// nav entries, Visualize items, hamburger items, Desk widgets. Pages
-/// resolve to /plugins/<name>/ui/<page> inside the sandbox host.
 /// The pages a manifest puts in the dashboard, as `placement: page` (one
 /// nav entry, then each list's entries) — what an upgrade adds or drops.
 fn ui_pages(manifest: &Manifest) -> Vec<String> {
@@ -1060,8 +1063,12 @@ pub fn changes(installed: Option<&hearthloom_core::store::PluginRow>, new: &Mani
             return out;
         }
     };
-    let ran = launch_entry(&old).is_some();
-    let runs = launch_entry(new).is_some();
+    // a program it runs HERE: a launch entry for this machine, and a
+    // placement that lets it run on this node (`install_from_dir` starts
+    // one only so) — a `cloud` ember carrying a Mac binary runs nothing on
+    // the Mac until its placement changes
+    let ran = launch_entry(&old).is_some() && old.placement_allows_here();
+    let runs = launch_entry(new).is_some() && new.placement_allows_here();
     out.new_program = runs && !ran;
     out.program_removed = ran && !runs;
     let paths = |m: &Manifest| m.publish.iter().map(|p| p.path.clone()).collect::<Vec<_>>();
@@ -1084,6 +1091,9 @@ pub fn changes(installed: Option<&hearthloom_core::store::PluginRow>, new: &Mani
     out
 }
 
+/// The chrome contributions of enabled plugins, shaped for app.js:
+/// nav entries, Visualize items, hamburger items, Desk widgets. Pages
+/// resolve to /plugins/<name>/ui/<page> inside the sandbox host.
 pub fn ui_contributions(state: &AppState) -> Result<Value> {
     let mut nav = Vec::new();
     let mut visualize = Vec::new();
@@ -1141,9 +1151,6 @@ pub fn ui_contributions(state: &AppState) -> Result<Value> {
     }))
 }
 
-/// Extract an uploaded package zip into plugins/.staging/<uuid>/ and
-/// return the directory holding the manifest (the zip may nest one
-/// top-level folder). Blocking: call from spawn_blocking.
 /// Zip a package folder in memory (what `hearthloom ember install <folder>`
 /// uploads): every regular file under `dir`, relative paths, deflated.
 /// Hidden files and folders (`.git`, `.DS_Store`) are left out.
@@ -1187,10 +1194,37 @@ pub fn pack_dir(dir: &Path) -> Result<Vec<u8>> {
     Ok(writer.finish()?.into_inner())
 }
 
+/// How long a staged package waits for its install: one never installed
+/// (the owner said no, a script stopped) is swept after this.
+const STAGED_KEEP: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Remove staged packages older than `STAGED_KEEP` (each stage sweeps).
+fn sweep_staging(root: &Path) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STAGED_KEEP);
+        if old && entry.file_type().is_ok_and(|k| k.is_dir()) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Extract an uploaded package zip into plugins/.staging/<uuid>/ and
+/// return the directory holding the manifest (the zip may nest one
+/// top-level folder). Blocking: call from spawn_blocking. Staged packages
+/// older than an hour are swept first: an upload the owner then declined
+/// leaves nothing behind for long.
 pub fn stage_zip(state: &AppState, bytes: &[u8]) -> Result<PathBuf> {
-    let staging = plugins_root(state)
-        .join(".staging")
-        .join(uuid::Uuid::new_v4().simple().to_string());
+    let staging_root = plugins_root(state).join(".staging");
+    sweep_staging(&staging_root);
+    let staging = staging_root.join(uuid::Uuid::new_v4().simple().to_string());
     std::fs::create_dir_all(&staging)?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
     for i in 0..archive.len() {
@@ -1721,6 +1755,16 @@ mod tests {
         assert!(c.new_program);
         assert_eq!(c.publish_added, vec!["/.well-known/x.txt".to_string()]);
         assert_eq!(c.needs_review.len(), 2, "{c:?}");
+        // a program it carried but never ran here (placement cloud on this
+        // node) starts once its placement lets it: that needs review too
+        let cloud_only = json!({"protocol": 1, "name": "x", "version": "1", "scopes": ["read"],
+            "placement": "cloud", "launch": {"darwin": "bin/x", "linux": "bin/x"}});
+        let c = changes(
+            Some(&row(cloud_only, &["read"])),
+            &m(json!({"scopes": ["read"],
+            "placement": "any", "launch": {"darwin": "bin/x", "linux": "bin/x"}})),
+        );
+        assert!(c.new_program && !c.needs_review.is_empty(), "{c:?}");
         // what it held can't be read: fail closed
         let c = changes(
             Some(&row(json!("garbage"), &["read"])),

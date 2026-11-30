@@ -27,14 +27,22 @@ pin release tags, never a branch.
   button. An unattended upgrade (`--yes`) never takes a program where none
   ran or new public files without `--accept-changes` (exit 4,
   `needs_review`). Registry installs and `ember update` follow the
-  path-install rule: `--yes` grants only what `--grant` names (a first
-  install from a registry with `--yes` used to grant everything asked for,
-  and an update's wider scopes now wait for `--grant`).
-- **A registry package must ask for what its release signed.** A package
-  whose manifest names other scopes or another version than its signed
-  release is refused.
-- **Ember pages call only their node** (`connect-src 'self'`): a page's
-  script can no longer send what its key reads to another site.
+  path-install rule and exit codes: `--yes` grants only what `--grant`
+  names (a first install from a registry with `--yes` used to grant
+  everything asked for, and an update's wider scopes now wait for
+  `--grant`); an update settles each ember on its own.
+- **A registry package must be what its release signed**: a package whose
+  manifest gives another name, other scopes or another version than its
+  signed release is refused, on the CLI as on the node.
+- **Ember pages load and send only to their node**: fetches, scripts,
+  stylesheets, images, fonts, media and forms to another site are refused
+  (inline script and style still work). A page that loaded a script or
+  font from another site needs to carry it instead.
+- **A switched-off ember's key reaches nothing** until it's switched on
+  again.
+- **Two owner views need the owner**: the list of deleted tasks (it held
+  private ones) and the Privacy page's note counts were readable with any
+  `read` key.
 
 ## 0.5.101 — 2026-11-29
 

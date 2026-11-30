@@ -207,7 +207,7 @@ impl Registry {
         version: Option<String>,
         opts: &Approve,
         upgrade_host: bool,
-    ) -> Result<()> {
+    ) -> Result<i32> {
         if client.is_remote() {
             // remote node: IT stages and verifies (its cloud policy is
             // enforced server-side); we show scopes and approve.
@@ -218,10 +218,8 @@ impl Registry {
                 upgrade_host,
             )
             .await?;
-            let Some(granted) = Self::approve_remote(&staged, client, opts)? else {
-                bail!("not installed");
-            };
-            return Self::finish(client, &staged, &granted).await;
+            let answer = Self::approve_remote(&staged, client, opts, None)?;
+            return Self::settle(client, &staged, answer).await;
         }
         let ember = self
             .get(&format!("/embers/{name}"))
@@ -237,13 +235,39 @@ impl Registry {
         };
         let v = self.fetch_and_verify(name, &version).await?;
         Self::ensure_host(client, v.requires_host.as_deref(), upgrade_host).await?;
-        let staged = Self::upload(client, &v, &version).await?;
-        let Some(granted) =
-            Self::approve(&staged, &v.scopes, &v.publisher, v.trust_line(), "", opts)?
-        else {
-            bail!("not installed");
-        };
-        Self::finish(client, &staged, &granted).await
+        let staged = Self::upload(client, &v, name, &version).await?;
+        let answer = Self::approve(
+            &staged,
+            &v.scopes,
+            &v.publisher,
+            v.trust_line(),
+            "",
+            opts,
+            None,
+        )?;
+        Self::settle(client, &staged, answer).await
+    }
+
+    /// Act on an answer: install what was granted, and say what a script
+    /// can act on as the exit code an install from a path uses — 0 done, 3
+    /// done with scopes withheld, 4 nothing installed for want of an
+    /// approval (the text says what to add); a no at the prompt is an error.
+    async fn settle(client: &Client, staged: &Value, answer: Answer) -> Result<i32> {
+        match answer {
+            Answer::Grant { scopes, withheld } => {
+                Self::finish(client, staged, &scopes).await?;
+                Ok(if withheld.is_empty() {
+                    0
+                } else {
+                    crate::embers::EXIT_WITHHELD
+                })
+            }
+            Answer::Declined => bail!("not installed"),
+            Answer::NeedsApproval(why) => {
+                eprintln!("{why}");
+                Ok(crate::embers::EXIT_NEEDS_APPROVAL)
+            }
+        }
     }
 
     /// Check installed embers against the registry; update outdated
@@ -258,7 +282,7 @@ impl Registry {
         only: Option<String>,
         check: bool,
         opts: &Approve,
-    ) -> Result<()> {
+    ) -> Result<i32> {
         let installed = client.get("/v1/plugins", &[]).await?;
         let mut rows: Vec<Value> = installed
             .get("plugins")
@@ -273,7 +297,7 @@ impl Registry {
         }
         if rows.is_empty() {
             println!("no embers installed.");
-            return Ok(());
+            return Ok(0);
         }
         let mut outdated: Vec<(String, String, String, Vec<String>)> = Vec::new();
         for row in &rows {
@@ -333,7 +357,7 @@ impl Registry {
         }
         if outdated.is_empty() {
             println!("nothing to update.");
-            return Ok(());
+            return Ok(0);
         }
         if check {
             println!(
@@ -341,27 +365,64 @@ impl Registry {
                 outdated.len(),
                 if outdated.len() == 1 { "" } else { "s" }
             );
-            return Ok(());
+            return Ok(0);
         }
-        if client.is_remote() {
-            for (name, _have, latest, _held) in outdated {
-                let staged = self.remote_stage(client, &name, Some(latest)).await?;
-                match Self::approve_remote(&staged, client, opts)? {
-                    Some(granted) => Self::finish(client, &staged, &granted).await?,
-                    None => println!("  skipped {name}"),
+        // One ember that can't be updated never stops the rest: each is
+        // settled on its own, and the exit code is the worst of them (4
+        // over 3 over 0), as a script reads an install's.
+        let mut worst = 0;
+        let mut fold = |code: i32| {
+            if code == crate::embers::EXIT_NEEDS_APPROVAL || worst == 0 {
+                worst = worst.max(code);
+            }
+        };
+        for (name, _have, latest, held) in outdated {
+            let settled = async {
+                if client.is_remote() {
+                    let staged = self.remote_stage(client, &name, Some(latest)).await?;
+                    let answer = Self::approve_remote(&staged, client, opts, Some(&held))?;
+                    Self::settle_update(client, &staged, &name, answer).await
+                } else {
+                    let v = self.fetch_and_verify(&name, &latest).await?;
+                    let staged = Self::upload(client, &v, &name, &latest).await?;
+                    let answer = Self::approve(
+                        &staged,
+                        &v.scopes,
+                        &v.publisher,
+                        v.trust_line(),
+                        "",
+                        opts,
+                        Some(&held),
+                    )?;
+                    Self::settle_update(client, &staged, &name, answer).await
                 }
             }
-            return Ok(());
-        }
-        for (name, _have, latest, _held) in outdated {
-            let v = self.fetch_and_verify(&name, &latest).await?;
-            let staged = Self::upload(client, &v, &latest).await?;
-            match Self::approve(&staged, &v.scopes, &v.publisher, v.trust_line(), "", opts)? {
-                Some(granted) => Self::finish(client, &staged, &granted).await?,
-                None => println!("  skipped {name}"),
+            .await;
+            match settled {
+                Ok(code) => fold(code),
+                Err(e) => {
+                    eprintln!("  {name} wasn't updated: {e:#}");
+                    fold(1);
+                }
             }
         }
-        Ok(())
+        Ok(worst)
+    }
+
+    /// An update's answer: a no at the prompt skips that ember.
+    async fn settle_update(
+        client: &Client,
+        staged: &Value,
+        name: &str,
+        answer: Answer,
+    ) -> Result<i32> {
+        match answer {
+            Answer::Declined => {
+                println!("  skipped {name}");
+                Ok(0)
+            }
+            answer => Self::settle(client, staged, answer).await,
+        }
     }
 
     /// §5 steps 2–4: download, hash-check, developer-signature-check,
@@ -480,10 +541,18 @@ impl Registry {
     /// Stage verified bytes on the node, and check the package asks for
     /// what its signed release names (the node checks the same for what it
     /// fetches itself, `registry_client::matches_signed_release`).
-    async fn upload(client: &Client, v: &Verified, version: &str) -> Result<Value> {
+    async fn upload(client: &Client, v: &Verified, name: &str, version: &str) -> Result<Value> {
         let staged = client
             .post_bytes("/v1/plugins/upload", v.bytes.clone())
             .await?;
+        // the name its release was signed under, or the package would be
+        // installed over whatever ember carries the name it gives itself
+        let staged_name = staged.get("name").and_then(|x| x.as_str()).unwrap_or("");
+        if staged_name != name {
+            bail!(
+                "the package says it's {staged_name:?}, but its signed release is {name:?} — refusing"
+            );
+        }
         let mut asks = crate::embers::strings(staged.get("requested_scopes"));
         let mut signed = v.scopes.clone();
         asks.sort();
@@ -532,7 +601,8 @@ impl Registry {
         staged: &Value,
         client: &Client,
         opts: &Approve,
-    ) -> Result<Option<Vec<String>>> {
+        held: Option<&[String]>,
+    ) -> Result<Answer> {
         let scopes = crate::embers::strings(staged.get("scopes"));
         let publisher = staged
             .get("publisher")
@@ -554,6 +624,7 @@ impl Registry {
             trust,
             &format!(" → {}", client.base_url()),
             opts,
+            held,
         )
     }
 
@@ -574,7 +645,8 @@ impl Registry {
         trust: &str,
         target: &str,
         opts: &Approve,
-    ) -> Result<Option<Vec<String>>> {
+        held_here: Option<&[String]>,
+    ) -> Result<Answer> {
         let field = |k: &str| {
             staged
                 .get(k)
@@ -583,10 +655,13 @@ impl Registry {
                 .to_string()
         };
         let (name, version) = (field("name"), field("version"));
-        let held = staged
+        // what it holds now: the staging response's word, or — a node older
+        // than 0.5.102 sends none — what the installed list said
+        let held: Option<Vec<String>> = staged
             .get("installed")
             .filter(|v| !v.is_null())
-            .map(|i| crate::embers::strings(i.get("granted_scopes")));
+            .map(|i| crate::embers::strings(i.get("granted_scopes")))
+            .or_else(|| held_here.map(<[String]>::to_vec));
         println!("{name} {version} by {publisher}{target}");
         println!(
             "  scopes it asks for: {}",
@@ -601,19 +676,25 @@ impl Registry {
             println!("{line}");
         }
         let grants = crate::embers::decide_grants(signed, held.as_deref(), &opts.grant);
+        let verb = if held.is_some() {
+            "updated"
+        } else {
+            "installed"
+        };
+        if grants.granted.is_empty() && !signed.is_empty() {
+            return Ok(Answer::NeedsApproval(format!(
+                "{name} wasn't {verb}: nothing it asks for ({}) was granted. Name what it may do with --grant {}",
+                signed.join(", "),
+                signed.join(",")
+            )));
+        }
         if opts.yes {
             let review = crate::embers::needs_review(staged);
             if !review.is_empty() && !opts.accept_changes {
-                bail!(
-                    "{name} wasn't updated: {}. A script takes that only when it says so: re-run with --accept-changes",
+                return Ok(Answer::NeedsApproval(format!(
+                    "{name} wasn't {verb}: {}. A script takes that only when it says so: re-run with --accept-changes",
                     review.join("; ")
-                );
-            }
-            if held.is_none() && grants.granted.is_empty() && !signed.is_empty() {
-                bail!(
-                    "{name} wasn't installed: name what it may do with --grant {} (and --yes)",
-                    signed.join(",")
-                );
+                )));
             }
             if !grants.withheld.is_empty() {
                 println!(
@@ -622,30 +703,41 @@ impl Registry {
                     grants.withheld.join(",")
                 );
             }
-            return Ok(Some(grants.granted));
+            return Ok(Answer::Grant {
+                scopes: grants.granted,
+                withheld: grants.withheld,
+            });
         }
-        let widened: Vec<String> = held
+        // a person at the terminal: what it would get, said as it is
+        let (scopes, withheld) = if opts.grant.is_empty() {
+            (signed.to_vec(), Vec::new())
+        } else {
+            (grants.granted.clone(), grants.withheld.clone())
+        };
+        let new: Vec<String> = held
             .as_ref()
-            .map(|h| signed.iter().filter(|s| !h.contains(s)).cloned().collect())
+            .map(|h| scopes.iter().filter(|s| !h.contains(s)).cloned().collect())
             .unwrap_or_default();
-        let verb = if held.is_some() { "update" } else { "install" };
-        let prompt = if widened.is_empty() {
-            format!("{verb} {name}? [y/N] ")
+        if !withheld.is_empty() {
+            println!(
+                "  won't get (not named in --grant): {}",
+                withheld.join(", ")
+            );
+        }
+        let ask = if held.is_some() { "update" } else { "install" };
+        let prompt = if new.is_empty() {
+            format!("{ask} {name}? [y/N] ")
         } else {
             println!(
-                "  ⚠ this version asks for NEW scopes: {}",
-                widened.join(", ")
+                "  ⚠ it would get scopes it doesn't hold now: {}",
+                new.join(", ")
             );
-            format!("grant the wider scopes and {verb} {name}? [y/N] ")
+            format!("grant them and {ask} {name}? [y/N] ")
         };
         if !confirm(&prompt)? {
-            return Ok(None);
+            return Ok(Answer::Declined);
         }
-        Ok(Some(if opts.grant.is_empty() {
-            signed.to_vec()
-        } else {
-            grants.granted
-        }))
+        Ok(Answer::Grant { scopes, withheld })
     }
 
     /// If the ember needs a newer hearthloom than the target runs,
@@ -700,6 +792,21 @@ impl Registry {
             )
             .await
     }
+}
+
+/// How the approval of a registry install or update came out.
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    /// Install with `scopes`; `withheld` were asked for and not granted.
+    Grant {
+        scopes: Vec<String>,
+        withheld: Vec<String>,
+    },
+    /// No at the prompt.
+    Declined,
+    /// Nothing installed: a script's answer is missing something (the text
+    /// says what) — exit 4, as an install from a path.
+    NeedsApproval(String),
 }
 
 /// How a registry install or update is answered: `--yes` (a script),
@@ -881,28 +988,57 @@ mod tests {
             accept_changes: accept,
         };
         let asks = s(&["read", "ingest"]);
+        let grant = |scopes: &[&str], withheld: &[&str]| Answer::Grant {
+            scopes: s(scopes),
+            withheld: s(withheld),
+        };
+        let approve = |staged: &serde_json::Value, how: &Approve, held: Option<&[String]>| {
+            Registry::approve(staged, &asks, "p", "t", "", how, held).unwrap()
+        };
         let first = staged(serde_json::Value::Null, &[]);
-        assert!(Registry::approve(&first, &asks, "p", "t", "", &yes(&[], false)).is_err());
+        assert!(matches!(
+            approve(&first, &yes(&[], false), None),
+            Answer::NeedsApproval(_)
+        ));
         assert_eq!(
-            Registry::approve(&first, &asks, "p", "t", "", &yes(&["ingest"], false)).unwrap(),
-            Some(s(&["ingest"]))
+            approve(&first, &yes(&["ingest"], false), None),
+            grant(&["ingest"], &["read"])
         );
         let upgrade = staged(json!({"granted_scopes": ["ingest"]}), &[]);
         assert_eq!(
-            Registry::approve(&upgrade, &asks, "p", "t", "", &yes(&[], false)).unwrap(),
-            Some(s(&["ingest"])),
+            approve(&upgrade, &yes(&[], false), None),
+            grant(&["ingest"], &["read"]),
             "a wider scope is withheld"
         );
         assert_eq!(
-            Registry::approve(&upgrade, &asks, "p", "t", "", &yes(&["read"], false)).unwrap(),
-            Some(s(&["read", "ingest"]))
+            approve(&upgrade, &yes(&["read"], false), None),
+            grant(&["read", "ingest"], &[])
         );
         let reach = staged(
             json!({"granted_scopes": ["read", "ingest"]}),
             &["it now runs a program on this machine"],
         );
-        assert!(Registry::approve(&reach, &asks, "p", "t", "", &yes(&[], false)).is_err());
-        assert!(Registry::approve(&reach, &asks, "p", "t", "", &yes(&[], true)).is_ok());
+        assert!(matches!(
+            approve(&reach, &yes(&[], false), None),
+            Answer::NeedsApproval(_)
+        ));
+        assert!(matches!(
+            approve(&reach, &yes(&[], true), None),
+            Answer::Grant { .. }
+        ));
+        // a node older than 0.5.102 says nothing of what's installed: what
+        // the installed list said stands in, so an update isn't a first install
+        let older = json!({"name": "x", "version": "2"});
+        assert_eq!(
+            approve(&older, &yes(&[], false), Some(&s(&["ingest"]))),
+            grant(&["ingest"], &["read"])
+        );
+        // an upgrade that would keep none of what it asks for installs nothing
+        let disjoint = staged(json!({"granted_scopes": ["notify"]}), &[]);
+        assert!(matches!(
+            approve(&disjoint, &yes(&[], false), None),
+            Answer::NeedsApproval(_)
+        ));
     }
 
     #[test]

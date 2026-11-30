@@ -25,7 +25,8 @@ const OTHER = `http://127.0.0.1:${OTHER_PORT}`; // somewhere else
 // source so this harness never tests a copy of it.
 const EMBER_PAGE_CSP = fs
   .readFileSync(path.resolve(here, "../../crates/hearthloom-daemon/src/http.rs"), "utf8")
-  .match(/const EMBER_PAGE_CSP: &str = "([^"]+)";/)[1];
+  .match(/const EMBER_PAGE_CSP: &str = "([^"]+)";/)[1]
+  .replace(/\\\n\s*/g, "");
 
 const forged = `{ type: "hearthloom", token: "FORGED", base: "${OTHER}" }`;
 const emberPage = `<!doctype html><title>ember</title>
@@ -40,7 +41,11 @@ const emberPage = `<!doctype html><title>ember</title>
 const netPage = `<!doctype html><title>ember</title>
 <script>
   window.__net = null;
+  window.__violations = [];
+  document.addEventListener("securitypolicyviolation", (e) => window.__violations.push(e.effectiveDirective));
   const reach = (u) => fetch(u).then((r) => (r.ok ? "ok" : "status " + r.status), () => "blocked");
+  // an image is another way out: its address can carry what the page read
+  new Image().src = "${OTHER}/pixel.png?what=read";
   Promise.all([reach(location.origin + "/ping"), reach("${OTHER}/ping")])
     .then(([node, other]) => { window.__net = { node, other }; });
 </script>`;
@@ -198,6 +203,8 @@ try {
     const net = f ? await f.evaluate(() => window.__net) : "no ember frame";
     check("an ember page reaches the node", net?.node === "ok", JSON.stringify(net));
     check("an ember page can't reach another site", net?.other === "blocked", JSON.stringify(net));
+    const violations = f ? await f.evaluate(() => window.__violations) : [];
+    check("an ember page can't load an image from another site", violations.includes("img-src"), JSON.stringify(violations));
     await page.close();
   }
 } finally {
