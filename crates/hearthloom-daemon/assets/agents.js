@@ -490,7 +490,8 @@ function toolsCard() {
       const g = (a.tools || []).find((x) => x.server === s.name);
       return g
         ? `<details class="meta"><summary>granted to <b>${esc(a.name)}</b> — ${g.tools.length} tool${g.tools.length === 1 ? "" : "s"}</summary>
-            <ul class="meta">${g.tools.map((x) => `<li><code>${esc(x.name)}</code> — ${esc(x.description || "")}</li>`).join("")}</ul>
+            <ul class="meta">${g.tools.map((x) => `<li><code>${esc(x.name)}</code> — ${esc(x.description || "")}
+              ${x.input_schema ? `<details><summary>what it takes</summary><pre>${esc(x.input_schema)}</pre></details>` : ""}</li>`).join("")}</ul>
             <button class="btn btn-quiet tool-grant" data-for-agent="${esc(a.id)}" data-server="${esc(s.name)}" data-grant="0">take it back</button></details>`
         : `<button class="btn btn-quiet tool-grant" data-for-agent="${esc(a.id)}" data-server="${esc(s.name)}" data-grant="1">grant to ${esc(a.name)}</button>`;
     }).join(" ");

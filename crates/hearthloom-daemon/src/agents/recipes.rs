@@ -385,49 +385,66 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
     }
     // what it asks the agent to be given: each skill and tool server must be
     // granted to it (☰ → Agents → tools), or the draft says what's missing
-    // and nothing is made (tools.rs)
-    let given = super::tools::bridge_of(&agent);
+    // and nothing is made (tools.rs). An agent that lives on another node
+    // keeps its grants there: said, and checked when it runs there.
     let mut missing = Vec::new();
-    for tool in &r.tools {
-        let server = super::tools::server(state, tool);
-        if server.is_none() {
-            missing.push(format!(
-                "the tool server {tool} (not registered on this node)"
-            ));
-        } else if !given.tools.iter().any(|g| &g.server == tool) {
-            missing.push(format!(
-                "the tool server {tool} (not granted to {})",
-                agent.name
-            ));
-        }
-    }
-    let usable = state.store.usable_ember_contributions().unwrap_or_default();
-    for skill in &r.skills {
-        // named by its id (`<ember>:<item>`) or its name
-        let found = usable.iter().find(|c| {
-            c.kind == "skill"
-                && (format!("{}:{}", c.ember, c.item) == *skill
-                    || c.title.eq_ignore_ascii_case(skill))
-        });
-        match found {
-            None => missing.push(format!("the skill {skill} (no ember here brings it)")),
-            Some(c) if !c.adopted_for(&agent.id) => missing.push(format!(
-                "the skill {skill} (not adopted for {})",
-                agent.name
-            )),
-            Some(c) if !given.skills.contains(&format!("{}:{}", c.ember, c.item)) => missing.push(
-                format!("the skill {skill} (not handed to {}'s runs)", agent.name),
-            ),
-            Some(_) => {}
-        }
-    }
-    if (!r.tools.is_empty() || !r.skills.is_empty()) && !super::has_envelope(&agent) {
+    let asks_for = !r.tools.is_empty() || !r.skills.is_empty();
+    let here = state.store.agent(&agent.id).ok().flatten().is_some();
+    if asks_for && !super::has_envelope(&agent) {
         missing.push(format!(
             "skills and tool servers, which only Claude Code agents are given ({} isn't one)",
             agent.name
         ));
+    } else if asks_for && !here {
+        notes.push(format!(
+            "{} lives on another of your machines: the skills and tool servers this recipe needs \
+             are checked there when it runs",
+            agent.name
+        ));
+    } else if asks_for {
+        let given = super::tools::bridge_of(&agent);
+        for tool in &r.tools {
+            if super::tools::server(state, tool).is_none() {
+                missing.push(format!(
+                    "the tool server {tool} (not registered on this node)"
+                ));
+            } else if !given.tools.iter().any(|g| &g.server == tool) {
+                missing.push(format!(
+                    "the tool server {tool} (not granted to {})",
+                    agent.name
+                ));
+            }
+        }
+        let usable = state.store.usable_ember_contributions().unwrap_or_default();
+        for skill in &r.skills {
+            // named by its id (`<ember>:<item>`), or a name only one skill has
+            let named: Vec<_> = usable
+                .iter()
+                .filter(|c| {
+                    c.kind == "skill"
+                        && (format!("{}:{}", c.ember, c.item) == *skill
+                            || c.title.eq_ignore_ascii_case(skill))
+                })
+                .collect();
+            match named.as_slice() {
+                [] => missing.push(format!("the skill {skill} (no ember here brings it)")),
+                [c] => {
+                    let id = format!("{}:{}", c.ember, c.item);
+                    if !given.skills.contains(&id) {
+                        missing.push(format!(
+                            "the skill {skill} (not handed to {}'s runs)",
+                            agent.name
+                        ));
+                    } else if let Err(why) = super::tools::handable(state, &agent, c) {
+                        missing.push(format!("the skill {skill} ({why})"));
+                    }
+                }
+                _ => missing.push(format!(
+                    "the skill {skill} (more than one ember brings a skill of that name: name it by its id)"
+                )),
+            }
+        }
     }
-
     let tz = input.tz.clone().unwrap_or_else(|| "UTC".into());
     let order = input.order.then(|| {
         json!({

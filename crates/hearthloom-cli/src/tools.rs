@@ -160,6 +160,9 @@ pub async fn grant(
             t["name"].as_str().unwrap_or("?"),
             t["description"].as_str().unwrap_or("")
         );
+        if let Some(schema) = t["input_schema"].as_str() {
+            println!("      takes: {schema}");
+        }
     }
     for t in res["left_out"].as_array().into_iter().flatten() {
         println!("  (left out, a name Hearthloom can't offer: {t})");

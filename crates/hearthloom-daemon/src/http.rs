@@ -696,7 +696,15 @@ async fn store_gate(
 ) -> axum::response::Response {
     static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let path = req.uri().path();
-    if path == "/health" || path == "/v1/bus/stream" || path == "/v1/query/stream" {
+    // an agent's callbacks can wait on the owner's answer for up to 15
+    // minutes (`tool_permission`): holding one of two permits meanwhile, two
+    // waiting approvals would hold every other request — the owner's answer
+    // to them too — until they time out
+    if path == "/health"
+        || path == "/v1/bus/stream"
+        || path == "/v1/query/stream"
+        || is_agent_callback(path)
+    {
         return next.run(req).await;
     }
     // Ignore the (impossible) closed-semaphore error rather than 500.
@@ -16914,6 +16922,7 @@ async fn agents_tools_view(
                     "tools": g.tools.iter().map(|t| json!({
                         "name": t.name,
                         "description": hearthloom_core::unseen::reveal(&t.description),
+                        "input_schema": hearthloom_core::unseen::reveal(&t.input_schema.to_string()),
                     })).collect::<Vec<_>>(),
                 })).collect::<Vec<_>>(),
                 "skills": b.skills,
