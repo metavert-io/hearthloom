@@ -1058,7 +1058,7 @@ slots) and/or a trigger, an optional procedure, and an enabled flag. The
 writes the row), journaled with full post-images, deleted across nodes by
 the journal's tombstone (stamped never before the row's own stamp). Only
 the user with the vault open makes, changes or deletes one (`/v1/orders`,
-owner-only, on the ember deny list, in no key table).
+owner-only, off the ember read list, in no key table).
 
 **Each run is an agent task** (`agent_tasks.order_id`, `order_slot` =
 `<kind>@<time>`: scheduled, trigger, now, fix, inputs) whose id is derived

@@ -15,6 +15,12 @@ pin release tags, never a branch.
   keep the owner's trust, and the owner-only routes within its reach let
   it through. Every owner check now refuses a key minted for an ember,
   whatever it holds. Embers holding fewer scopes were never affected.
+- **An ember's `read` key reaches only the record's read routes**, now a
+  list of what it may read (search, recall, entities, episodes, the
+  timeline, the Desk) rather than a list of what it may not. New routes
+  are closed to embers until added, and a few owner views that the old
+  list missed (the change log, the node list, retirements, Ask's history,
+  the sharing views) are out of reach.
 
 ## 0.5.101 — 2026-11-29
 

@@ -29,7 +29,7 @@ What you can extend:
 | **the record** | ingest episodes (`ingest` scope) — your data becomes part of the user's memory, searchable, graphed, replicated |
 | **retrieval** | register a virtual source (`ingest` scope) — your data stays at origin, queryable on demand |
 | **notifications** | post to the user's notification bell (`notify` scope) |
-| **reading the record** | search/recall/traverse and most GET surfaces (`read` scope) |
+| **reading the record** | search/recall/traverse, entities, episodes, the timeline, the Desk (tasks, notes, goals, Projects) — the record's read routes (`read` scope) |
 | **the dashboard** | one top-nav page, Visualize menu items, hamburger menu items, Desk widgets — declared in your manifest, rendered sandboxed |
 | **storage** | per-plugin KV + files, held by the daemon, exported with the user's record, optionally replicated to their always-on node |
 | **liveness** | a `launch` entry makes the daemon run your binary under launchd, restart it, and stop it on disable/uninstall |

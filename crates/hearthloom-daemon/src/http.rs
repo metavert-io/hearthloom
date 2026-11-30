@@ -501,7 +501,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/agents/chain", post(agents_chain))
         // coordination (v79, agents/coordination.rs): owner-only — the
         // agents use MCP's coordination tools; talk lists need the vault
-        // open too. On the ember deny list (plugins.rs: /v1/agents,
+        // open too. Off the ember read list (plugins.rs: /v1/agents,
         // /v1/board) and in no key table.
         .route(
             "/v1/agents/messages",
@@ -514,8 +514,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/agents/talk", post(agents_talk_set))
         // supervision (v80, agents/supervision.rs): owner-only — the roster
         // and the digest show private items only with the viewer's vault
-        // open; a stop needs only the owner, a start the vault open too. On
-        // the ember deny list (/v1/agents) and in no key table.
+        // open; a stop needs only the owner, a start the vault open too. Off
+        // the ember read list (/v1/agents) and in no key table.
         .route("/v1/agents/roster", get(agents_roster))
         .route("/v1/agents/stop", post(agents_stop))
         .route("/v1/agents/start", post(agents_start))
@@ -527,7 +527,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/boards/{name}/trim", post(boards_trim))
         .route("/v1/board-entries/{id}", post(boards_entry_act))
         // standing orders (v78, agents/orders.rs): owner-only — reads need
-        // the owner, changes the vault open too; on the ember deny list
+        // the owner, changes the vault open too; off the ember read list
         // (plugins.rs) and in no key table
         .route("/v1/orders", get(orders_list).post(orders_create))
         .route(
@@ -4069,6 +4069,68 @@ mod key_ceiling_tests {
                 "KEY_ROUTES lists {method} {template}, which the router doesn't register"
             );
         }
+    }
+
+    /// The ember read surface is an allow list: every entry reads at least
+    /// one route the router registers, and the owner's views outside it —
+    /// some of which only `require_owner` guarded — stay out of reach.
+    #[test]
+    fn test_the_ember_read_surface_lists_only_record_reads() {
+        use crate::plugins::{plugin_route_allowed, EMBER_READABLE};
+        let routes = router_routes();
+        for prefix in EMBER_READABLE {
+            assert!(
+                routes.iter().any(|(m, t)| m == "GET"
+                    && t.strip_prefix(prefix)
+                        .is_some_and(|r| r.is_empty() || r.starts_with('/'))),
+                "EMBER_READABLE lists {prefix}, which reads no GET route"
+            );
+        }
+        let read = vec!["read".to_string()];
+        for owner_view in [
+            "/v1/events",
+            "/v1/nodes",
+            "/v1/retire/preview",
+            "/v1/retirements",
+            "/v1/ask/history",
+            "/v1/ask/a1",
+            "/v1/friends",
+            "/v1/grants",
+            "/v1/groups",
+            "/v1/sharing",
+            "/v1/network/mycard",
+            "/v1/llm/usage",
+            "/v1/quarantine",
+            "/v1/reviews",
+            "/v1/merges",
+            "/v1/lint",
+            "/v1/onboarding",
+            "/v1/notes/vaulted",
+            "/v1/agents",
+            "/v1/boards",
+            "/v1/sources/virtual/x/search",
+            "/v1/something-added-later",
+        ] {
+            assert!(
+                !plugin_route_allowed(owner_view, "GET", &read),
+                "{owner_view}"
+            );
+        }
+        for record in [
+            "/v1/search",
+            "/v1/entity/Ada",
+            "/v1/episode/ep_1",
+            "/v1/notes",
+            "/v1/notes/n1",
+            "/v1/tasks",
+            "/v1/timeline/notable",
+        ] {
+            assert!(plugin_route_allowed(record, "GET", &read), "{record}");
+        }
+        assert!(
+            !plugin_route_allowed("/v1/notesx", "GET", &read),
+            "a prefix covers only its own segments"
+        );
     }
 
     #[test]
@@ -15234,7 +15296,7 @@ async fn agents_chain(
 Agents reach these through MCP's coordination tools (agents/coordination.rs),
 named by their keys. These routes are the OWNER's: reads and the owner's own
 messages and entries need the owner; a talk list — how an agent is set up —
-needs the vault open too. On the ember deny list; in no key table. */
+needs the vault open too. Off the ember read list; in no key table. */
 
 /// A message as the owner reads it: every character they couldn't see
 /// shown as a mark (as approval cards do — a held message is one).
@@ -15778,7 +15840,7 @@ approve a procedure's commit, say its inputs changed, delete) needs the
 owner WITH THE VAULT OPEN, as the rest of how agents are set up does. An
 agent's key, a scoped or ordinary key, a peer's, a friend's and an ember's
 never pass `require_owner` (and the KEY, GRANT and FRIEND ceilings and the
-ember deny list refuse them before it); peers get orders by sync. */
+ember read list refuse them before it); peers get orders by sync. */
 
 /// An order by its id (404 when there's none).
 fn order_by_id(state: &AppState, id: &str) -> Result<hearthloom_core::store::OrderRow, ApiError> {
