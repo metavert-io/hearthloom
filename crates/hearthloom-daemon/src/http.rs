@@ -14827,7 +14827,7 @@ async fn agents_view(
                 "moving": !crate::agents::hosted_here(&state, &a.id),
                 "clearance": clearance_json(&state, &a.id),
                 "charter": charter_json(&state, &a.id),
-                "envelope": (a.harness == "claude_code")
+                "envelope": crate::agents::has_envelope(&a)
                     .then(|| crate::agents::envelope::view(&state, &a)),
             })
         })
@@ -14856,7 +14856,7 @@ async fn agents_view(
         .store
         .agents()?
         .iter()
-        .any(|a| a.harness == "claude_code")
+        .any(|a| crate::agents::harness_of(a).is_some_and(|h| h.account_pool))
     {
         Some(crate::agents::claude_pool::view(&state, false).await)
     } else {
@@ -15142,7 +15142,7 @@ async fn agents_envelope_view(
         .store
         .agents()?
         .into_iter()
-        .filter(|a| a.harness == "claude_code")
+        .filter(crate::agents::has_envelope)
         .map(|a| {
             json!({"id": a.id, "name": a.name,
                    "envelope": crate::agents::envelope::view(&state, &a)})
@@ -15179,7 +15179,7 @@ async fn agents_envelope_set(
         .store
         .agent(&found.id)?
         .ok_or_else(|| bad_request("that agent lives on another node — set its envelope there"))?;
-    if agent.harness != "claude_code" {
+    if !crate::agents::has_envelope(&agent) {
         return Err(bad_request(
             "only Claude Code agents run inside an envelope (Hearthloom can't see inside the others)",
         ));
@@ -16109,7 +16109,7 @@ async fn agents_mutate(
             let _ = state.store.publish_agent_here(&saved, &crate::agents::node_id(&state), &crate::agents::node_name(&state), false, false);
             // saved either way; say so now rather than at the first task
             let warning = crate::agents::workdir(&saved.config)
-                .filter(|dir| saved.harness == "claude_code" && !dir.is_dir())
+                .filter(|dir| crate::agents::has_envelope(&saved) && !dir.is_dir())
                 .map(|dir| format!("the working folder {} doesn't exist yet", dir.display()));
             json!({"agent": saved, "warning": warning})
         }
@@ -16284,61 +16284,11 @@ async fn agents_mutate(
 }
 
 /// A connectivity check, nothing more: can Hearthloom reach the harness?
+/// Each harness's bridge knows how (`HarnessBridge::check`).
 async fn agents_test(agent: &hearthloom_core::store::AgentRow) -> Value {
-    match agent.harness.as_str() {
-        "claude_code" => {
-            let workdir = crate::agents::workdir(&agent.config);
-            let workdir_ok = workdir.as_ref().is_some_and(|w| w.is_dir());
-            // the same `claude` the bridge will run
-            let version = match crate::agents::claude_code::find_claude(agent) {
-                Ok(path) => tokio::process::Command::new(path)
-                    .arg("--version")
-                    .output()
-                    .await
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()),
-                Err(_) => None,
-            };
-            let error = match (&workdir, workdir_ok, &version) {
-                (None, _, _) => Some("choose a working folder".to_string()),
-                (Some(dir), false, _) => Some(format!(
-                    "the working folder {} doesn't exist",
-                    dir.display()
-                )),
-                (_, _, None) => {
-                    Some("Claude Code isn't installed where Hearthloom can find it".to_string())
-                }
-                _ => None,
-            };
-            json!({"ok": error.is_none(), "claude": version, "workdir_ok": workdir_ok, "error": error})
-        }
-        _ => {
-            let Some(url) = agent.config["url"]
-                .as_str()
-                .filter(|u| !u.trim().is_empty())
-            else {
-                return json!({"ok": false, "error": "no address set"});
-            };
-            let path = if agent.harness == "hermes" {
-                "/v1/models"
-            } else {
-                "/"
-            };
-            let mut req = reqwest::Client::new()
-                .get(format!("{}{path}", url.trim_end_matches('/')))
-                .timeout(std::time::Duration::from_secs(8));
-            if let Some(token) = crate::agents::secret(&agent.id, "TOKEN") {
-                req = req.bearer_auth(token);
-            }
-            match req.send().await {
-                Ok(r) => {
-                    json!({"ok": r.status().is_success() || r.status().as_u16() == 404 && agent.harness == "openclaw",
-                                "status": r.status().as_u16()})
-                }
-                Err(e) => json!({"ok": false, "error": e.to_string()}),
-            }
-        }
+    match crate::agents::harness_of(agent) {
+        Some(h) => h.bridge.check(agent).await,
+        None => json!({"ok": false, "error": format!("no bridge for {:?} yet", agent.harness)}),
     }
 }
 

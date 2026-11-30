@@ -99,17 +99,7 @@ pub fn stop(state: &AppState, agent: &AgentRow, why: &str, actor: &Actor) -> Res
 /// Claude Code and procedures, whose processes — and every process they
 /// started — the daemon ends itself.
 pub fn harness_reach(agent: &AgentRow) -> Option<&'static str> {
-    match agent.harness.as_str() {
-        "hermes" => Some(
-            "Hearthloom closes its connection to Hermes and refuses every command Hermes routes \
-             back, but a turn Hermes already started may run on there until Hermes ends it",
-        ),
-        "openclaw" => Some(
-            "OpenClaw runs a turn it was sent on its own: Hearthloom refuses its report and \
-             anything it asks, but only OpenClaw can end a turn already sent — stop it there too",
-        ),
-        _ => None,
-    }
+    super::harness_of(agent).and_then(|h| h.stop_reach)
 }
 
 /// What this stop couldn't end itself: Some(why) when a run of the agent
@@ -298,7 +288,7 @@ pub fn refresh_envelopes(state: &AppState) {
         .agents()
         .unwrap_or_default()
         .iter()
-        .filter(|a| a.harness == "claude_code")
+        .filter(|a| super::has_envelope(a))
         .map(|agent| {
             let s = envelope_summary(state, agent);
             (
@@ -562,9 +552,9 @@ pub(crate) fn roster_on(state: &AppState, today: chrono::NaiveDate) -> Result<Va
                 .collect::<Vec<_>>());
             card["clearance"] = clearance;
             // where it lives, read here; elsewhere, as its host last said
-            card["envelope"] = match (agent.harness.as_str(), local, &host) {
-                ("claude_code", true, _) => envelope_summary(state, &agent),
-                ("claude_code", false, Host::Elsewhere { node_id, .. }) => envelope_from_host(
+            card["envelope"] = match (super::has_envelope(&agent), local, &host) {
+                (true, true, _) => envelope_summary(state, &agent),
+                (true, false, Host::Elsewhere { node_id, .. }) => envelope_from_host(
                     envelopes_said.get(node_id).and_then(|e| e.get(&agent.id)),
                     &host,
                 ),

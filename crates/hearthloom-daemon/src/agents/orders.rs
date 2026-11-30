@@ -600,7 +600,7 @@ pub fn checked_input(
         Some(raw) => Some(Procedure::check(raw, held_procedure.as_ref())?),
         None => held_procedure,
     };
-    if procedure.is_some() && agent.harness != "claude_code" {
+    if procedure.is_some() && !super::has_envelope(&agent) {
         return Err(anyhow!(
             "{} can't keep a procedure: only a Claude Code agent writes and maintains one, \
              inside its envelope",

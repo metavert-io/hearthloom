@@ -122,7 +122,7 @@ pub fn propose(
     }
     let fetcher = find_agent(state, fetch_agent)?;
     let actor_agent = find_agent(state, act_agent)?;
-    if fetcher.harness != "claude_code" {
+    if !super::has_envelope(&fetcher) {
         return Err(anyhow!(
             "{} can't fetch under the fetch envelope: only Claude Code agents run inside one",
             fetcher.name
