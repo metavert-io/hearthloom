@@ -6,9 +6,13 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
-## Unreleased
+## 0.5.102 — 2026-11-30
 
-A node's database moves from schema v81 to v83 when it first starts.
+Agent recipes and checks, embers that bring recipes and skills, tool
+servers and skills for agents, an ACP bridge with Antigravity (Gemini) as
+its first harness, and Ask suggesting recipes, plus ember rollback, pin
+and a tighter consent rule. A node's database moves from schema v81 to
+v83 when it first starts.
 
 ### Added
 - **Agent recipes.** A recipe is a task or standing order you fill in each
