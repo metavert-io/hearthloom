@@ -168,8 +168,10 @@ covers it — unless the new version asks for more. Then it installs
 without the extra scopes, warns that the ember may not work properly
 without them, and prints the exact command that grants them. Nothing is
 ever granted that nobody named. A first install with `--yes` and no
-`--grant` installs nothing. The same rules hold for an install or
-`ember update` from a registry (host 0.5.102).
+`--grant` installs nothing. The same rules, and the same exit codes (0,
+3, 4, 1), hold for an install or `ember update` from a registry (host
+0.5.102); the `--json` statuses below are for installs from a path. An
+update settles each ember on its own and exits with the worst outcome.
 
 Every consent screen — this one, a registry install, `ember update` and
 the dashboard's update button — lists what an upgrade changes against the
@@ -518,11 +520,12 @@ validate` warns about a page that listens for messages itself; if you
 truly must, accept a message only when `ev.source === window.parent &&
 ev.origin === location.origin`.
 
-Your page's script calls only the node that served it (the node serves
-ember pages with `connect-src 'self'`, host 0.5.102): `fetch` to another
-site fails. Talk to other services from your program, which keeps what it
-fetches in your storage for the page to read, and open other sites for
-the person with `h.open(url)`.
+Everything your page loads or sends goes to the node that served it
+(host 0.5.102): `fetch`, scripts, stylesheets, images, fonts, media and
+forms to another site are refused. Inline `<script>` and `<style>` work.
+Talk to other services from your program, which keeps what it fetches in
+your storage for the page to read, and open other sites for the person
+with `h.open(url)`.
 
 The page stays put: the dashboard hands the key over once, on the first
 load, so a page that navigates inside its frame (to another of your

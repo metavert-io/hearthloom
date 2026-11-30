@@ -1200,8 +1200,8 @@ the design log 2026-07-14.
   key begins it and the few with no key that can hold one, never a local
   checkout's —, one look per other part — never every
   memory of the source; `owned_entry_stored`, and adding one counts only it), so an entry
-  that names none is visible. No MCP tool, ember route (it's on the ember
-  deny list) or scoped key reaches it (`test_no_key_but_the_owners_
+  that names none is visible. No MCP tool, ember route (it's off the ember
+  read list) or scoped key reaches it (`test_no_key_but_the_owners_
   reaches_the_list` runs requests through the router). A new taint check
   must go through `OwnedWords` too, or it disagrees with Ask about whose
   words a commit is.
@@ -2646,9 +2646,11 @@ the design log 2026-07-14.
   navigated elsewhere must never get it — app.js/desk.js posted it on
   every load until 0.5.74), `openLinks`/`openExternal` open what a page
   asks in a new tab with no opener. The node serves ember pages with
-  `frame-ancestors 'self'; connect-src 'self'` (the second since
-  0.5.102: a page calls only its node, so it can't send what its key reads
-  elsewhere) and refuses them as a top-level document
+  `EMBER_PAGE_CSP` (since 0.5.102 everything a page loads or sends —
+  fetches, scripts, styles, images, fonts, media, forms — goes to its node
+  only; inline script and style allowed; no CSP stops a frame navigating
+  itself away, so the consent screen still calls a page its publisher's
+  code) and refuses them as a top-level document
   (`ember_page_top_level`). A new message type, or any other place that
   frames an ember, goes through these two files; `tests/ember-handshake`
   (CI, real Chromium) must keep passing.
@@ -2745,7 +2747,10 @@ the design log 2026-07-14.
   every owner check asks `is_owner_claims`, which refuses a key the daemon
   minted for an ember (`plugin:<name>`, `plugin-ui:<name>` —
   `is_ember_key_name`) whatever it holds; the scope-only `is_owner_key`
-  is private to it. Before, such an ember's ingest kept `trust: self`
+  is private to it. And such a key whose ember is switched off (so not
+  plugin-bound: `plugin_for_key` reads enabled rows) reaches NOTHING
+  (`auth_middleware`, right after the plugin ceiling) — without that it
+  met only the ordinary key ceiling, which reaches further than an ember. Before, such an ember's ingest kept `trust: self`
   and the owner gate opened to it on the routes its ceiling reaches
   (`test_an_ember_with_the_phones_scopes_never_writes_the_owners_words`).
 - **SCOPED KEYS (v52): THE GRANT CEILING.** A key minted with `grants`

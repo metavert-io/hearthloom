@@ -187,10 +187,17 @@ pub async fn install_path(client: &Client, args: InstallArgs<'_>) -> Result<i32>
         .url
         .map(|u| format!(" --url {}", shell_word(u)))
         .unwrap_or_default();
+    // an upgrade that needs review needs the flag in every re-run line
+    let review = needs_review(&staged);
     let rerun = format!(
-        "hearthloom{url_flag} ember install {} --grant {} --yes",
+        "hearthloom{url_flag} ember install {} --grant {} --yes{}",
         shell_word(&abs.display().to_string()),
-        requested.join(",")
+        requested.join(","),
+        if review.is_empty() {
+            ""
+        } else {
+            " --accept-changes"
+        }
     );
 
     if !args.as_json || interactive {
@@ -199,9 +206,7 @@ pub async fn install_path(client: &Client, args: InstallArgs<'_>) -> Result<i32>
 
     // An upgrade that reaches further than scopes — a program where none
     // ran, new public files — never rides `--yes` alone (0.5.102).
-    let review = needs_review(&staged);
     if !interactive && !review.is_empty() && !args.accept_changes {
-        let rerun = format!("{rerun} --accept-changes");
         let text = format!(
             "{name} wasn't upgraded: {}. A script takes that only when it says so. To allow it, run:\n  {rerun}",
             review.join("; ")
@@ -427,7 +432,7 @@ pub fn describe_changes(staged: &Value) -> Vec<String> {
     let list = |k: &str| strings(c.get(k));
     let mut lines = vec!["  changes from the installed version:".to_string()];
     for (key, what) in [
-        ("scopes_added", "asks for more"),
+        ("scopes_added", "asks for what it doesn't hold now"),
         ("scopes_removed", "no longer asks for"),
         ("publish_added", "new files served without sign-in"),
         ("publish_removed", "no longer serves"),

@@ -785,10 +785,8 @@ const KEY_ROUTES: &[(&str, &str, &[&str])] = &[
     ("GET", "/v1/selfmodel", &["read"]),
     ("GET", "/v1/opportunities", &["read"]),
     ("GET", "/v1/tasks", &["read"]),
-    ("GET", "/v1/tasks/deleted", &["read"]),
     ("GET", "/v1/templates", &["read"]),
     ("GET", "/v1/notes", &["read"]),
-    ("GET", "/v1/notes/origins", &["read"]),
     ("GET", "/v1/notes/tags", &["read"]),
     ("GET", "/v1/resolve", &["read"]),
     ("GET", "/v1/notes/{id}", &["read"]),
@@ -1172,6 +1170,72 @@ mod owned_source_tests {
     /// scoped key, a friend's key and every ordinary key that isn't the
     /// owner's are refused on all four routes of the list; the owner's
     /// admin key reaches them (adding still needs the vault).
+    /// An ember's key reaches only its own surface while it's on, and
+    /// nothing once it's switched off — never the ordinary key ceiling, which
+    /// reaches further (0.5.102). The owner's own views stay the owner's.
+    #[tokio::test]
+    async fn test_an_embers_key_reaches_nothing_while_it_is_off() {
+        use tower::ServiceExt;
+        let (state, _tmp) = state();
+        let (row, secret) = state
+            .store
+            .create_api_key_scoped(
+                &Actor::new("human:owner"),
+                "plugin:clipper",
+                &["read".to_string(), "ingest".to_string()],
+                None,
+                None,
+            )
+            .unwrap();
+        state
+            .store
+            .install_plugin(
+                &Actor::new("human:owner"),
+                "clipper",
+                "1.0.0",
+                &json!({"name": "clipper"}),
+                &["read".into(), "ingest".into()],
+                &row.id,
+                "local-only",
+            )
+            .unwrap();
+        let app = router(state.clone());
+        let call = |uri: &str| {
+            let request = axum::http::Request::builder()
+                .method("GET")
+                .uri(uri)
+                .header("authorization", format!("Bearer {secret}"))
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let app = app.clone();
+            async move { app.oneshot(request).await.unwrap().status() }
+        };
+        assert_ne!(
+            call("/v1/stats").await,
+            StatusCode::FORBIDDEN,
+            "on: the record"
+        );
+        for owner_view in ["/v1/tasks/deleted", "/v1/notes/origins", "/v1/nodes"] {
+            assert_eq!(
+                call(owner_view).await,
+                StatusCode::FORBIDDEN,
+                "{owner_view}"
+            );
+        }
+        state
+            .store
+            .set_plugin_enabled(&Actor::new("human:owner"), "clipper", false)
+            .unwrap();
+        for uri in [
+            "/v1/stats",
+            "/v1/search?q=x",
+            "/brain/BRAIN.md",
+            "/v1/propose",
+        ] {
+            assert_eq!(call(uri).await, StatusCode::FORBIDDEN, "off: {uri}");
+        }
+    }
+
     #[tokio::test]
     async fn test_no_key_but_the_owners_reaches_the_list() {
         use tower::ServiceExt;
@@ -4138,10 +4202,15 @@ mod key_ceiling_tests {
         // /plugins/ is static for the browser rule, so this header is what
         // keeps another site from framing an ember page and answering its
         // handshake as the parent window.
-        assert_eq!(
-            super::EMBER_PAGE_CSP,
-            "frame-ancestors 'self'; connect-src 'self'"
-        );
+        for directive in [
+            "frame-ancestors 'self'",
+            "default-src 'self'",
+            "connect-src 'self'",
+            "img-src 'self' data: blob:",
+            "form-action 'none'",
+        ] {
+            assert!(super::EMBER_PAGE_CSP.contains(directive), "{directive}");
+        }
         assert!(axum::http::HeaderValue::from_str(super::EMBER_PAGE_CSP).is_ok());
         assert!(super::is_static_path("/plugins/x/ui/index.html"));
     }
@@ -4732,6 +4801,18 @@ async fn auth_middleware(
             return ApiError(
                 StatusCode::FORBIDDEN,
                 "this plugin's granted scopes don't reach that surface".into(),
+            )
+            .into_response();
+        }
+        // A KEY MINTED FOR AN EMBER THAT IS SWITCHED OFF REACHES NOTHING
+        // (0.5.102): disabling keeps the program's key (re-enabling would
+        // otherwise need a new one), but no longer bound to an enabled
+        // ember it would meet only the ordinary key ceiling, which reaches
+        // further than an ember may.
+        if !plugin_bound && is_ember_key_name(&c.name) {
+            return ApiError(
+                StatusCode::FORBIDDEN,
+                "this ember is switched off: its key reaches nothing until it's on again".into(),
             )
             .into_response();
         }
@@ -18350,7 +18431,13 @@ async fn task_restore(
 }
 
 /// Purged tasks recoverable from the journal — the "recently deleted" list.
-async fn tasks_deleted(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+async fn tasks_deleted(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    // the journal's copies of deleted tasks, private ones included (no vault
+    // guard reaches the journal): the owner's restore list only (0.5.102)
+    require_owner(&auth, "see your deleted tasks")?;
     let rows = state.store.deleted_tasks(100)?;
     let deleted: Vec<Value> = rows
         .into_iter()
@@ -18907,7 +18994,13 @@ async fn note_tags(State(state): State<AppState>) -> Result<Json<Value>, ApiErro
 }
 
 /// Origin census for the Privacy page.
-async fn note_origins(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
+async fn note_origins(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    // counts the vault's notes per origin: the Privacy page's, the owner's
+    // only (0.5.102)
+    require_owner(&auth, "see where your notes came from")?;
     let origins: Vec<Value> = state
         .store
         .note_origins()?
@@ -19589,12 +19682,19 @@ async fn plugin_ui_asset(
 }
 
 /// The CSP on every file under /plugins/{name}/ui/: framed only by the
-/// dashboard, and its script calls only this node (0.5.102: `connect-src`,
-/// so a page can't send what its key reads anywhere else — the program,
-/// not the page, talks to other services). Scripts, styles and images are
-/// left as they are; tests/ember-handshake reads this constant and checks
-/// both halves in a browser.
-const EMBER_PAGE_CSP: &str = "frame-ancestors 'self'; connect-src 'self'";
+/// dashboard, and everything a page loads or sends — fetches, scripts,
+/// styles, images, fonts, media, forms — goes to this node only (0.5.102):
+/// the program, not the page, talks to other services. Inline script and
+/// style stay allowed (ember pages are static files that carry their own).
+/// What no CSP can stop: the page navigating its own frame to another site
+/// (it then gets no key from the dashboard, but the address it navigates
+/// to can carry what it read) — an ember's page is its publisher's code,
+/// as the consent screen says. tests/ember-handshake reads this constant
+/// and checks it in a browser.
+const EMBER_PAGE_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+     style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; \
+     media-src 'self' data: blob:; connect-src 'self'; frame-src 'none'; form-action 'none'; \
+     base-uri 'none'; frame-ancestors 'self'";
 
 /// Serve a public file an enabled ember declared under `publish` (the
 /// address → a file in its own data store). Pre-auth by design and

@@ -2634,7 +2634,12 @@ async fn main() -> Result<()> {
                         .await
                 }
                 .await;
-                installed.map_err(|e| {
+                if let Ok(code) = installed {
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                installed.map(|_| ()).map_err(|e| {
                     if std::path::Path::new(&name).exists() {
                         anyhow::anyhow!(
                             "{e:#} (to install the folder or file here, write ./{name})"
@@ -2676,7 +2681,10 @@ async fn main() -> Result<()> {
                     grant,
                     accept_changes,
                 };
-                reg.update(&client, name, check, &opts).await?;
+                let code = reg.update(&client, name, check, &opts).await?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
             }
             EmberCmd::Uninstall { name, yes } => {
                 let client = Client::with_url(home, url.clone())?;

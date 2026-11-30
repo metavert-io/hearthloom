@@ -1191,7 +1191,7 @@ async function paintPlugins(host) {
     const list = (items, what) => {
       if ((items || []).length) rows.push(`${what}: ${items.map((x) => `<code>${esc(x)}</code>`).join(", ")}`);
     };
-    list(c.scopes_added, "<b>asks for more</b>");
+    list(c.scopes_added, "<b>asks for what it doesn't hold now</b>");
     list(c.scopes_removed, "no longer asks for");
     list(c.publish_added, "<b>new files anyone can read</b>");
     list(c.publish_removed, "no longer publishes");
