@@ -2244,7 +2244,14 @@ the design log 2026-07-14.
   nothing, adds no route, sets no envelope. A draft is pure (`recipes::
   draft`, nothing written); a run makes a task through
   `create_agent_task_labelled` + `dispatch`, or an order through
-  `checked_input` + `order_create` — never a path of its own. Recipes
+  `checked_input` + `order_create` — never a path of its own. A RUN MAKES
+  WHAT ITS DRAFT SHOWED: the dashboard sends the draft's digest, objective
+  and agent (`RunIn::expect_*`) and a run whose draft differs now is
+  refused. A recipe IN THE VAULT makes a `sensitive` task (its text is the
+  vault's; the check route needs the vault open for it, and its
+  notifications name nothing of it) and never an order (orders have no
+  vault); a recipe with no schedule makes no order. An agent is picked by
+  id first, by a name only when one agent has it (`choose`). Recipes
   never call recipes. Field values are checked by kind and may not hold
   `{{`/`}}`; a text value is one line. CHECKS (`agent_tasks.checks`) are
   set ONCE (`set_task_checks`, refused when any are held) by whoever makes
@@ -2255,10 +2262,19 @@ the design log 2026-07-14.
   `checks::merge_results`: an answer that tells beats one that can't, the
   earlier of two stands). The HOST answers `file` checks when a run ends
   well (`checks::after_run`, after `record_outcome`, on both end paths):
-  a regular non-empty file inside the agent's working folder, canonicalised
-  and refused if it leads out, read on a thread given two seconds (a
-  working folder can sit on a dead mount); a fetch task or a harness with
-  no envelope answers "can't be told" (None). `owner` checks only the owner
+  a regular non-empty file inside the agent's working folder, `realpath`ed
+  and refused if it leads out, written no earlier than the task was made
+  (`FILE_FRESH_SLACK_SECS`: a file an earlier run left never answers this
+  one), read IN A CHILD PROCESS given two seconds (`checks::FILE_CHECK` via
+  `child_env::run_within` — a working folder can sit on a dead mount, and
+  a thread stuck there is never freed), and the whole after-run on the
+  blocking pool (`after_run_blocking`; the report route runs `report`
+  there) — never on a runtime thread; a fetch task or a harness with no
+  envelope answers "can't be told" (None). A task's checks set after a
+  peer took it reach that peer whatever the stamps (`set_task_checks`
+  stamps the task forward, and the agents leg fills checks a node holds
+  none of); two answers in one second settle by the whole answer
+  (`answer_key`); an answer is read and written in one transaction. `owner` checks only the owner
   answers (`checks::answer`, a finished task, once). A run's own report
   NEVER answers a check. Its notifications use origin `system:checks`,
   which is in `RAISED_BY_RUNS_ORIGINS` (no trigger may name it — a run

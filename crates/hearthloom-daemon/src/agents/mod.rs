@@ -2600,7 +2600,7 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     };
     let episode = record_outcome(&state, &agent, &task, outcome.is_ok(), &text);
     // the run's own report never answers a check: its host does, now
-    checks::after_run(&state, &agent, &task, outcome.is_ok());
+    checks::after_run_blocking(&state, &agent, &task, outcome.is_ok()).await;
     if task.order_id.is_some() {
         let task = state
             .store

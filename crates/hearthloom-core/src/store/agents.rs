@@ -2275,6 +2275,24 @@ impl Store {
                         }
                     }
                 }
+                // ...and checks a task holds none of here are filled in from
+                // the peer's copy whatever its stamp: they are set once, just
+                // after the task is made, and a copy taken before then (or a
+                // newer row here that never had them) would keep none for
+                // good — the FROZEN rule keeps the first a node holds
+                if *table == "agent_tasks" {
+                    let text = |c: &str| row.get(c).and_then(|v| v.as_str());
+                    if let (Some(id), true) = (
+                        text("id"),
+                        text("recipe").is_some() || text("checks").is_some(),
+                    ) {
+                        applied += tx.execute(
+                            "UPDATE agent_tasks SET recipe = ?2, checks = ?3
+                             WHERE id = ?1 AND recipe IS NULL AND checks IS NULL",
+                            rusqlite::params![id, text("recipe"), text("checks")],
+                        )?;
+                    }
+                }
                 for (_, column) in GROWS_ONLY.iter().filter(|(t, _)| t == table) {
                     if let (Some(id), Some(count)) = (
                         row.get(key_col).and_then(|v| v.as_str()),
@@ -3535,6 +3553,41 @@ mod tests {
                 .is_err(),
             "an answer stands"
         );
+    }
+
+    /// A task synced before its checks were set takes them on its next
+    /// page, whatever the stamps say: they're set once, right after the
+    /// task is made, and stamped forward as a change of the task.
+    #[test]
+    fn test_checks_set_after_a_peer_took_the_task_reach_it() {
+        use crate::recipe::Check;
+        let a = store();
+        let b = store();
+        let task = a
+            .create_agent_task(&actor(), None, None, "r", "b", &[], None, false)
+            .unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        let before = a.agent_task(&task.id).unwrap().unwrap().updated_at;
+        let checks = vec![Check::Owner {
+            question: "Right?".into(),
+        }];
+        a.set_task_checks(&actor(), &task.id, None, &checks)
+            .unwrap();
+        assert!(
+            a.agent_task(&task.id).unwrap().unwrap().updated_at > before,
+            "stamped forward"
+        );
+        // even when the peer's own copy is newer
+        b.lock()
+            .execute(
+                "UPDATE agent_tasks SET updated_at = '2099-01-01T00:00:00Z' WHERE id = ?1",
+                [&task.id],
+            )
+            .unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(b.task_checks(&task.id).unwrap().checks, checks);
     }
 
     /// A TASK'S HELD COUNT ONLY GROWS, ON EVERY NODE (v81): it is merged from

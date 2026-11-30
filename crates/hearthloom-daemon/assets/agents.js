@@ -52,7 +52,7 @@ const GOALS = [
 let data = null;
 let view = null;
 const ui = { adding: null, openAgent: null, goal: [], poolAdding: false, addingOrder: null,
-  recipeOpen: null, recipeDraft: null, recipeInput: {}, recipeNew: false };
+  recipeOpen: null, recipeDraft: null, recipeDrafted: null, recipeInput: {}, recipeNew: false };
 
 const depthBadge = (depth) => depth && DEPTH[depth]
   ? `<span class="agent-depth" data-depth="${esc(depth)}" title="${esc(DEPTH[depth][1])}">${esc(DEPTH[depth][0])}</span>` : "";
@@ -514,10 +514,21 @@ function wireRecipes(body) {
       ui.recipeDraft = null;
       paint();
     });
+    // what's run is what was drafted: a change after the draft asks for a
+    // new one (the server refuses a run whose draft differs now)
+    const stale = () => {
+      const run = card.querySelector(".recipe-run");
+      if (run && !run.disabled) { run.disabled = true; run.textContent = "changed — draft it again"; }
+    };
+    card.querySelectorAll("input, select, textarea").forEach((el) => {
+      el.addEventListener("input", stale);
+      el.addEventListener("change", stale);
+    });
     card.querySelector(".recipe-draft")?.addEventListener("click", async () => {
       const input = readInput(card, id);
       try {
         ui.recipeDraft = await apiPost(`/v1/agents/recipes/${encodeURIComponent(id)}/draft`, input);
+        ui.recipeDrafted = input;
         paint();
       } catch (e) {
         ui.recipeDraft = null;
@@ -527,13 +538,19 @@ function wireRecipes(body) {
     });
     card.querySelector(".recipe-run")?.addEventListener("click", async (ev) => {
       ev.target.disabled = true;
-      const input = readInput(card, id);
+      const d = ui.recipeDraft;
+      const input = {
+        ...(ui.recipeDrafted || readInput(card, id)),
+        expect_digest: d?.recipe?.digest ?? null,
+        expect_objective: d?.objective ?? null,
+        expect_agent: d?.agent?.id ?? null,
+      };
       try {
         const res = await apiPost(`/v1/agents/recipes/${encodeURIComponent(id)}/run`, input);
         ui.recipeOpen = null;
         ui.recipeDraft = null;
         await load();
-        say(res.order ? `✓ made the standing order ${res.order.name || ""}` : "✓ handed to the agent — it's in the list above");
+        say(res.order ? `✓ made the standing order ${res.order.order?.name || ""}` : "✓ handed to the agent — it's in the list above");
       } catch (e) {
         ev.target.disabled = false;
         say(`couldn't make it: ${e.message}`);

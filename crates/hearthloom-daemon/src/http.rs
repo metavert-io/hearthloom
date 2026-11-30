@@ -15511,6 +15511,14 @@ async fn agents_task_check(
     Json(body): Json<CheckAnswerBody>,
 ) -> Result<Json<Value>, ApiError> {
     require_owner(&auth, "answer a task's check")?;
+    // a task in the vault (a private recipe's) is answered only with it open
+    let task = state
+        .store
+        .agent_task(&id)?
+        .ok_or_else(|| bad_request("no such task"))?;
+    if task.sensitive {
+        agents_vault_open(&state)?;
+    }
     let st = state.clone();
     crate::scoped::spawn_blocking(move || {
         crate::agents::checks::answer(
@@ -16701,8 +16709,13 @@ async fn agents_task_report(
         .as_str()
         .or(body["error"].as_str())
         .unwrap_or("");
-    let task =
-        crate::agents::report(&state, &id, ok, text).map_err(|e| bad_request(format!("{e:#}")))?;
+    // on the blocking pool: the end of a run answers its file checks, which
+    // read the disk (agents/checks.rs)
+    let text = text.to_string();
+    let task = crate::scoped::spawn_blocking(move || crate::agents::report(&state, &id, ok, &text))
+        .await
+        .map_err(|e| bad_request(format!("{e}")))?
+        .map_err(|e| bad_request(format!("{e:#}")))?;
     Ok(Json(json!({"status": task.status})))
 }
 

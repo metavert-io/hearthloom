@@ -298,13 +298,27 @@ impl Recipe {
         {
             bail!("the recipe has no field {extra:?}");
         }
-        let mut text = self.template.clone();
+        let mut filled = BTreeMap::new();
         for f in &self.fields {
             let value = values.get(&f.key).map(|v| v.trim()).unwrap_or("");
             check_value(f, value)?;
-            text = text.replace(&format!("{{{{{}}}}}", f.key), value);
-            text = text.replace(&format!("{{{{ {} }}}}", f.key), value);
+            filled.insert(f.key.as_str(), value);
         }
+        // every `{{ … }}` span by its trimmed key, as `placeholders` reads
+        // them — `{{key }}` or `{{\tkey}}` too, never left in the text
+        let mut text = String::with_capacity(self.template.len());
+        let mut rest = self.template.as_str();
+        while let Some(start) = rest.find("{{") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find("}}") else { break };
+            text.push_str(&rest[..start]);
+            match filled.get(after[..end].trim()) {
+                Some(value) => text.push_str(value),
+                None => text.push_str(&rest[start..start + 2 + end + 2]),
+            }
+            rest = &after[end + 2..];
+        }
+        text.push_str(rest);
         if text.chars().count() > crate::store::TASK_BRIEF_CHARS {
             bail!(
                 "filled in, the objective is longer than a task's {} characters",
@@ -449,6 +463,20 @@ mod tests {
         ] {
             assert!(r.fill(&bad).is_err(), "{bad:?}");
         }
+        // any spelling parse reads as the key is filled in
+        let spaced = Recipe::parse(
+            &body()
+                .replace("{{ depth }}", "{{depth  }}")
+                .replace("{{repo}}", "{{\trepo}}"),
+            CLASSES,
+        )
+        .unwrap();
+        assert_eq!(
+            spaced
+                .fill(&values(&[("repo", "~/src/app"), ("depth", "brief")]))
+                .unwrap(),
+            "Check ~/src/app for advisories since , brief report."
+        );
     }
 
     #[test]
