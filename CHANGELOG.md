@@ -50,7 +50,10 @@ pin release tags, never a branch.
   with `HEARTHLOOM_REGISTRY_KEY` when it's set). Nothing installs from a
   pinned registry whose keys don't check out, or whose published removals
   list doesn't verify, matches the snapshot, or is older than one already
-  seen.
+  seen. Once a node has verified the public registry's key list, the root
+  keys that list names are the ones it trusts — a rotated-away root,
+  built-in or not, no longer counts — and the CLI installs from it through
+  the node, which remembers what it has seen.
 - **Removals reach installed embers.** Once a day (☰ → Settings →
   Ember removals, on by default while an ember registry is set) and on
   `hearthloom ember check`, the node reads its registry's signed removals

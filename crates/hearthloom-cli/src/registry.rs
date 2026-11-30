@@ -45,6 +45,10 @@ pub struct Registry {
     /// Why nothing installs from this registry, when that's so (a pinned
     /// registry whose snapshot or removals didn't check out).
     refused: Option<String>,
+    /// Pinned by its root (the public registry): its installs go through the
+    /// node's own stage, which remembers the snapshot, removals and key list
+    /// versions it has seen (this CLI keeps no such memory).
+    root_pinned: bool,
     http: reqwest::Client,
 }
 
@@ -226,6 +230,10 @@ impl Registry {
             removals,
             public_keys,
             refused,
+            root_pinned: matches!(
+                standing,
+                hearthloom_daemon::registry_trust::KeyStanding::PinnedRoot(_)
+            ),
             http,
         })
     }
@@ -380,7 +388,7 @@ impl Registry {
         opts: &Approve,
         upgrade_host: bool,
     ) -> Result<i32> {
-        if client.is_remote() {
+        if client.is_remote() || self.root_pinned {
             // remote node: IT stages and verifies (its cloud policy is
             // enforced server-side); we show scopes and approve.
             let staged = self.remote_stage(client, name, version).await?;
@@ -558,7 +566,7 @@ impl Registry {
         };
         for (name, _have, latest, held) in outdated {
             let settled = async {
-                if client.is_remote() {
+                if client.is_remote() || self.root_pinned {
                     let staged = self.remote_stage(client, &name, Some(latest)).await?;
                     let answer = Self::approve_remote(&staged, client, opts, Some(&held))?;
                     Self::settle_update(client, &staged, &name, answer).await

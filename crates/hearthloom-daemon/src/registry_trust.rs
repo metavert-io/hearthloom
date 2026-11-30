@@ -302,19 +302,29 @@ pub fn settle(
 }
 
 /// The roots a node trusts for `registry`: for the public registry, the
-/// built-in fingerprints and the root keys its last verified list named
-/// (`known`); for any other, none.
+/// root keys its last verified list named (`known`) — or, before it has
+/// verified one, the built-in fingerprints. Once a list is verified the
+/// built-in ones no longer count by themselves: after a rotation, whoever
+/// holds the old root can't bring it back; for any other registry, none.
 pub fn trusted_roots(registry: &str, known: &[String]) -> Roots {
-    if hearthloom_core::registry::is_public(registry) {
+    if !hearthloom_core::registry::is_public(registry) {
+        return Roots::default();
+    }
+    roots_from(hearthloom_core::registry::PUBLIC_ROOT_KEYS, known)
+}
+
+/// `trusted_roots` for given built-in fingerprints.
+pub fn roots_from(built_in: &[&str], known: &[String]) -> Roots {
+    if known.is_empty() {
         Roots {
-            fingerprints: hearthloom_core::registry::PUBLIC_ROOT_KEYS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            keys: known.to_vec(),
+            fingerprints: built_in.iter().map(|s| s.to_string()).collect(),
+            keys: Vec::new(),
         }
     } else {
-        Roots::default()
+        Roots {
+            fingerprints: Vec::new(),
+            keys: known.to_vec(),
+        }
     }
 }
 
@@ -1022,12 +1032,39 @@ mod tests {
             assert!(hearthloom_core::registry::PUBLIC_ROOT_KEYS.is_empty());
             return;
         };
-        let public = trusted_roots(&address, std::slice::from_ref(&known));
-        assert!(public.trusts(&known));
+        // before a list is verified: the built-in fingerprints
+        let fresh = trusted_roots(&address, &[]);
         for fp in hearthloom_core::registry::PUBLIC_ROOT_KEYS {
             assert!(crate::registry_client::is_fingerprint(fp), "{fp}");
-            assert!(public.fingerprints.contains(&fp.to_string()));
+            assert!(fresh.fingerprints.contains(&fp.to_string()));
         }
+        // after: only the roots the list named
+        let after = trusted_roots(&address, std::slice::from_ref(&known));
+        assert!(after.trusts(&known));
+        assert!(after.fingerprints.is_empty());
+    }
+
+    #[test]
+    fn test_a_built_in_root_stops_counting_once_a_list_replaces_it() {
+        let (old_root, old_pub, old_fp) = key(1);
+        let (new_root, new_pub, _) = key(12);
+        let (_, approval_pub, _) = key(3);
+        let r = "https://r.example";
+        let built_in = [old_fp.as_str()];
+        // a fresh node trusts the built-in root, and verifies the rotation
+        let mut rotated = keys_doc(&[&new_pub], &approval_pub, 2, "2027-01-01T00:00:00Z");
+        rotated["retiredRoot"] = json!([{"keyId": "r", "publicKey": old_pub}]);
+        let rotation = sign(KEYS_TYPE, &rotated, &[&old_root, &new_root]);
+        let keys = verify_keys(&rotation, &roots_from(&built_in, &[]), r, None, now()).unwrap();
+        // from then on the built-in root counts for nothing by itself
+        let after = roots_from(&built_in, &keys.root);
+        assert!(after.fingerprints.is_empty());
+        let by_old = sign(
+            KEYS_TYPE,
+            &keys_doc(&[&old_pub], &approval_pub, 4, "2027-01-01T00:00:00Z"),
+            &[&old_root],
+        );
+        assert!(verify_keys(&by_old, &after, r, Some(2), now()).is_err());
     }
 
     #[test]
