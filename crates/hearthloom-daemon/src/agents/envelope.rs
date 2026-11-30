@@ -1585,7 +1585,7 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
         .agent_id
         .as_deref()
         .and_then(|id| state.store.agent(id).ok().flatten())
-        .filter(|a| a.harness == "claude_code")
+        .filter(super::has_envelope)
     else {
         return Judgement::one(base);
     };

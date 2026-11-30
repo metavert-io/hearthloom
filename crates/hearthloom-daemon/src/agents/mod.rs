@@ -51,15 +51,193 @@ use serde_json::{json, Value};
 
 use crate::AppState;
 
-/// One harness Hearthloom can hand work to.
+/// One harness Hearthloom can hand work to: what the Agents page says of
+/// it, and everything that differs between harnesses — read by every rule
+/// that depends on one, never a harness's name matched in place (0.5.102;
+/// `test_no_rule_matches_a_harness_by_name` keeps it so). A new harness is
+/// a new entry here and a [`HarnessBridge`].
 pub struct Harness {
     pub id: &'static str,
     pub label: &'static str,
+    /// How much of a run Hearthloom decides: `full` (every action comes
+    /// back for a decision), `partial`, `dispatch-only`.
     pub depth: &'static str,
     pub runs: &'static str,
     /// Kinds of action it is suited to (guidance only — policy decides).
     pub good_for: &'static [&'static str],
     pub blurb: &'static str,
+    /// Its runs are governed by an envelope (working folder, network, write
+    /// paths, run secrets, sandbox — envelope.rs): only such an agent keeps
+    /// a procedure or fetches under the fetch envelope.
+    pub envelope: bool,
+    /// Its runs take a seat on the Claude account pool (claude_pool.rs).
+    pub account_pool: bool,
+    /// A run ends when the harness reports back, not when the call that
+    /// sent it returns: the task stays running until then.
+    pub reports_later: bool,
+    /// What a stop can't end on this harness (the stop card says it); None
+    /// when the daemon ends every process of a run itself.
+    pub stop_reach: Option<&'static str>,
+    /// What runs a task on it.
+    pub bridge: &'static dyn HarnessBridge,
+}
+
+impl Harness {
+    /// Every action of a run comes back to Hearthloom for a decision.
+    pub fn sees_every_action(&self) -> bool {
+        self.depth == "full"
+    }
+}
+
+/// What a bridge is handed to run one task: the agent, the task, its
+/// callback token, and the account seat when the harness runs on the pool.
+pub struct BridgeRun<'a> {
+    pub state: &'a AppState,
+    pub agent: &'a AgentRow,
+    pub task: &'a AgentTaskRow,
+    pub token: &'a str,
+    pub seat: Option<&'a claude_pool::Seat>,
+}
+
+/// THE ADAPTER EVERY HARNESS IMPLEMENTS: start a task's run and return its
+/// result text (or, for a harness that `reports_later`, return once it was
+/// sent). Policy, clearance, taint and the stop switch stay outside it, in
+/// `run_one` and the governance paths.
+pub trait HarnessBridge: Sync {
+    fn run<'a>(
+        &'a self,
+        run: BridgeRun<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>;
+
+    /// A connectivity check, nothing more (the Agents page's "test"): can
+    /// Hearthloom reach the harness as this agent is set up? `{ok, error?,
+    /// …}`.
+    fn check<'a>(
+        &'a self,
+        agent: &'a AgentRow,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>>;
+}
+
+/// Ask a harness's server at `path` whether it answers (Hermes, OpenClaw):
+/// a success — or, where `ok_404`, a 404 from a server that has no such
+/// page — means it's there.
+async fn probe_server(agent: &AgentRow, path: &str, ok_404: bool) -> Value {
+    let Some(url) = agent.config["url"]
+        .as_str()
+        .filter(|u| !u.trim().is_empty())
+    else {
+        return json!({"ok": false, "error": "no address set"});
+    };
+    let mut req = reqwest::Client::new()
+        .get(format!("{}{path}", url.trim_end_matches('/')))
+        .timeout(std::time::Duration::from_secs(8));
+    if let Some(token) = secret(&agent.id, "TOKEN") {
+        req = req.bearer_auth(token);
+    }
+    match req.send().await {
+        Ok(r) => json!({
+            "ok": r.status().is_success() || ok_404 && r.status().as_u16() == 404,
+            "status": r.status().as_u16(),
+        }),
+        Err(e) => json!({"ok": false, "error": e.to_string()}),
+    }
+}
+
+struct ClaudeCodeBridge;
+impl HarnessBridge for ClaudeCodeBridge {
+    fn run<'a>(
+        &'a self,
+        run: BridgeRun<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let seat = run
+                .seat
+                .ok_or_else(|| anyhow!("no Claude account seat was taken for this run"))?;
+            claude_code::run(run.state, run.agent, run.task, run.token, seat).await
+        })
+    }
+
+    fn check<'a>(
+        &'a self,
+        agent: &'a AgentRow,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            let workdir = workdir(&agent.config);
+            let workdir_ok = workdir.as_ref().is_some_and(|w| w.is_dir());
+            // the same `claude` the bridge will run
+            let version = match claude_code::find_claude(agent) {
+                Ok(path) => tokio::process::Command::new(path)
+                    .arg("--version")
+                    .output()
+                    .await
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()),
+                Err(_) => None,
+            };
+            let error = match (&workdir, workdir_ok, &version) {
+                (None, _, _) => Some("choose a working folder".to_string()),
+                (Some(dir), false, _) => Some(format!(
+                    "the working folder {} doesn't exist",
+                    dir.display()
+                )),
+                (_, _, None) => {
+                    Some("Claude Code isn't installed where Hearthloom can find it".to_string())
+                }
+                _ => None,
+            };
+            json!({"ok": error.is_none(), "claude": version, "workdir_ok": workdir_ok, "error": error})
+        })
+    }
+}
+
+struct HermesBridge;
+impl HarnessBridge for HermesBridge {
+    fn run<'a>(
+        &'a self,
+        run: BridgeRun<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
+    {
+        Box::pin(hermes::run(run.state, run.agent, run.task))
+    }
+
+    fn check<'a>(
+        &'a self,
+        agent: &'a AgentRow,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
+        Box::pin(probe_server(agent, "/v1/models", false))
+    }
+}
+
+struct OpenClawBridge;
+impl HarnessBridge for OpenClawBridge {
+    fn run<'a>(
+        &'a self,
+        run: BridgeRun<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
+    {
+        Box::pin(openclaw::run(run.state, run.agent, run.task, run.token))
+    }
+
+    fn check<'a>(
+        &'a self,
+        agent: &'a AgentRow,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
+        // its gateway has no page at the root: a 404 still means it's there
+        Box::pin(probe_server(agent, "/", true))
+    }
+}
+
+/// The harness an agent runs on, when this build has a bridge for it.
+pub fn harness_of(agent: &AgentRow) -> Option<&'static Harness> {
+    harness(&agent.harness)
+}
+
+/// Is this agent's run governed by an envelope (only then does it keep a
+/// procedure, fetch under the fetch envelope, or show an envelope)?
+pub fn has_envelope(agent: &AgentRow) -> bool {
+    harness_of(agent).is_some_and(|h| h.envelope)
 }
 
 pub const CATALOG: &[Harness] = &[
@@ -71,6 +249,11 @@ pub const CATALOG: &[Harness] = &[
         good_for: &["read", "write_record", "files", "web"],
         blurb: "Research, writing and work on files. Every action it wants to take comes back to \
                 Hearthloom for a decision.",
+        envelope: true,
+        account_pool: true,
+        reports_later: false,
+        stop_reach: None,
+        bridge: &ClaudeCodeBridge,
     },
     Harness {
         id: "hermes",
@@ -80,6 +263,14 @@ pub const CATALOG: &[Harness] = &[
         good_for: &["read", "communicate", "schedule", "web", "files"],
         blurb: "A general assistant that learns skills and reaches your chat apps. Hearthloom \
                 decides whether a task is sent, and the commands Hermes flags as dangerous.",
+        envelope: false,
+        account_pool: false,
+        reports_later: false,
+        stop_reach: Some(
+            "Hearthloom closes its connection to Hermes and refuses every command Hermes routes \
+             back, but a turn Hermes already started may run on there until Hermes ends it",
+        ),
+        bridge: &HermesBridge,
     },
     Harness {
         id: "openclaw",
@@ -90,6 +281,14 @@ pub const CATALOG: &[Harness] = &[
         blurb: "Reaches your messaging apps and has a large skill library. Hearthloom decides \
                 whether a task is sent; inside OpenClaw its own approval settings apply. Install \
                 skills only from sources you trust — its public skill market has carried malware.",
+        envelope: false,
+        account_pool: false,
+        reports_later: true,
+        stop_reach: Some(
+            "OpenClaw runs a turn it was sent on its own: Hearthloom refuses its report and \
+             anything it asks, but only OpenClaw can end a turn already sent — stop it there too",
+        ),
+        bridge: &OpenClawBridge,
     },
 ];
 
@@ -1132,7 +1331,7 @@ fn notify_approval(state: &AppState, approval_id: &str, sensitive: bool, summary
 /// must not make a task look smaller than what it could do.
 pub fn dispatch_classes(agent: &AgentRow, claimed: &[String]) -> Vec<String> {
     let mut classes = claimed.to_vec();
-    if let Some(h) = harness(&agent.harness).filter(|h| h.depth != "full") {
+    if let Some(h) = harness(&agent.harness).filter(|h| !h.sees_every_action()) {
         for class in h.good_for {
             if !classes.iter().any(|c| c == class) {
                 classes.push(class.to_string());
@@ -1605,7 +1804,7 @@ pub async fn tool_permission(
 /// only `never` and the owner's `taint_guard` switch outrank it). Tainting
 /// at run, not at creation, keeps the send itself judged as before.
 fn taint_if_unseen(state: &AppState, agent: &AgentRow, task_id: &str) {
-    if let Some(h) = harness(&agent.harness).filter(|h| h.depth != "full") {
+    if let Some(h) = harness(&agent.harness).filter(|h| !h.sees_every_action()) {
         let why = format!(
             "whatever {} reads while it works, which Hearthloom can't see",
             h.label
@@ -2207,7 +2406,7 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let procedure_run = task.preset.as_deref() == Some(hearthloom_core::store::PRESET_PROCEDURE);
     // Claude Code runs on an account of the pool; when none can take it,
     // the task waits in the queue (the loop asks again every 10 seconds)
-    let seat = if agent.harness == "claude_code" && !procedure_run {
+    let seat = if harness_of(&agent).is_some_and(|h| h.account_pool) && !procedure_run {
         match claude_pool::pick(&state, agent.config["model"].as_str()) {
             Ok(seat) => Some(seat),
             Err(waiting) => {
@@ -2261,7 +2460,7 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     taint_if_unseen(&state, &agent, &task.id);
     let token = issue_token(&task.id);
     let mut failure: Option<procedure::Failure> = None;
-    let outcome = match (agent.harness.as_str(), &seat) {
+    let outcome = match &seat {
         _ if procedure_run => match procedure::run(&state, &agent, &task).await {
             Ok(report) => Ok(match &report.json {
                 Some(_) => format!("```json\n{}\n```", report.text),
@@ -2273,13 +2472,24 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
                 Err(anyhow!(text))
             }
         },
-        ("claude_code", Some(seat)) => claude_code::run(&state, &agent, &task, &token, seat).await,
-        ("hermes", _) => hermes::run(&state, &agent, &task).await,
-        ("openclaw", _) => openclaw::run(&state, &agent, &task, &token).await,
-        (other, _) => Err(anyhow!("no bridge for {other:?} yet")),
+        seat => match harness_of(&agent) {
+            Some(h) => {
+                h.bridge
+                    .run(BridgeRun {
+                        state: &state,
+                        agent: &agent,
+                        task: &task,
+                        token: &token,
+                        seat: seat.as_ref(),
+                    })
+                    .await
+            }
+            None => Err(anyhow!("no bridge for {:?} yet", agent.harness)),
+        },
     };
-    // OpenClaw reports back later; its task stays running until then.
-    if agent.harness == "openclaw" && outcome.is_ok() && !procedure_run {
+    // A harness that reports back later (OpenClaw) keeps its task running
+    // until then.
+    if harness_of(&agent).is_some_and(|h| h.reports_later) && outcome.is_ok() && !procedure_run {
         return;
     }
     revoke_tokens(&task.id);
@@ -3253,6 +3463,53 @@ pub fn mint_agent_key(state: &AppState, agent: &AgentRow, actor: &Actor) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every rule that differs between harnesses reads the catalog's
+    /// fields (`Harness`: envelope, account_pool, reports_later,
+    /// stop_reach, depth, the bridge) — never a harness's name matched in
+    /// place, which a new harness (an ACP one) would silently fall through.
+    #[test]
+    fn test_no_rule_matches_a_harness_by_name() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let mut hits = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                if ["harness == \"", "harness != \"", "harness.as_str() {"]
+                    .iter()
+                    .any(|p| line.contains(p))
+                    && !line.contains("[\"harness ==")
+                {
+                    hits.push(format!("{}:{}", file.display(), n + 1));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "match a harness by its catalog fields: {hits:?}"
+        );
+        for h in CATALOG {
+            assert!(
+                hearthloom_core::store::HARNESSES.contains(&h.id),
+                "{} isn't a harness the store accepts",
+                h.id
+            );
+        }
+    }
 
     /// A node tells the others its row changed: at once on a real change
     /// (and on its first publish), never for an unchanged one, and at most

@@ -508,7 +508,7 @@ pub fn claude_bin(state: &AppState) -> Option<PathBuf> {
     let agents = state.store.agents().ok()?;
     agents
         .iter()
-        .filter(|a| a.harness == "claude_code")
+        .filter(|a| super::harness_of(a).is_some_and(|h| h.account_pool))
         .find_map(|a| super::claude_code::find_claude(a).ok())
 }
 
