@@ -3297,6 +3297,67 @@ mod ingest_origin_tests {
         );
     }
 
+    /// An ember holding the paired phone's three scopes writes as an
+    /// outside source like any other ember: its `self` claim lands as
+    /// `imported`, a source of the record's own is refused, and the owner
+    /// gate stays shut to it.
+    #[tokio::test]
+    async fn test_an_ember_with_the_phones_scopes_never_writes_the_owners_words() {
+        let (state, _tmp) = state();
+        state
+            .store
+            .install_plugin(
+                &Actor::new("human:owner"),
+                "sensor",
+                "1.0.0",
+                &json!({"name": "sensor"}),
+                &["read".into(), "ingest".into(), "notify".into()],
+                "ak_sensor",
+                "local-only",
+            )
+            .unwrap();
+        let ember = AuthInfo(Some(ApiKeyClaims {
+            id: "ak_sensor".into(),
+            name: "plugin:sensor".into(),
+            scopes: vec!["read".into(), "ingest".into(), "notify".into()],
+            grants: None,
+        }));
+        let mut own = body("o1");
+        own.origins.clear();
+        let refused = ingest(
+            State(state.clone()),
+            HeaderMap::new(),
+            axum::Extension(ember.clone()),
+            Json(own),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(ApiError(StatusCode::FORBIDDEN, _))),
+            "a source of the record's own"
+        );
+        let mut outside = body("s1");
+        outside.origins.clear();
+        for d in &mut outside.batch.episodes {
+            d.source = "sensor".into();
+        }
+        let _ = ingest(
+            State(state.clone()),
+            HeaderMap::new(),
+            axum::Extension(ember.clone()),
+            Json(outside),
+        )
+        .await
+        .map_err(|e| e.1)
+        .unwrap();
+        let stored = state
+            .store
+            .episode(&hearthloom_core::ids::episode_id("sensor", "s1"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.trust, "imported");
+        assert!(require_owner(&ember, "unlock the vault").is_err());
+    }
+
     #[tokio::test]
     async fn test_only_one_of_the_owners_nodes_may_say_where_an_episode_came_from() {
         let (state, _tmp) = state();
@@ -4330,6 +4391,25 @@ mod friend_ceiling_tests {
         assert!(!is_owner_key(&scopes(&["admin"]), true));
     }
 
+    /// An ember may be granted `read`, `ingest` and `notify` together —
+    /// the paired phone's set — and is still never the owner, by its key or
+    /// its page's; the phone's own key still is.
+    #[test]
+    fn test_an_embers_key_is_never_the_owners_whatever_it_holds() {
+        use super::is_owner_claims;
+        use hearthloom_core::store::ApiKeyClaims;
+        let claims = |name: &str| ApiKeyClaims {
+            id: "ak_1".into(),
+            name: name.into(),
+            scopes: vec!["read".into(), "ingest".into(), "notify".into()],
+            grants: None,
+        };
+        assert!(is_owner_claims(&claims("iPhone"), false));
+        for ember in ["plugin:sensor", "plugin-ui:sensor"] {
+            assert!(!is_owner_claims(&claims(ember), false), "{ember}");
+        }
+    }
+
     #[test]
     fn test_only_pure_friend_keys_are_confined() {
         let scopes = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -4648,7 +4728,7 @@ async fn auth_middleware(
         if c.grants.is_none()
             && !plugin_bound
             && !is_friend_only_key(&c.scopes)
-            && !is_owner_key(&c.scopes, false)
+            && !is_owner_claims(c, false)
         {
             let method = req.method().as_str().to_string();
             let template = req
@@ -4707,7 +4787,7 @@ async fn auth_middleware(
     // routes (store `note_guard`): an agent sees a board only through the
     // board tool, as its clearance allows (`board_check`)
     let scope = match &claims {
-        Some(c) if !is_owner_key(&c.scopes, c.grants.is_some()) => scope.not_the_owner(),
+        Some(c) if !is_owner_claims(c, c.grants.is_some()) => scope.not_the_owner(),
         _ => scope,
     };
     req.extensions_mut().insert(AuthInfo(claims));
@@ -4793,15 +4873,33 @@ fn require_scope(auth: &AuthInfo, scope: &str) -> Result<(), ApiError> {
 /// is what marks a key as the owner's own device.
 const DEVICE_KEY_SCOPES: [&str; 3] = ["read", "ingest", "notify"];
 
-/// Is this key the owner's own hand — an admin key, or a paired device?
-/// Scoped keys (grants), plugin keys, and keys with a narrower scope set
-/// (`read` alone, `peer`, `mcp`…) are not.
-pub(crate) fn is_owner_key(scopes: &[String], has_grants: bool) -> bool {
+/// Do these scopes make a key the owner's own hand — an admin key, or a
+/// paired device? Only the scopes: every caller asks [`is_owner_claims`],
+/// which also refuses an ember's key whatever it holds.
+fn is_owner_key(scopes: &[String], has_grants: bool) -> bool {
     if has_grants {
         return false;
     }
     let has = |scope: &str| scopes.iter().any(|s| s == scope);
     has("admin") || DEVICE_KEY_SCOPES.iter().all(|s| has(s))
+}
+
+/// A key an ember holds: the one its install minted (`plugin:<name>`,
+/// plugins.rs) or a UI key its page was handed (`plugin-ui:<name>`). Only
+/// the daemon names keys this way, and the owner's own keys never are.
+pub(crate) fn is_ember_key_name(name: &str) -> bool {
+    name.starts_with("plugin:") || name.starts_with("plugin-ui:")
+}
+
+/// Is this key the owner's own hand? An admin key or a paired device —
+/// never a scoped key, and never an ember's, even one granted all three
+/// device scopes (`read` + `ingest` + `notify` are each grantable to an
+/// ember, and together they would otherwise pass for the owner's phone).
+pub(crate) fn is_owner_claims(
+    claims: &hearthloom_core::store::ApiKeyClaims,
+    has_grants: bool,
+) -> bool {
+    !is_ember_key_name(&claims.name) && is_owner_key(&claims.scopes, has_grants)
 }
 
 /// THE OWNER GATE (0.5.65): the acts only the person who owns this record
@@ -4814,7 +4912,7 @@ pub(crate) fn is_owner_key(scopes: &[String], has_grants: bool) -> bool {
 fn require_owner(auth: &AuthInfo, act: &str) -> Result<(), ApiError> {
     match &auth.0 {
         None => Ok(()),
-        Some(claims) if is_owner_key(&claims.scopes, claims.grants.is_some()) => Ok(()),
+        Some(claims) if is_owner_claims(claims, claims.grants.is_some()) => Ok(()),
         Some(_) => Err(ApiError(
             StatusCode::FORBIDDEN,
             format!(
@@ -5404,7 +5502,7 @@ async fn ingest(
         // there hides a real record; `consolidation` poses as the digest;
         // `desk`/`notes` read as the owner's declarations), and never as
         // the owner's own words.
-        if !peer && !is_owner_key(&claims.scopes, claims.grants.is_some()) {
+        if !peer && !is_owner_claims(claims, claims.grants.is_some()) {
             if let Some(draft) = batch
                 .episodes
                 .iter()
@@ -6626,7 +6724,7 @@ fn writes_as_owner(state: &AppState, auth: &AuthInfo) -> bool {
         None => true,
         Some(c) => {
             !c.scopes.iter().any(|s| s == "peer")
-                && is_owner_key(&c.scopes, c.grants.is_some())
+                && is_owner_claims(c, c.grants.is_some())
                 && crate::plugins::plugin_for_claims(state, c).is_none()
         }
     }
@@ -6661,9 +6759,7 @@ pub(crate) fn write_actor(auth: &AuthInfo, claimed: String) -> Actor {
         Some(c) if c.grants.as_ref().is_some_and(|g| g.own_device) => {
             Actor::new(format!("human:device:{}", c.name))
         }
-        Some(c) if c.grants.is_some() || !is_owner_key(&c.scopes, false) => {
-            Actor::new(c.agent_actor())
-        }
+        Some(c) if c.grants.is_some() || !is_owner_claims(c, false) => Actor::new(c.agent_actor()),
         _ => Actor::new(claimed),
     }
 }
@@ -6672,7 +6768,7 @@ pub(crate) fn write_actor(auth: &AuthInfo, claimed: String) -> Actor {
 /// — grants, no scopes: always narrower than itself — such as the phone's
 /// capture key. Every other key management needs `require_key_admin`.
 fn device_mints_scoped_key(auth: &AuthInfo, body: &KeyCreateBody) -> bool {
-    matches!(&auth.0, Some(c) if c.grants.is_none() && is_owner_key(&c.scopes, false))
+    matches!(&auth.0, Some(c) if c.grants.is_none() && is_owner_claims(c, false))
         && body.grants.is_some()
         && body.scopes.is_empty()
 }

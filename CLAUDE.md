@@ -2673,7 +2673,7 @@ the design log 2026-07-14.
   under `/v1/network/` (mycard, accesses) must stay out of it. Every
   other key that isn't the owner's meets THE KEY CEILING.
 - **THE KEY CEILING (0.5.71 — a fixed security hole, don't re-open
-  it).** An ordinary key that is not the owner's (`is_owner_key`), not
+  it).** An ordinary key that is not the owner's (`is_owner_claims`), not
   friend-only, not bound to a plugin and minted without grants reaches
   only `http.rs::KEY_ROUTES` — default-deny, matched on the router's
   TEMPLATE (axum `MatchedPath`, so /v1/notes/vaulted never reads as
@@ -2731,7 +2731,14 @@ the design log 2026-07-14.
   this without changing the app). Any new route that reveals private
   material or confers the owner's reach goes behind `require_owner`,
   never `require_scope("read")`. Don't mint integration keys with all
-  three device scopes — that makes them owner keys.
+  three device scopes — that makes them owner keys. AN EMBER'S KEY IS
+  NEVER THE OWNER'S (0.5.102): an ember may be granted all three, so
+  every owner check asks `is_owner_claims`, which refuses a key the daemon
+  minted for an ember (`plugin:<name>`, `plugin-ui:<name>` —
+  `is_ember_key_name`) whatever it holds; the scope-only `is_owner_key`
+  is private to it. Before, such an ember's ingest kept `trust: self`
+  and the owner gate opened to it on the routes its ceiling reaches
+  (`test_an_ember_with_the_phones_scopes_never_writes_the_owners_words`).
 - **SCOPED KEYS (v52): THE GRANT CEILING.** A key minted with `grants`
   reaches only `KeyGrants::permits` (store/api_keys.rs) — default-deny,
   enforced in `auth_middleware` right after the plugin ceiling. A new
