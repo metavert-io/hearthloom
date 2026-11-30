@@ -6,9 +6,12 @@
 //! self-hosted node contacts none of them unless its owner chooses.
 
 /// The public ember registry's address, named `public` in any registry
-/// setting or `--registry` flag. Empty until the address is settled: until
-/// then `public` names nothing.
-pub const PUBLIC_REGISTRY: &str = "";
+/// setting or `--registry` flag. Naming it is never using it: a node
+/// contacts it only when its owner sets a registry setting to `public` (or
+/// to this address). Until `PUBLIC_ROOT_KEYS` holds its root, nothing it
+/// serves is trusted (`registry_trust.rs` refuses a root-pinned registry
+/// with no root to check against).
+pub const PUBLIC_REGISTRY: &str = "https://hearthloom.metavert.io";
 
 /// The public registry's root key fingerprints (`ed25519:` + 32 hex), which
 /// its `keys.json` must be signed by (daemon `registry_trust.rs`). Empty
