@@ -41,6 +41,15 @@ pub struct RunIn {
     /// The time zone for the order's schedule (default UTC).
     #[serde(default)]
     pub tz: Option<String>,
+    /// What the owner was shown — the draft's recipe digest, objective and
+    /// agent: a run whose draft differs now (the recipe edited, another
+    /// agent picked since) is refused, never made from what they didn't see.
+    #[serde(default)]
+    pub expect_digest: Option<String>,
+    #[serde(default)]
+    pub expect_objective: Option<String>,
+    #[serde(default)]
+    pub expect_agent: Option<String>,
 }
 
 /// One of the owner's recipes, read whole, or why it can't be.
@@ -49,6 +58,8 @@ struct Loaded {
     title: String,
     digest: String,
     recipe: Recipe,
+    /// a recipe in the vault: what's made of it is too
+    private: bool,
 }
 
 fn parse(body: &str) -> Result<Recipe> {
@@ -73,6 +84,7 @@ fn load(state: &AppState, wanted: &str) -> Result<Loaded> {
         digest: hearthloom_core::recipe::digest(body),
         recipe: parse(body)
             .map_err(|e| anyhow!("the recipe {:?} can't be read: {e:#}", note.title))?,
+        private: note.scope == "private",
     })
 }
 
@@ -106,19 +118,32 @@ fn choose(state: &AppState, recipe: &Recipe, wanted: Option<&str>) -> Result<(Ag
         .map(|(a, _)| a)
         .filter(|a| a.enabled && !state.store.agent_stopped(&a.id))
         .collect();
-    let named = |want: &str| -> Option<AgentRow> {
+    // an agent's id first; a name only when one agent has it — two agents
+    // can share a name, and a name can read like another agent's id
+    let named = |want: &str| -> Result<Option<AgentRow>> {
         let want = want.trim();
-        usable
+        if let Some(a) = usable.iter().find(|a| a.id == want) {
+            return Ok(Some(a.clone()));
+        }
+        let hits: Vec<&AgentRow> = usable
             .iter()
-            .find(|a| a.id == want || a.name.eq_ignore_ascii_case(want))
-            .cloned()
+            .filter(|a| a.name.eq_ignore_ascii_case(want))
+            .collect();
+        match hits.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some((*one).clone())),
+            _ => bail!("more than one agent is called {want:?}: pick it by its id"),
+        }
     };
     if let Some(want) = wanted.filter(|w| !w.trim().is_empty()) {
-        return named(want)
+        return named(want)?
             .map(|a| (a, "you picked it".to_string()))
             .ok_or_else(|| anyhow!("no agent {want:?} that's switched on and not stopped"));
     }
-    if let Some(a) = recipe.agent.as_deref().and_then(named) {
+    if let Some(a) = match recipe.agent.as_deref() {
+        Some(want) => named(want)?,
+        None => None,
+    } {
         return Ok((a, "the recipe asks for it".into()));
     }
     let suits = |a: &AgentRow| {
@@ -161,6 +186,18 @@ fn schedule_json(s: &Suggested, tz: &str) -> Value {
 pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
     let loaded = load(state, recipe_id)?;
     let r = &loaded.recipe;
+    if input.order && r.schedule.is_none() {
+        bail!(
+            "this recipe suggests no schedule, and a standing order needs one: run it as one task, \
+             or make the order on the Agents page with a schedule or a trigger"
+        );
+    }
+    if input.order && loaded.private {
+        bail!(
+            "this recipe is in your vault, and a standing order isn't: its runs would show its \
+             text with the vault shut — run it as one task"
+        );
+    }
     let objective = r.fill(&input.fields)?;
     let (agent, why) = choose(state, r, input.agent.as_deref())?;
     let policy = state.store.effective_policy(Some(&agent.id))?;
@@ -212,11 +249,14 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
             "report": r.report.clone().unwrap_or_default(),
         })
     });
-    if input.order && r.schedule.is_none() {
-        notes.push("the recipe suggests no schedule: the order runs only when you start it".into());
+    if loaded.private {
+        notes.push(
+            "the recipe is in your vault: the task shows only while your vault is open".into(),
+        );
     }
     Ok(json!({
         "recipe": {"id": loaded.id, "title": loaded.title, "digest": loaded.digest},
+        "private": loaded.private,
         "agent": {"id": agent.id, "name": agent.name, "harness": agent.harness, "why": why},
         "objective": objective,
         "objective_shown": hearthloom_core::unseen::reveal(&objective),
@@ -239,6 +279,15 @@ pub fn run(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
     let d = draft(state, recipe_id, input)?;
     if let Some(why) = d["refused"].as_str() {
         bail!("this agent's rules never allow {why}");
+    }
+    let differs = |expected: &Option<String>, now: &Value| {
+        expected.as_deref().is_some_and(|e| Some(e) != now.as_str())
+    };
+    if differs(&input.expect_digest, &d["recipe"]["digest"])
+        || differs(&input.expect_objective, &d["objective"])
+        || differs(&input.expect_agent, &d["agent"]["id"])
+    {
+        bail!("what it would make changed since you drafted it — draft it again");
     }
     let actor = Actor::new("human:dashboard");
     let recipe = d["recipe"].clone();
@@ -290,7 +339,7 @@ pub fn run(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
         &objective,
         &needs,
         None,
-        false,
+        d["private"].as_bool().unwrap_or(true),
         &[],
         None,
         &[ContentLabel::owner_words(&objective)],

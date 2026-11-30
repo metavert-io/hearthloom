@@ -671,7 +671,7 @@ Check {{repo}} for advisories and write report.md.
 
 `field` lines take `key | label | text|longtext|number|date|choice |
 options | optional`; every field must be used in the text and every
-`{{key}}` defined. `needs` are action classes, `agent` a preference,
+`{{key}}` defined (spaces inside the braces don't matter). `needs` are action classes, `agent` a preference,
 `schedule` a suggestion (`daily 09:00`, `weekly mon 09:00`, `every 6
 hours`), `skill` and `tool` lines are kept and shown but not handed to runs
 yet. Everything in the block is a request: it grants nothing.
@@ -682,18 +682,27 @@ the agent it goes to and why, the objective as the agent will read it
 agent's policy's answer, the checks and, with `"order": true`, the order's
 name and schedule. Nothing is made. `/run` makes the same: a task through
 `dispatch` (owner), or a standing order through the orders' own checks
-(owner + vault). A `never` refuses both. The task records the recipe's id,
-title and a digest of its text.
+(owner + vault). A `never` refuses both, and so does a run whose draft
+differs from the one the owner was shown (`expect_digest`,
+`expect_objective`, `expect_agent` — the dashboard sends them). A recipe
+with no schedule makes no order (make one on the Agents page with a
+schedule or a trigger). A recipe in the vault makes a task in the vault
+(shown, answered and notified about only while the vault is open) and
+never an order. An agent is named by its id, or by a name only one agent
+has. The task records the recipe's id, title and a digest of its text.
 
 **Checks** (`agent_tasks.checks`) are fixed when a task is made — by a
 recipe, or copied from its order (`orders.checks`, `POST
 /v1/orders/{id}/checks`, owner + vault) — and no run, fix or peer changes
 them. When a run ends well, its host answers each `file` check: a regular,
 non-empty file at that path inside the agent's working folder, links
-resolved and never out of it, read off the runtime within two seconds. A
-fetch task, or a harness with no working folder here, answers "can't be
-told". `owner` checks are the owner's (`POST /v1/agents/tasks/{id}/checks`,
-once each; `GET /v1/agents/checks` lists the latest). Answers merge across
+resolved and never out of it, written no earlier than the task was made (a
+file an earlier run left doesn't count), read in a child process within
+two seconds. A fetch task, or a harness with no working folder here,
+answers "can't be told". A procedure's file checks look in its agent's
+working folder too (`HEARTHLOOM_WORKDIR`), where it writes. `owner` checks are the owner's (`POST /v1/agents/tasks/{id}/checks`,
+once each, the vault open for a task in it; `GET /v1/agents/checks` lists
+the latest). Answers merge across
 nodes; a failed check notifies (origin `system:checks`, which no trigger
 may name) and escalates an order's run.
 

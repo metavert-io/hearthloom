@@ -192,3 +192,84 @@ async fn test_only_a_recipe_that_reads_whole_is_written() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0]["fields"][0]["key"], "repo");
 }
+
+/// A recipe in the vault makes a task in the vault (shown only while the
+/// vault is open, its notifications generic), never a standing order; a
+/// recipe with no schedule makes no order either.
+#[tokio::test]
+async fn test_a_private_recipe_makes_a_private_task_and_never_an_order() {
+    let (state, tmp) = state();
+    new_agent(
+        &state,
+        "Desk hand",
+        json!({"workdir": tmp.path().display().to_string()}),
+    );
+    state.store.vault_unlock(5);
+    let made = recipes::create(&state, "Quiet deps", RECIPE, true).unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+    let d = recipes::draft(&state, &id, &fields("~/src/app")).unwrap();
+    assert_eq!(d["private"], true);
+    let mut order = fields("~/src/app");
+    order.order = true;
+    let refused = recipes::draft(&state, &id, &order).unwrap_err();
+    assert!(format!("{refused:#}").contains("vault"), "{refused:#}");
+    let ran = recipes::run(&state, &id, &fields("~/src/app")).unwrap();
+    let task = state
+        .store
+        .agent_task(ran["task"]["task"]["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(task.sensitive, "a vaulted recipe's task is in the vault");
+    // no schedule: no order
+    let unscheduled = recipes::create(
+        &state,
+        "Now and then",
+        &RECIPE.replace("schedule: weekly mon 09:00\n", ""),
+        false,
+    )
+    .unwrap();
+    let refused = recipes::draft(&state, unscheduled["id"].as_str().unwrap(), &order).unwrap_err();
+    assert!(format!("{refused:#}").contains("schedule"), "{refused:#}");
+}
+
+/// A run makes what its draft showed: a draft that differs now is refused.
+/// An agent is picked by id first, by a name only one agent has.
+#[tokio::test]
+async fn test_a_run_makes_only_what_was_drafted_and_names_pick_one_agent() {
+    let (state, tmp) = state();
+    let work = json!({"workdir": tmp.path().display().to_string()});
+    let first = new_agent(&state, "Desk hand", work.clone());
+    let made = recipes::create(&state, "Weekly deps", RECIPE, false).unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+    let d = recipes::draft(&state, &id, &fields("a")).unwrap();
+    let mut stale = fields("a");
+    stale.expect_digest = d["recipe"]["digest"].as_str().map(String::from);
+    stale.expect_objective = Some("Check b for advisories and write report.md.".into());
+    assert!(
+        recipes::run(&state, &id, &stale).is_err(),
+        "not what was shown"
+    );
+    assert_eq!(tasks(&state), 0);
+    stale.expect_objective = d["objective"].as_str().map(String::from);
+    stale.expect_agent = d["agent"]["id"].as_str().map(String::from);
+    recipes::run(&state, &id, &stale).unwrap();
+    assert_eq!(tasks(&state), 1);
+    // a second agent of the same name: the name picks no one, the id does
+    new_agent(&state, "desk hand", work);
+    let mut by_name = fields("a");
+    by_name.agent = Some("Desk hand".into());
+    let refused = recipes::draft(&state, &id, &by_name).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("more than one"),
+        "{refused:#}"
+    );
+    assert!(
+        recipes::draft(&state, &id, &fields("a")).is_err(),
+        "the recipe's own preference is ambiguous too"
+    );
+    by_name.agent = Some(first.id.clone());
+    assert_eq!(
+        recipes::draft(&state, &id, &by_name).unwrap()["agent"]["id"],
+        first.id
+    );
+}

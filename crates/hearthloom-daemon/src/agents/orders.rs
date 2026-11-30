@@ -1966,7 +1966,7 @@ fn view_with(state: &AppState, order: &OrderRow, now: DateTime<Utc>, hosts: &Hos
             .map(stamp)
     });
     let day = now.date_naive();
-    let escalations: Vec<Value> = ["failed", "timeout", "waiting", "missed", "commit"]
+    let escalations: Vec<Value> = ["failed", "timeout", "waiting", "missed", "commit", "check"]
         .iter()
         .filter(|k| {
             state

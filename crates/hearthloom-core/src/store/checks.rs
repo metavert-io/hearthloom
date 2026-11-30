@@ -84,9 +84,11 @@ pub fn merge_results(local: &[CheckResult], remote: &[CheckResult]) -> Vec<Check
                 let better = match (l.passed, r.passed) {
                     (None, Some(_)) => true,
                     (Some(_), None) => false,
-                    // the earlier answer stands; a tie goes to the greater
-                    // answer, so both nodes pick the same one
-                    _ => (r.at.as_str(), &r.by) < (l.at.as_str(), &l.by),
+                    // the earlier answer stands; a tie — stamps have whole
+                    // seconds, and one actor can answer on two nodes in one
+                    // — goes by the whole answer, so both nodes pick the
+                    // same one
+                    _ => answer_key(r) < answer_key(l),
                 };
                 if better {
                     *l = r.clone();
@@ -98,30 +100,42 @@ pub fn merge_results(local: &[CheckResult], remote: &[CheckResult]) -> Vec<Check
     out
 }
 
+/// How two answers to one check are ordered: the earlier first, then by
+/// everything else they hold — two different answers never compare equal.
+fn answer_key(r: &CheckResult) -> (&str, &str, Option<bool>, &str) {
+    (r.at.as_str(), r.by.as_str(), r.passed, r.note.as_str())
+}
+
 fn parse<T: serde::de::DeserializeOwned + Default>(raw: Option<String>) -> T {
     raw.and_then(|r| serde_json::from_str(&r).ok())
         .unwrap_or_default()
+}
+
+/// What a task holds of recipes and checks, read on a connection the
+/// caller holds (so a read and the write it leads to are one transaction).
+fn read_task_checks(conn: &rusqlite::Connection, task_id: &str) -> Result<TaskChecks> {
+    let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT recipe, checks, check_results FROM agent_tasks WHERE id = ?1",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (recipe, checks, results) = row.ok_or_else(|| anyhow!("no task {task_id}"))?;
+    Ok(TaskChecks {
+        recipe: recipe
+            .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+            .filter(|v| !v.is_null()),
+        checks: parse(checks),
+        results: parse(results),
+    })
 }
 
 impl Store {
     /// What a task holds of recipes and checks (none for an older task).
     pub fn task_checks(&self, task_id: &str) -> Result<TaskChecks> {
         let conn = self.lock();
-        let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
-            .query_row(
-                "SELECT recipe, checks, check_results FROM agent_tasks WHERE id = ?1",
-                params![task_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let (recipe, checks, results) = row.ok_or_else(|| anyhow!("no task {task_id}"))?;
-        Ok(TaskChecks {
-            recipe: recipe
-                .and_then(|r| serde_json::from_str::<Value>(&r).ok())
-                .filter(|v| !v.is_null()),
-            checks: parse(checks),
-            results: parse(results),
-        })
+        read_task_checks(&conn, task_id)
     }
 
     /// Freeze a task's checks (and the recipe it came from) — once: a task
@@ -134,13 +148,20 @@ impl Store {
         checks: &[Check],
     ) -> Result<()> {
         let conn = self.lock();
+        // stamped forward, as a change of the task's state: a peer that took
+        // the task before its checks were set takes them on the next page
+        // (and fills them in whatever the stamp — the agents leg)
         let changed = conn.execute(
-            "UPDATE agent_tasks SET recipe = ?2, checks = ?3
-             WHERE id = ?1 AND checks IS NULL AND recipe IS NULL",
+            &format!(
+                "UPDATE agent_tasks SET recipe = ?2, checks = ?3, updated_at = {}
+                 WHERE id = ?1 AND checks IS NULL AND recipe IS NULL",
+                super::agents::task_stamp_sql(4)
+            ),
             params![
                 task_id,
                 recipe.map(|r| r.to_string()),
                 serde_json::to_string(checks)?,
+                now_utc(),
             ],
         )?;
         if changed == 0 {
@@ -166,7 +187,9 @@ impl Store {
         passed: Option<bool>,
         note: &str,
     ) -> Result<TaskChecks> {
-        let mut held = self.task_checks(task_id)?;
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let mut held = read_task_checks(&tx, task_id)?;
         if index >= held.checks.len() {
             return Err(anyhow!("task {task_id} has no check {index}"));
         }
@@ -185,8 +208,7 @@ impl Store {
             by: actor.actor.clone(),
         };
         held.results = merge_results(&held.results, std::slice::from_ref(&answer));
-        let conn = self.lock();
-        conn.execute(
+        tx.execute(
             &format!(
                 "UPDATE agent_tasks SET check_results = ?2, updated_at = {} WHERE id = ?1",
                 super::agents::task_touch_sql(3)
@@ -194,12 +216,13 @@ impl Store {
             params![task_id, serde_json::to_string(&held.results)?, now_utc()],
         )?;
         record_mutation(
-            &conn,
+            &tx,
             actor,
             "agent_task_check",
             &format!("{task_id}#check{index}"),
             &serde_json::to_value(&answer)?,
         )?;
+        tx.commit()?;
         Ok(held)
     }
 
@@ -316,6 +339,10 @@ mod tests {
         let late = vec![answer(1, Some(true), "2026-12-01T11:00:00Z")];
         assert_eq!(merge_results(&a, &late)[1].passed, Some(false));
         assert_eq!(merge_results(&late, &a)[1].passed, Some(false));
+        // one actor, one second, two nodes, two answers: both settle on one
+        let yes = vec![answer(2, Some(true), "2026-12-01T12:00:00Z")];
+        let no = vec![answer(2, Some(false), "2026-12-01T12:00:00Z")];
+        assert_eq!(merge_results(&yes, &no), merge_results(&no, &yes));
     }
 
     #[test]

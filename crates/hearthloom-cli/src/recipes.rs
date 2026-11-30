@@ -200,7 +200,7 @@ pub async fn run(client: &Client, recipe: &str, ask: &Ask, as_json: bool) -> Res
     if res["order"].is_object() {
         println!(
             "✓ made the standing order {}",
-            res["order"]["name"].as_str().unwrap_or("?")
+            res["order"]["order"]["name"].as_str().unwrap_or("?")
         );
     } else {
         println!(

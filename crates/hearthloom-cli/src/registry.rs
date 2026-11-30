@@ -681,7 +681,11 @@ impl Registry {
         } else {
             "installed"
         };
-        if grants.granted.is_empty() && !signed.is_empty() {
+        // nothing granted refuses a script (or a --grant naming none of it);
+        // a person at the terminal with no --grant is asked about all of it
+        // below
+        let asks_a_person = !opts.yes && opts.grant.is_empty();
+        if grants.granted.is_empty() && !signed.is_empty() && !asks_a_person {
             return Ok(Answer::NeedsApproval(format!(
                 "{name} wasn't {verb}: nothing it asks for ({}) was granted. Name what it may do with --grant {}",
                 signed.join(", "),
