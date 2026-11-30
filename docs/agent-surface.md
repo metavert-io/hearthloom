@@ -776,7 +776,20 @@ resolved and never out of it, written no earlier than the task was made (a
 file an earlier run left doesn't count), read in a child process within
 two seconds. A fetch task, or a harness with no working folder here,
 answers "can't be told". A procedure's file checks look in its agent's
-working folder too (`HEARTHLOOM_WORKDIR`), where it writes. `owner` checks are the owner's (`POST /v1/agents/tasks/{id}/checks`,
+working folder too (`HEARTHLOOM_WORKDIR`), where it writes.
+
+A **script** check (`check: script <path> @ <commit>`) names a script in
+the agent's repository and the exact commit to run it at; writing the
+commit into the recipe is the owner's approval of it, as approving a
+procedure's commit is. When the run ends well, its host reads that commit
+from git (never the working tree) and runs the script in the sandbox the
+tool servers use, with nothing writable but a scratch folder of its own:
+the working folder can be read and not written, the data home is hidden,
+and there is no network and no secret. The script runs in the working
+folder (`HEARTHLOOM_WORKDIR` names it) for at most two minutes. Exit 0
+passes, any other exit fails, and the last of its output is the check's
+note. Where the machine has no sandbox, or Hearthloom runs as root, the
+check can't be told; it never passes by default. `owner` checks are the owner's (`POST /v1/agents/tasks/{id}/checks`,
 once each, the vault open for a task in it; `GET /v1/agents/checks` lists
 the latest). Answers merge across
 nodes; a failed check notifies (origin `system:checks`, which no trigger
@@ -793,6 +806,7 @@ own — not MCP tools; no agent or key reaches them:
 | --- | --- |
 | `agents {query?, state?, after?}` | Find: each agent's harness, the node it runs on and whether that node is live, whether it is stopped, its role and strengths, whether Ask may hand it work, running and waiting counts, its last report (title, time, memory id). `query` narrows by words in name, role and strengths; `state` by `usable`, `stopped`, `running`, `waiting`, `idle` or `off`. A result holds as many agents as fit; its last line is then the call for the rest (`after`). A line too long for one (a charter at its limits) is cut there, ending with the `agent` call that shows all of it. |
 | `agent {name, section?, from?}` | Describe one agent: its state and what waits for you (tasks to start, actions to allow, messages held, board entries held or proposed — every one counted), charter, clearance dial (memory level and how many compartments — never which), running and waiting tasks, standing orders and their states, recent reports by memory id, who it may message and its boards. A result holds as much as fits; its last line is then the call for the rest (`section`, `from`), and a line too long for one goes on over the next. |
+| `recipes {query?}` | Your agent recipes and the ember recipes you adopted: each one's id, title, summary, fields and what it needs (an ember's recipe marked as its publisher's words). Ask may suggest one as an action button, filled in from your own words: you check the fields, see the draft, and make it yourself. |
 | `board {name?, before?, entry?, from?}` | Read: with no name, your boards; with a name, its own text and its newest entries, each with who wrote it (`before` pages back). A page holds as many of the newest entries as fit in one result, each cut with the way to read it whole, and always the way back to earlier ones; `entry` (an entry's id) and `from` (a character to go on from) read a long entry, or the board's own text, whole. |
 
 The rules they keep:

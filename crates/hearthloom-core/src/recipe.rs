@@ -73,10 +73,16 @@ pub enum Check {
     File { path: String },
     /// A yes/no question the owner answers once the run is done.
     Owner { question: String },
+    /// A script of the agent's repository, at the commit the owner names
+    /// (writing it is the approval), run by the host in a sandbox that reads
+    /// the working folder and writes none of it, with no network and no
+    /// secrets: exit 0 passes (0.5.102, daemon `agents/checks.rs`).
+    Script { path: String, commit: String },
 }
 
 impl Check {
-    /// Read one `check:` line's value (`file <path>` | `owner <question>`).
+    /// Read one `check:` line's value (`file <path>` | `owner <question>` |
+    /// `script <path> @ <commit>`).
     pub fn parse(spec: &str) -> Result<Check> {
         let spec = spec.trim();
         let (kind, rest) = spec.split_once(char::is_whitespace).unwrap_or((spec, ""));
@@ -94,7 +100,29 @@ impl Check {
                     question: rest.into(),
                 })
             }
-            other => bail!("a check is `file <path>` or `owner <question>`, not {other:?}"),
+            "script" => {
+                let (path, commit) = rest
+                    .split_once('@')
+                    .map(|(p, c)| (p.trim(), c.trim()))
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("a script check names its commit: `script <path> @ <commit>`")
+                    })?;
+                check_relative_path(path)?;
+                if !matches!(commit.len(), 40 | 64)
+                    || !commit
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                {
+                    bail!("a script check's commit is its full id (40 or 64 lowercase hex), not {commit:?}");
+                }
+                Ok(Check::Script {
+                    path: path.into(),
+                    commit: commit.into(),
+                })
+            }
+            other => bail!(
+                "a check is `file <path>`, `owner <question>` or `script <path> @ <commit>`, not {other:?}"
+            ),
         }
     }
 }
@@ -477,6 +505,27 @@ mod tests {
                 .unwrap(),
             "Check ~/src/app for advisories since , brief report."
         );
+    }
+
+    #[test]
+    fn test_a_script_check_names_its_commit() {
+        let commit = "a".repeat(40);
+        assert_eq!(
+            Check::parse(&format!("script checks/verify.sh @ {commit}")).unwrap(),
+            Check::Script {
+                path: "checks/verify.sh".into(),
+                commit: commit.clone()
+            }
+        );
+        for bad in [
+            "script checks/verify.sh".to_string(),
+            "script checks/verify.sh @ abc123".to_string(),
+            format!("script /etc/x @ {commit}"),
+            format!("script ../x @ {commit}"),
+            format!("script x @ {}", "A".repeat(40)),
+        ] {
+            assert!(Check::parse(&bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

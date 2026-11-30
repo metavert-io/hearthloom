@@ -473,3 +473,94 @@ async fn test_a_draft_of_an_ember_recipe_is_judged_as_its_run_and_titles_are_uni
         "{by_title:#}"
     );
 }
+
+/// Ask's `recipes` handle lists the owner's recipes and the ember recipes
+/// they adopted; its first line says the result is all the owner's words
+/// only while no publisher's recipe is shown.
+#[tokio::test]
+async fn test_asks_recipes_handle_marks_whose_words_it_shows() {
+    let (state, tmp) = state();
+    super::recipes::create(
+        &state,
+        "Weekly deps",
+        "---recipe\nsummary: Lists updates.\nfield: repo | Repository | text\n---\nCheck {{repo}}.",
+        false,
+    )
+    .unwrap();
+    let only_mine = super::coordinator::run(&state, "recipes", &json!({})).unwrap();
+    assert!(
+        only_mine
+            .lines()
+            .next()
+            .unwrap()
+            .ends_with(super::coordinator::OWNERS_WORDS_ONLY),
+        "{only_mine}"
+    );
+    assert!(only_mine.contains("repo (Repository, text)"), "{only_mine}");
+    crate::plugins::install_from_dir(&state, &package(tmp.path(), "1.0.0", RECIPE, false), None)
+        .unwrap();
+    let unadopted = super::coordinator::run(&state, "recipes", &json!({})).unwrap();
+    assert!(!unadopted.contains(ID), "not adopted: not offered");
+    state
+        .store
+        .adopt_contribution(
+            &Actor::new("human:dashboard"),
+            "deps-pack",
+            "recipe",
+            "recipes/deps-check.md",
+            true,
+            &read(&state),
+            &[],
+        )
+        .unwrap();
+    let both = super::coordinator::run(&state, "recipes", &json!({})).unwrap();
+    assert!(both.contains(ID));
+    assert!(both.contains("its publisher's words"));
+    assert!(!both
+        .lines()
+        .next()
+        .unwrap()
+        .ends_with(super::coordinator::OWNERS_WORDS_ONLY));
+    let narrowed = super::coordinator::run(&state, "recipes", &json!({"query": "weekly"})).unwrap();
+    assert!(narrowed.contains("Weekly deps") && !narrowed.contains(ID));
+}
+
+/// An upgrade keeps the version it replaced; a rollback stages it to
+/// install again (as nobody's signed release); a pin is the owner's, and
+/// an uninstall takes both away.
+#[tokio::test]
+async fn test_an_upgrade_keeps_one_version_back_and_a_pin_holds() {
+    let (state, tmp) = state();
+    crate::plugins::install_from_dir(&state, &package(tmp.path(), "1.0.0", RECIPE, false), None)
+        .unwrap();
+    assert!(
+        crate::plugins::stage_previous(&state, "deps-pack").is_err(),
+        "nothing kept yet"
+    );
+    crate::plugins::install_from_dir(&state, &package(tmp.path(), "1.1.0", RECIPE, false), None)
+        .unwrap();
+    let staged = crate::plugins::stage_previous(&state, "deps-pack").unwrap();
+    assert_eq!(
+        crate::plugins::load_manifest(&staged).unwrap().version,
+        "1.0.0"
+    );
+    crate::plugins::install_from_dir(&state, &staged, None).unwrap();
+    assert_eq!(
+        state.store.plugin("deps-pack").unwrap().unwrap().version,
+        "1.0.0"
+    );
+    // the one it replaced is the one kept now
+    let again = crate::plugins::stage_previous(&state, "deps-pack").unwrap();
+    assert_eq!(
+        crate::plugins::load_manifest(&again).unwrap().version,
+        "1.1.0"
+    );
+    assert_eq!(
+        crate::plugins::set_pinned(&state, "deps-pack", true).unwrap(),
+        vec!["deps-pack".to_string()]
+    );
+    assert!(crate::plugins::set_pinned(&state, "nothing-here", true).is_err());
+    crate::plugins::uninstall(&state, "deps-pack").unwrap();
+    assert!(crate::plugins::pinned(&state).is_empty());
+    assert!(crate::plugins::stage_previous(&state, "deps-pack").is_err());
+}

@@ -114,8 +114,18 @@ impl Registry {
             return Ok(());
         }
         for e in embers {
+            // what it brings besides a program, when the registry says
+            let count = |k: &str| {
+                e.pointer(&format!("/contributes/{k}"))
+                    .and_then(|v| v.as_array())
+                    .map_or(0, Vec::len)
+            };
+            let brings = match (count("recipes"), count("skills")) {
+                (0, 0) => String::new(),
+                (r, s) => format!(" · brings {r} recipe(s), {s} skill(s)"),
+            };
             println!(
-                "{:24} {:10} {}  — {}",
+                "{:24} {:10} {}  — {}{brings}",
                 e.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
                 e.get("latestVersion")
                     .and_then(|v| v.as_str())
@@ -320,6 +330,12 @@ impl Registry {
                         .collect()
                 })
                 .unwrap_or_default();
+            if row.get("pinned").and_then(|p| p.as_bool()) == Some(true) {
+                println!(
+                    "· {name} {have} — pinned, left as it is (`hearthloom ember unpin {name}`)"
+                );
+                continue;
+            }
             let page = match self.get(&format!("/embers/{name}")).await {
                 Ok(p) => p,
                 Err(_) => {

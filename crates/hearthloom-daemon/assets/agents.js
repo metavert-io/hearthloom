@@ -405,7 +405,9 @@ const fieldInput = (f, value) => {
 function draftView(d) {
   const chips = (d.decisions || []).map((x) => `<span class="chip" title="${esc(x.why || "")}">${esc(CLASS_LABEL[x.class] || x.class)}:
     ${esc(MODE_LABEL[x.decision] || x.decision)}</span>`).join(" ");
-  const checks = (d.checks || []).map((c) => c.kind === "file"
+  const checks = (d.checks || []).map((c) => c.kind === "script"
+    ? `<li>the script <code>${esc(c.path)}</code> at ${esc((c.commit || "").slice(0, 12))} passes — run in a sandbox that reads the folder, writes none of it, and has no network</li>`
+    : c.kind === "file"
     ? `<li>the file <code>${esc(c.path)}</code> is there, not empty, and written since the task was made, when it's done</li>`
     : `<li>you're asked: ${esc(c.question)}</li>`).join("");
   const order = d.order ? `<p class="meta">a standing order <b>${esc(d.order.name)}</b>${d.order.schedule

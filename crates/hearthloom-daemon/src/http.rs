@@ -371,6 +371,8 @@ pub fn router(state: AppState) -> Router {
         // text, and the owner's own publisher keys (0.5.102): the owner's,
         // the changes with the vault open
         .route("/v1/plugins/contributions", get(plugins_contributions))
+        .route("/v1/plugins/{name}/rollback", post(plugins_rollback_stage))
+        .route("/v1/plugins/{name}/pin", post(plugins_pin))
         .route("/v1/plugins/{name}/adopt", post(plugins_adopt))
         .route(
             "/v1/plugins/own-keys",
@@ -19823,8 +19825,76 @@ fn bound_plugin(state: &AppState, auth: &AuthInfo) -> Result<String, ApiError> {
         })
 }
 
+/// Stage the version an upgrade replaced, to install again (`ember
+/// rollback`): answers as an upload does — what it is and what it changes —
+/// and the install that follows is the usual one, with its consent.
+async fn plugins_rollback_stage(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(name): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "roll an ember back")?;
+    let st = state.clone();
+    let (dir, manifest) = crate::scoped::spawn_blocking(move || {
+        let dir = crate::plugins::stage_previous(&st, &name)?;
+        let manifest = crate::plugins::load_manifest(&dir)?;
+        Ok::<_, anyhow::Error>((dir, manifest))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    let row = state.store.plugin(&manifest.name)?;
+    let (changes, contributions) = crate::plugins::with_contributions_blocking(
+        &state,
+        crate::plugins::changes(row.as_ref(), &manifest),
+        &manifest,
+        &dir,
+    )
+    .await
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    let installed = row.map(|row| {
+        json!({"version": row.version, "granted_scopes": row.granted_scopes, "enabled": row.enabled})
+    });
+    Ok(Json(json!({
+        "contributions": contributions,
+        "knowledge_only": crate::plugins::knowledge_only(&manifest, &dir),
+        "signed_by": Value::Null,
+        "path": dir.display().to_string(),
+        "name": manifest.name, "version": manifest.version,
+        "requested_scopes": manifest.scopes,
+        "description": manifest.description,
+        "publisher": manifest.publisher,
+        "runs": crate::plugins::launch_entry(&manifest),
+        "reviewed": false,
+        "installed": installed,
+        "changes": changes,
+        "hosted_refuses_unreviewed": !crate::registry_client::unreviewed_install_allowed(),
+    })))
+}
+
+#[derive(Deserialize)]
+struct PinBody {
+    #[serde(default = "yes")]
+    pin: bool,
+}
+
+/// Keep an ember at the version it has (`ember update` passes it by), or
+/// let it be updated again. Owner.
+async fn plugins_pin(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(name): Path<String>,
+    Json(body): Json<PinBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "pin an ember")?;
+    let list = crate::plugins::set_pinned(&state, &name, body.pin)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({"pinned": list})))
+}
+
 async fn plugins_list(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let rows = state.store.list_plugins()?;
+    let pinned = crate::plugins::pinned(&state);
     let list: Vec<Value> = rows
         .into_iter()
         .map(|row| {
@@ -19843,6 +19913,11 @@ async fn plugins_list(State(state): State<AppState>) -> Result<Json<Value>, ApiE
                 "sync": row.sync, "enabled": row.enabled,
                 "installed_at": row.installed_at, "running": running,
                 "data_dir": data_dir.display().to_string(),
+                "pinned": pinned.contains(&row.name),
+                "previous": crate::plugins::plugin_dir(&state, &row.name)
+                    .join(crate::plugins::PREVIOUS_PKG)
+                    .join("hearthember.json")
+                    .is_file(),
             })
         })
         .collect();

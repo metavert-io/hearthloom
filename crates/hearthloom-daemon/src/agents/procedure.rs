@@ -1311,7 +1311,7 @@ pub(crate) fn pretend_root_for_test(root: Option<bool>) {
 /// runs' write tools by being read-only (`seal`; a write decided before a
 /// link was swapped is refused by the system) — which root passes, and the
 /// agents it starts run as root too. So a procedure doesn't run there.
-fn runs_as_root() -> bool {
+pub(crate) fn runs_as_root() -> bool {
     #[cfg(test)]
     if let Some(root) = ROOT_FOR_TEST.with(|r| r.get()) {
         return root;

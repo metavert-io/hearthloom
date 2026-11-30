@@ -149,6 +149,16 @@ fn print_draft(d: &Value) {
     }
     for c in d["checks"].as_array().into_iter().flatten() {
         match c["kind"].as_str() {
+            Some("script") => println!(
+                "  check: the script {} at {} passes (sandboxed, read-only, no network)",
+                c["path"].as_str().unwrap_or("?"),
+                c["commit"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
+            ),
             Some("file") => println!(
                 "  check: {} is there, not empty, and written since the task was made",
                 c["path"].as_str().unwrap_or("?")
@@ -278,6 +288,7 @@ pub async fn checks(client: &Client, as_json: bool) -> Result<()> {
             };
             let what = match x["check"]["kind"].as_str() {
                 Some("file") => x["check"]["path"].as_str().unwrap_or("?").to_string(),
+                Some("script") => format!("script {}", x["check"]["path"].as_str().unwrap_or("?")),
                 _ => format!("ask: {}", x["check"]["question"].as_str().unwrap_or("?")),
             };
             println!(

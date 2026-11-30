@@ -377,11 +377,13 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
             agent.name
         ));
     }
-    if r.checks.iter().any(|c| matches!(c, Check::File { .. }))
+    if r.checks
+        .iter()
+        .any(|c| matches!(c, Check::File { .. } | Check::Script { .. }))
         && !super::harness_of(&agent).is_some_and(|h| h.local_folder)
     {
         notes.push(format!(
-            "{} keeps no working folder Hearthloom can look in: its file checks can't be told",
+            "{} keeps no working folder Hearthloom can look in: its file and script checks can't be told",
             agent.name
         ));
     }
@@ -609,7 +611,7 @@ pub fn run(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
     // can't: said now, so the task's checks don't wait for good
     if !super::host_announces(state, &agent.id, super::CHECKS_ROLE) {
         for (index, check) in checks.iter().enumerate() {
-            if matches!(check, Check::File { .. }) {
+            if matches!(check, Check::File { .. } | Check::Script { .. }) {
                 state.store.answer_task_check(
                     &Actor::new("system:checks"),
                     &task.id,

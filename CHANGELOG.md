@@ -51,6 +51,20 @@ A node's database moves from schema v81 to v83 when it first starts.
   and runs its own hooks without asking, so it is "partial": its tasks
   count as having read things you didn't write from the start, and every
   action asks you first unless you turn that rule off.
+- **Rolling an ember back, and pinning one.** An upgrade keeps the version
+  it replaced; `hearthloom ember rollback <name>` installs it again through
+  the usual consent screen. `ember pin <name>` keeps an ember where it is
+  (`ember update` passes it by). `ember contributions --search <words>`
+  finds what installed embers bring.
+- **Script checks.** A recipe can check a run's work with a script of
+  your repository, at the exact commit you name (`check: script
+  verify.sh @ <commit>`). Its machine reads that commit from git and runs
+  it in a sandbox that can read the working folder but write none of it,
+  with no network and no secrets; exit 0 passes.
+- **Ask suggests recipes.** Ask can list your recipes (and the ember
+  recipes you adopted) and suggest one, filled in from what you said: a
+  button opens its fields for you to check, shows the draft, and only
+  your "make it" makes anything.
 - **Acceptance checks.** A task or standing order can carry checks, fixed
   when it's made: a file its run must leave in its working folder, not
   empty, and questions for you. When a run ends well its node checks the
