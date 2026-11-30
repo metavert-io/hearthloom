@@ -54,10 +54,11 @@ line" below) — every way, they see exactly what you requested before
 granting anything. Registry-distributed embers are
 sha256- and Ed25519-verified against your published release signature
 (`docs/registry-protocol.md`): make a publisher key once with `hearthloom
-ember keygen` (kept outside the repo; register its public key with the
-registry), then `hearthloom ember pack ./my-ember` and `hearthloom ember
-sign my-ember-1.0.0.zip --key ember.key --json` for each release, and
-send the registry that record with the zip; side-loaded
+ember keygen` (it goes to `~/.config/hearthloom/publisher.key`, outside any
+package — `ember pack` refuses a folder holding a key file; register the
+public key it prints with the registry), then `hearthloom ember pack
+./my-ember` and `hearthloom ember sign my-ember-1.0.0.zip --json` for each
+release, and send the registry that record with the zip; side-loaded
 installs are labeled *"unreviewed — you
 trust its author with your machine."*
 

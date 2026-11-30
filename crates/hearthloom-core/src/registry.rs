@@ -28,31 +28,67 @@ pub const UPDATE_CHANNEL_SETTING: &str = "HEARTHLOOM_UPDATE_CHANNEL_URL";
 /// Where the shared Google sign-in client and the ember sign-in relays live.
 pub const RELAY_SETTING: &str = "HEARTHLOOM_RELAY_URL";
 
-/// A registry setting's value as a root URL, without a trailing slash:
-/// `public` (any case) names the public registry. None when empty.
+/// A registry setting's value as a root URL in one spelling (`normalize`):
+/// `public` (any case) names the public registry. None when empty, or for
+/// `public` while this build names no public registry.
 pub fn registry_root(value: &str) -> Option<String> {
-    let value = value.trim().trim_end_matches('/');
+    let value = value.trim();
     if value.is_empty() {
         None
-    } else if value.eq_ignore_ascii_case("public") {
+    } else if value.trim_end_matches('/').eq_ignore_ascii_case("public") {
         public_registry()
     } else {
-        Some(value.to_string())
+        Some(normalize(value))
     }
+}
+
+/// A registry address in one spelling, so two spellings of one registry
+/// compare equal: scheme and host lowercased, the default port (443 for
+/// https, 80 for http) dropped, no trailing slash.
+pub fn normalize(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    let (authority, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let mut authority = authority.to_ascii_lowercase();
+    for (s, port) in [("https", ":443"), ("http", ":80")] {
+        if scheme == s && authority.ends_with(port) {
+            authority.truncate(authority.len() - port.len());
+        }
+    }
+    format!("{scheme}://{authority}{path}")
+}
+
+/// Do two registry addresses name the same registry?
+pub fn same_registry(a: &str, b: &str) -> bool {
+    normalize(a) == normalize(b)
 }
 
 /// The public registry's address, if this build names one.
 pub fn public_registry() -> Option<String> {
-    Some(PUBLIC_REGISTRY.trim_end_matches('/'))
+    Some(PUBLIC_REGISTRY.trim())
         .filter(|u| !u.is_empty())
-        .map(String::from)
+        .map(normalize)
 }
 
-/// The first of `settings` that is set to something, as a root URL.
+/// Is this the public registry?
+pub fn is_public(root: &str) -> bool {
+    public_registry().is_some_and(|p| same_registry(&p, root))
+}
+
+/// The first of `settings` that is set to something, as a root URL. A
+/// setting that says `public` while this build names no public registry
+/// stops there (None): it never falls through to another one.
 pub fn from_settings(settings: &[&str], read: impl Fn(&str) -> Option<String>) -> Option<String> {
-    settings
+    let value = settings
         .iter()
-        .find_map(|name| read(name).and_then(|v| registry_root(&v)))
+        .find_map(|name| read(name).filter(|v| !v.trim().is_empty()))?;
+    registry_root(&value)
 }
 
 fn env(name: &str) -> Option<String> {
@@ -106,9 +142,10 @@ mod tests {
             (LEGACY_SETTING, "https://hosted.example"),
             (EMBER_REGISTRY_SETTING, "public"),
         ]);
+        // `public` with no public address names nothing — never the next one
         assert_eq!(
             from_settings(&[EMBER_REGISTRY_SETTING, LEGACY_SETTING], &both),
-            public_registry().or_else(|| Some("https://hosted.example".into()))
+            public_registry()
         );
         assert_eq!(
             from_settings(&[UPDATE_CHANNEL_SETTING, LEGACY_SETTING], &both).as_deref(),
@@ -142,5 +179,25 @@ mod tests {
             Some("publicity.example")
         );
         assert_eq!(registry_root(""), None);
+    }
+
+    #[test]
+    fn test_one_registry_has_one_spelling() {
+        assert_eq!(normalize("HTTPS://R.Example:443/"), "https://r.example");
+        assert_eq!(
+            normalize("http://r.example:80/registry/"),
+            "http://r.example/registry"
+        );
+        assert_eq!(
+            normalize("https://r.example:8443"),
+            "https://r.example:8443"
+        );
+        // the path keeps its case: it's the registry's to name
+        assert_eq!(
+            normalize("https://R.example/Base"),
+            "https://r.example/Base"
+        );
+        assert!(same_registry("https://r.example", "HTTPS://r.EXAMPLE:443/"));
+        assert!(!same_registry("https://r.example", "http://r.example"));
     }
 }

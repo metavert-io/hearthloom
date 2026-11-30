@@ -90,6 +90,43 @@ pub struct RegistryKeys {
     pub snapshot: Vec<String>,
 }
 
+/// The root keys a node trusts for a registry: fingerprints built into
+/// the binary, and the root public keys the last verified key list named
+/// (each verified list replaces them, so a root a list drops stops
+/// counting — the built-in ones stay until a new release).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Roots {
+    pub fingerprints: Vec<String>,
+    pub keys: Vec<String>,
+}
+
+impl Roots {
+    pub fn is_empty(&self) -> bool {
+        self.fingerprints.is_empty() && self.keys.is_empty()
+    }
+
+    /// Is this public key one of them?
+    pub fn trusts(&self, key: &str) -> bool {
+        let Some(fp) = crate::registry_client::key_fingerprint(key) else {
+            return false;
+        };
+        self.fingerprints.iter().any(|t| t == &fp)
+            || self
+                .keys
+                .iter()
+                .any(|k| crate::registry_client::key_fingerprint(k).as_deref() == Some(fp.as_str()))
+    }
+}
+
+/// Is `key` among `list`, compared by fingerprint (one key, any spelling)?
+pub fn key_in(key: &str, list: &[String]) -> bool {
+    let Some(fp) = crate::registry_client::key_fingerprint(key) else {
+        return false;
+    };
+    list.iter()
+        .any(|k| crate::registry_client::key_fingerprint(k).as_deref() == Some(fp.as_str()))
+}
+
 /// Check a `keys.json` against the roots this node trusts (fingerprints):
 /// signed by one of them, of the registry at `registry` (when it says),
 /// not expired at `now`, and not older than `last_version`. Its own root
@@ -97,30 +134,33 @@ pub struct RegistryKeys {
 /// can sign it.
 pub fn verify_keys(
     doc: &Value,
-    trusted_roots: &[String],
+    roots: &Roots,
     registry: &str,
     last_version: Option<u64>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<RegistryKeys> {
-    // the candidates, read unverified only to find the trusted ones
+    // the candidates — the list's own roots, read unverified only to find
+    // the trusted ones, and the roots the last verified list named (so a
+    // list signed by an outgoing root that no longer names it verifies)
     let unverified: Value = doc
         .get("payload")
         .and_then(|v| v.as_str())
         .and_then(|p| serde_json::from_str(p).ok())
         .unwrap_or_default();
-    let candidates: Vec<String> = public_keys(unverified.get("root"))
-        .into_iter()
-        .filter(|k| {
-            crate::registry_client::key_fingerprint(k)
-                .is_some_and(|fp| trusted_roots.iter().any(|t| t == &fp))
-        })
-        .collect();
+    let mut candidates: Vec<String> = public_keys(unverified.get("root"));
+    // an outgoing root signs its own replacement, named under retiredRoot:
+    // good for checking this list's signature, never kept as a root
+    candidates.extend(public_keys(unverified.get("retiredRoot")));
+    candidates.extend(roots.keys.iter().cloned());
+    candidates.retain(|k| roots.trusts(k));
+    candidates.sort();
+    candidates.dedup();
     if candidates.is_empty() {
         bail!("the registry's key list names no root key this node trusts");
     }
     let payload = verify_envelope(doc, KEYS_TYPE, &candidates)?;
     if let Some(named) = payload.get("registry").and_then(|v| v.as_str()) {
-        if named.trim_end_matches('/') != registry.trim_end_matches('/') {
+        if !hearthloom_core::registry::same_registry(named, registry) {
             bail!("the registry's key list is for {named}, not {registry}");
         }
     }
@@ -226,22 +266,22 @@ pub fn settle(
     discovered: Option<&str>,
     keys_doc: Option<&Value>,
     requires_root: bool,
-    trusted_roots: &[String],
+    roots: &Roots,
     last_version: Option<u64>,
     pin: Option<&str>,
     now: chrono::DateTime<chrono::Utc>,
 ) -> KeyStanding {
-    if requires_root && trusted_roots.is_empty() {
+    if requires_root && roots.is_empty() {
         return KeyStanding::Refused("this build knows no root key for it".into());
     }
-    if requires_root || !trusted_roots.is_empty() {
+    if requires_root || !roots.is_empty() {
         let Some(doc) = keys_doc else {
             return KeyStanding::Refused("it publishes no key list signed by its root key".into());
         };
-        return match verify_keys(doc, trusted_roots, registry, last_version, now) {
+        return match verify_keys(doc, roots, registry, last_version, now) {
             Err(e) => KeyStanding::Refused(format!("{e:#}")),
             Ok(keys) => match discovered {
-                Some(k) if keys.approval.iter().any(|a| a == k) => KeyStanding::PinnedRoot(keys),
+                Some(k) if key_in(k, &keys.approval) => KeyStanding::PinnedRoot(keys),
                 Some(_) => KeyStanding::Refused(
                     "the key it approves with isn't one its root key lists".into(),
                 ),
@@ -261,23 +301,21 @@ pub fn settle(
     KeyStanding::Unpinned
 }
 
-/// The root fingerprints a node trusts for `registry`: the compiled ones
-/// for the public registry, plus any a verified `keys.json` added (`learned`).
-pub fn trusted_roots(registry: &str, learned: &[String]) -> Vec<String> {
-    let mut roots: Vec<String> = Vec::new();
-    if hearthloom_core::registry::public_registry().as_deref()
-        == Some(registry.trim_end_matches('/'))
-    {
-        roots.extend(
-            hearthloom_core::registry::PUBLIC_ROOT_KEYS
+/// The roots a node trusts for `registry`: for the public registry, the
+/// built-in fingerprints and the root keys its last verified list named
+/// (`known`); for any other, none.
+pub fn trusted_roots(registry: &str, known: &[String]) -> Roots {
+    if hearthloom_core::registry::is_public(registry) {
+        Roots {
+            fingerprints: hearthloom_core::registry::PUBLIC_ROOT_KEYS
                 .iter()
-                .map(|s| s.to_string()),
-        );
-        roots.extend(learned.iter().cloned());
+                .map(|s| s.to_string())
+                .collect(),
+            keys: known.to_vec(),
+        }
+    } else {
+        Roots::default()
     }
-    roots.sort();
-    roots.dedup();
-    roots
 }
 
 #[cfg(test)]
@@ -315,6 +353,13 @@ mod tests {
             "approval": [{"keyId": "a", "publicKey": approval}],
             "snapshot": [],
         })
+    }
+
+    fn fps(list: &[String]) -> Roots {
+        Roots {
+            fingerprints: list.to_vec(),
+            keys: vec![],
+        }
     }
 
     fn now() -> chrono::DateTime<chrono::Utc> {
@@ -355,7 +400,7 @@ mod tests {
         );
         let keys = verify_keys(
             &good,
-            std::slice::from_ref(&root_fp),
+            &fps(std::slice::from_ref(&root_fp)),
             "https://r.example",
             Some(1),
             now(),
@@ -375,7 +420,7 @@ mod tests {
         );
         assert!(verify_keys(
             &forged,
-            std::slice::from_ref(&root_fp),
+            &fps(std::slice::from_ref(&root_fp)),
             "https://r.example",
             None,
             now()
@@ -389,7 +434,7 @@ mod tests {
         );
         assert!(verify_keys(
             &old,
-            std::slice::from_ref(&root_fp),
+            &fps(std::slice::from_ref(&root_fp)),
             "https://r.example",
             None,
             now()
@@ -397,13 +442,20 @@ mod tests {
         .is_err());
         assert!(verify_keys(
             &good,
-            std::slice::from_ref(&root_fp),
+            &fps(std::slice::from_ref(&root_fp)),
             "https://r.example",
             Some(3),
             now()
         )
         .is_err());
-        assert!(verify_keys(&good, &[root_fp], "https://other.example", None, now()).is_err());
+        assert!(verify_keys(
+            &good,
+            &fps(&[root_fp]),
+            "https://other.example",
+            None,
+            now()
+        )
+        .is_err());
     }
 
     #[test]
@@ -416,7 +468,7 @@ mod tests {
             &keys_doc(&[&root_pub], &approval_pub, 1, "2027-01-01T00:00:00Z"),
             &[&root],
         );
-        let roots = vec![root_fp];
+        let roots = fps(&[root_fp]);
         let r = "https://r.example";
         // pinned root: the discovery key must be one the root lists
         assert!(matches!(
@@ -464,7 +516,7 @@ mod tests {
                 Some(&approval_pub),
                 None,
                 false,
-                &[],
+                &Roots::default(),
                 None,
                 Some(&approval_fp),
                 now()
@@ -477,7 +529,7 @@ mod tests {
                 Some(&approval_pub),
                 None,
                 false,
-                &[],
+                &Roots::default(),
                 None,
                 Some(&approval_pub),
                 now()
@@ -490,7 +542,7 @@ mod tests {
                 Some(&other_pub),
                 None,
                 false,
-                &[],
+                &Roots::default(),
                 None,
                 Some(&approval_fp),
                 now()
@@ -498,10 +550,28 @@ mod tests {
             KeyStanding::Refused(_)
         ));
         // nothing pinned: as before, said plainly
-        let unpinned = settle(r, Some(&approval_pub), None, false, &[], None, None, now());
+        let unpinned = settle(
+            r,
+            Some(&approval_pub),
+            None,
+            false,
+            &Roots::default(),
+            None,
+            None,
+            now(),
+        );
         // the public registry with no root known counts for nothing
         assert!(matches!(
-            settle(r, Some(&approval_pub), None, true, &[], None, None, now()),
+            settle(
+                r,
+                Some(&approval_pub),
+                None,
+                true,
+                &Roots::default(),
+                None,
+                None,
+                now()
+            ),
             KeyStanding::Refused(_)
         ));
         assert_eq!(unpinned, KeyStanding::Unpinned);
@@ -514,18 +584,56 @@ mod tests {
 
     #[test]
     fn test_only_the_public_registry_has_compiled_roots() {
-        let learned = vec!["ed25519:learned".to_string()];
-        assert!(trusted_roots("https://other.example", &learned).is_empty());
+        let (_, known, _) = key(11);
+        assert!(trusted_roots("https://other.example", std::slice::from_ref(&known)).is_empty());
         let Some(address) = hearthloom_core::registry::public_registry() else {
             // no address yet: no registry has compiled roots
             assert!(hearthloom_core::registry::PUBLIC_ROOT_KEYS.is_empty());
             return;
         };
-        let public = trusted_roots(&address, &learned);
-        assert!(public.contains(&"ed25519:learned".to_string()));
+        let public = trusted_roots(&address, std::slice::from_ref(&known));
+        assert!(public.trusts(&known));
         for fp in hearthloom_core::registry::PUBLIC_ROOT_KEYS {
             assert!(crate::registry_client::is_fingerprint(fp), "{fp}");
-            assert!(public.contains(&fp.to_string()));
+            assert!(public.fingerprints.contains(&fp.to_string()));
         }
+    }
+
+    #[test]
+    fn test_a_root_rotation_verifies_and_the_old_root_stops_counting() {
+        let (old_root, old_pub, old_fp) = key(1);
+        let (new_root, new_pub, _) = key(12);
+        let (_, approval_pub, _) = key(3);
+        let r = "https://r.example";
+        // the rotation: a list naming only the new root, signed by the old
+        // root (whose key the node knows from the last list) and the new one
+        let mut rotated = keys_doc(&[&new_pub], &approval_pub, 2, "2027-01-01T00:00:00Z");
+        rotated["retiredRoot"] = json!([{"keyId": "r", "publicKey": old_pub}]);
+        let rotation = sign(KEYS_TYPE, &rotated, &[&old_root, &new_root]);
+        let known = Roots {
+            fingerprints: vec![],
+            keys: vec![old_pub.clone()],
+        };
+        let keys = verify_keys(&rotation, &known, r, Some(1), now()).unwrap();
+        assert_eq!(keys.root, vec![new_pub.clone()]);
+        // so is one where only the built-in fingerprint is known
+        assert!(verify_keys(&rotation, &fps(&[old_fp]), r, Some(1), now()).is_ok());
+        // after it, the node knows only the new root: a list the old root
+        // signs alone no longer counts
+        let after = Roots {
+            fingerprints: vec![],
+            keys: keys.root.clone(),
+        };
+        let by_old = sign(
+            KEYS_TYPE,
+            &keys_doc(&[&old_pub], &approval_pub, 3, "2027-01-01T00:00:00Z"),
+            &[&old_root],
+        );
+        assert!(verify_keys(&by_old, &after, r, Some(2), now()).is_err());
+        // a key compared by fingerprint, whatever its spelling
+        assert!(key_in(
+            &format!(" {approval_pub} "),
+            std::slice::from_ref(&approval_pub)
+        ));
     }
 }

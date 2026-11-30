@@ -43,19 +43,17 @@ pub struct Registry {
 impl Registry {
     pub async fn connect(url: Option<String>) -> Result<Self> {
         // `--registry` or HEARTHLOOM_EMBER_REGISTRY (clap reads the env),
-        // else the older HEARTHLOOM_REGISTRY_URL; there is no built-in
-        // default — self-hosting talks to no outside registry unless its
-        // owner chooses one.
-        let root = url
-            .and_then(|u| hearthloom_core::registry::registry_root(&u))
-            .or_else(|| {
-                std::env::var(hearthloom_core::registry::LEGACY_SETTING)
-                    .ok()
-                    .and_then(|u| hearthloom_core::registry::registry_root(&u))
-            })
-            .ok_or_else(|| {
+        // else the older setting (hearthloom-core `registry.rs`); there is
+        // no built-in default — self-hosting talks to no outside registry
+        // unless its owner chooses one. `public` with no public address is
+        // refused, never sent elsewhere.
+        let root = match url.filter(|u| !u.trim().is_empty()) {
+            Some(u) => hearthloom_core::registry::registry_root(&u)
+                .ok_or_else(|| anyhow!("`public` names no registry in this build yet"))?,
+            None => hearthloom_core::registry::ember_registry().ok_or_else(|| {
                 anyhow!("no ember registry: pass --registry <url> (or `public`), or set HEARTHLOOM_EMBER_REGISTRY")
-            })?;
+            })?,
+        };
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()?;
@@ -88,8 +86,7 @@ impl Registry {
         // the same, and remembers what a verified key list taught it)
         let standing = {
             use hearthloom_daemon::registry_trust as trust;
-            let requires_root =
-                hearthloom_core::registry::public_registry().as_deref() == Some(root.as_str());
+            let requires_root = hearthloom_core::registry::is_public(&root);
             let roots = trust::trusted_roots(&root, &[]);
             let keys_url = well_known_doc
                 .as_ref()
@@ -108,12 +105,8 @@ impl Registry {
                 }
                 _ => None,
             };
-            let pin =
-                if hearthloom_core::registry::ember_registry().as_deref() == Some(root.as_str()) {
-                    trust::configured_pin()
-                } else {
-                    None
-                };
+            // a pin holds for every registry, as on the node
+            let pin = trust::configured_pin();
             trust::settle(
                 &root,
                 countersign_key.as_deref(),
