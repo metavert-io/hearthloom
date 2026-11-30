@@ -499,6 +499,17 @@ pub fn router(state: AppState) -> Router {
             get(agents_secrets_view).post(agents_secrets_set),
         )
         .route("/v1/agents/chain", post(agents_chain))
+        // agent recipes (0.5.102, agents/recipes.rs): the owner's — list,
+        // write, draft and run; a run as an order needs the vault open, as
+        // every order change does. Off the ember read list; in no key table.
+        .route(
+            "/v1/agents/recipes",
+            get(agents_recipes_list).post(agents_recipes_create),
+        )
+        .route("/v1/agents/recipes/{id}/draft", post(agents_recipe_draft))
+        .route("/v1/agents/recipes/{id}/run", post(agents_recipe_run))
+        .route("/v1/agents/tasks/{id}/checks", post(agents_task_check))
+        .route("/v1/agents/checks", get(agents_checks_list))
         // coordination (v79, agents/coordination.rs): owner-only — the
         // agents use MCP's coordination tools; talk lists need the vault
         // open too. Off the ember read list (plugins.rs: /v1/agents,
@@ -538,6 +549,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/orders/{id}/resume", post(orders_resume))
         .route("/v1/orders/{id}/run", post(orders_run_now))
         .route("/v1/orders/{id}/procedure", post(orders_approve))
+        .route("/v1/orders/{id}/checks", post(orders_checks_set))
         .route(
             "/v1/orders/{id}/inputs-changed",
             post(orders_inputs_changed),
@@ -15376,6 +15388,147 @@ async fn agents_chain(
     Ok(Json(cards))
 }
 
+/* ————— agent recipes and acceptance checks (v82, 0.5.102) —————
+The owner's: a recipe is a note only the owner writes, a draft shows what a
+run would make, a run makes it through the paths tasks and orders already
+take. An owner check is answered by the owner, once. */
+
+async fn agents_recipes_list(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your agent recipes")?;
+    let st = state.clone();
+    let recipes = crate::scoped::spawn_blocking(move || crate::agents::recipes::list(&st))
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(Json(json!({"recipes": recipes})))
+}
+
+#[derive(Deserialize)]
+struct RecipeCreateBody {
+    title: String,
+    body: String,
+    #[serde(default)]
+    private: bool,
+}
+
+async fn agents_recipes_create(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<RecipeCreateBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "write an agent recipe")?;
+    let st = state.clone();
+    crate::scoped::spawn_blocking(move || {
+        crate::agents::recipes::create(&st, &body.title, &body.body, body.private)
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map(Json)
+    .map_err(|e| bad_request(format!("{e:#}")))
+}
+
+async fn agents_recipe_draft(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Json(body): Json<crate::agents::recipes::RunIn>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "draft from an agent recipe")?;
+    let st = state.clone();
+    crate::scoped::spawn_blocking(move || crate::agents::recipes::draft(&st, &id, &body))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map(Json)
+        .map_err(|e| bad_request(format!("{e:#}")))
+}
+
+async fn agents_recipe_run(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Json(body): Json<crate::agents::recipes::RunIn>,
+) -> Result<Json<Value>, ApiError> {
+    if body.order {
+        orders_may_change(&state, &auth)?;
+    } else {
+        require_owner(&auth, "hand work to your agents")?;
+    }
+    let st = state.clone();
+    crate::scoped::spawn_blocking(move || crate::agents::recipes::run(&st, &id, &body))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map(Json)
+        .map_err(|e| bad_request(format!("{e:#}")))
+}
+
+/// The latest tasks that carry checks: what waits for the owner's answer
+/// and what passed or failed. Owner only.
+async fn agents_checks_list(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your agents' checks")?;
+    let st = state.clone();
+    let items = crate::scoped::spawn_blocking(move || {
+        let names: std::collections::HashMap<String, String> = crate::agents::all_agents(&st)
+            .into_iter()
+            .map(|(a, _)| (a.id, a.name))
+            .collect();
+        let mut out = Vec::new();
+        for id in st.store.tasks_with_checks(30)? {
+            let Some(task) = st.store.agent_task(&id)? else {
+                continue;
+            };
+            out.push(json!({
+                "id": task.id,
+                "agent": task.agent_id.as_ref().and_then(|a| names.get(a)),
+                "status": task.status,
+                "request": hearthloom_core::unseen::reveal(&task.request),
+                "checks": crate::agents::checks::card(&st, &task.id),
+            }));
+        }
+        Ok::<_, anyhow::Error>(out)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    Ok(Json(json!({"tasks": items})))
+}
+
+#[derive(Deserialize)]
+struct CheckAnswerBody {
+    index: usize,
+    passed: bool,
+    #[serde(default)]
+    note: String,
+}
+
+async fn agents_task_check(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Json(body): Json<CheckAnswerBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "answer a task's check")?;
+    let st = state.clone();
+    crate::scoped::spawn_blocking(move || {
+        crate::agents::checks::answer(
+            &st,
+            &Actor::new("human:dashboard"),
+            &id,
+            body.index,
+            body.passed,
+            &body.note,
+        )?;
+        Ok::<_, anyhow::Error>(crate::agents::checks::card(&st, &id))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map(Json)
+    .map_err(|e| bad_request(format!("{e:#}")))
+}
+
 /* ————— coordination (v79): messages, talk lists, boards —————
 Agents reach these through MCP's coordination tools (agents/coordination.rs),
 named by their keys. These routes are the OWNER's: reads and the owner's own
@@ -15990,6 +16143,46 @@ async fn orders_create(
         &order,
         chrono::Utc::now(),
     )))
+}
+
+#[derive(Deserialize)]
+struct OrderChecksBody {
+    /// `file <path>` | `owner <question>`; empty drops them.
+    checks: Vec<String>,
+}
+
+/// An order's acceptance checks, for its runs from now on (0.5.102): each
+/// run keeps the checks it was made with. Owner + vault, as every order
+/// change.
+async fn orders_checks_set(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Json(body): Json<OrderChecksBody>,
+) -> Result<Json<Value>, ApiError> {
+    orders_may_change(&state, &auth)?;
+    let held = order_by_id(&state, &id)?;
+    let checks = body
+        .checks
+        .iter()
+        .map(|c| hearthloom_core::recipe::Check::parse(c))
+        .collect::<anyhow::Result<Vec<_>>>()
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    if checks.len() > hearthloom_core::recipe::MAX_CHECKS {
+        return Err(bad_request("an order holds at most 10 checks"));
+    }
+    let (recipe, _) = state.store.order_checks(&held.id)?;
+    state
+        .store
+        .set_order_checks(
+            &Actor::new("human:dashboard"),
+            &held.id,
+            recipe.as_ref(),
+            &checks,
+        )
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(json!({"order": held.id, "checks": checks})))
 }
 
 async fn orders_edit(

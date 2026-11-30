@@ -61,10 +61,15 @@ pub enum Op {
         order: String,
         yes: bool,
     },
+    Checks {
+        order: String,
+        checks: Vec<String>,
+        clear: bool,
+    },
 }
 
 /// This machine's time zone name, for a schedule given without one.
-fn local_tz() -> String {
+pub(crate) fn local_tz() -> String {
     if let Ok(tz) = std::env::var("TZ") {
         let tz = tz.trim_start_matches(':').trim();
         if !tz.is_empty() && !tz.starts_with('/') {
@@ -455,6 +460,30 @@ pub async fn run(client: &Client, op: Op, as_json: bool) -> Result<()> {
                 )
                 .await?;
             show(&res);
+        }
+        Op::Checks {
+            order,
+            checks,
+            clear,
+        } => {
+            if checks.is_empty() && !clear {
+                anyhow::bail!("name the checks with --check, or drop them with --clear");
+            }
+            let id = find(client, &order).await?;
+            let res = client
+                .post(
+                    &format!("/v1/orders/{id}/checks"),
+                    &json!({"checks": if clear { Vec::new() } else { checks }}),
+                )
+                .await?;
+            if as_json {
+                println!("{res}");
+            } else {
+                println!(
+                    "✓ its runs from now on carry {} check(s)",
+                    res["checks"].as_array().map_or(0, Vec::len)
+                );
+            }
         }
         Op::Remove { order, yes } => {
             let id = find(client, &order).await?;

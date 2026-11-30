@@ -2111,6 +2111,14 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
   padding: 3px 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--ink-mute);
 }
 .agent-depth[data-depth="full"] { border-color: var(--accent); color: var(--accent); }
+/* agent recipes and checks (0.5.102): a decision or a verdict, in the
+   depth badge's shape */
+.agent-draft .chip, .card .chip {
+  display: inline-block; padding: 0 var(--s2); border: 1px solid var(--line);
+  border-radius: 999px; font-size: var(--step--1); color: var(--ink-mute);
+}
+.agent-draft { margin-top: var(--s3); }
+.recipe-form textarea, .recipe-form input[type="text"] { width: 100%; }
 .agent-status-tag { font: 500 var(--step--1)/1 var(--font-mono); color: var(--ink-mute); }
 .agent-status-tag[data-status="proposed"], .agent-status-tag[data-status="running"] { color: var(--accent); }
 /* standing orders (v78): their state on the Agents page and the Desk */

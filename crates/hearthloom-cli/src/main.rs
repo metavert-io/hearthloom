@@ -15,6 +15,7 @@ mod mail;
 mod mine;
 mod ops;
 mod orders;
+mod recipes;
 mod registry;
 mod repair;
 mod supervision;
@@ -637,6 +638,16 @@ enum OrdersCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Give an order acceptance checks for its runs from now on (each run
+    /// keeps the ones it was made with): `--check "file report.md"`,
+    /// `--check "owner Did it cover every advisory?"`; `--clear` drops them.
+    Checks {
+        order: String,
+        #[arg(long = "check")]
+        checks: Vec<String>,
+        #[arg(long)]
+        clear: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -990,6 +1001,84 @@ enum AgentsCmd {
         /// Comma-separated kinds of action the second task needs.
         #[arg(long)]
         needs: Option<String>,
+    },
+    /// Agent recipes: tasks and standing orders you fill in each time —
+    /// fields, what they ask for, how to check the work (0.5.102). A draft
+    /// shows everything a run would make and makes nothing.
+    Recipes {
+        #[command(subcommand)]
+        command: RecipesCmd,
+    },
+    /// The latest tasks that carry checks, and answering the ones that are
+    /// yours (`answer <task> <check> yes|no`).
+    Checks {
+        #[command(subcommand)]
+        command: Option<ChecksCmd>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecipesCmd {
+    /// Your recipes, each read whole or with why it can't be.
+    List,
+    /// Write a recipe from a file (a ---recipe block, then the objective).
+    New {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        file: std::path::PathBuf,
+        /// Keep it in the vault.
+        #[arg(long)]
+        private: bool,
+    },
+    /// What a run would make — the agent, what it's told, what each kind of
+    /// action meets, its checks — made of nothing yet.
+    Draft {
+        /// The recipe's title or id.
+        recipe: String,
+        #[command(flatten)]
+        ask: RecipeAsk,
+    },
+    /// Make it: one task, or with --order a standing order.
+    Run {
+        recipe: String,
+        #[command(flatten)]
+        ask: RecipeAsk,
+    },
+}
+
+#[derive(clap::Args)]
+struct RecipeAsk {
+    /// A field's value, key=value (repeat it).
+    #[arg(long = "field")]
+    fields: Vec<String>,
+    /// The agent to give it to (its id or name); the recipe's pick otherwise.
+    #[arg(long)]
+    agent: Option<String>,
+    /// Make a standing order rather than one task (needs the vault open).
+    #[arg(long)]
+    order: bool,
+    /// The order's name (default: the recipe's title).
+    #[arg(long)]
+    name: Option<String>,
+    /// The time zone for the order's schedule (default: this machine's).
+    #[arg(long)]
+    tz: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum ChecksCmd {
+    /// The latest tasks that carry checks (the default).
+    List,
+    /// Answer one of a finished task's questions.
+    Answer {
+        task: String,
+        /// The check's number, as `checks` lists it.
+        index: usize,
+        /// yes or no.
+        answer: String,
+        #[arg(long)]
+        note: Option<String>,
     },
 }
 
@@ -2307,6 +2396,15 @@ async fn main() -> Result<()> {
                 }
                 OrdersCmd::InputsChanged { order } => orders::Op::InputsChanged(order),
                 OrdersCmd::Rm { order, yes } => orders::Op::Remove { order, yes },
+                OrdersCmd::Checks {
+                    order,
+                    checks,
+                    clear,
+                } => orders::Op::Checks {
+                    order,
+                    checks,
+                    clear,
+                },
             };
             let client = Client::with_url(home, url.clone())?;
             orders::run(&client, op, as_json).await?;
@@ -2567,6 +2665,51 @@ async fn main() -> Result<()> {
                 as_json,
             )
             .await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Recipes { command },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            let ask = |a: RecipeAsk| -> Result<recipes::Ask> {
+                Ok(recipes::Ask {
+                    fields: recipes::fields(&a.fields)?,
+                    agent: a.agent,
+                    order: a.order,
+                    name: a.name,
+                    tz: a.tz,
+                })
+            };
+            match command {
+                RecipesCmd::List => recipes::list(&client, as_json).await?,
+                RecipesCmd::New {
+                    title,
+                    file,
+                    private,
+                } => recipes::create(&client, &title, &file, private, as_json).await?,
+                RecipesCmd::Draft { recipe, ask: a } => {
+                    recipes::draft(&client, &recipe, &ask(a)?, as_json).await?
+                }
+                RecipesCmd::Run { recipe, ask: a } => {
+                    recipes::run(&client, &recipe, &ask(a)?, as_json).await?
+                }
+            }
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Checks { command },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            match command.unwrap_or(ChecksCmd::List) {
+                ChecksCmd::List => recipes::checks(&client, as_json).await?,
+                ChecksCmd::Answer {
+                    task,
+                    index,
+                    answer,
+                    note,
+                } => {
+                    recipes::answer(&client, &task, index, &answer, note.as_deref(), as_json)
+                        .await?
+                }
+            }
         }
         Cmd::Ember { command } => match command {
             EmberCmd::Search {

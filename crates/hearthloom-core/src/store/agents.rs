@@ -2061,6 +2061,9 @@ impl Store {
                     "clearance_at",
                     "order_gen",
                     "held_writes",
+                    "recipe",
+                    "checks",
+                    "check_results",
                 ],
             ),
             (
@@ -2113,6 +2116,13 @@ impl Store {
                 // stop or cancel made elsewhere before the count reached it
                 // would put the count back (the `merge_for_good` rule).
                 const GROWS_ONLY: &[(&str, &str)] = &[("agent_tasks", "held_writes")];
+                // A TASK'S CHECKS ARE FROZEN WHEN IT IS MADE (v82, store
+                // checks.rs): the first a node holds stays, whatever a newer
+                // row says; their ANSWERS only fill in, merged from both
+                // copies below whichever row wins (`merge_results`).
+                const FROZEN: &[(&str, &str)] =
+                    &[("agent_tasks", "recipe"), ("agent_tasks", "checks")];
+                const MERGED: &[(&str, &str)] = &[("agent_tasks", "check_results")];
                 let cols: Vec<&str> = cols
                     .iter()
                     .copied()
@@ -2139,8 +2149,18 @@ impl Store {
                 // never taken with the newer row (`GROWS_ONLY`)
                 let updates = cols
                     .iter()
-                    .filter(|c| **c != key_col && !GROWS_ONLY.contains(&(*table, **c)))
-                    .map(|c| format!("{c} = excluded.{c}"))
+                    .filter(|c| {
+                        **c != key_col
+                            && !GROWS_ONLY.contains(&(*table, **c))
+                            && !MERGED.contains(&(*table, **c))
+                    })
+                    .map(|c| {
+                        if FROZEN.contains(&(*table, *c)) {
+                            format!("{c} = COALESCE({table}.{c}, excluded.{c})")
+                        } else {
+                            format!("{c} = excluded.{c}")
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 // the directory settles a tie too (stamps have whole
@@ -2224,6 +2244,33 @@ impl Store {
                                     task_stamp_sql(3)
                                 ),
                                 rusqlite::params_from_iter(args.iter()),
+                            )?;
+                        }
+                    }
+                }
+                for (_, column) in MERGED.iter().filter(|(t, _)| t == table) {
+                    if let (Some(id), Some(Value::String(theirs))) =
+                        (row.get(key_col).and_then(|v| v.as_str()), row.get(*column))
+                    {
+                        let theirs: Vec<super::CheckResult> =
+                            serde_json::from_str(theirs).unwrap_or_default();
+                        let held: Option<String> = tx
+                            .query_row(
+                                &format!("SELECT {column} FROM {table} WHERE {key_col} = ?1"),
+                                rusqlite::params![id],
+                                |r| r.get(0),
+                            )
+                            .optional()?
+                            .flatten();
+                        let mine: Vec<super::CheckResult> = held
+                            .as_deref()
+                            .and_then(|h| serde_json::from_str(h).ok())
+                            .unwrap_or_default();
+                        let merged = super::merge_results(&mine, &theirs);
+                        if merged != mine {
+                            tx.execute(
+                                &format!("UPDATE {table} SET {column} = ?2 WHERE {key_col} = ?1"),
+                                rusqlite::params![id, serde_json::to_string(&merged)?],
                             )?;
                         }
                     }
@@ -3431,6 +3478,63 @@ mod tests {
                 "cancelled"
             );
         }
+    }
+
+    /// A TASK'S CHECKS ARE FROZEN AND ITS ANSWERS MERGE (v82): a peer's
+    /// newer row never replaces the checks a node holds, and the owner's
+    /// answer on one node and the host's on the other both stand on both.
+    #[test]
+    fn test_a_tasks_checks_stay_and_its_answers_merge() {
+        use crate::recipe::Check;
+        let a = store();
+        let b = store();
+        let task = a
+            .create_agent_task(&actor(), None, None, "r", "b", &[], None, false)
+            .unwrap();
+        let checks = vec![
+            Check::File {
+                path: "out.md".into(),
+            },
+            Check::Owner {
+                question: "Right?".into(),
+            },
+        ];
+        a.set_task_checks(&actor(), &task.id, None, &checks)
+            .unwrap();
+        assert!(
+            a.set_task_checks(&actor(), &task.id, None, &[]).is_err(),
+            "checks are set once"
+        );
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        assert_eq!(b.task_checks(&task.id).unwrap().checks, checks);
+        // a's host answers the file check; b's owner the question
+        a.answer_task_check(&actor(), &task.id, 0, Some(true), "found")
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        b.answer_task_check(&actor(), &task.id, 1, Some(false), "")
+            .unwrap();
+        // a later row that says other checks changes nothing
+        b.lock()
+            .execute(
+                "UPDATE agent_tasks SET checks = '[]', updated_at = '2099-01-01T00:00:00Z' WHERE id = ?1",
+                [&task.id],
+            )
+            .unwrap();
+        a.agents_sync_apply(&b.agents_sync_export("").unwrap())
+            .unwrap();
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        let here = a.task_checks(&task.id).unwrap();
+        assert_eq!(here.checks, checks);
+        assert_eq!(here.verdict(), Some("failed"));
+        assert_eq!(here.results.len(), 2);
+        assert_eq!(b.task_checks(&task.id).unwrap().results, here.results);
+        assert!(
+            a.answer_task_check(&actor(), &task.id, 1, Some(true), "")
+                .is_err(),
+            "an answer stands"
+        );
     }
 
     /// A TASK'S HELD COUNT ONLY GROWS, ON EVERY NODE (v81): it is merged from

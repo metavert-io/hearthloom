@@ -19,6 +19,7 @@ pub mod ingest;
 pub mod machine;
 pub mod paths;
 pub mod provider;
+pub mod recipe;
 pub mod sealbox;
 pub mod secrets;
 pub mod store;

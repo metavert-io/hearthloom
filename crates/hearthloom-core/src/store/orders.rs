@@ -807,9 +807,16 @@ impl Store {
             &format!(
                 "INSERT OR IGNORE INTO agent_tasks (id, ask_id, agent_id, request, brief, classes,
                      tainted, sensitive, status, created_at, updated_at, taint_labels,
-                     brief_limited, brief_labels, preset, order_id, order_slot, order_gen)
+                     brief_limited, brief_labels, preset, order_id, order_slot, order_gen,
+                     recipe, checks)
                  VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, 0, 'proposed', ?7, ?7, ?8, ?9, ?10, ?11,
-                         ?12, ?13, (SELECT {ORDER_GEN} FROM orders o WHERE o.id = ?12))"
+                         ?12, ?13, (SELECT {ORDER_GEN} FROM orders o WHERE o.id = ?12),
+                         (SELECT recipe FROM orders o WHERE o.id = ?12),
+                         -- a run carries its order's checks, frozen as the
+                         -- order holds them now (v82); a fix run mends the
+                         -- procedure, so the order's checks aren't its own
+                         CASE WHEN ?13 LIKE 'fix@%' THEN NULL
+                              ELSE (SELECT checks FROM orders o WHERE o.id = ?12) END)"
             ),
             rusqlite::params![
                 id,
@@ -1328,6 +1335,40 @@ mod tests {
     /// order's, the kind's and the time's, so a second firing makes no
     /// second row; and no run is made for a node that isn't the order's
     /// host, nor where the directory doesn't name it, nor while it is off.
+    /// Each run of an order carries its checks as the order holds them when
+    /// the run is made (v82); a fix run, which mends the procedure, doesn't.
+    #[test]
+    fn test_a_run_carries_its_orders_checks_as_they_were() {
+        use crate::recipe::Check;
+        let tmp = tempfile::tempdir().unwrap();
+        let (s, _) = store_at(tmp.path());
+        let owner = Actor::new("human:dashboard");
+        let order = s.order_create(&owner, &input("daily-digest")).unwrap();
+        hosted(&s, NODE);
+        let first_checks = vec![Check::File {
+            path: "digest.md".into(),
+        }];
+        s.set_order_checks(&owner, &order.id, None, &first_checks)
+            .unwrap();
+        let slot = order_slot("scheduled", "2026-11-15T07:30:00Z");
+        let run1 = s
+            .create_order_task(&owner, &run(&order.id, &slot, &[]))
+            .unwrap()
+            .expect("made");
+        s.set_agent_task_status(&owner, &run1.id, "done", Some("ok"), None, None)
+            .unwrap();
+        s.set_order_checks(&owner, &order.id, None, &[]).unwrap();
+        let fix = order_slot("fix", "2026-11-15T07:31:00Z");
+        s.set_order_checks(&owner, &order.id, None, &first_checks)
+            .unwrap();
+        let mended = s
+            .create_order_task(&owner, &run(&order.id, &fix, &[]))
+            .unwrap()
+            .expect("made");
+        assert_eq!(s.task_checks(&run1.id).unwrap().checks, first_checks);
+        assert!(s.task_checks(&mended.id).unwrap().checks.is_empty());
+    }
+
     #[test]
     fn test_one_run_per_slot_only_where_the_order_stands() {
         let tmp = tempfile::tempdir().unwrap();

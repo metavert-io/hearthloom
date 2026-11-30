@@ -109,7 +109,13 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v81**: v81 `agent_tasks.held_writes` (how many of a task's
+  **currently v82**: v82 agent recipes and acceptance checks
+  (`agent_tasks.recipe` — `{id, title, digest}` of the recipe a task was
+  made from; `agent_tasks.checks` — its checks, frozen when it is made;
+  `agent_tasks.check_results` — their answers, merged from both copies;
+  `orders.recipe` + `orders.checks` — what each run of an order is made
+  with; all synced (the agents leg lists them, the operational mirror
+  carries every order column) — see AGENT RECIPES), v81 `agent_tasks.held_writes` (how many of a task's
   writes — a message, a board entry — were held for the owner's OK, counted
   in the write's own transaction, `coordination.rs::count_held` — on every
   task its agent runs when the write names none (two ran at once); a count
@@ -2225,6 +2231,39 @@ the design log 2026-07-14.
   `/v1/board-entries/*`) are the owner's (`require_owner`; talk + vault),
   off the ember read list, in no key table. A new coordination path keeps
   all of this.
+- **AGENT RECIPES COMPILE TO WHAT EXISTS; CHECKS ARE FROZEN AND ANSWERED
+  BY THE HOST OR THE OWNER (v82, 0.5.102; core `recipe.rs`,
+  `store/checks.rs`; daemon `agents/recipes.rs`, `agents/checks.rs`).** A
+  recipe is a note of kind `agent-recipe` (`AGENT_RECIPE_KIND`), owner-only
+  like an Ask recipe (`owner_words_kind`: only native origin makes one, an
+  agent's edit demotes it for good) — its filled-in text becomes a brief AS
+  THE OWNER'S WORDS, so never let another origin, an import or a fork make
+  one. Its block is a REQUEST: `needs` are decided by `dispatch` like any
+  task's (a `never` refuses the draft and the run), `agent` is a preference
+  the owner's pick overrides, `schedule` a suggestion; a recipe grants
+  nothing, adds no route, sets no envelope. A draft is pure (`recipes::
+  draft`, nothing written); a run makes a task through
+  `create_agent_task_labelled` + `dispatch`, or an order through
+  `checked_input` + `order_create` — never a path of its own. Recipes
+  never call recipes. Field values are checked by kind and may not hold
+  `{{`/`}}`; a text value is one line. CHECKS (`agent_tasks.checks`) are
+  set ONCE (`set_task_checks`, refused when any are held) by whoever makes
+  the task — a recipe, or `create_order_task` copying `orders.checks` in
+  the same statement (never for a `fix@` run) — and the agents leg keeps
+  the first a node holds (`FROZEN`); their answers only fill in, merged
+  answer by answer from both copies whichever row wins (`MERGED`,
+  `checks::merge_results`: an answer that tells beats one that can't, the
+  earlier of two stands). The HOST answers `file` checks when a run ends
+  well (`checks::after_run`, after `record_outcome`, on both end paths):
+  a regular non-empty file inside the agent's working folder, canonicalised
+  and refused if it leads out, read on a thread given two seconds (a
+  working folder can sit on a dead mount); a fetch task or a harness with
+  no envelope answers "can't be told" (None). `owner` checks only the owner
+  answers (`checks::answer`, a finished task, once). A run's own report
+  NEVER answers a check. Its notifications use origin `system:checks`,
+  which is in `RAISED_BY_RUNS_ORIGINS` (no trigger may name it — a run
+  would start itself). Nodes publish `roles.agent_checks`
+  (`CHECKS_ROLE`); a draft says when the agent's host doesn't.
 - **SUPERVISION AND THE STOP SWITCH: A STOP ENDS EVERYTHING AND HOLDS
   EVERYWHERE, IN THE SAME STORE OPERATION AS EACH START (v80, core
   `store/supervision.rs`, daemon `agents/supervision.rs`).** Only the

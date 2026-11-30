@@ -424,6 +424,15 @@ has the details.
   agent's unfinished tasks, declines its waiting approvals and pauses its
   orders, and nothing of it starts again until you start it, on whichever
   of your machines it lives.
+- **Recipes and checks.** A recipe is work you hand out again and again —
+  a task or a standing order with fields to fill in, the kinds of action
+  it needs and the agent it suits. Fill it in and Hearthloom shows the
+  draft: which agent gets it and why, exactly what it will be told, and
+  what each kind of action meets under that agent's rules — before
+  anything is made. A task or order can also carry acceptance checks: a
+  file its run must leave, and questions for you. When the run ends,
+  Hearthloom checks the files and asks you the rest; a run's own word
+  that it's done never counts.
 - **Ask as coordinator.** Ask can find your agents, see what they're
   doing, hand them work, and draft a plan across several of them on a
   board.

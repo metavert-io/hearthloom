@@ -22,6 +22,7 @@
 pub mod chain;
 #[cfg(test)]
 mod charter_tests;
+pub mod checks;
 pub mod claude_code;
 pub mod claude_pool;
 pub mod clearance;
@@ -36,6 +37,9 @@ pub mod openclaw;
 mod order_tests;
 pub mod orders;
 pub mod procedure;
+#[cfg(test)]
+mod recipe_tests;
+pub mod recipes;
 pub mod supervision;
 #[cfg(test)]
 mod supervision_tests;
@@ -530,6 +534,9 @@ pub fn publish_self(state: &AppState) {
         // keeps the owner's stop switch: refuses a stopped agent's key and
         // starts nothing of it (v80, supervision.rs `STOP_ROLE`)
         "agent_stop": true,
+        // keeps a task's acceptance checks and runs its file checks when a
+        // run ends (v82, checks.rs `CHECKS_ROLE`)
+        "agent_checks": true,
         // the envelopes of the Claude Code agents it hosts, as it holds
         // them — network, set, held here, when read — for the roster on the
         // owner's other nodes (supervision.rs `refresh_envelopes`; read off
@@ -584,6 +591,11 @@ pub fn publish_self(state: &AppState) {
 /// envelope, and when that node later upgrades its migration would let
 /// Ask use an agent made since — so neither is handed to it.
 pub const CHARTERS_ROLE: &str = "agent_charters";
+
+/// The roles flag a node publishes when it keeps a task's acceptance
+/// checks and runs a run's file checks as it ends (v82, checks.rs): an
+/// older host runs the task and leaves its checks waiting.
+pub const CHECKS_ROLE: &str = "agent_checks";
 
 /// The roles flag a node publishes when a new agent's memory is the
 /// owner's to give (v77): it reads an agent with no clearance stored as
@@ -1222,6 +1234,8 @@ pub fn task_card(state: &AppState, task: &AgentTaskRow) -> Result<Value> {
         "agent": found.map(|(a, node)| json!({"id": a.id, "name": a.name, "harness": a.harness, "node": node})),
         "depth": depth,
         "approvals": state.store.task_approvals(&task.id)?,
+        // the recipe it came from and its acceptance checks (v82)
+        "checks": checks::card(state, &task.id),
     });
     // a run of a standing order names it; a procedure run says what it
     // runs and whether its envelope held when it was decided
@@ -2585,6 +2599,8 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
         (Err(e), _) => format!("{e:#}"),
     };
     let episode = record_outcome(&state, &agent, &task, outcome.is_ok(), &text);
+    // the run's own report never answers a check: its host does, now
+    checks::after_run(&state, &agent, &task, outcome.is_ok());
     if task.order_id.is_some() {
         let task = state
             .store
@@ -2650,6 +2666,7 @@ pub fn report(state: &AppState, task_id: &str, ok: bool, text: &str) -> Result<A
     )?;
     revoke_tokens(task_id);
     let episode = record_outcome(state, &agent, &task, ok, &text);
+    checks::after_run(state, &agent, &task, ok);
     if task.order_id.is_some() {
         orders::after_run(state, &agent, &task, ok, None, &episode);
     }

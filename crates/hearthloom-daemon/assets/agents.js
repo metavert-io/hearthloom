@@ -51,7 +51,8 @@ const GOALS = [
 
 let data = null;
 let view = null;
-const ui = { adding: null, openAgent: null, goal: [], poolAdding: false, addingOrder: null };
+const ui = { adding: null, openAgent: null, goal: [], poolAdding: false, addingOrder: null,
+  recipeOpen: null, recipeDraft: null, recipeInput: {}, recipeNew: false };
 
 const depthBadge = (depth) => depth && DEPTH[depth]
   ? `<span class="agent-depth" data-depth="${esc(depth)}" title="${esc(DEPTH[depth][1])}">${esc(DEPTH[depth][0])}</span>` : "";
@@ -141,6 +142,9 @@ async function load() {
       data.unread = msgs.unread || 0;
       const boards = await api("/v1/boards").catch(() => ({ boards: [] }));
       data.boards = (boards.boards || []).map((b) => b.board);
+      // agent recipes and the latest tasks' checks (0.5.102)
+      data.recipes = (await api("/v1/agents/recipes").catch(() => ({ recipes: [] }))).recipes || [];
+      data.checks = (await api("/v1/agents/checks").catch(() => ({ tasks: [] }))).tasks || [];
     }
   } catch (err) {
     view.querySelector("#agents-body").innerHTML = `<div class="card"><p class="meta">${esc(err.message)}</p></div>`;
@@ -346,11 +350,223 @@ function paint() {
     ${messagesCard()}
     <div class="section-title" style="margin-top:var(--s5)">rules for every agent</div>
     ${rules()}
+    <div class="section-title" style="margin-top:var(--s5)">recipes</div>
+    ${recipesCard()}
+    ${(d.checks || []).length ? `<div class="section-title" style="margin-top:var(--s5)">checks</div>${checksCard()}` : ""}
     <div class="section-title" style="margin-top:var(--s5)">fetch first, then act</div>
     ${chainCard()}
     <div class="section-title" style="margin-top:var(--s5)">activity</div>
     ${activity()}`;
   wire(body);
+  wireRecipes(body);
+}
+
+/* ————— agent recipes (0.5.102) —————
+   A recipe is a note you write: a ---recipe block of fields, what it asks
+   for and its checks, then what the agent is to do. Fill in its fields and
+   draft: the draft shows everything a run would make — the agent and why,
+   what it will be told (characters you couldn't see marked), what each kind
+   of action meets under that agent's rules — and makes nothing. "Make it"
+   makes exactly that, decided like any task. A recipe grants nothing. */
+const RECIPE_SKELETON = `---recipe
+summary: What this recipe is for, in one line.
+needs: read, files
+field: repo | Repository folder | text
+check: file report.md
+check: owner Did the report cover what you wanted?
+report: what it found
+schedule: weekly mon 09:00
+---
+Look at the repository at {{repo}} and write report.md with what you find.`;
+
+const fieldInput = (f, value) => {
+  const v = esc(value ?? "");
+  const name = `data-field="${esc(f.key)}"`;
+  if (f.kind === "choice") {
+    return `<select ${name}>${(f.optional ? [""] : []).concat(f.options || []).map((o) =>
+      `<option value="${esc(o)}"${o === value ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+  }
+  if (f.kind === "longtext") return `<textarea ${name} rows="3">${v}</textarea>`;
+  const type = f.kind === "number" ? "number" : f.kind === "date" ? "date" : "text";
+  return `<input type="${type}" ${name} value="${v}">`;
+};
+
+function draftView(d) {
+  const chips = (d.decisions || []).map((x) => `<span class="chip" title="${esc(x.why || "")}">${esc(CLASS_LABEL[x.class] || x.class)}:
+    ${esc(MODE_LABEL[x.decision] || x.decision)}</span>`).join(" ");
+  const checks = (d.checks || []).map((c) => c.kind === "file"
+    ? `<li>the file <code>${esc(c.path)}</code> is there and isn't empty when it's done</li>`
+    : `<li>you're asked: ${esc(c.question)}</li>`).join("");
+  const order = d.order ? `<p class="meta">a standing order <b>${esc(d.order.name)}</b>${d.order.schedule
+    ? `, ${esc(d.order.schedule.kind === "hours" ? `every ${d.order.schedule.every} hours`
+      : d.order.schedule.kind === "weekly" ? `weekly on ${d.order.schedule.day} at ${d.order.schedule.at}`
+      : `daily at ${d.order.schedule.at}`)}` : ", run only when you start it"}${d.order.report ? `; it reports ${esc(d.order.report)}` : ""}</p>` : "";
+  return `<div class="agent-draft">
+    <p class="meta">goes to <b>${esc(d.agent?.name)}</b> — ${esc(d.agent?.why)}</p>
+    ${d.hidden ? `<p class="meta"><b>${d.hidden} character${d.hidden > 1 ? "s" : ""} you couldn't see</b>, marked below.</p>` : ""}
+    ${shownBlock("what it will be told", d.objective_shown || "")}
+    <p class="meta">what each kind of action meets under its rules: ${chips}</p>
+    ${d.refused ? `<p class="meta"><b>Its rules never allow this</b> (${esc(d.refused)}): nothing can be made from it.</p>` : ""}
+    ${checks ? `<p class="meta">checks, fixed when it's made:</p><ul class="meta">${checks}</ul>` : ""}
+    ${order}
+    ${(d.notes || []).map((n) => `<p class="meta">${esc(n)}</p>`).join("")}
+  </div>`;
+}
+
+function recipeForm(r) {
+  const input = ui.recipeInput[r.id] || {};
+  const agents = [...(data.agents || []).map((e) => e.agent), ...(data.elsewhere || [])].filter((a) => a.enabled);
+  const draft = ui.recipeDraft?.recipe?.id === r.id ? ui.recipeDraft : null;
+  return `<div class="recipe-form">
+    ${(r.fields || []).map((f) => `<label class="meta agent-field" style="display:block">${esc(f.label)}${f.optional ? " (optional)" : ""}
+      ${fieldInput(f, (input.fields || {})[f.key])}</label>`).join("")}
+    <div class="searchbar" style="flex-wrap:wrap; align-items:end">
+      <label class="meta agent-field">agent <select data-recipe-agent>
+        <option value="">${r.agent ? `as the recipe asks (${esc(r.agent)})` : "the best fit"}</option>
+        ${agents.map((a) => `<option value="${esc(a.id)}"${input.agent === a.id ? " selected" : ""}>${esc(a.name)}</option>`).join("")}</select></label>
+      <label class="meta"><input type="radio" name="recipe-as-${esc(r.id)}" value="task"${input.order ? "" : " checked"}> one task now</label>
+      <label class="meta"><input type="radio" name="recipe-as-${esc(r.id)}" value="order"${input.order ? " checked" : ""}> a standing order</label>
+      <label class="meta agent-field" style="flex:1">order's name <input data-recipe-name value="${esc(input.name || "")}" placeholder="${esc(r.title)}"></label>
+    </div>
+    <button class="btn btn-quiet recipe-draft">draft</button>
+    ${draft ? `${draftView(draft)}${draft.refused ? "" : `<button class="btn recipe-run">make it</button>`}` : ""}
+  </div>`;
+}
+
+function recipesCard() {
+  const rows = (data.recipes || []).map((r) => {
+    if (r.problem) {
+      return `<div class="card recipe" data-recipe="${esc(r.id)}"><b>${esc(r.title)}</b>
+        <p class="meta">This recipe can't be read: ${esc(r.problem)}. Fix it in Notes.</p></div>`;
+    }
+    const open = ui.recipeOpen === r.id;
+    const n = (r.checks || []).length;
+    return `<div class="card recipe" data-recipe="${esc(r.id)}">
+      <div class="task-row" style="align-items:baseline; flex-wrap:wrap"><b>${esc(r.title)}</b>
+        <span class="meta">${esc(r.summary || "")}</span>
+        <button class="btn btn-quiet recipe-use">${open ? "close" : "use…"}</button></div>
+      <p class="meta">asks for: ${(r.needs || []).map((c) => esc(CLASS_LABEL[c] || c)).join(", ") || "nothing it names"}${
+        n ? ` · ${n} check${n > 1 ? "s" : ""}` : ""}${r.schedule ? " · suggests a schedule" : ""}</p>
+      ${open ? recipeForm(r) : ""}</div>`;
+  }).join("");
+  const create = ui.recipeNew ? `<div class="card">
+      <label class="meta agent-field" style="display:block">title <input id="recipe-new-title" placeholder="Weekly dependency check"></label>
+      <textarea id="recipe-new-body" rows="12" style="width:100%; font-family:var(--mono)">${esc(RECIPE_SKELETON)}</textarea>
+      <label class="meta"><input type="checkbox" id="recipe-new-private"> keep it in the vault</label>
+      <div class="tend-actions"><button class="btn" id="recipe-new-save">save</button>
+        <button class="btn btn-quiet" id="recipe-new-cancel">cancel</button></div></div>`
+    : `<button class="btn btn-quiet" id="recipe-new">new recipe…</button>`;
+  return `${rows || `<p class="meta">No recipes yet. A recipe is a task or standing order you fill in each time:
+    fields, what it asks for, how to check the work. Only you write them.</p>`}
+    ${create}<p class="meta" id="recipe-note" hidden></p>`;
+}
+
+/* ————— checks (0.5.102): what a run was to leave, answered by its host
+   when it ends; the questions are yours. A run's own report never answers
+   one. */
+const VERDICT = { passed: "passed", failed: "failed", waiting: "waiting for you", unknown: "couldn't all be told" };
+function checksCard() {
+  return (data.checks || []).map((t) => {
+    const c = t.checks || {};
+    const ended = ["done", "failed", "cancelled", "refused"].includes(t.status);
+    const items = (c.checks || []).map((x) => {
+      const said = x.answered ? (x.passed === true ? "✓" : x.passed === false ? "✗" : "?") : "…";
+      if (x.check.kind === "owner") {
+        const ask = !x.answered && ended && t.status === "done"
+          ? `<button class="btn btn-quiet check-answer" data-task="${esc(t.id)}" data-index="${x.index}" data-passed="1">yes</button>
+             <button class="btn btn-quiet check-answer" data-task="${esc(t.id)}" data-index="${x.index}" data-passed="0">no</button>` : "";
+        return `<li>${said} ${esc(x.check.question)} ${ask}</li>`;
+      }
+      return `<li>${said} <code>${esc(x.check.path)}</code>${x.note ? ` — ${esc(x.note)}` : ""}</li>`;
+    }).join("");
+    return `<div class="card"><div class="task-row" style="align-items:baseline; flex-wrap:wrap">
+      <b>${esc(t.agent || "an agent")}</b><span class="meta">${esc(t.status)}${c.recipe ? ` · from ${esc(c.recipe.title)}` : ""}</span>
+      <span class="chip">${esc(VERDICT[c.verdict] || c.verdict || "")}</span></div>
+      <p class="meta">${marked((t.request || "").split("\n")[0].slice(0, 160))}</p>
+      <ul class="meta">${items}</ul></div>`;
+  }).join("");
+}
+
+function wireRecipes(body) {
+  // the page redraws after a run or a save: find the note each time
+  const say = (text) => {
+    const note = body.querySelector("#recipe-note");
+    if (note) { note.hidden = false; note.textContent = text; }
+  };
+  const readInput = (card, id) => {
+    const fields = {};
+    card.querySelectorAll("[data-field]").forEach((el) => { fields[el.dataset.field] = el.value; });
+    const as = card.querySelector(`input[name="recipe-as-${CSS.escape(id)}"]:checked`);
+    const input = {
+      fields,
+      agent: card.querySelector("[data-recipe-agent]")?.value || null,
+      order: as?.value === "order",
+      name: card.querySelector("[data-recipe-name]")?.value || null,
+      tz: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    };
+    ui.recipeInput[id] = input;
+    return input;
+  };
+  body.querySelectorAll(".card.recipe").forEach((card) => {
+    const id = card.dataset.recipe;
+    card.querySelector(".recipe-use")?.addEventListener("click", () => {
+      ui.recipeOpen = ui.recipeOpen === id ? null : id;
+      ui.recipeDraft = null;
+      paint();
+    });
+    card.querySelector(".recipe-draft")?.addEventListener("click", async () => {
+      const input = readInput(card, id);
+      try {
+        ui.recipeDraft = await apiPost(`/v1/agents/recipes/${encodeURIComponent(id)}/draft`, input);
+        paint();
+      } catch (e) {
+        ui.recipeDraft = null;
+        paint();
+        say(`couldn't draft it: ${e.message}`);
+      }
+    });
+    card.querySelector(".recipe-run")?.addEventListener("click", async (ev) => {
+      ev.target.disabled = true;
+      const input = readInput(card, id);
+      try {
+        const res = await apiPost(`/v1/agents/recipes/${encodeURIComponent(id)}/run`, input);
+        ui.recipeOpen = null;
+        ui.recipeDraft = null;
+        await load();
+        say(res.order ? `✓ made the standing order ${res.order.name || ""}` : "✓ handed to the agent — it's in the list above");
+      } catch (e) {
+        ev.target.disabled = false;
+        say(`couldn't make it: ${e.message}`);
+      }
+    });
+  });
+  body.querySelector("#recipe-new")?.addEventListener("click", () => { ui.recipeNew = true; paint(); });
+  body.querySelector("#recipe-new-cancel")?.addEventListener("click", () => { ui.recipeNew = false; paint(); });
+  body.querySelector("#recipe-new-save")?.addEventListener("click", async () => {
+    try {
+      await apiPost("/v1/agents/recipes", {
+        title: body.querySelector("#recipe-new-title").value,
+        body: body.querySelector("#recipe-new-body").value,
+        private: body.querySelector("#recipe-new-private").checked,
+      });
+      ui.recipeNew = false;
+      await load();
+      say("✓ saved — it's a note too, so you can change it in Notes");
+    } catch (e) {
+      say(`couldn't save it: ${e.message}`);
+    }
+  });
+  body.querySelectorAll(".check-answer").forEach((btn) => btn.addEventListener("click", async () => {
+    btn.disabled = true;
+    try {
+      await apiPost(`/v1/agents/tasks/${encodeURIComponent(btn.dataset.task)}/checks`,
+        { index: Number(btn.dataset.index), passed: btn.dataset.passed === "1" });
+      await load();
+    } catch (e) {
+      btn.disabled = false;
+      say(`couldn't record it: ${e.message}`);
+    }
+  }));
 }
 
 /* ————— what an agent is for (its charter, v75) —————

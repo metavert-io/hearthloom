@@ -1306,6 +1306,23 @@ Claude Code session go through `Channel::Message` and `Channel::Board`
 (both now built — next section); a supervision view reads the same runs
 and states.
 
+### Agents: recipes and acceptance checks
+
+An agent recipe (schema v82) is a template the owner keeps as a note of
+its own kind: a `---recipe` block of fields, the action classes the work
+asks for, the agent it suits, checks and a suggested schedule, then the
+objective with `{{field}}` placeholders (core `recipe.rs` parses and fills
+it, purely). Filling one in gives a draft — the agent chosen and why, the
+brief as it will read, each class with the agent's policy's answer — and
+nothing more; running it makes a task through `dispatch` or a standing
+order through the orders' own checks, exactly as if the owner had written
+it. A task's acceptance checks (a file its run must leave, questions for
+the owner) are frozen when it is made — copied from its order for each
+run — and answered after the run: the files by the node that ran it, the
+questions by the owner (store `checks.rs`, daemon `agents/checks.rs`).
+Answers merge across nodes; a failed check notifies and escalates an
+order like a failed run.
+
 ### Agents: coordination — messages, talk lists and boards
 
 Agents never talk to each other directly (v79; core
