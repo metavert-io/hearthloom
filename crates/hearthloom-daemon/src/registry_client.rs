@@ -94,16 +94,92 @@ pub fn is_verified_stage(path: &std::path::Path) -> bool {
     verified_stages().lock().unwrap().contains_key(&canon)
 }
 
-/// The publisher key a staged package's release was verified under in this
-/// process (`keyId`), if it was.
+/// Packages an upload brought with a release signature THIS process
+/// checked (the CLI's registry install sends one): who signed them, by the
+/// fingerprint of the key that verified, and nothing else — unlike
+/// `verified_stages`, they don't count as registry-verified on a hosted
+/// node (no countersignature was checked). In memory: lost on restart.
+fn signed_stages(
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>> {
+    static SET: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
+    > = std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// WHO SIGNED A STAGED PACKAGE, as this process checked it: the
+/// fingerprint (`key_fingerprint`) of the public key its release signature
+/// verified under — on the node's own registry stage, or from the proof an
+/// upload carried (`check_upload_proof`). Never a key id (ids are a
+/// publisher's own names, and another publisher can use the same one), and
+/// never what a request says.
 pub fn verified_signer(path: &std::path::Path) -> Option<String> {
     let canon = path.canonicalize().ok()?;
-    verified_stages()
+    if let Some(Some(by)) = verified_stages().lock().unwrap().get(&canon).cloned() {
+        return Some(by);
+    }
+    signed_stages().lock().unwrap().get(&canon).cloned()
+}
+
+/// A public key's fingerprint: `ed25519:` and the first 32 hex digits of
+/// the SHA-256 of its 32 bytes. None for anything that isn't one.
+pub fn key_fingerprint(pubkey_b64: &str) -> Option<String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let bytes: [u8; 32] = base64::engine::general_purpose::STANDARD
+        .decode(pubkey_b64.trim())
+        .ok()?
+        .try_into()
+        .ok()?;
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()?;
+    let hex = format!("{:x}", Sha256::digest(bytes));
+    Some(format!("ed25519:{}", &hex[..32]))
+}
+
+/// Is this a key fingerprint as `key_fingerprint` writes them?
+pub fn is_fingerprint(s: &str) -> bool {
+    s.strip_prefix("ed25519:").is_some_and(|h| {
+        h.len() == 32
+            && h.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+/// The release signature an upload came with (the CLI checked it against
+/// the registry before sending the bytes): checked again here, over the
+/// package's own name, version, protocol and scopes and the SHA-256 of the
+/// bytes that arrived, with the public key it names. A match records who
+/// signed the staged package (`signed_stages`) and returns the key's
+/// fingerprint; anything else records nothing — the package then counts
+/// as nobody's in particular, never refused for it.
+pub fn check_upload_proof(
+    staged: &std::path::Path,
+    manifest: &crate::plugins::Manifest,
+    bytes: &[u8],
+    publisher: &str,
+    pubkey_b64: &str,
+    sig_b64: &str,
+    protocol: Option<i64>,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let fingerprint = key_fingerprint(pubkey_b64)?;
+    let mut scopes = manifest.scopes.clone();
+    scopes.sort();
+    let payload = release_payload(
+        &manifest.name,
+        &manifest.version,
+        protocol.unwrap_or(manifest.protocol),
+        &scopes,
+        &format!("{:x}", Sha256::digest(bytes)),
+        publisher,
+    );
+    verify_ed25519(pubkey_b64, &payload, sig_b64).ok()?;
+    let canon = staged.canonicalize().ok()?;
+    signed_stages()
         .lock()
         .unwrap()
-        .get(&canon)
-        .cloned()
-        .flatten()
+        .insert(canon, fingerprint.clone());
+    Some(fingerprint)
 }
 
 /// May a package that did NOT come through the registry install here?
@@ -389,16 +465,17 @@ pub async fn stage(
         verified_stages()
             .lock()
             .unwrap()
-            .insert(canon, Some(key_id.to_string()).filter(|k| !k.is_empty()));
+            .insert(canon, key_fingerprint(pubkey));
     }
     let publishes = manifest.publish.iter().map(|p| p.path.clone()).collect();
     let row = state.store.plugin(&manifest.name)?;
-    let (changes, contributions) = crate::plugins::with_contributions(
+    let (changes, contributions) = crate::plugins::with_contributions_blocking(
         state,
         crate::plugins::changes(row.as_ref(), &manifest),
         &manifest,
         &path,
-    )?;
+    )
+    .await?;
     let knowledge_only = crate::plugins::knowledge_only(&manifest, &path);
     let installed = row.map(
         |row| serde_json::json!({"version": row.version, "granted_scopes": row.granted_scopes}),

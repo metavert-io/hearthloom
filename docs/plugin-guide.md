@@ -489,23 +489,34 @@ a program:
 - A **skill** is an [Agent Skills](https://agentskills.io/) folder: a
   `SKILL.md` whose front matter has `name` and `description`, and any other
   files. No links or special files.
-- At most 50 items, 64 KB each.
+- Each path is a path inside the package, written relative to it (no
+  leading `/`, no `.` or `..` parts), reached through the package's own
+  folders: a path through a link is refused.
+- At most 50 items, 64 KB each; a skill folder holds at most 200 files
+  and 16 MB.
 
 An ember with no program, no pages, no public files and no skill that
 carries `scripts/` is **text only**: it asks for no scopes (`"scopes": []`)
 and installs with no key at all.
 
 Nothing an ember brings reaches an agent until the owner **adopts** it, at
-the text it holds now (☰ → Agents, or `hearthloom ember adopt <ember>
-<item>`). A new version with other text isn't adopted until the owner
+the text they read (☰ → Agents, or `hearthloom ember adopt <ember>
+<item>`: both send the digest of the text shown, and a text that changed
+since is refused). Only an ember that is installed and switched on brings
+anything to a run. A new version with other text isn't adopted until the owner
 adopts it again: the update screen shows a diff of the text, and an
 unattended update (`--yes`) that changes adopted text needs
 `--accept-changes`. Even adopted, your text is your words, not the owner's:
 a task made from your recipe is treated like anything the owner didn't
 write (every action asks first), and your recipe makes one task at a time,
 never a standing order. The exception is the owner's own embers: a release
-signed with a publisher key the owner registered as theirs (`hearthloom
-ember own-keys --add <keyId>`) counts as their words.
+whose signature the owner's node checked itself, under a publisher key the
+owner registered as theirs, counts as their words. The node checks it on
+its own registry install, or from the signature the CLI's registry install
+sends with the package; it never takes a request's word for who signed
+something. Keys are registered by their public key or its fingerprint,
+never by a key id, since another publisher can use the same id
+(`hearthloom ember own-keys --add <public key>`).
 
 ## Replication (`"sync": "mirror"`)
 

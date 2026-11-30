@@ -144,7 +144,7 @@ fn print_draft(d: &Value) {
     for c in d["checks"].as_array().into_iter().flatten() {
         match c["kind"].as_str() {
             Some("file") => println!(
-                "  check: {} is there and isn't empty",
+                "  check: {} is there, not empty, and written since the task was made",
                 c["path"].as_str().unwrap_or("?")
             ),
             _ => println!(

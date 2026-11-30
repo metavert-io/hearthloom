@@ -28,8 +28,9 @@ A node's database moves from schema v81 to v83 when it first starts.
   adopt`); an update shows a diff of the text, and a changed text needs
   adopting again. A task from an ember's recipe is its publisher's words:
   every action it takes asks you first, and it makes no standing order —
-  unless the ember is signed with a publisher key you registered as your
-  own (`hearthloom ember own-keys`). The schema moves on to v83.
+  unless your node checked its release signature under a publisher key you
+  registered as your own (`hearthloom ember own-keys`, by public key or
+  fingerprint). The schema moves on to v83.
 - **Acceptance checks.** A task or standing order can carry checks, fixed
   when it's made: a file its run must leave in its working folder, not
   empty, and questions for you. When a run ends well its node checks the

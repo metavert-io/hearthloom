@@ -19657,12 +19657,13 @@ async fn plugins_inspect(
         .map_err(anyhow::Error::from)?
         .map_err(|e| bad_request(format!("{e:#}")))?;
     let row = state.store.plugin(&manifest.name)?;
-    let (changes, contributions) = crate::plugins::with_contributions(
+    let (changes, contributions) = crate::plugins::with_contributions_blocking(
         &state,
         crate::plugins::changes(row.as_ref(), &manifest),
         &manifest,
         &dir,
     )
+    .await
     .map_err(|e| bad_request(format!("{e:#}")))?;
     let installed =
         row.map(|row| json!({"version": row.version, "granted_scopes": row.granted_scopes}));
@@ -19687,10 +19688,8 @@ struct PluginInstallBody {
     path: String,
     #[serde(default)]
     scopes: Option<Vec<String>>,
-    /// The publisher key the owner's CLI verified a registry release under
-    /// (0.5.102): the owner's own word, on the owner's route.
-    #[serde(default)]
-    signed_by: Option<String>,
+    // who signed it is never the request's word: only what this process
+    // checked (`registry_client::verified_signer`)
 }
 
 async fn plugins_install(
@@ -19700,7 +19699,7 @@ async fn plugins_install(
     let dir = std::path::PathBuf::from(body.path);
     let st = state.clone();
     let (row, secret) = crate::scoped::spawn_blocking(move || {
-        crate::plugins::install_signed(&st, &dir, body.scopes, body.signed_by)
+        crate::plugins::install_from_dir(&st, &dir, body.scopes)
     })
     .await
     .map_err(anyhow::Error::from)?
@@ -19746,7 +19745,11 @@ struct AdoptBody {
     item: String,
     #[serde(default = "yes")]
     adopt: bool,
-    /// The agents it's for (ids); none = any.
+    /// The digest of the text the owner read (needed to adopt: a text
+    /// that changed since is refused, never adopted unread).
+    #[serde(default)]
+    digest: Option<String>,
+    /// The agents it's for (ids, or names only one agent has); none = any.
     #[serde(default)]
     agents: Vec<String>,
 }
@@ -19765,6 +19768,19 @@ async fn plugins_adopt(
 ) -> Result<Json<Value>, ApiError> {
     require_owner(&auth, "adopt what an ember brings")?;
     agents_vault_open(&state)?;
+    let read = body.digest.as_deref().unwrap_or("").trim().to_string();
+    if body.adopt && read.is_empty() {
+        return Err(bad_request(
+            "adopting needs the digest of the text you read (`digest`)",
+        ));
+    }
+    // stored by id: `adopted_for` compares ids, and a name can be shared
+    let agents = body
+        .agents
+        .iter()
+        .filter(|a| !a.trim().is_empty())
+        .map(|a| agent_by_id_or_name(&state, a).map(|row| row.id))
+        .collect::<Result<Vec<_>, _>>()?;
     let row = state
         .store
         .adopt_contribution(
@@ -19773,7 +19789,8 @@ async fn plugins_adopt(
             &body.kind,
             &body.item,
             body.adopt,
-            &body.agents,
+            &read,
+            &agents,
         )
         .map_err(|e| bad_request(format!("{e:#}")))?;
     crate::bus::touch(&state, "operational.changed");
@@ -19811,8 +19828,24 @@ async fn plugins_own_keys_set(
 
 /// Stage an uploaded package zip; returns the staged dir + its parsed
 /// manifest so the UI can run the same approve→install flow as a dir.
+/// The release signature an upload may carry (the CLI's registry install
+/// sends the one it checked): checked again by the node, which records who
+/// signed the package only when it verifies (`check_upload_proof`).
+#[derive(Deserialize, Default)]
+struct ReleaseProof {
+    #[serde(default)]
+    publisher: Option<String>,
+    #[serde(default)]
+    public_key: Option<String>,
+    #[serde(default)]
+    sig: Option<String>,
+    #[serde(default)]
+    protocol: Option<i64>,
+}
+
 async fn plugins_upload(
     State(state): State<AppState>,
+    Query(proof): Query<ReleaseProof>,
     body: axum::body::Bytes,
 ) -> Result<Json<Value>, ApiError> {
     if body.len() > 64 * 1024 * 1024 {
@@ -19822,22 +19855,35 @@ async fn plugins_upload(
     let staged = crate::scoped::spawn_blocking(move || {
         let dir = crate::plugins::stage_zip(&st, &body)?;
         let manifest = crate::plugins::load_manifest(&dir)?;
-        Ok::<_, anyhow::Error>((dir, manifest))
+        let signed_by = match (&proof.publisher, &proof.public_key, &proof.sig) {
+            (Some(publisher), Some(key), Some(sig)) => crate::registry_client::check_upload_proof(
+                &dir,
+                &manifest,
+                &body,
+                publisher,
+                key,
+                sig,
+                proof.protocol,
+            ),
+            _ => None,
+        };
+        Ok::<_, anyhow::Error>((dir, manifest, signed_by))
     })
     .await
     .map_err(anyhow::Error::from)?
     .map_err(|e| bad_request(format!("{e:#}")))?;
-    let (dir, manifest) = staged;
+    let (dir, manifest, signed_by) = staged;
     // what the CLI's consent screen shows (0.5.84): the same facts the
     // dashboard's card does, plus what's installed under that name now and
     // what this package changes against it (0.5.102)
     let row = state.store.plugin(&manifest.name)?;
-    let (changes, contributions) = crate::plugins::with_contributions(
+    let (changes, contributions) = crate::plugins::with_contributions_blocking(
         &state,
         crate::plugins::changes(row.as_ref(), &manifest),
         &manifest,
         &dir,
     )
+    .await
     .map_err(|e| bad_request(format!("{e:#}")))?;
     let installed = row.map(|row| {
         json!({"version": row.version, "granted_scopes": row.granted_scopes, "enabled": row.enabled})
@@ -19845,6 +19891,9 @@ async fn plugins_upload(
     Ok(Json(json!({
         "contributions": contributions,
         "knowledge_only": crate::plugins::knowledge_only(&manifest, &dir),
+        // who signed it, as the node checked the release signature the
+        // upload carried (the key's fingerprint), or null
+        "signed_by": signed_by,
         "path": dir.display().to_string(),
         "name": manifest.name, "version": manifest.version,
         "requested_scopes": manifest.scopes,

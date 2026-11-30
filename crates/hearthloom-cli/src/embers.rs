@@ -190,9 +190,14 @@ pub async fn install_path(client: &Client, args: InstallArgs<'_>) -> Result<i32>
     // an upgrade that needs review needs the flag in every re-run line
     let review = needs_review(&staged);
     let rerun = format!(
-        "hearthloom{url_flag} ember install {} --grant {} --yes{}",
+        "hearthloom{url_flag} ember install {}{} --yes{}",
         shell_word(&abs.display().to_string()),
-        requested.join(","),
+        // an ember that asks for nothing (text only) takes no --grant
+        if requested.is_empty() {
+            String::new()
+        } else {
+            format!(" --grant {}", requested.join(","))
+        },
         if review.is_empty() {
             ""
         } else {
@@ -285,7 +290,10 @@ pub async fn install_path(client: &Client, args: InstallArgs<'_>) -> Result<i32>
             from_version.as_deref().unwrap_or("?")
         )
     } else {
-        format!("✓ installed {name} v{version} (unreviewed) — reload the dashboard for its pages")
+        format!(
+            "✓ installed {name} v{version} (unreviewed) — {}",
+            after_install(&staged)
+        )
     };
     if grants.withheld.is_empty() {
         if !args.as_json {
@@ -420,6 +428,20 @@ fn gate(staged: &Value, grants: &Grants, from_version: Option<&str>) -> String {
 /// What a package brings besides a program — its recipes and skills, text
 /// in full (characters you couldn't see shown as ⟦U+…⟧): nothing reaches an
 /// agent until you adopt it (`hearthloom ember adopt`).
+/// What to do next once an ember is installed: its pages need a reload;
+/// what it brings of text waits for adoption (☰ → Agents).
+pub fn after_install(staged: &Value) -> &'static str {
+    let brings = staged
+        .get("contributions")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    match (staged.get("knowledge_only").and_then(|v| v.as_bool()), brings) {
+        (Some(true), _) => "its recipes and skills reach no agent until you adopt them (☰ → Agents, or `hearthloom ember adopt`)",
+        (_, true) => "reload the dashboard for its pages; its recipes and skills wait for you to adopt them",
+        _ => "reload the dashboard for its pages",
+    }
+}
+
 pub fn describe_contributions(staged: &Value) -> Vec<String> {
     let items = staged
         .get("contributions")
@@ -772,7 +794,9 @@ pub async fn adopt(
     let out = client
         .post(
             &format!("/v1/plugins/{ember}/adopt"),
-            &json!({"kind": found["kind"], "item": item, "adopt": adopt, "agents": agents}),
+            // the digest of the text printed above: a text changed since is refused
+            &json!({"kind": found["kind"], "item": item, "adopt": adopt,
+                    "digest": found["digest"], "agents": agents}),
         )
         .await?;
     if as_json {
@@ -786,6 +810,22 @@ pub async fn adopt(
 }
 
 /// The publisher keys whose embers' text counts as your own words.
+/// A public key's fingerprint as the node keeps it (`ed25519:` and the
+/// first 32 hex digits of the SHA-256 of its 32 bytes) — the daemon's
+/// `registry_client::key_fingerprint`.
+fn key_fingerprint(pubkey_b64: &str) -> Option<String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let bytes: [u8; 32] = base64::engine::general_purpose::STANDARD
+        .decode(pubkey_b64.trim())
+        .ok()?
+        .try_into()
+        .ok()?;
+    ed25519_dalek::VerifyingKey::from_bytes(&bytes).ok()?;
+    let hex = format!("{:x}", Sha256::digest(bytes));
+    Some(format!("ed25519:{}", &hex[..32]))
+}
+
 pub async fn own_keys(
     client: &Client,
     add: Vec<String>,
@@ -795,7 +835,15 @@ pub async fn own_keys(
     let mut keys: Vec<String> = strings(client.get("/v1/plugins/own-keys", &[]).await?.get("keys"));
     if !add.is_empty() || !remove.is_empty() {
         keys.extend(add);
-        keys.retain(|k| !remove.contains(k));
+        // the node keeps fingerprints: a public key named to remove is
+        // matched by its fingerprint
+        let remove: Vec<String> = remove
+            .iter()
+            .map(|k| key_fingerprint(k).unwrap_or_else(|| k.trim().to_string()))
+            .collect();
+        keys.retain(|k| {
+            !remove.contains(k) && !key_fingerprint(k).is_some_and(|f| remove.contains(&f))
+        });
         keys = strings(
             client
                 .post("/v1/plugins/own-keys", &json!({"keys": keys}))
