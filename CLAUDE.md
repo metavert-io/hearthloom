@@ -1663,7 +1663,7 @@ the design log 2026-07-14.
   `read_commands`, `ask_may_use`. Only the
   owner with the vault open changes a charter, an envelope or a run secret
   (`/v1/agents/{charter,envelope,secrets}`: `require_owner` +
-  `agents_vault_open`; `/v1/agents` is on the ember deny list).
+  `agents_vault_open`; `/v1/agents` is off the ember read list).
   "ASK MAY USE" IS ENFORCED WHERE THE TASK IS MADE: `propose_with` picks
   only among agents whose switch is on and refuses a delegate naming
   another (`refuse_for_ask`: a refused task, a denied dispatch approval,
@@ -1815,8 +1815,8 @@ the design log 2026-07-14.
   TASK; A MOVE PAUSES THEM; A PROCEDURE RUNS THE APPROVED COMMIT FROM GIT (v78, core
   `store/orders.rs`, daemon `agents/orders.rs` + `agents/procedure.rs`).**
   Only the owner with the vault open makes, changes or deletes an order
-  (`/v1/orders*`: reads `require_owner`, changes + `agents_vault_open`; on
-  the ember deny list, in no key table). An edit is read, compared and
+  (`/v1/orders*`: reads `require_owner`, changes + `agents_vault_open`; off
+  the ember read list, in no key table). An edit is read, compared and
   written in ONE transaction (`order_update`) and refused when the order
   changed since the look it was made from (`OrderIn::based_on`, the WHOLE
   row `checked_input` read — never its stamp alone: the mirror settles a
@@ -2223,7 +2223,7 @@ the design log 2026-07-14.
   marks posted/dismissed — Hearthloom posts nothing. Routes
   (`/v1/agents/messages*`, `/v1/agents/talk`, `/v1/boards*`,
   `/v1/board-entries/*`) are the owner's (`require_owner`; talk + vault),
-  on the ember deny list, in no key table. A new coordination path keeps
+  off the ember read list, in no key table. A new coordination path keeps
   all of this.
 - **SUPERVISION AND THE STOP SWITCH: A STOP ENDS EVERYTHING AND HOLDS
   EVERYWHERE, IN THE SAME STORE OPERATION AS EACH START (v80, core
@@ -2282,7 +2282,7 @@ the design log 2026-07-14.
   (`STOP_ROLE`) is never handed an agent (`move_refusal`); the roster and
   the stop's answer say when one hosts it. THE ROSTER (`/v1/agents/roster`)
   and THE DIGEST (`/v1/agents/digest`, `/digest/seen`) are the owner's
-  (`require_owner`; `/v1/agents` is on the ember deny list; in no key
+  (`require_owner`; `/v1/agents` is off the ember read list; in no key
   table), built off the runtime in the request's read scope, with a few
   reads for all agents and only index searches per agent
   (`test_the_supervision_reads_search_indexes` — a new read there gets a
@@ -2493,8 +2493,8 @@ the design log 2026-07-14.
   a message by IDENTITY, never by header spelling: a reader's key carries
   the import's key AND a MIME parser's reading of the Message-ID
   (`mail_key`), matched by `MailPrivacy::found`
-  (`id_in_key`: a comment beside the id on either copy still matches). Archive search is owner-only (`search_virtual`) and on the
-  ember deny list. `test_archive_readers_go_through_the_vault_check` scans
+  (`id_in_key`: a comment beside the id on either copy still matches). Archive search is owner-only (`search_virtual`) and off the
+  ember read list. `test_archive_readers_go_through_the_vault_check` scans
   rlm/http/mcp/network_out for raw calls. The rules read a message WHOLE
   and DECODED (`virtual_source::Privacy`, `mbox_text::privacy_text`: every
   occurrence of every address header incl. Cc/Bcc — the import names the
@@ -2718,11 +2718,18 @@ the design log 2026-07-14.
   (their stamps can run ahead of the clock — `next_stamp`). A new friend
   read that calls `effective_grant` directly silently ignores groups;
   one that flattens grants over-shares.
-- **THE EMBER READ SURFACE IS A DENY LIST (`plugins.rs::plugin_route_allowed`).**
-  An ember's `read` key reaches every GET under `/v1/` not denied there,
-  and the KEY CEILING does not apply to it. A GET that ACTS — runs Ask,
-  spends tokens, hands work to agents — must be on that list AND check
-  `require_owner` itself: `/v1/query/stream` was neither until 0.5.80.
+- **THE EMBER READ SURFACE IS AN ALLOW LIST (0.5.102,
+  `plugins.rs::EMBER_READABLE`).** An ember's `read` key reaches only the
+  GETs under the record's read prefixes listed there (on segment
+  boundaries, `under`; `EMBER_UNREADABLE_WITHIN` carves out inside one),
+  and the KEY CEILING does not apply to it. Until 0.5.102 it was a deny
+  list, so every new GET was an ember's by default: the mutations log, the
+  node list, retirements, Ask's history and the sharing views were. A new
+  record-read route an ember should see is added to the list; an owner
+  view never is. A GET that ACTS — runs Ask, spends tokens, hands work to
+  agents — also checks `require_owner` itself.
+  `test_the_ember_read_surface_lists_only_record_reads` keeps every entry
+  pointing at a registered route.
 - **THE OWNER GATE (0.5.65).** Only the owner unlocks the vault or turns
   a key into a session: `http.rs::require_owner` — a signed-in session
   (or open-posture loopback), an admin key, or a paired-device key
@@ -2810,7 +2817,7 @@ the design log 2026-07-14.
   owner's addresses (`mailboxes::owner_addresses`, passed to `seen` as
   `mine`) — never compare with one connected address. Each thread is
   sorted once, on the node that handles its mailbox (`mailboxes::duty`,
-  `mail_threads_to_triage_for`). `/v1/mail` is on the ember deny list;
+  `mail_threads_to_triage_for`). `/v1/mail` is off the ember read list;
   embers get mail only through `mail.watch` (below). A new shadow view
   needs its DROP (`test_every_shadow_view_is_dropped`).
 - **EMBERS SEE MAIL ONLY THROUGH `mail.watch`, AS MUCH AS THE OWNER
@@ -2925,7 +2932,7 @@ the design log 2026-07-14.
   the owner's own (Desktop app); the refresh token is sealed with
   `set_env_vars`, access tokens live in memory, and the sign-in's PKCE
   verifier and state never leave this node's memory (`PENDING`, 15 min).
-  `/v1/calendar` is owner-only and on the ember deny list. `set_client`
+  `/v1/calendar` is owner-only and off the ember read list. `set_client`
   saves nothing Google hasn't accepted (`check_with_google`: a made-up
   refresh token — `invalid_client` = wrong pair, `invalid_grant` = right
   pair); the owner's input may be the downloaded JSON, so never log it or
@@ -3167,7 +3174,7 @@ the design log 2026-07-14.
   ref), so the CLI's `repair undo` only explains that unless `--yes`.
   Routes `/v1/repair/{mail,calendar,chatgpt,health,copies,
   photo-days}`, `/v1/repairs`, `/v1/repairs/{id}/undo`: `require_owner` +
-  vault open (`repair_allowed`), on the ember deny list, not in
+  vault open (`repair_allowed`), off the ember read list, not in
   KEY_ROUTES; one run OR UNDO at a time per node (`repair::try_start`,
   409), and `catch_up` waits while one runs (it would settle a run still
   landing); a run lands through `Store::repair_apply_work` (`repair_apply`

@@ -886,6 +886,57 @@ pub fn plugin_for_claims(
     }
 }
 
+/// What an ember's `read` key reaches: the record's read routes, by
+/// prefix (`under`). Keep it to reading the record — search, recall and
+/// traverse, entities and episodes, the timeline and its views, the Desk
+/// (tasks, notes, goals, templates, Projects), the self-model, metrics and
+/// the ingest audit. Never an owner surface: agents, orders, boards, Ask,
+/// keys, export, sync, peers, the node list, the mutations log, mail, the
+/// calendar, mounted sources, sharing and friends, retirements, repairs,
+/// review queues, spend.
+pub const EMBER_READABLE: &[&str] = &[
+    "/v1/search",
+    "/v1/recall",
+    "/v1/traverse",
+    "/v1/entity",
+    "/v1/entities",
+    "/v1/episode",
+    "/v1/timeline",
+    "/v1/onthisday",
+    "/v1/ribbons",
+    "/v1/galaxy",
+    "/v1/atlas",
+    "/v1/browse",
+    "/v1/connections",
+    "/v1/stats",
+    "/v1/version",
+    "/v1/health",
+    "/v1/metrics",
+    "/v1/exercises",
+    "/v1/portrait",
+    "/v1/selfmodel",
+    "/v1/opportunities",
+    "/v1/resolve",
+    "/v1/intents",
+    "/v1/tasks",
+    "/v1/notes",
+    "/v1/templates",
+    "/v1/projects",
+    "/v1/ingest/status",
+    "/v1/ingest/recent",
+];
+
+/// Inside a readable prefix, still not an ember's: the vault's own list of
+/// notes.
+pub const EMBER_UNREADABLE_WITHIN: &[&str] = &["/v1/notes/vaulted"];
+
+/// `path` is `prefix` or below it, on a segment boundary (`/v1/notes`
+/// covers `/v1/notes/x`, never `/v1/notesx`).
+fn under(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 /// THE DEFAULT-DENY TABLE. A plugin-bound key reaches exactly this —
 /// its scopes are the ceiling, the vault stays WILL-ENFORCE beneath.
 /// Everything not listed answers 403. Grows with the scope list, in
@@ -914,52 +965,14 @@ pub fn plugin_route_allowed(path: &str, method: &str, scopes: &[String]) -> bool
         return true;
     }
     if has("read") && method == "GET" {
-        // The read surface, minus admin/infrastructure. Deny-prefix
-        // list, not allow-list: read is a broad scope by design and the
-        // vault guard filters private beneath it either way.
-        const DENIED: &[&str] = &[
-            "/v1/auth",
-            "/v1/keys",
-            "/v1/export",
-            "/v1/users",
-            "/v1/vault",
-            "/v1/plugins",
-            "/v1/sync",
-            "/v1/peer",
-            "/v1/provisioner",
-            "/v1/privacy",
-            "/v1/integrations",
-            "/v1/monitor",
-            "/v1/agents",
-            // standing orders: the owner's words and the agents' runs (v78;
-            // the routes check the owner, and the vault for changes)
-            "/v1/orders",
-            // boards and their entries (v79: /v1/boards, /v1/board-entries;
-            // agents' messages sit under /v1/agents) — the routes check the
-            // owner too
-            "/v1/board",
-            // the owner's availability and the Google sign-in (0.5.95)
-            "/v1/calendar",
-            // Ask runs as the owner (and may hand work to agents): an
-            // ember's read key must never start one (0.5.80)
-            "/v1/query",
-            // who drives your car, and the questions about it, are yours
-            "/v1/vehicles",
-            "/v1/trips",
-            // mounted sources: a mail archive is the whole mailbox, read
-            // in place (0.5.86; the route checks the owner too)
-            "/v1/sources/virtual",
-            // the owner's mail threads and rules (embers get mail through
-            // their own `mail.watch` scope, never this)
-            "/v1/mail",
-            // the sources the owner says are theirs, and the owner's
-            // addresses that decide them (the route checks the owner too)
-            "/v1/owned-sources",
-            // owner repairs: what was replaced, and the runs (the routes
-            // check the owner and the vault too)
-            "/v1/repair",
-        ];
-        return path.starts_with("/v1/") && !DENIED.iter().any(|d| path.starts_with(d));
+        // THE READ SURFACE IS AN ALLOW LIST (0.5.102): the record's own
+        // read routes, named here. A route not listed — every new one, an
+        // owner view, a review queue, the mutations log, Ask's history, the
+        // node list, sharing — is out of an ember's reach until someone
+        // decides it belongs. The vault guard still filters private
+        // beneath every listed one.
+        return EMBER_READABLE.iter().any(|p| under(path, p))
+            && !EMBER_UNREADABLE_WITHIN.iter().any(|p| under(path, p));
     }
     false
 }
@@ -1576,7 +1589,7 @@ mod tests {
         ));
         assert!(!plugin_route_allowed("/v1/search", "GET", &ing));
         assert!(!plugin_route_allowed("/v1/notifications", "POST", &ing));
-        // read: broad GET minus the denied prefixes
+        // read: the record's read routes (EMBER_READABLE), nothing else
         let rd = scopes(&["read"]);
         assert!(plugin_route_allowed("/v1/search", "GET", &rd));
         assert!(plugin_route_allowed("/v1/stats", "GET", &rd));

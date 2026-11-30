@@ -645,7 +645,7 @@ what wasn't (with no `as_of`, the mark of the page a digest would show
 now), and never into the second it is sent in. The mark is kept on that node, per viewer (a key, a signed-in
 browser session).
 
-All of these are the owner's (`require_owner`), on the ember deny list,
+All of these are the owner's (`require_owner`), off the ember read list,
 and in no key's table: no agent, ember, friend, peer or scoped key reaches
 them.
 
