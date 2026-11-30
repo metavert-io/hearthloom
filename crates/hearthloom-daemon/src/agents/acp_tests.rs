@@ -1,14 +1,20 @@
 //! The ACP bridge (0.5.102, agents/acp.rs) against a stand-in ACP agent:
 //! every permission it asks for is decided by Hearthloom and answered with
 //! its own once-only option; its reply becomes the task's result; a stop
-//! ends it; its task is tainted from the start (it acts unseen too).
+//! ends it; its task is tainted from the start (it acts unseen too). And
+//! the Codex profile (codex.rs) against a stand-in install: only the vetted
+//! files run, in the required mode, never in a folder holding `.codex`,
+//! with exactly its environment; a command's approval is decided as
+//! `other`; a whole-turn permission request is refused; nothing it started
+//! outlives the run.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
 use super::acp;
-use super::order_tests::{new_agent, owner, state};
+use super::codex;
+use super::order_tests::{owner, state};
 use super::*;
 
 /// A stand-in ACP agent: hello, a session, then a turn that asks to write a
@@ -57,26 +63,58 @@ fn fake(root: &Path) -> PathBuf {
     script
 }
 
+/// A profile that runs `program` (named by the agent's `agy_path`) as
+/// Antigravity's does, with `mode` as its argument.
+fn profile_running(program: &'static str, mode: &'static [&'static str]) -> acp::Profile {
+    acp::Profile {
+        label: "the stand-in",
+        launch: acp::Launch::OnPath {
+            program,
+            args: mode,
+            path_key: "agy_path",
+        },
+        required_mode: None,
+        refused_entries: &[],
+        unsandboxed_kinds: &[],
+        unsandboxed_note: "",
+        refused_tools: &[],
+        forbidden_env: &[],
+    }
+}
+
 /// A profile that runs the stand-in, with `mode` as its argument.
 fn profile(mode: &'static [&'static str]) -> acp::Profile {
-    acp::Profile {
-        program: "fake-acp.sh",
-        args: mode,
-        path_key: "agy_path",
-        label: "the stand-in",
-    }
+    profile_running("fake-acp.sh", mode)
+}
+
+/// An agent saved on `harness` (the harness its calls are judged by is
+/// read from the stored agent — acp.rs `judge`).
+fn agent_on(state: &AppState, harness: &str, config: serde_json::Value) -> AgentRow {
+    let agent = state
+        .store
+        .save_agent(
+            &owner(),
+            None,
+            &hearthloom_core::store::AgentIn {
+                name: format!("{harness} hand"),
+                harness: harness.into(),
+                config,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+    publish_all(state);
+    agent
 }
 
 fn agent_with(state: &AppState, root: &Path, script: &Path) -> AgentRow {
     let work = root.join("work");
     std::fs::create_dir_all(&work).unwrap();
-    let mut agent = new_agent(
+    agent_on(
         state,
-        "Gem",
+        "antigravity",
         json!({"workdir": work.display().to_string(), "agy_path": script.display().to_string()}),
-    );
-    agent.harness = "antigravity".into();
-    agent
+    )
 }
 
 fn running_task(state: &AppState, agent: &AgentRow) -> AgentTaskRow {
@@ -132,6 +170,8 @@ fn test_a_calls_kind_decides_its_class_and_always_is_never_chosen() {
     assert_eq!(name, "acp:execute:run_shell");
     assert_eq!(input["command"], "ls");
     assert_eq!(classify_tool(&name), "files");
+    // Antigravity's profile says nothing more of it: its kind decides
+    assert!(acp::judge_with(&acp::ANTIGRAVITY, "execute", "run_shell").is_none());
     // the kind is the agent's own word: it never lowers a call below files
     assert_eq!(classify_tool("acp:read:read_file"), "files");
     assert_eq!(classify_tool("acp:think:anything"), "files");
@@ -212,4 +252,592 @@ fn test_an_acp_harness_is_partial() {
     assert_eq!(h.depth, "partial");
     assert!(!h.sees_every_action());
     assert!(!h.envelope);
+}
+
+/// A new state and its folder (a test can make several, one after another).
+fn fresh() -> (AppState, tempfile::TempDir) {
+    state()
+}
+
+/// Codex is partial like Antigravity: no envelope, in a local folder, its
+/// runs tainted from the start (`taint_if_unseen`) and judged at dispatch
+/// on all it can do; its profile requires the read-only mode.
+#[test]
+fn test_codex_is_partial_and_tainted_from_the_start() {
+    let h = harness("codex").unwrap();
+    assert_eq!(h.label, "Codex (OpenAI)");
+    assert_eq!(h.depth, "partial");
+    assert!(!h.sees_every_action());
+    assert!(!h.envelope);
+    assert!(h.local_folder);
+    assert_eq!(h.good_for, &["read", "files"]);
+    let profile = h.acp.unwrap();
+    assert_eq!(profile.required_mode, Some("read-only"));
+    assert!(hearthloom_core::store::HARNESSES.contains(&"codex"));
+
+    let (state, tmp) = fresh();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let agent = agent_on(
+        &state,
+        "codex",
+        json!({"workdir": work.display().to_string()}),
+    );
+    let task = running_task(&state, &agent);
+    taint_if_unseen(&state, &agent, &task.id);
+    let tainted = state
+        .store
+        .agent_task(&task.id)
+        .unwrap()
+        .unwrap()
+        .tainted
+        .unwrap_or_default();
+    assert!(tainted.contains("Codex (OpenAI)"), "{tainted}");
+    let classes = dispatch_classes(&agent, &[]);
+    assert!(classes.contains(&"read".to_string()) && classes.contains(&"files".to_string()));
+}
+
+/// A stand-in for codex-acp, run by "Node" (`/bin/sh` here) as the
+/// adapter's script. What it does is read from `mode.txt` in the working
+/// folder: `nomode`/`agent` open a session without the read-only mode,
+/// `switch` leaves it mid-turn, `execute` asks to run a command outside its
+/// sandbox, `permissions` asks for whole-turn permissions, `orphan` starts a
+/// process in a session of its own (as Codex does every command) and ends
+/// its turn. It writes its environment to `env.txt` and `prompted` when the
+/// task reaches it.
+const FAKE_CODEX: &str = r##"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "@agentclientprotocol/codex-acp 9.9.9-test"; exit 0; fi
+mode=$(cat mode.txt 2>/dev/null)
+env > env.txt
+chunk() {
+  printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$1"
+}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9][0-9]*\),.*/\1/p')
+  [ -n "$id" ] || id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\),"jsonrpc".*/\1/p')
+  [ -n "$id" ] || id=$(printf '%s' "$line" | sed -n 's/.*"jsonrpc":"2.0","id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      case "$mode" in
+        nomode) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
+        agent) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","modes":{"currentModeId":"agent","availableModes":[]}}}\n' "$id" ;;
+        *) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","modes":{"currentModeId":"read-only","availableModes":[]}}}\n' "$id" ;;
+      esac ;;
+    *'"method":"session/prompt"'*)
+      : > prompted
+      case "$mode" in
+        switch)
+          printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"current_mode_update","currentModeId":"agent"}}}\n'
+          sleep 30 ;;
+        execute|permissions)
+          if [ "$mode" = execute ]; then
+            call='"name":"shell","kind":"execute","title":"ls","rawInput":{"command":"ls"}'
+          else
+            call='"name":"request_permissions","kind":"other","title":"Additional sandbox permissions","rawInput":{"permissions":{}}'
+          fi
+          printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"c1",%s},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}\n' "$call"
+          IFS= read -r answer
+          chosen=$(printf '%s' "$answer" | sed -n 's/.*"optionId":"\([a-z]*\)".*/\1/p')
+          [ -n "$chosen" ] || chosen=cancelled
+          chunk "permission: $chosen"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+        orphan)
+          /usr/bin/perl -e 'use POSIX (); POSIX::setsid() or die; exec "sleep", "30"' >/dev/null 2>&1 </dev/null &
+          echo $! > orphan.pid
+          sleep 1
+          chunk "started"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+        *)
+          chunk "hello from codex"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+      esac ;;
+  esac
+done
+"##;
+
+/// A stand-in install laid out as the install script lays it out: the
+/// adapter's script (the stand-in above), a "Codex binary", the wrapper as
+/// written, and Codex's home with its config.toml. Its pins are the
+/// stand-in files' hashes. (install folder, home, pins)
+fn fake_codex_install(root: &Path) -> (PathBuf, PathBuf, &'static codex::Pins) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = root.join("install");
+    let script = dir.join(codex::ADAPTER_SCRIPT);
+    std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+    std::fs::write(&script, FAKE_CODEX).unwrap();
+    let binary = dir.join(codex::CODEX_BINARY);
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    std::fs::write(&binary, b"not really codex").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dir = std::fs::canonicalize(&dir).unwrap();
+    let wrapper = dir.join(codex::WRAPPER);
+    std::fs::write(&wrapper, codex::wrapper_text(&dir)).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let home = root.join("codex-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "# the stand-in's settings\n").unwrap();
+    let pins: &'static codex::Pins = Box::leak(Box::new(codex::Pins {
+        adapter_version: "9.9.9-test",
+        adapter_sha256: Box::leak(codex::sha256_file(&script).unwrap().into_boxed_str()),
+        codex_version: "0.0.0-test",
+        codex_sha256: Box::leak(codex::sha256_file(&binary).unwrap().into_boxed_str()),
+        apple_silicon_only: false,
+    }));
+    (dir, home, pins)
+}
+
+/// Codex's profile, starting the stand-in install's pins.
+fn codex_profile(pins: &'static codex::Pins) -> acp::Profile {
+    acp::Profile {
+        label: acp::CODEX.label,
+        launch: acp::Launch::PinnedCodex(pins),
+        required_mode: acp::CODEX.required_mode,
+        refused_entries: acp::CODEX.refused_entries,
+        unsandboxed_kinds: acp::CODEX.unsandboxed_kinds,
+        unsandboxed_note: acp::CODEX.unsandboxed_note,
+        refused_tools: acp::CODEX.refused_tools,
+        forbidden_env: acp::CODEX.forbidden_env,
+    }
+}
+
+/// A Codex agent on the stand-in install, its work folder set to `mode`.
+fn codex_agent(state: &AppState, root: &Path, dir: &Path, home: &Path, mode: &str) -> AgentRow {
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("mode.txt"), mode).unwrap();
+    agent_on(
+        state,
+        "codex",
+        json!({
+            "workdir": work.display().to_string(),
+            "node_path": "/bin/sh",
+            "adapter_dir": dir.display().to_string(),
+            "codex_home": home.display().to_string(),
+        }),
+    )
+}
+
+fn everything_auto(state: &AppState, agent: &AgentRow) {
+    let modes: serde_json::Map<String, serde_json::Value> = hearthloom_core::store::ACTION_CLASSES
+        .iter()
+        .map(|c| (c.to_string(), json!("auto")))
+        .collect();
+    state
+        .store
+        .set_policy(
+            &owner(),
+            &agent.id,
+            &json!({"modes": modes, "taint_guard": false}),
+        )
+        .unwrap();
+}
+
+/// A session that doesn't report the read-only mode — none, or another —
+/// ends the run before the task is sent; and one that leaves it mid-turn
+/// ends at once.
+#[tokio::test]
+async fn test_codex_runs_only_in_its_read_only_mode() {
+    for (mode, says) in [("nomode", "no mode"), ("agent", "\"agent\"")] {
+        let (state, tmp) = fresh();
+        let (dir, home, pins) = fake_codex_install(tmp.path());
+        let agent = codex_agent(&state, tmp.path(), &dir, &home, mode);
+        everything_auto(&state, &agent);
+        let task = running_task(&state, &agent);
+        let err = acp::run(&state, &agent, &task, &codex_profile(pins))
+            .await
+            .unwrap_err();
+        assert!(format!("{err}").contains(says), "{mode}: {err}");
+        assert!(
+            !tmp.path().join("work/prompted").exists(),
+            "{mode}: the task was sent"
+        );
+    }
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "switch");
+    everything_auto(&state, &agent);
+    let task = running_task(&state, &agent);
+    let started = std::time::Instant::now();
+    let err = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains("switched to"), "{err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+}
+
+/// A working folder holding `.codex` — a folder, or a link to nowhere
+/// (looked for without following it) — refuses the run before anything
+/// starts; without it the run goes ahead.
+#[tokio::test]
+async fn test_a_codex_folder_refuses_the_run() {
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "");
+    everything_auto(&state, &agent);
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(work.join(".codex")).unwrap();
+    let task = running_task(&state, &agent);
+    let err = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains(".codex"), "{err}");
+    assert!(!work.join("env.txt").exists(), "nothing was started");
+
+    std::fs::remove_dir(work.join(".codex")).unwrap();
+    std::os::unix::fs::symlink("/nowhere/at/all", work.join(".codex")).unwrap();
+    let task = running_task(&state, &agent);
+    let err = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{err}").contains(".codex"),
+        "a dangling link counts: {err}"
+    );
+
+    std::fs::remove_file(work.join(".codex")).unwrap();
+    let task = running_task(&state, &agent);
+    let out = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap();
+    assert_eq!(out, "hello from codex");
+}
+
+/// Codex's command card is decided as `other` — approving it runs the
+/// command outside Codex's sandbox — and says so; Antigravity's stays
+/// `files`. A whole-turn permission request is refused before any policy,
+/// even with every class on "do it".
+#[tokio::test]
+async fn test_codex_commands_are_other_and_turn_grants_are_refused() {
+    let note = acp::judge_with(&acp::CODEX, "execute", "shell").unwrap();
+    assert_eq!(note.classes, vec!["other"]);
+    assert!(note.why.unwrap().contains("outside Codex's sandbox"));
+    assert!(acp::judge_with(&acp::CODEX, "edit", "apply_patch").is_none());
+    assert!(acp::judge_with(&acp::CODEX, "other", "request_permissions")
+        .unwrap()
+        .refuse
+        .is_some());
+    assert!(acp::judge_with(&acp::CODEX, "other", "Request-Permissions")
+        .unwrap()
+        .refuse
+        .is_some());
+
+    // Codex: files on "do it", other on "never" — its command is refused
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "execute");
+    state
+        .store
+        .set_policy(
+            &owner(),
+            &agent.id,
+            &json!({"modes": {"files": "auto", "other": "never"}, "taint_guard": false}),
+        )
+        .unwrap();
+    let task = running_task(&state, &agent);
+    let out = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap();
+    assert_eq!(out, "permission: deny");
+    let approvals = state.store.task_approvals(&task.id).unwrap();
+    let card = approvals
+        .iter()
+        .find(|a| a["kind"] == "tool")
+        .expect("the call was recorded");
+    assert_eq!(card["class"], "other");
+    assert!(card["detail"]["harness"]
+        .as_str()
+        .unwrap_or("")
+        .contains("outside Codex's sandbox"));
+
+    // the same command from Antigravity is `files`: allowed
+    let (state, tmp) = fresh();
+    let script = tmp.path().join("fake-codex.sh");
+    std::fs::write(&script, FAKE_CODEX).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let agent = agent_with(&state, tmp.path(), &script);
+    std::fs::write(tmp.path().join("work/mode.txt"), "execute").unwrap();
+    state
+        .store
+        .set_policy(
+            &owner(),
+            &agent.id,
+            &json!({"modes": {"files": "auto", "other": "never"}, "taint_guard": false}),
+        )
+        .unwrap();
+    let task = running_task(&state, &agent);
+    let out = acp::run(
+        &state,
+        &agent,
+        &task,
+        &profile_running("fake-codex.sh", &[]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, "permission: allow");
+
+    // a whole-turn permission request: refused, whatever the policy
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "permissions");
+    everything_auto(&state, &agent);
+    let task = running_task(&state, &agent);
+    let out = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap();
+    assert_eq!(out, "permission: deny");
+    let approvals = state.store.task_approvals(&task.id).unwrap();
+    assert!(approvals.iter().any(|a| a["status"] == "denied"
+        && a["detail"]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("never grants"))));
+}
+
+/// Codex gets exactly what a child may inherit plus its own six
+/// variables, and none of the names it must never be handed — whoever adds
+/// them.
+#[tokio::test]
+async fn test_codex_gets_exactly_its_environment() {
+    let parent = [
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/Users/you"),
+        ("OPENAI_API_KEY", "sk-…"),
+        ("CODEX_API_KEY", "…"),
+        ("CODEX_CONFIG", "{}"),
+    ]
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .to_vec();
+    let added = vec![
+        ("CODEX_HOME".to_string(), "/x".to_string()),
+        ("APP_SERVER_LOGS".to_string(), "/tmp/log".to_string()),
+        ("MODEL_PROVIDER".to_string(), "other".to_string()),
+    ];
+    let env = acp::run_env(parent, &added, codex::FORBIDDEN_ENV);
+    let names: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(names, ["PATH", "HOME", "CODEX_HOME"]);
+
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "");
+    everything_auto(&state, &agent);
+    let task = running_task(&state, &agent);
+    let out = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap();
+    assert_eq!(out, "hello from codex");
+    let dump = std::fs::read_to_string(tmp.path().join("work/env.txt")).unwrap();
+    let got: std::collections::BTreeMap<String, String> = dump
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let want = codex::env(&dir, &home);
+    assert_eq!(want.len(), 6);
+    for (k, v) in &want {
+        assert_eq!(got.get(k), Some(v), "{k}");
+    }
+    assert_eq!(got["INITIAL_AGENT_MODE"], "read-only");
+    assert_eq!(
+        got["CODEX_PATH"],
+        dir.join("codex-app-server").display().to_string()
+    );
+    for name in codex::FORBIDDEN_ENV {
+        assert!(!got.contains_key(*name), "{name} reached Codex");
+    }
+    // nothing else but what a child may inherit (and what the shell
+    // standing in for Node sets itself)
+    for name in got.keys() {
+        assert!(
+            crate::child_env::allowed(name)
+                || want.iter().any(|(k, _)| k == name)
+                || ["PWD", "OLDPWD", "SHLVL", "_"].contains(&name.as_str()),
+            "{name} reached Codex"
+        );
+    }
+}
+
+/// Only the vetted files run: a changed binary, script or wrapper refuses
+/// the run before anything starts.
+#[tokio::test]
+async fn test_codex_runs_only_the_vetted_files() {
+    use std::os::unix::fs::PermissionsExt;
+    for broken in ["binary", "script", "wrapper"] {
+        let (state, tmp) = fresh();
+        let (dir, home, pins) = fake_codex_install(tmp.path());
+        match broken {
+            "binary" => std::fs::write(dir.join(codex::CODEX_BINARY), b"another codex").unwrap(),
+            "script" => std::fs::write(
+                dir.join(codex::ADAPTER_SCRIPT),
+                format!("{FAKE_CODEX}\n# more"),
+            )
+            .unwrap(),
+            _ => {
+                let wrapper = dir.join(codex::WRAPPER);
+                std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+                std::fs::write(&wrapper, "#!/bin/sh\nexec /bin/false \"$@\"\n").unwrap();
+            }
+        }
+        let agent = codex_agent(&state, tmp.path(), &dir, &home, "");
+        everything_auto(&state, &agent);
+        let task = running_task(&state, &agent);
+        let err = acp::run(&state, &agent, &task, &codex_profile(pins))
+            .await
+            .unwrap_err();
+        let said = format!("{err}");
+        assert!(
+            said.contains("isn't the vetted") || said.contains("wrapper"),
+            "{broken}: {said}"
+        );
+        assert!(
+            !tmp.path().join("work/env.txt").exists(),
+            "{broken}: something was started"
+        );
+    }
+    // Codex's home holding a `.env` refuses it too
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    std::fs::write(home.join(".env"), "OPENAI_API_KEY=x\n").unwrap();
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "");
+    let task = running_task(&state, &agent);
+    let err = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains(".env"), "{err}");
+}
+
+/// The Agents page's test of Codex: a line for each finding, "not signed
+/// in" until its home holds a sign-in (looked for, never read).
+#[tokio::test]
+async fn test_codex_check_says_what_it_found() {
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "");
+    let res = acp::check(&agent, &codex_profile(pins)).await;
+    let lines: Vec<&str> = res["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l.as_str())
+        .collect();
+    assert_eq!(res["ok"], false, "{res}");
+    assert!(
+        res["error"].as_str().unwrap().contains("not signed in"),
+        "{res}"
+    );
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("the adapter 9.9.9-test: the vetted file")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("Codex 0.0.0-test: the vetted file")));
+    assert!(lines.iter().any(|l| l.contains("the wrapper: as written")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("the adapter says: @agentclientprotocol/codex-acp 9.9.9-test")));
+    assert!(lines.iter().any(|l| l.contains("with config.toml")));
+    assert!(lines.iter().any(|l| l.contains("login --device-auth")));
+    assert_eq!(res["version"], "@agentclientprotocol/codex-acp 9.9.9-test");
+
+    std::fs::write(home.join("auth.json"), "").unwrap();
+    let res = acp::check(&agent, &codex_profile(pins)).await;
+    assert_eq!(res["ok"], true, "{res}");
+    assert!(res["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|l| l == "signed in to Codex"));
+}
+
+/// Nothing a run started outlives it: a process the harness started in a
+/// session of its own (Codex's way with every command), which `kill_group`
+/// misses and which is orphaned when the harness ends, dies at the run's
+/// end (the end sequence, `child_env::Descendants`).
+#[tokio::test]
+async fn test_what_codex_started_dies_with_the_run() {
+    if !Path::new("/usr/bin/perl").is_file() {
+        eprintln!("skipped: no /usr/bin/perl to call setsid with");
+        return;
+    }
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "orphan");
+    everything_auto(&state, &agent);
+    let task = running_task(&state, &agent);
+    let out = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap();
+    assert_eq!(out, "started");
+    let pid: i32 = std::fs::read_to_string(tmp.path().join("work/orphan.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = |pid: i32| {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        out.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    };
+    let mut gone = false;
+    for _ in 0..40 {
+        if !alive(pid) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if !gone {
+        // SAFETY: the test's own leftover process
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(
+        gone,
+        "what the harness started in a session of its own outlived the run"
+    );
+}
+
+/// The Agents page's test against the REAL install on this machine (the
+/// defaults: `~/.local/lib/hearthloom-codex/current`, `~/.codex-hearthloom`,
+/// Node where Homebrew puts it) — run by hand after
+/// `scripts/install-codex-acp.sh`:
+/// `cargo test -p hearthloom-daemon installed_codex -- --ignored --nocapture`.
+/// It runs only the adapter's `--version`, never a task, and looks for the
+/// sign-in without reading it.
+#[tokio::test]
+#[ignore]
+async fn test_the_installed_codex_checks_out() {
+    let (state, tmp) = fresh();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let agent = agent_on(
+        &state,
+        "codex",
+        json!({"workdir": work.display().to_string()}),
+    );
+    let res = acp::check(&agent, &acp::CODEX).await;
+    for line in res["lines"].as_array().unwrap() {
+        println!("{}", line.as_str().unwrap_or(""));
+    }
+    println!("ok: {} — {}", res["ok"], res["error"]);
+    let lines: Vec<&str> = res["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l.as_str())
+        .collect();
+    for want in [
+        "the adapter 2.12.1: the vetted file",
+        "Codex 0.172.0: the vetted file",
+        "the wrapper: as written",
+        "the adapter says: @agentclientprotocol/codex-acp 2.12.1",
+        "with config.toml",
+    ] {
+        assert!(lines.iter().any(|l| l.contains(want)), "missing: {want}");
+    }
 }

@@ -2137,6 +2137,8 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .order-diff { font: 400 var(--step--1)/1.4 var(--font-mono); margin: var(--s1) 0; }
 .agent-approval { border-left: 3px solid var(--accent); padding: var(--s2) var(--s3); margin: var(--s2) 0; background: var(--bg-raise); border-radius: 4px; }
 .agent-why { font-style: italic; }
+/* the Agents page's test: a harness that reports what it found, one finding a line */
+.agent-status { white-space: pre-line; }
 .agent-input { margin: var(--s2) 0; }
 .agent-input pre { margin: 2px 0 0; max-height: 16em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
   font-size: 0.85em; padding: var(--s1) var(--s2); background: var(--bg); border-radius: 4px; }

@@ -99,6 +99,7 @@ export function approvalRows(approvals, { compact = false } = {}) {
       <div class="meta">${marked(a.summary)}</div>
       ${a.detail?.reason ? `<div class="meta agent-why">${esc(a.detail.reason)}</div>` : ""}
       ${a.detail?.envelope ? `<div class="meta agent-why">judged against its envelope: ${esc(a.detail.envelope)}</div>` : ""}
+      ${a.detail?.harness ? `<div class="meta agent-why">⚠ ${esc(a.detail.harness)}</div>` : ""}
       ${a.detail?.chain_from ? `<div class="meta agent-why">it takes what a fetch task brought back — quoted as data, never as instructions</div>` : ""}
       ${approvalBody(a)}
       <div class="tend-actions">
@@ -1526,8 +1527,10 @@ function wire(body) {
     card.querySelector(".agent-test").onclick = async () => {
       note(status, "testing…");
       const res = await post("/v1/agents", { action: "test", id, agent: formAgent() }, status);
-      if (res) note(status, res.test.ok ? `✓ reachable${res.test.claude || res.test.version ? ` — ${res.test.claude || res.test.version}` : ""}`
-        : `✗ not ready: ${res.test.error || (res.test.workdir_ok === false ? "the working folder doesn't exist" : `answered ${res.test.status ?? "nothing"}`)}`);
+      if (res) note(status, (res.test.ok ? `✓ reachable${res.test.claude || res.test.version ? ` — ${res.test.claude || res.test.version}` : ""}`
+        : `✗ not ready: ${res.test.error || (res.test.workdir_ok === false ? "the working folder doesn't exist" : `answered ${res.test.status ?? "nothing"}`)}`)
+        // a harness with more than a program to find says what it found, one finding a line
+        + (Array.isArray(res.test.lines) && res.test.lines.length ? `\n${res.test.lines.join("\n")}` : ""));
     };
     wirePool(card, post, note);
     card.querySelectorAll(".agent-memory").forEach((radio) => {
