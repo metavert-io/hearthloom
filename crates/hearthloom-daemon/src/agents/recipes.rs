@@ -377,7 +377,9 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
             agent.name
         ));
     }
-    if r.checks.iter().any(|c| matches!(c, Check::File { .. })) && !super::has_envelope(&agent) {
+    if r.checks.iter().any(|c| matches!(c, Check::File { .. }))
+        && !super::harness_of(&agent).is_some_and(|h| h.local_folder)
+    {
         notes.push(format!(
             "{} keeps no working folder Hearthloom can look in: its file checks can't be told",
             agent.name

@@ -1170,10 +1170,11 @@ pub fn classify_tool(tool: &str) -> &'static str {
         // classes the owner declared (tools.rs); never by their names
         t if t.starts_with(tools::MCP_PREFIX) => "other",
         // an ACP agent's call, by the kind it gives it (acp.rs `decided_as`)
+        // — the agent's own word, so it never lowers a call below `files`: a
+        // call it asks about at all is one it doesn't do unasked (reads)
         t if t.starts_with("acp:") => match t.split(':').nth(1).unwrap_or("") {
-            "read" | "search" | "think" => "read",
             "fetch" => "web",
-            "edit" | "delete" | "move" | "execute" => "files",
+            "read" | "search" | "think" | "edit" | "delete" | "move" | "execute" => "files",
             _ => "other",
         },
         t => {

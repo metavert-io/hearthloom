@@ -26,14 +26,22 @@ while IFS= read -r line; do
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1"}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"c1","name":"write_file","kind":"edit","rawInput":{"Path":"x.txt"}},"options":[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}\n'
+      if [ "$mode" = "split" ]; then
+        # one message in two writes, a tick apart: none of it may be lost
+        printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission",'
+        sleep 2
+      else
+        printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission",'
+      fi
+      printf '"params":{"sessionId":"s1","toolCall":{"toolCallId":"c1","name":"write_file","kind":"edit","rawInput":{"Path":"x.txt"}},"options":[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}\n'
       IFS= read -r answer
       chosen=$(printf '%s' "$answer" | sed -n 's/.*"optionId":"\([a-z]*\)".*/\1/p')
       [ -n "$chosen" ] || chosen=cancelled
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking "}}}}\n'
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"permission: %s"}}}}\n' "$chosen"
       if [ "$mode" = "slow" ]; then sleep 60; fi
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+      if [ "$mode" = "cancel" ]; then stop=cancelled; else stop=end_turn; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"%s"}}\n' "$id" "$stop" ;;
   esac
 done
 "#;
@@ -124,7 +132,9 @@ fn test_a_calls_kind_decides_its_class_and_always_is_never_chosen() {
     assert_eq!(name, "acp:execute:run_shell");
     assert_eq!(input["command"], "ls");
     assert_eq!(classify_tool(&name), "files");
-    assert_eq!(classify_tool("acp:read:read_file"), "read");
+    // the kind is the agent's own word: it never lowers a call below files
+    assert_eq!(classify_tool("acp:read:read_file"), "files");
+    assert_eq!(classify_tool("acp:think:anything"), "files");
     assert_eq!(classify_tool("acp:fetch:fetch_url"), "web");
     assert_eq!(
         classify_tool("acp:other:send_email"),
@@ -139,6 +149,29 @@ fn test_a_calls_kind_decides_its_class_and_always_is_never_chosen() {
         acp::option_for(&json!([{"optionId": "r", "kind": "reject_always"}]), false),
         Some("r".into())
     );
+}
+
+/// A message that arrives in two writes, a tick apart, is read whole; a
+/// turn the agent didn't end itself isn't a finished task.
+#[tokio::test]
+async fn test_a_split_message_is_read_whole_and_a_cancelled_turn_isnt_done() {
+    let (state, tmp) = state();
+    let script = fake(tmp.path());
+    let agent = agent_with(&state, tmp.path(), &script);
+    state
+        .store
+        .set_policy(&owner(), &agent.id, &json!({"modes": {"files": "never"}}))
+        .unwrap();
+    let task = running_task(&state, &agent);
+    let out = acp::run(&state, &agent, &task, &profile(&["split"]))
+        .await
+        .unwrap();
+    assert_eq!(out, "permission: deny");
+    let task = running_task(&state, &agent);
+    let err = acp::run(&state, &agent, &task, &profile(&["cancel"]))
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains("before finishing"), "{err}");
 }
 
 /// A stop ends the turn and the process.

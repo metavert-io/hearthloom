@@ -16418,7 +16418,10 @@ async fn agents_mutate(
             let _ = state.store.publish_agent_here(&saved, &crate::agents::node_id(&state), &crate::agents::node_name(&state), false, false);
             // saved either way; say so now rather than at the first task
             let warning = crate::agents::workdir(&saved.config)
-                .filter(|dir| crate::agents::has_envelope(&saved) && !dir.is_dir())
+                .filter(|dir| {
+                    crate::agents::harness_of(&saved).is_some_and(|h| h.local_folder)
+                        && !dir.is_dir()
+                })
                 .map(|dir| format!("the working folder {} doesn't exist yet", dir.display()));
             json!({"agent": saved, "warning": warning})
         }

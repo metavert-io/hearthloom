@@ -25,7 +25,7 @@
 //!   the turn).
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -64,11 +64,14 @@ const HELLO_WAIT: Duration = Duration::from_secs(60);
 /// The program to run: the agent's setting (an absolute path), else the
 /// PATH and the usual places a launchd daemon's short PATH leaves out.
 pub fn find_program(agent: &AgentRow, profile: &Profile) -> Result<PathBuf> {
-    if let Some(p) = agent.config[profile.path_key]
-        .as_str()
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-    {
+    // a hosted node runs only what it was set up with: an agent's own path
+    // to a program is ignored there, as Claude Code's is (`find_claude`)
+    let named = if crate::registry_client::unreviewed_install_allowed() {
+        agent.config[profile.path_key].as_str()
+    } else {
+        None
+    };
+    if let Some(p) = named.map(str::trim).filter(|p| !p.is_empty()) {
         let p = PathBuf::from(p);
         if !p.is_absolute() || !p.is_file() {
             bail!("{} isn't a program here", p.display());
@@ -144,12 +147,20 @@ struct Wire {
     next_id: u64,
 }
 
+/// How long one write to the agent may take: one that doesn't read its
+/// input can't hold the bridge.
+const WRITE_WAIT: Duration = Duration::from_secs(10);
+
 impl Wire {
     async fn send(&mut self, message: &Value) -> Result<()> {
         let mut line = message.to_string();
         line.push('\n');
-        self.stdin.write_all(line.as_bytes()).await?;
-        self.stdin.flush().await?;
+        tokio::time::timeout(WRITE_WAIT, async {
+            self.stdin.write_all(line.as_bytes()).await?;
+            self.stdin.flush().await
+        })
+        .await
+        .map_err(|_| anyhow!("it stopped reading what Hearthloom sends"))??;
         Ok(())
     }
 
@@ -162,6 +173,46 @@ impl Wire {
     }
 }
 
+/// What ends a run from outside the conversation: a stop, or its time.
+struct Watch<'a> {
+    state: &'a AppState,
+    task_id: &'a str,
+    deadline: tokio::time::Instant,
+    limit: Duration,
+}
+
+impl Watch<'_> {
+    /// Err when the run must end now.
+    fn check(&self) -> Result<()> {
+        if !matches!(self.state.store.agent_task(self.task_id), Ok(Some(t)) if t.status == "running")
+        {
+            bail!("stopped");
+        }
+        if tokio::time::Instant::now() >= self.deadline {
+            bail!(
+                "it ran past its time limit ({}s) and was stopped",
+                self.limit.as_secs()
+            );
+        }
+        Ok(())
+    }
+
+    /// The next line from the agent, watching for a stop and the deadline
+    /// meanwhile (the lines come from a reader that is never cancelled, so
+    /// none is ever cut).
+    async fn next_line(&self, lines: &mut tokio::sync::mpsc::Receiver<String>) -> Result<String> {
+        let mut tick = tokio::time::interval(Duration::from_millis(1500));
+        loop {
+            tokio::select! {
+                line = lines.recv() => {
+                    return line.ok_or_else(|| anyhow!("it ended before finishing the task"));
+                }
+                _ = tick.tick() => self.check()?,
+            }
+        }
+    }
+}
+
 /// Run one task on an ACP harness and return the agent's reply.
 pub async fn run(
     state: &AppState,
@@ -171,8 +222,19 @@ pub async fn run(
 ) -> Result<String> {
     let workdir = super::workdir(&agent.config)
         .ok_or_else(|| anyhow!("choose a working folder for {}", agent.name))?;
-    if !workdir.is_dir() {
-        bail!("the working folder {} doesn't exist", workdir.display());
+    // probed in a child process first: a folder on a mount that stopped
+    // answering would hold a thread for good (`mount_alive`)
+    let probe = workdir.clone();
+    let alive = tokio::task::spawn_blocking(move || {
+        crate::virtual_source::mount_alive(&probe) && probe.is_dir()
+    })
+    .await
+    .unwrap_or(false);
+    if !alive {
+        bail!(
+            "the working folder {} isn't there or doesn't answer",
+            workdir.display()
+        );
     }
     let program = find_program(agent, profile)?;
     let mut command = tokio::process::Command::new(&program);
@@ -208,15 +270,45 @@ async fn converse(
 ) -> Result<String> {
     let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-    let mut lines = BufReader::new(stdout);
+    // ONE reader, never cancelled: whole lines (each at most LINE_BYTES)
+    // into a bounded queue — it stops reading while the queue is full
+    let (tx, mut lines) = tokio::sync::mpsc::channel::<String>(64);
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut buf = Vec::new();
+            match (&mut reader)
+                .take(LINE_BYTES as u64)
+                .read_until(b'\n', &mut buf)
+                .await
+            {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if tx
+                        .send(String::from_utf8_lossy(&buf).into_owned())
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
     let mut wire = Wire { stdin, next_id: 1 };
-    let timeout = Duration::from_secs(
+    let limit = Duration::from_secs(
         agent.config["timeout_secs"]
             .as_u64()
             .unwrap_or(1800)
             .clamp(60, 86_400),
     );
-    let started = Instant::now();
+    let watch = Watch {
+        state,
+        task_id: &task.id,
+        deadline: tokio::time::Instant::now() + limit,
+        limit,
+    };
 
     // hello, then a session in the working folder (no MCP servers)
     let hello = wire
@@ -226,7 +318,7 @@ async fn converse(
                 "fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}),
         )
         .await?;
-    let said = answer_to(&mut lines, &mut wire, hello, HELLO_WAIT).await?;
+    let said = answer_to(&watch, &mut lines, &mut wire, hello, HELLO_WAIT).await?;
     if said["protocolVersion"].as_u64() != Some(1) {
         bail!("it speaks ACP version {}, not 1", said["protocolVersion"]);
     }
@@ -236,7 +328,7 @@ async fn converse(
             json!({"cwd": workdir.display().to_string(), "mcpServers": []}),
         )
         .await?;
-    let session = answer_to(&mut lines, &mut wire, new, HELLO_WAIT).await?["sessionId"]
+    let session = answer_to(&watch, &mut lines, &mut wire, new, HELLO_WAIT).await?["sessionId"]
         .as_str()
         .map(String::from)
         .ok_or_else(|| anyhow!("it opened no session"))?;
@@ -250,8 +342,12 @@ async fn converse(
                 json!({"sessionId": session, "modelId": model}),
             )
             .await?;
-        // a harness that can't choose keeps its own: said in the reply
-        let _ = answer_to(&mut lines, &mut wire, set, HELLO_WAIT).await;
+        // a harness that can't choose keeps its own
+        if let Err(e) = answer_to(&watch, &mut lines, &mut wire, set, HELLO_WAIT).await {
+            if format!("{e}") == "stopped" || format!("{e}").contains("time limit") {
+                return Err(e);
+            }
+        }
     }
 
     let prompt = format!("{}{}", super::preamble(agent), super::brief_for_model(task));
@@ -262,49 +358,60 @@ async fn converse(
         )
         .await?;
     let mut reply = String::new();
-    let mut tick = tokio::time::interval(Duration::from_millis(1500));
-    loop {
-        tokio::select! {
-            line = read_line(&mut lines) => {
-                let Some(line) = line? else {
-                    bail!("it ended before finishing the task");
-                };
-                let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
-                    continue;
-                };
-                if let Some(method) = message.get("method").and_then(|m| m.as_str()) {
-                    match message.get("id").cloned() {
-                        Some(id) => answer_request(state, task, &mut wire, method, id, &message["params"]).await?,
-                        None => {
-                            if method == "session/update" {
-                                note_update(&message["params"]["update"], &mut reply);
-                            }
-                        }
+    let ended = loop {
+        let line = match watch.next_line(&mut lines).await {
+            Ok(line) => line,
+            Err(e) => break Err(e),
+        };
+        let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if let Some(method) = message.get("method").and_then(|m| m.as_str()) {
+            match message.get("id").cloned() {
+                Some(id) => {
+                    if let Err(e) =
+                        answer_request(&watch, task, &mut wire, method, id, &message["params"])
+                            .await
+                    {
+                        break Err(e);
                     }
-                    continue;
                 }
-                if message.get("id") == Some(&json!(turn)) {
-                    if let Some(err) = message.get("error") {
-                        bail!("{}", err["message"].as_str().unwrap_or("it refused the task"));
+                None => {
+                    if method == "session/update" {
+                        note_update(&message["params"]["update"], &mut reply);
                     }
-                    let stop = message["result"]["stopReason"].as_str().unwrap_or("end_turn");
-                    if stop == "refusal" {
-                        bail!("it refused the task");
-                    }
-                    break;
                 }
             }
-            _ = tick.tick() => {
-                if !matches!(state.store.agent_task(&task.id), Ok(Some(t)) if t.status == "running") {
-                    let _ = wire.send(&json!({"jsonrpc": "2.0", "method": "session/cancel",
-                        "params": {"sessionId": session}})).await;
-                    bail!("stopped");
-                }
-                if started.elapsed() > timeout {
-                    bail!("it ran past its time limit ({}s) and was stopped", timeout.as_secs());
-                }
-            }
+            continue;
         }
+        if message.get("id") == Some(&json!(turn)) {
+            if let Some(err) = message.get("error") {
+                break Err(anyhow!(
+                    "{}",
+                    err["message"].as_str().unwrap_or("it refused the task")
+                ));
+            }
+            // only a turn it ended itself is a finished task
+            break match message["result"]["stopReason"].as_str().unwrap_or("") {
+                "end_turn" => Ok(()),
+                "refusal" => Err(anyhow!("it refused the task")),
+                "cancelled" => Err(anyhow!("it stopped before finishing")),
+                "max_tokens" | "max_turn_requests" => Err(anyhow!(
+                    "it ran out of room before finishing ({})",
+                    message["result"]["stopReason"].as_str().unwrap_or("")
+                )),
+                other => Err(anyhow!("it ended its turn without finishing ({other:?})")),
+            };
+        }
+    };
+    if let Err(e) = ended {
+        // a stop or the time limit: the agent is told, briefly, before the
+        // process is ended (`run`)
+        let _ = wire
+            .send(&json!({"jsonrpc": "2.0", "method": "session/cancel",
+                "params": {"sessionId": session}}))
+            .await;
+        return Err(e);
     }
     let reply = reply.trim();
     Ok(if reply.is_empty() {
@@ -314,35 +421,21 @@ async fn converse(
     })
 }
 
-/// A line from the agent, at most `LINE_BYTES`; None at its end.
-async fn read_line(lines: &mut BufReader<tokio::process::ChildStdout>) -> Result<Option<String>> {
-    use tokio::io::AsyncReadExt;
-    let mut buf = Vec::new();
-    let n = (&mut *lines)
-        .take(LINE_BYTES as u64)
-        .read_until(b'\n', &mut buf)
-        .await?;
-    if n == 0 {
-        return Ok(None);
-    }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
-}
-
 /// Wait for the answer to request `id` (answering what the agent asks
-/// meanwhile — nothing is offered before the session, so "not supported").
+/// meanwhile — nothing is offered before the session, so "not supported"),
+/// watching for a stop and the deadline.
 async fn answer_to(
-    lines: &mut BufReader<tokio::process::ChildStdout>,
+    watch: &Watch<'_>,
+    lines: &mut tokio::sync::mpsc::Receiver<String>,
     wire: &mut Wire,
     id: u64,
     wait: Duration,
 ) -> Result<Value> {
-    let deadline = Instant::now() + wait;
+    let deadline = tokio::time::Instant::now() + wait;
     loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        let line = tokio::time::timeout(left, read_line(lines))
+        let line = tokio::time::timeout_at(deadline, watch.next_line(lines))
             .await
-            .map_err(|_| anyhow!("no answer within {}s", wait.as_secs()))??
-            .ok_or_else(|| anyhow!("it ended before answering"))?;
+            .map_err(|_| anyhow!("no answer within {}s", wait.as_secs()))??;
         let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
@@ -364,9 +457,11 @@ async fn answer_to(
 }
 
 /// What the agent asks of the client during the turn: a permission is
-/// decided by Hearthloom; nothing else is offered.
+/// decided by Hearthloom — within the run's deadline (the owner's answer can
+/// take minutes; a stop is seen by `tool_permission` itself) — and nothing
+/// else is offered.
 async fn answer_request(
-    state: &AppState,
+    watch: &Watch<'_>,
     task: &AgentTaskRow,
     wire: &mut Wire,
     method: &str,
@@ -380,13 +475,26 @@ async fn answer_request(
             .await;
     }
     let (tool, input) = decided_as(&params["toolCall"]);
-    let (allowed, _why) = super::tool_permission(state, &task.id, &tool, &input).await;
+    let decided = tokio::time::timeout_at(
+        watch.deadline,
+        super::tool_permission(watch.state, &task.id, &tool, &input),
+    )
+    .await;
+    let allowed = match decided {
+        Ok((allowed, _why)) => allowed,
+        Err(_) => {
+            watch.check()?;
+            false
+        }
+    };
     let outcome = match option_for(&params["options"], allowed) {
         Some(option) => json!({"outcome": "selected", "optionId": option}),
         None => json!({"outcome": "cancelled"}),
     };
     wire.send(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}))
-        .await
+        .await?;
+    // a stop seen while the owner was asked ends the run now
+    watch.check()
 }
 
 /// Keep the agent's reply as it streams (its message chunks only — its

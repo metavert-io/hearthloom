@@ -1100,11 +1100,14 @@ enum RecipesCmd {
         #[command(flatten)]
         ask: RecipeAsk,
     },
-    /// Make it: one task, or with --order a standing order.
+    /// Make it: one task, or with --order a standing order. Shows the draft
+    /// and asks first (--yes for a script).
     Run {
         recipe: String,
         #[command(flatten)]
         ask: RecipeAsk,
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -2781,9 +2784,11 @@ async fn main() -> Result<()> {
                 RecipesCmd::Draft { recipe, ask: a } => {
                     recipes::draft(&client, &recipe, &ask(a)?, as_json).await?
                 }
-                RecipesCmd::Run { recipe, ask: a } => {
-                    recipes::run(&client, &recipe, &ask(a)?, as_json).await?
-                }
+                RecipesCmd::Run {
+                    recipe,
+                    ask: a,
+                    yes,
+                } => recipes::run(&client, &recipe, &ask(a)?, yes, as_json).await?,
             }
         }
         Cmd::Agents {

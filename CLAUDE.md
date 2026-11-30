@@ -2296,17 +2296,30 @@ the design log 2026-07-14.
   1.5 s tick sends `session/cancel` first, then the kill; the time limit;
   the end of the turn). The client offers NO file or terminal methods and
   the session NO MCP servers (an agent's request for anything but a
-  permission is answered "not supported"). Every `session/request_permission`
-  goes through `tool_permission` under `acp:<kind>:<tool>` (`decided_as`),
-  classed by the KIND the agent gives the call (`classify_tool`'s `acp:`
-  arm), never its tool's name; the answer is the agent's own `allow_once`
+  permission is answered "not supported"). Its output is read by ONE
+  reader task that is never cancelled, into a bounded queue (`converse`:
+  `read_until` inside a `select!` drops a half-read line when the tick
+  wins); EVERY phase — hello, session, the turn, a permission's wait — is
+  watched for a stop and the deadline (`Watch`), and every write has its own
+  deadline (`WRITE_WAIT`). Only `end_turn` is a finished task; `cancelled`,
+  `max_tokens`, `max_turn_requests` and `refusal` fail it. Every
+  `session/request_permission` goes through `tool_permission` under
+  `acp:<kind>:<tool>` (`decided_as`), classed by the KIND the agent gives
+  the call (`classify_tool`'s `acp:` arm) — the agent's own word, so it
+  never lowers a call below `files` (`fetch` is `web`, anything else
+  `other`) — never by its tool's name; the answer is the agent's own `allow_once`
   or `reject_once` option (`option_for` — never an `*_always`, which would
   let later calls skip Hearthloom; a reject falls back to `reject_always`,
   an allow to nothing: cancelled). Its depth is `partial` (it reads and
   runs its own hooks unasked): tainted from the start (`taint_if_unseen`)
-  and judged at dispatch on everything it can do (`dispatch_classes`). The
-  dashboard reads a harness's properties from the catalog (`local_folder`,
-  `envelope`, `account_pool`) — never its id.
+  and judged at dispatch on everything it can do (`dispatch_classes`). It has
+  NO ENVELOPE, so it doesn't go through `run_plan` (the envelope's planner):
+  a harness that gains one must. On a hosted node an agent's own program
+  path (`agy_path`) is ignored (`find_program`, as `find_claude` does), and
+  its working folder is probed with `mount_alive` before anything touches
+  it. A harness that runs in a folder of this machine is `local_folder` in
+  the catalog — file and script checks, the missing-folder warning and the
+  dashboard key on that, never on `envelope` or the harness's id.
 - **THE TOOL BRIDGE: A TOOL SERVER IS THE DAEMON'S PROCESS, EVERY CALL IS
   DECIDED WHERE IT ARRIVES, EVERY RESULT TAINTS (0.5.102, daemon
   `agents/tools.rs`).** Servers are registered in a node-local setting

@@ -1093,10 +1093,61 @@ pub fn knowledge_only(manifest: &Manifest, src: &Path) -> bool {
             .skills
             .iter()
             .any(|s| match in_package(src, &s.path) {
-                Ok(dir) => dir.join("scripts").exists(),
+                Ok(dir) => skill_has_code(&dir),
                 // a skill that can't be read in the package isn't text
                 Err(_) => true,
             })
+}
+
+/// Does a skill folder carry anything that runs — a `scripts/` folder, a
+/// file marked executable, or one named as a program or script? A skill
+/// that does isn't text (not knowledge-only, never handed to a run).
+pub fn skill_has_code(dir: &Path) -> bool {
+    const CODE: &[&str] = &[
+        "sh", "bash", "zsh", "fish", "py", "js", "mjs", "cjs", "ts", "rb", "pl", "php", "ps1",
+        "bat", "cmd", "exe", "bin", "so", "dylib", "dll", "jar", "app", "command",
+    ];
+    fn walk(dir: &Path, depth: usize) -> bool {
+        if depth > 8 {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return true;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            let Ok(kind) = e.file_type() else {
+                return true;
+            };
+            if kind.is_dir() {
+                if e.file_name() == "scripts" || walk(&path, depth + 1) {
+                    return true;
+                }
+            } else if kind.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if e.metadata()
+                        .is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+                    {
+                        return true;
+                    }
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if CODE.contains(&ext.as_str()) {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+        false
+    }
+    walk(dir, 0)
 }
 
 /// Where a contribution's path leads in the package, refused unless it is

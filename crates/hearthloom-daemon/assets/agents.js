@@ -1524,7 +1524,7 @@ function wire(body) {
     card.querySelector(".agent-test").onclick = async () => {
       note(status, "testing…");
       const res = await post("/v1/agents", { action: "test", id, agent: formAgent() }, status);
-      if (res) note(status, res.test.ok ? `✓ reachable${res.test.claude ? ` — ${res.test.claude}` : ""}`
+      if (res) note(status, res.test.ok ? `✓ reachable${res.test.claude || res.test.version ? ` — ${res.test.claude || res.test.version}` : ""}`
         : `✗ not ready: ${res.test.error || (res.test.workdir_ok === false ? "the working folder doesn't exist" : `answered ${res.test.status ?? "nothing"}`)}`);
     };
     wirePool(card, post, note);
