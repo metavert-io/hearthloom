@@ -14,9 +14,12 @@
 //! `status` field of one JSON object on stdout):
 //! 0 `installed` / `upgraded`; 3 `installed_scopes_withheld` /
 //! `upgraded_scopes_withheld` (it runs without `withheld`; `rerun` grants
-//! them); 4 `needs_grant` / `needs_yes` (nothing installed: approval
-//! missing); 5 `refused_hosted` (a hosted node takes reviewed embers only);
-//! 1 anything else (`declined`, `error`).
+//! them); 4 `needs_grant` / `needs_yes` / `needs_review` (nothing
+//! installed: approval missing — `needs_review` is an upgrade that would
+//! start a program where the installed version ran none, or publish new
+//! files, which `--yes` alone never takes: add `--accept-changes`); 5
+//! `refused_hosted` (a hosted node takes reviewed embers only); 1 anything
+//! else (`declined`, `error`).
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -83,7 +86,7 @@ fn shell_word(word: &str) -> String {
     }
 }
 
-fn strings(v: Option<&Value>) -> Vec<String> {
+pub(crate) fn strings(v: Option<&Value>) -> Vec<String> {
     v.and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
@@ -97,6 +100,8 @@ pub struct InstallArgs<'a> {
     pub path: &'a str,
     pub grant: Vec<String>,
     pub yes: bool,
+    /// Take what `changes.needs_review` lists on an unattended upgrade.
+    pub accept_changes: bool,
     pub upgrade_host: bool,
     pub as_json: bool,
     pub url: Option<&'a str>,
@@ -190,6 +195,22 @@ pub async fn install_path(client: &Client, args: InstallArgs<'_>) -> Result<i32>
 
     if !args.as_json || interactive {
         eprintln!("{}", gate(&staged, &grants, from_version.as_deref()));
+    }
+
+    // An upgrade that reaches further than scopes — a program where none
+    // ran, new public files — never rides `--yes` alone (0.5.102).
+    let review = needs_review(&staged);
+    if !interactive && !review.is_empty() && !args.accept_changes {
+        let rerun = format!("{rerun} --accept-changes");
+        let text = format!(
+            "{name} wasn't upgraded: {}. A script takes that only when it says so. To allow it, run:\n  {rerun}",
+            review.join("; ")
+        );
+        out["error"] = json!(text);
+        out["rerun"] = json!(rerun);
+        out["needs_review"] = json!(review);
+        emit("needs_review", out, &text);
+        return Ok(EXIT_NEEDS_APPROVAL);
     }
 
     if interactive {
@@ -386,7 +407,51 @@ fn gate(staged: &Value, grants: &Grants, from_version: Option<&str>) -> String {
     if !field("requires_host").is_empty() {
         lines.push(format!("  needs hearthloom {}", field("requires_host")));
     }
+    lines.extend(describe_changes(staged));
     lines.join("\n")
+}
+
+/// What the node says an upgrade can't take unattended (`plugins::changes`).
+pub fn needs_review(staged: &Value) -> Vec<String> {
+    strings(staged.pointer("/changes/needs_review"))
+}
+
+/// The lines every consent screen shows for an upgrade: what it adds and
+/// drops against the version installed now, from the node's own
+/// comparison (`plugins::changes`, in every staging response). Nothing for
+/// a first install, or a node too old to say.
+pub fn describe_changes(staged: &Value) -> Vec<String> {
+    let Some(c) = staged.get("changes").filter(|c| c["upgrade"] == true) else {
+        return vec![];
+    };
+    let list = |k: &str| strings(c.get(k));
+    let mut lines = vec!["  changes from the installed version:".to_string()];
+    for (key, what) in [
+        ("scopes_added", "asks for more"),
+        ("scopes_removed", "no longer asks for"),
+        ("publish_added", "new files served without sign-in"),
+        ("publish_removed", "no longer serves"),
+        ("pages_added", "new dashboard pages"),
+        ("pages_removed", "pages removed"),
+    ] {
+        let items = list(key);
+        if !items.is_empty() {
+            lines.push(format!("    {what}: {}", items.join(", ")));
+        }
+    }
+    if c["new_program"] == true {
+        lines.push("    ⚠ it now starts a program on this machine".to_string());
+    }
+    if c["program_removed"] == true {
+        lines.push("    it no longer starts a program here".to_string());
+    }
+    for item in list("needs_review") {
+        lines.push(format!("    needs your OK: {item}"));
+    }
+    if lines.len() == 1 {
+        lines.push("    nothing it may do or show changes".to_string());
+    }
+    lines
 }
 
 fn confirm(prompt: &str) -> Result<bool> {

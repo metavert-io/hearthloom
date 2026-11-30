@@ -980,6 +980,109 @@ pub fn plugin_route_allowed(path: &str, method: &str, scopes: &[String]) -> bool
 /// The chrome contributions of enabled plugins, shaped for app.js:
 /// nav entries, Visualize items, hamburger items, Desk widgets. Pages
 /// resolve to /plugins/<name>/ui/<page> inside the sandbox host.
+/// The pages a manifest puts in the dashboard, as `placement: page` (one
+/// nav entry, then each list's entries) — what an upgrade adds or drops.
+fn ui_pages(manifest: &Manifest) -> Vec<String> {
+    let Some(ui) = &manifest.ui else {
+        return vec![];
+    };
+    let page = |v: &Value| v.get("page").and_then(|p| p.as_str()).map(String::from);
+    let mut out = Vec::new();
+    if let Some(p) = ui.get("nav").and_then(page) {
+        out.push(format!("nav: {p}"));
+    }
+    for list in ["visualize", "hamburger", "desk", "card"] {
+        for item in ui
+            .get(list)
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+        {
+            if let Some(p) = page(item) {
+                out.push(format!("{list}: {p}"));
+            }
+        }
+    }
+    out
+}
+
+/// What installing `new` changes in what an ember may do or show, against
+/// the version installed now (none for a first install): the ONE
+/// comparison every consent screen shows — the CLI's path and registry
+/// installs, its updates, and the dashboard's. `needs_review` lists what no
+/// unattended upgrade takes (`--yes` alone): a program where the installed
+/// version ran none here, and files it would publish that it didn't.
+/// Scopes it asks for beyond what it holds are withheld by the callers'
+/// own grant rule. A changed program FILE is an ordinary upgrade (that is
+/// what a new version is); a new program is new reach into the machine.
+#[derive(Debug, Default, Clone, PartialEq, serde::Serialize)]
+pub struct Changes {
+    pub upgrade: bool,
+    pub scopes_added: Vec<String>,
+    pub scopes_removed: Vec<String>,
+    pub new_program: bool,
+    pub program_removed: bool,
+    pub publish_added: Vec<String>,
+    pub publish_removed: Vec<String>,
+    pub pages_added: Vec<String>,
+    pub pages_removed: Vec<String>,
+    pub needs_review: Vec<String>,
+}
+
+pub fn changes(installed: Option<&hearthloom_core::store::PluginRow>, new: &Manifest) -> Changes {
+    let Some(row) = installed else {
+        return Changes::default();
+    };
+    let mut out = Changes {
+        upgrade: true,
+        ..Changes::default()
+    };
+    let held = &row.granted_scopes;
+    out.scopes_added = new
+        .scopes
+        .iter()
+        .filter(|s| !held.contains(s))
+        .cloned()
+        .collect();
+    out.scopes_removed = held
+        .iter()
+        .filter(|s| !new.scopes.contains(s))
+        .cloned()
+        .collect();
+    let old: Manifest = match serde_json::from_value(row.manifest.clone()) {
+        Ok(m) => m,
+        Err(_) => {
+            // fail closed: what it held can't be told, so nothing it adds
+            // can be told apart from what it had
+            out.needs_review
+                .push("the installed version's manifest can't be read".into());
+            return out;
+        }
+    };
+    let ran = launch_entry(&old).is_some();
+    let runs = launch_entry(new).is_some();
+    out.new_program = runs && !ran;
+    out.program_removed = ran && !runs;
+    let paths = |m: &Manifest| m.publish.iter().map(|p| p.path.clone()).collect::<Vec<_>>();
+    let (had, has) = (paths(&old), paths(new));
+    out.publish_added = has.iter().filter(|p| !had.contains(p)).cloned().collect();
+    out.publish_removed = had.iter().filter(|p| !has.contains(p)).cloned().collect();
+    let (had, has) = (ui_pages(&old), ui_pages(new));
+    out.pages_added = has.iter().filter(|p| !had.contains(p)).cloned().collect();
+    out.pages_removed = had.iter().filter(|p| !has.contains(p)).cloned().collect();
+    if out.new_program {
+        out.needs_review
+            .push("it now runs a program on this machine".into());
+    }
+    if !out.publish_added.is_empty() {
+        out.needs_review.push(format!(
+            "it now publishes files anyone can read: {}",
+            out.publish_added.join(", ")
+        ));
+    }
+    out
+}
+
 pub fn ui_contributions(state: &AppState) -> Result<Value> {
     let mut nav = Vec::new();
     let mut visualize = Vec::new();
@@ -1554,6 +1657,75 @@ mod tests {
             .unwrap();
             assert!(m.validate().is_err(), "{name:?} should be refused");
         }
+    }
+
+    #[test]
+    fn test_an_upgrade_names_what_it_adds_and_what_needs_review() {
+        let m = |v: Value| -> Manifest {
+            serde_json::from_value(
+                json!({"protocol": 1, "name": "x", "version": "1"})
+                    .as_object()
+                    .unwrap()
+                    .clone()
+                    .into_iter()
+                    .chain(v.as_object().unwrap().clone())
+                    .collect::<serde_json::Map<_, _>>()
+                    .into(),
+            )
+            .unwrap()
+        };
+        let row = |manifest: Value, granted: &[&str]| hearthloom_core::store::PluginRow {
+            name: "x".into(),
+            version: "1".into(),
+            manifest,
+            granted_scopes: granted.iter().map(|s| s.to_string()).collect(),
+            api_key_id: "ak".into(),
+            sync: "local-only".into(),
+            enabled: true,
+            installed_at: String::new(),
+            updated_at: String::new(),
+        };
+        // a first install compares with nothing
+        assert_eq!(
+            changes(None, &m(json!({"scopes": ["read"]}))),
+            Changes::default()
+        );
+        // an ordinary upgrade: same reach, a new page; nothing to review
+        let old = json!({"protocol": 1, "name": "x", "version": "1", "scopes": ["ingest"],
+            "launch": {"darwin": "bin/x", "linux": "bin/x"}, "ui": {"card": [{"label": "a", "page": "a.html"}]}});
+        let next = m(
+            json!({"scopes": ["ingest"], "launch": {"darwin": "bin/x2", "linux": "bin/x2"},
+            "ui": {"card": [{"label": "a", "page": "a.html"}], "desk": [{"label": "w", "page": "w.html"}]}}),
+        );
+        let c = changes(Some(&row(old.clone(), &["ingest"])), &next);
+        assert!(c.upgrade && c.needs_review.is_empty(), "{c:?}");
+        assert!(!c.new_program, "a changed program file is an upgrade");
+        assert_eq!(c.pages_added, vec!["desk: w.html".to_string()]);
+        // wider scopes are named (the grant rule withholds them)
+        let c = changes(
+            Some(&row(old, &["ingest"])),
+            &m(json!({"scopes": ["ingest", "read"],
+            "launch": {"darwin": "bin/x", "linux": "bin/x"}})),
+        );
+        assert_eq!(c.scopes_added, vec!["read".to_string()]);
+        assert!(c.program_removed || !c.new_program);
+        // a program where none ran, and new public files, need review
+        let pure_ui = json!({"protocol": 1, "name": "x", "version": "1", "scopes": ["read"]});
+        let c = changes(
+            Some(&row(pure_ui, &["read"])),
+            &m(json!({"scopes": ["read"],
+            "launch": {"darwin": "bin/x", "linux": "bin/x"},
+            "publish": [{"path": "/.well-known/x.txt", "file": "x.txt", "type": "text/plain"}]})),
+        );
+        assert!(c.new_program);
+        assert_eq!(c.publish_added, vec!["/.well-known/x.txt".to_string()]);
+        assert_eq!(c.needs_review.len(), 2, "{c:?}");
+        // what it held can't be read: fail closed
+        let c = changes(
+            Some(&row(json!("garbage"), &["read"])),
+            &m(json!({"scopes": ["read"]})),
+        );
+        assert!(!c.needs_review.is_empty());
     }
 
     #[test]

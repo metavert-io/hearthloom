@@ -1181,6 +1181,29 @@ async function paintPlugins(host) {
     for (let i = 0; i < 3; i++) { if ((have[i]||0) !== (need[i]||0)) return (have[i]||0) > (need[i]||0); }
     return true;
   };
+  // What an upgrade changes against the installed version: the node's own
+  // comparison (plugins::changes), the same one the CLI shows. What needs
+  // review — a program where none ran, new public files — is said plainly
+  // above the button; the click is the owner's OK.
+  const changesBlock = (c) => {
+    if (!c || !c.upgrade) return "";
+    const rows = [];
+    const list = (items, what) => {
+      if ((items || []).length) rows.push(`${what}: ${items.map((x) => `<code>${esc(x)}</code>`).join(", ")}`);
+    };
+    list(c.scopes_added, "<b>asks for more</b>");
+    list(c.scopes_removed, "no longer asks for");
+    list(c.publish_added, "<b>new files anyone can read</b>");
+    list(c.publish_removed, "no longer publishes");
+    list(c.pages_added, "new dashboard pages");
+    list(c.pages_removed, "pages removed");
+    if (c.new_program) rows.push("<b>it now starts a program on this machine</b>");
+    if (c.program_removed) rows.push("it no longer starts a program here");
+    const review = (c.needs_review || []).length
+      ? `<p class="meta"><b>Needs your OK:</b> ${c.needs_review.map(esc).join("; ")}.</p>` : "";
+    return `<p class="meta">changes from the installed version: ${
+      rows.length ? rows.join(" \u00b7 ") : "nothing it may do or show changes"}</p>${review}`;
+  };
   const approveAndInstall = (info, path) => {
     // the human gate: what it can see, then one deliberate click
     const scopes = info.scopes || info.requested_scopes || [];
@@ -1204,12 +1227,13 @@ async function paintPlugins(host) {
       <p class="meta">it will be able to: ${scopeChips(scopes)}</p>
       ${scopes.includes("mail.watch") ? `<p class="meta">With <b>mail.watch</b> it sees the mail its watches match: who sent it, the subject and the first 300 characters, unless you change that (<code>hearthloom mail embers</code>). Private mail never reaches it.</p>` : ""}
       ${scopes.includes("mail.draft") ? `<p class="meta">With <b>mail.draft</b> it can leave a reply in your Gmail Drafts to mail its watches matched, to the sender only, up to 20 a day. Nothing is sent: you review and send it yourself.</p>` : ""}
+      ${changesBlock(info.changes)}
       ${(info.publishes || []).length ? `<p class="meta">it will publish ${
         info.publishes.length === 1 ? "this file" : "these files"} openly at your address (anyone can read ${
         info.publishes.length === 1 ? "it" : "them"}): ${
         info.publishes.map((p) => `<code>${esc(p)}</code>`).join(", ")}</p>` : ""}
       <div class="tend-actions">
-        <button class="btn" id="plg-approve">allow &amp; add</button>
+        <button class="btn" id="plg-approve">${info.changes?.upgrade ? "allow &amp; update" : "allow &amp; add"}</button>
         <button class="btn btn-quiet" id="plg-cancel">cancel</button>
       </div></div>`;
     review.querySelector("#plg-cancel").onclick = () => { review.hidden = true; };

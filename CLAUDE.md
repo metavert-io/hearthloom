@@ -2646,7 +2646,9 @@ the design log 2026-07-14.
   navigated elsewhere must never get it — app.js/desk.js posted it on
   every load until 0.5.74), `openLinks`/`openExternal` open what a page
   asks in a new tab with no opener. The node serves ember pages with
-  `frame-ancestors 'self'` and refuses them as a top-level document
+  `frame-ancestors 'self'; connect-src 'self'` (the second since
+  0.5.102: a page calls only its node, so it can't send what its key reads
+  elsewhere) and refuses them as a top-level document
   (`ember_page_top_level`). A new message type, or any other place that
   frames an ember, goes through these two files; `tests/ember-handshake`
   (CI, real Chromium) must keep passing.
