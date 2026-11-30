@@ -1514,17 +1514,19 @@ fn recipes(state: &AppState, args: &Value) -> Result<String> {
             .into_iter()
             .flatten()
             .map(|f| {
+                // a field's label and options are its writer's words: quoted
                 let mut s = format!(
                     "{} ({}, {}",
                     f["key"].as_str().unwrap_or("?"),
-                    f["label"].as_str().unwrap_or(""),
+                    quoted(f["label"].as_str().unwrap_or("")),
                     f["kind"].as_str().unwrap_or("text")
                 );
                 if f["optional"].as_bool() == Some(true) {
                     s.push_str(", optional");
                 }
                 if let Some(opts) = f["options"].as_array().filter(|o| !o.is_empty()) {
-                    let opts: Vec<&str> = opts.iter().filter_map(|o| o.as_str()).collect();
+                    let opts: Vec<String> =
+                        opts.iter().filter_map(|o| o.as_str()).map(quoted).collect();
                     s.push_str(&format!(", one of {}", opts.join("|")));
                 }
                 s.push(')');
@@ -1538,11 +1540,13 @@ fn recipes(state: &AppState, args: &Value) -> Result<String> {
             Some(e) => format!(" · from the ember {e} (its publisher's words)"),
             None => String::new(),
         };
+        // title and summary are their writer's words (an ember's
+        // publisher's, maybe): quoted, one line each — none closes its quote
         let line = format!(
-            "- {} \"{}\" — {} · fields: {} · needs: {}{from}",
+            "- {} {} — {} · fields: {} · needs: {}{from}",
             r["id"].as_str().unwrap_or("?"),
             quoted(r["title"].as_str().unwrap_or("")),
-            r["summary"].as_str().unwrap_or(""),
+            quoted(r["summary"].as_str().unwrap_or("")),
             if fields.is_empty() {
                 "none".into()
             } else {

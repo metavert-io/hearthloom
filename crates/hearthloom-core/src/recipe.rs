@@ -101,8 +101,9 @@ impl Check {
                 })
             }
             "script" => {
+                // a commit id never holds `@`; a path may
                 let (path, commit) = rest
-                    .split_once('@')
+                    .rsplit_once('@')
                     .map(|(p, c)| (p.trim(), c.trim()))
                     .ok_or_else(|| {
                         anyhow::anyhow!("a script check names its commit: `script <path> @ <commit>`")
@@ -514,6 +515,14 @@ mod tests {
             Check::parse(&format!("script checks/verify.sh @ {commit}")).unwrap(),
             Check::Script {
                 path: "checks/verify.sh".into(),
+                commit: commit.clone()
+            }
+        );
+        // a path may hold `@`; the commit is after the last one
+        assert_eq!(
+            Check::parse(&format!("script checks/@2/verify @ {commit}")).unwrap(),
+            Check::Script {
+                path: "checks/@2/verify".into(),
                 commit: commit.clone()
             }
         );

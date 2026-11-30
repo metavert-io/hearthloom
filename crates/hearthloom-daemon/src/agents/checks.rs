@@ -116,12 +116,10 @@ fn script_passes(
             "Hearthloom runs as root here, so no check script runs".into(),
         );
     }
-    let scratch = state
-        .home
-        .root()
-        .join("agents")
-        .join("check-runs")
-        .join(format!("{task_id}-{}", uuid::Uuid::new_v4().simple()));
+    // a run folder like a procedure's: no other run's write tool or sandbox
+    // reaches it (`envelope::run_folders`)
+    let scratch = super::envelope::run_folders(state)
+        .join(format!("check-{task_id}-{}", uuid::Uuid::new_v4().simple()));
     if std::fs::create_dir_all(&scratch).is_err() {
         return (None, "its scratch folder couldn't be made".into());
     }
@@ -135,8 +133,13 @@ fn script_passes(
         let export_to = scratch.join("export");
         std::fs::create_dir_all(&export_to)
             .map_err(|_| "its export folder couldn't be made".to_string())?;
-        let exported = super::procedure::export(workdir, &procedure, &export_to)
-            .map_err(|why| format!("{path} couldn't be read at {}: {why}", &commit[..12]))?;
+        let exported =
+            super::procedure::export(workdir, &procedure, &export_to).map_err(|why| {
+                format!(
+                    "{path} couldn't be read at {}: {why}",
+                    commit.chars().take(12).collect::<String>()
+                )
+            })?;
         let tmp = scratch.join("tmp");
         std::fs::create_dir_all(&tmp)
             .map_err(|_| "its temp folder couldn't be made".to_string())?;
@@ -189,15 +192,28 @@ fn script_passes(
         let mut child = command
             .spawn()
             .map_err(|e| format!("{path} couldn't start ({e})"))?;
+        // read to the end, keeping only the last 64 KB: a pipe closed early
+        // would kill a script that says more (SIGPIPE) and fail a pass
         let read = |pipe: Option<Box<dyn std::io::Read + Send>>| {
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(p) = pipe {
-                    use std::io::Read;
-                    let _ = p.take(64 * 1024).read_to_end(&mut buf);
+                let mut kept: Vec<u8> = Vec::new();
+                if let Some(mut p) = pipe {
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        match std::io::Read::read(&mut p, &mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                kept.extend_from_slice(&chunk[..n]);
+                                if kept.len() > 64 * 1024 {
+                                    let cut = kept.len() - 64 * 1024;
+                                    kept.drain(..cut);
+                                }
+                            }
+                        }
+                    }
                 }
-                let _ = tx.send(buf);
+                let _ = tx.send(kept);
             });
             rx
         };
@@ -213,20 +229,35 @@ fn script_passes(
                 .take()
                 .map(|p| Box::new(p) as Box<dyn std::io::Read + Send>),
         );
+        // its end is seen WITHOUT reaping it (`ended_unreaped`), so its
+        // group can still be killed — everything it started ends with it —
+        // and only then is it reaped
+        let pid = child.id();
         let deadline = std::time::Instant::now() + SCRIPT_WAIT;
+        let ended = loop {
+            match crate::child_env::ended_unreaped(Some(pid)) {
+                Ok(true) => break true,
+                Ok(false) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                _ => break false,
+            }
+        };
+        crate::child_env::kill_group(Some(pid));
+        let _ = child.kill();
+        // reaped within a few seconds, or left: a script stuck on a mount
+        // that never answers may not die at once, and nothing waits on it
+        let reap_by = std::time::Instant::now() + Duration::from_secs(5);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(100));
+                Ok(None) if std::time::Instant::now() < reap_by => {
+                    std::thread::sleep(Duration::from_millis(50));
                 }
                 _ => break None,
             }
         };
-        // everything it started ends now (its group), then it is reaped
-        crate::child_env::kill_group(Some(child.id()));
-        let _ = child.kill();
-        let _ = child.wait();
+        let status = if ended { status } else { None };
         let mut said = out.recv_timeout(Duration::from_secs(2)).unwrap_or_default();
         said.extend(err.recv_timeout(Duration::from_secs(2)).unwrap_or_default());
         let said = String::from_utf8_lossy(&said);
@@ -410,7 +441,7 @@ fn tell_failed(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, why: &st
         .as_deref()
         .and_then(|id| state.store.order(id).ok().flatten())
     {
-        super::orders::escalate(state, &order, "check", why);
+        super::orders::escalate(state, &order, "check", shown);
     }
     crate::bus::touch(state, "notification.created");
 }

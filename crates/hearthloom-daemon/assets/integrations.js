@@ -1096,14 +1096,16 @@ async function paintPlugins(host) {
 
   const installedCards = plugins.map((p) => {
     const latest = latestOf(p.name);
-    const updatable = latest && semverGt(latest, p.version);
+    // a pinned ember stays where it is (`hearthloom ember unpin` lets it move)
+    const updatable = latest && semverGt(latest, p.version) && !p.pinned;
     return `
       <div class="card" data-plugin="${esc(p.name)}">
         <h3 class="imp-name">${esc(p.name)}
           <span class="chip" style="float:right">${p.enabled ? (p.running ? "running" : "on") : "off"}</span></h3>
         <p class="imp-what">${esc(p.manifest?.description || "")}</p>
         <p class="meta">can see: ${scopeChips(p.granted_scopes)} ${runnerLine(p)}
-          ${updatable ? `<span class="chip" style="color:var(--accent)">update available</span>` : ""}</p>
+          ${updatable ? `<span class="chip" style="color:var(--accent)">update available</span>` : ""}${
+            p.pinned ? `<span class="chip" title="hearthloom ember unpin ${esc(p.name)} lets it be updated">pinned</span>` : ""}</p>
         <div class="tend-actions">
           ${Array.isArray(p.manifest?.config) && p.manifest.config.length && p.enabled
             ? `<button class="btn btn-quiet plg-config">configure…</button>` : ""}

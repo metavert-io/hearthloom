@@ -121,16 +121,18 @@ pub async fn install_path(client: &Client, args: InstallArgs<'_>) -> Result<i32>
         std::fs::read(&abs).with_context(|| format!("reading {}", abs.display()))?
     };
     let staged = client.post_bytes("/v1/plugins/upload", bytes).await?;
-    install_staged(client, staged, &abs.display().to_string(), args).await
+    let again = format!("ember install {}", shell_word(&abs.display().to_string()));
+    install_staged(client, staged, &again, args).await
 }
 
 /// The rest of an install once the node has staged the package (an upload,
 /// or a rollback's copy of the version before): the consent screen, the
-/// grants, the install. `rerun` names it in the line a script is told to run.
+/// grants, the install. `again` is the command (after `hearthloom`) a
+/// script is told to run to approve it.
 pub async fn install_staged(
     client: &Client,
     staged: Value,
-    rerun_target: &str,
+    again: &str,
     args: InstallArgs<'_>,
 ) -> Result<i32> {
     let staged_path = staged
@@ -202,8 +204,7 @@ pub async fn install_staged(
     // an upgrade that needs review needs the flag in every re-run line
     let review = needs_review(&staged);
     let rerun = format!(
-        "hearthloom{url_flag} ember install {}{} --yes{}",
-        shell_word(rerun_target),
+        "hearthloom{url_flag} {again}{} --yes{}",
         // an ember that asks for nothing (text only) takes no --grant
         if requested.is_empty() {
             String::new()
@@ -297,8 +298,16 @@ pub async fn install_staged(
     let done = if from_version.as_deref() == Some(version.as_str()) {
         format!("✓ reinstalled {name} v{version} — it kept its key and settings")
     } else if upgraded {
+        // a lower version (a rollback) is said as one
+        let parts =
+            |v: &str| -> Vec<u64> { v.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+        let verb = if parts(&version) < parts(from_version.as_deref().unwrap_or("0")) {
+            "rolled back"
+        } else {
+            "upgraded"
+        };
         format!(
-            "✓ upgraded {name} v{} → v{version} — it kept its key and settings",
+            "✓ {verb} {name} v{} → v{version} — it kept its key and settings",
             from_version.as_deref().unwrap_or("?")
         )
     } else {
@@ -860,12 +869,9 @@ pub async fn rollback(client: &Client, name: &str, args: InstallArgs<'_>) -> Res
                 .unwrap_or("?")
         );
     }
-    let target = staged
-        .get("path")
-        .and_then(|p| p.as_str())
-        .unwrap_or("")
-        .to_string();
-    install_staged(client, staged, &target, args).await
+    // asked again as a rollback: the staged copy lives on the node
+    let again = format!("ember rollback {}", shell_word(name));
+    install_staged(client, staged, &again, args).await
 }
 
 /// `ember pin|unpin`.
