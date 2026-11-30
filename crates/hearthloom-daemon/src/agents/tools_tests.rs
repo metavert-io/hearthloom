@@ -248,6 +248,33 @@ async fn test_the_prompt_passes_bridged_calls_and_a_fetch_gets_no_tools() {
     assert!(tools::listed_for(&state, &task).is_empty());
 }
 
+/// A tool list's digest doesn't depend on the order a server lists it in;
+/// a skill with a stray script anywhere isn't text.
+#[test]
+fn test_a_digest_ignores_order_and_a_skill_with_a_script_is_code() {
+    let t = |n: &str| tools::ToolInfo {
+        name: n.into(),
+        description: String::new(),
+        input_schema: json!({}),
+    };
+    assert_eq!(
+        tools::digest(&[t("a"), t("b")]),
+        tools::digest(&[t("b"), t("a")])
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let skill = tmp.path().join("skill");
+    std::fs::create_dir_all(skill.join("refs")).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: s\ndescription: d\n---\nx",
+    )
+    .unwrap();
+    std::fs::write(skill.join("refs/notes.md"), "notes").unwrap();
+    assert!(!crate::plugins::skill_has_code(&skill));
+    std::fs::write(skill.join("refs/helper.py"), "print(1)").unwrap();
+    assert!(crate::plugins::skill_has_code(&skill));
+}
+
 /// A registered server is checked: its name, an absolute program, classes
 /// that exist.
 #[tokio::test]

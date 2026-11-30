@@ -191,18 +191,50 @@ pub async fn draft(client: &Client, recipe: &str, ask: &Ask, as_json: bool) -> R
     Ok(())
 }
 
-pub async fn run(client: &Client, recipe: &str, ask: &Ask, as_json: bool) -> Result<()> {
+/// Make what a draft shows: the draft first, shown (or, for a script,
+/// `--yes`), then the run held to it — the node refuses one whose draft
+/// differs by then (`expect_*`).
+pub async fn run(client: &Client, recipe: &str, ask: &Ask, yes: bool, as_json: bool) -> Result<()> {
+    let d = client
+        .post(
+            &format!("/v1/agents/recipes/{}/draft", path_part(recipe)),
+            &ask.body(),
+        )
+        .await?;
+    if !as_json {
+        print_draft(&d);
+    }
+    if d["refused"].is_string() || d["missing"].as_array().is_some_and(|m| !m.is_empty()) {
+        bail!("nothing can be made from this draft");
+    }
+    if !yes {
+        if as_json {
+            bail!("pass --yes to make it from a script (`draft` shows what it would make)");
+        }
+        use std::io::Write;
+        eprint!("make it? [y/N] ");
+        std::io::stderr().flush().ok();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !matches!(line.trim(), "y" | "Y" | "yes") {
+            println!("nothing was made");
+            return Ok(());
+        }
+    }
+    let mut body = ask.body();
+    body["expect_digest"] = d["recipe"]["digest"].clone();
+    body["expect_objective"] = d["objective"].clone();
+    body["expect_agent"] = d["agent"]["id"].clone();
     let res = client
         .post(
             &format!("/v1/agents/recipes/{}/run", path_part(recipe)),
-            &ask.body(),
+            &body,
         )
         .await?;
     if as_json {
         println!("{res}");
         return Ok(());
     }
-    print_draft(&res["draft"]);
     if res["order"].is_object() {
         println!(
             "✓ made the standing order {}",

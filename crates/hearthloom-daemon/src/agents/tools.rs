@@ -289,7 +289,10 @@ pub fn set_bridge(
 /// A tool list's digest: what a grant holds the live list to.
 pub fn digest(tools: &[ToolInfo]) -> String {
     use sha2::{Digest, Sha256};
-    let canonical = serde_json::to_string(tools).unwrap_or_default();
+    // by name: a server may list the same tools in another order
+    let mut sorted: Vec<&ToolInfo> = tools.iter().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    let canonical = serde_json::to_string(&sorted).unwrap_or_default();
     format!("sha256:{:x}", Sha256::digest(canonical.as_bytes()))
 }
 
@@ -687,8 +690,14 @@ impl Session {
     }
 
     /// Still running (not ended, as far as can be told without waiting)?
+    /// Asked without reaping it (`ended_unreaped`): reaped here, its group
+    /// could never be killed afterwards (`kill_group` signals nothing once
+    /// the leader is gone), and what it started would outlive it.
     fn alive(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        matches!(
+            crate::child_env::ended_unreaped(Some(self.child.id())),
+            Ok(false)
+        )
     }
 
     fn send(&mut self, message: &Value) -> Result<()> {
@@ -1008,25 +1017,32 @@ pub async fn call(state: &AppState, task_id: &str, name: &str, args: &Value) -> 
 }
 
 /// Take a one-at-a-time server for this task (None: another task has it).
-fn hold(server: &ToolServer, task_id: &str) -> bool {
+fn hold(state: &AppState, server: &ToolServer, task_id: &str) -> bool {
     if !server.one_at_a_time {
         return true;
     }
+    let key = holder_key(state, server);
     let mut held = holders().lock().unwrap_or_else(|p| p.into_inner());
-    match held.get(&server.name) {
+    match held.get(&key) {
         Some(other) if other != task_id => false,
         _ => {
-            held.insert(server.name.clone(), task_id.to_string());
+            held.insert(key, task_id.to_string());
             true
         }
     }
 }
 
-fn let_go(server: &ToolServer, task_id: &str) {
+fn let_go(state: &AppState, server: &ToolServer, task_id: &str) {
+    let key = holder_key(state, server);
     let mut held = holders().lock().unwrap_or_else(|p| p.into_inner());
-    if held.get(&server.name).map(String::as_str) == Some(task_id) {
-        held.remove(&server.name);
+    if held.get(&key).map(String::as_str) == Some(task_id) {
+        held.remove(&key);
     }
+}
+
+/// A one-at-a-time server, by the data home it serves and its name.
+fn holder_key(state: &AppState, server: &ToolServer) -> String {
+    format!("{}\0{}", state.home.root().display(), server.name)
 }
 
 fn run_call(
@@ -1062,7 +1078,7 @@ fn run_call(
     let Some(server) = server(state, server_name) else {
         return Answer::error(format!("no tool server {server_name} on this node"));
     };
-    if !hold(&server, task_id) {
+    if !hold(state, &server, task_id) {
         return Answer::error(format!(
             "{server_name} serves one task at a time and is busy with another: try again later"
         ));
@@ -1073,7 +1089,7 @@ fn run_call(
     let slot = match session_for(state, &agent, &task, &server, &grant) {
         Ok(s) => s,
         Err(e) => {
-            let_go(&server, task_id);
+            let_go(state, &server, task_id);
             let why = if e.downcast_ref::<ServerSaid>().is_some() {
                 format!("{server_name} refused to start (its words aren't shown)")
             } else {
@@ -1334,8 +1350,8 @@ pub fn handable(
         Ok((_, body)) if hearthloom_core::recipe::digest(&body) == c.digest => {}
         _ => return Err("its files no longer hold the text you adopted".into()),
     }
-    if dir.join("scripts").exists() {
-        return Err("it carries scripts, which a run isn't handed".into());
+    if crate::plugins::skill_has_code(&dir) {
+        return Err("it carries scripts or programs, which a run isn't handed".into());
     }
     Ok(dir)
 }

@@ -84,8 +84,16 @@ fn file_present(folder: &Path, path: &str, since: Option<i64>) -> Option<Result<
 }
 
 /// When a task was made, in seconds since 1970 (None when it can't be read).
-fn made_at(task: &AgentTaskRow) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(&task.created_at)
+/// From when a file counts as this run's: when the run started here (the
+/// host's own clock), else when the task was made.
+fn made_at(state: &AppState, task: &AgentTaskRow) -> Option<i64> {
+    let since = state
+        .store
+        .agent_task_started_at(&task.id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| task.created_at.clone());
+    chrono::DateTime::parse_from_rfc3339(&since)
         .ok()
         .map(|t| t.timestamp())
 }
@@ -96,7 +104,7 @@ fn run_folder(agent: &AgentRow, task: &AgentTaskRow) -> Result<PathBuf, &'static
         return Err("a fetch task's folder is removed when its run ends");
     }
     let procedure = task.preset.as_deref() == Some(hearthloom_core::store::PRESET_PROCEDURE);
-    if !procedure && !super::has_envelope(agent) {
+    if !procedure && !super::harness_of(agent).is_some_and(|h| h.local_folder) {
         return Err("this harness keeps no working folder on this node");
     }
     super::workdir(&agent.config).ok_or("the agent has no working folder set")
@@ -135,7 +143,7 @@ pub fn after_run(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, ok: bo
             Check::File { path } => {
                 let (passed, note) = match &folder {
                     Err(why) => (None, (*why).to_string()),
-                    Ok(dir) => match file_present(dir, path, made_at(task)) {
+                    Ok(dir) => match file_present(dir, path, made_at(state, task)) {
                         None => (None, format!("{path} couldn't be read in time")),
                         Some(Ok(())) => (Some(true), format!("{path} is there")),
                         Some(Err(why)) => (Some(false), why),

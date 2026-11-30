@@ -580,6 +580,19 @@ impl Store {
             .ok_or_else(|| anyhow!("agent vanished after write"))
     }
 
+    /// When a task's run started here (None: it never started).
+    pub fn agent_task_started_at(&self, id: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT started_at FROM agent_tasks WHERE id = ?1",
+                [id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     /// Set (Some) or clear (None) what an agent's runs are given — tool
     /// servers and skills (`BRIDGE_KEY`); the daemon checks it first
     /// (`agents/tools.rs`); only the owner with the vault open reaches this.
