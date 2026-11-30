@@ -858,6 +858,7 @@ adding one line never loses another.
 | `HEARTHLOOM_UPDATE_CHANNEL_URL` | Where the host checks for its own updates. None by default. |
 | `HEARTHLOOM_RELAY_URL` | Where the shared Google sign-in client and the ember sign-in relays live. None by default. |
 | `HEARTHLOOM_REGISTRY_URL` | The older single setting: picks all three of the above when they're unset. Hearthlaunch is one compatible service. |
+| `HEARTHLOOM_REGISTRY_KEY` | Pins the ember registry's approval key (a base64 public key or its `ed25519:` fingerprint): approvals signed with any other key count for nothing. The public registry needs none; its root key is built in. |
 | `HEARTHLOOM_UPDATE_SIGNING_KEY` | A base64 Ed25519 public key; when set, self-update also requires a valid release signature. |
 | `HEARTHLOOM_PROVISIONER_URL`, `HEARTHLOOM_PROVISIONER_SECRET` | Only for nodes run by a hosting provisioner (the control plane). |
 | `GMAIL_IMAP_USER`, `GMAIL_IMAP_PASSWORD` | Live Gmail pull with an app password (the first mailbox; others connected later are sealed as `HEARTHLOOM_MAIL_<ID>_USER`/`_PASSWORD` — use the card or `hearthloom gmail connect`). |

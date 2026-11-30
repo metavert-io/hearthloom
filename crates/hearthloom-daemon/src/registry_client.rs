@@ -56,30 +56,111 @@ fn urlencode(s: &str) -> String {
         .collect()
 }
 
-/// (v1 base, countersign public key) for a registry root, via its
-/// /.well-known/hearth-registry; degrades to `<root>/registry/v1`.
-async fn discover(root: &str) -> (String, Option<String>) {
+/// A registry root's discovery document (`/.well-known/hearth-registry`)
+/// and its v1 base (`base`, else `<root>/registry/v1`). An absent or
+/// unreadable document is an empty one: an older registry.
+async fn discover(root: &str) -> (String, Value) {
     let root = root.trim_end_matches('/');
-    match http()
+    let doc: Value = match http()
         .get(format!("{root}/.well-known/hearth-registry"))
         .send()
         .await
     {
-        Ok(res) if res.status().is_success() => {
-            let doc: Value = res.json().await.unwrap_or_default();
-            (
-                doc.get("base")
-                    .and_then(|b| b.as_str())
-                    .map(String::from)
-                    .unwrap_or_else(|| format!("{root}/registry/v1")),
-                doc.pointer("/counterSign/publicKey")
-                    .and_then(|k| k.as_str())
-                    .filter(|k| !k.is_empty())
-                    .map(String::from),
-            )
-        }
-        _ => (format!("{root}/registry/v1"), None),
+        Ok(res) if res.status().is_success() => res.json().await.unwrap_or_default(),
+        _ => Value::Null,
+    };
+    let base = doc
+        .get("base")
+        .and_then(|b| b.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| format!("{root}/registry/v1"));
+    (base, doc)
+}
+
+/// The key a discovery document says the registry approves with.
+fn counter_sign_key(doc: &Value) -> Option<String> {
+    doc.pointer("/counterSign/publicKey")
+        .and_then(|k| k.as_str())
+        .filter(|k| !k.is_empty())
+        .map(String::from)
+}
+
+/// Is `url` on the same origin (scheme, host, port) as `root`? A registry
+/// names its own files only.
+pub fn same_origin(url: &str, root: &str) -> bool {
+    match (reqwest::Url::parse(url), reqwest::Url::parse(root)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
     }
+}
+
+/// What this node learned of a registry's keys: roots a verified
+/// `keys.json` added, and the highest version seen. Node-local.
+fn trust_state_key(root: &str) -> String {
+    format!("registry.trust.{}", root.trim_end_matches('/'))
+}
+
+/// Settle a registry's approval key (`registry_trust`): fetch its
+/// `keys.json` when discovery names one on its own origin, check it against
+/// the roots this node trusts for it, and remember what a verified one
+/// taught.
+pub async fn key_standing(
+    state: &AppState,
+    root: &str,
+    doc: &Value,
+) -> crate::registry_trust::KeyStanding {
+    use crate::registry_trust as trust;
+    let root = root.trim_end_matches('/');
+    let saved: Value = state
+        .store
+        .consolidation_state(&trust_state_key(root))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let learned: Vec<String> = saved
+        .get("roots")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    let last_version = saved.get("version").and_then(|v| v.as_u64());
+    let requires_root = hearthloom_core::registry::public_registry().as_deref() == Some(root);
+    let roots = trust::trusted_roots(root, &learned);
+    let keys_doc = match doc.get("keys").and_then(|v| v.as_str()) {
+        Some(url) if (requires_root || !roots.is_empty()) && same_origin(url, root) => {
+            match http().get(url).send().await {
+                Ok(res) if res.status().is_success() => res.json::<Value>().await.ok(),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let standing = trust::settle(
+        root,
+        counter_sign_key(doc).as_deref(),
+        keys_doc.as_ref(),
+        requires_root,
+        &roots,
+        last_version,
+        // the pin is for the configured ember registry only
+        if configured_registry().as_deref() == Some(root) {
+            trust::configured_pin()
+        } else {
+            None
+        }
+        .as_deref(),
+        chrono::Utc::now(),
+    );
+    if let trust::KeyStanding::PinnedRoot(keys) = &standing {
+        let mut roots: Vec<String> = learned;
+        roots.extend(keys.root.iter().filter_map(|k| key_fingerprint(k)));
+        roots.sort();
+        roots.dedup();
+        let _ = state.store.set_consolidation_state(
+            &trust_state_key(root),
+            &json!({"roots": roots, "version": keys.version}).to_string(),
+        );
+    }
+    standing
 }
 
 fn is_cloud() -> bool {
@@ -289,6 +370,9 @@ pub struct Staged {
     pub contributions: Vec<serde_json::Value>,
     /// Text only: no program, pages or public files (installs keyless).
     pub knowledge_only: bool,
+    /// What the consent screen says about the registry's approval key
+    /// (not pinned, or pinned and not matching), when anything.
+    pub registry_note: Option<String>,
 }
 
 /// What the publisher signed is what the package asks for (0.5.102): the
@@ -337,7 +421,12 @@ pub async fn stage(
     let root = root.or_else(configured_registry).ok_or_else(|| {
         anyhow!("no ember registry is configured (set HEARTHLOOM_EMBER_REGISTRY, or `public`)")
     })?;
-    let (base, org_key) = discover(&root).await;
+    let (base, doc) = discover(&root).await;
+    let standing = key_standing(state, &root, &doc).await;
+    let discovered = counter_sign_key(&doc);
+    let org_key = standing
+        .approval_key(discovered.as_deref())
+        .map(String::from);
     let http = http();
     let page: Value = http
         .get(format!("{base}/embers/{name}"))
@@ -524,6 +613,7 @@ pub async fn stage(
         |row| serde_json::json!({"version": row.version, "granted_scopes": row.granted_scopes}),
     );
     Ok(Staged {
+        registry_note: standing.note(),
         installed,
         changes,
         contributions,

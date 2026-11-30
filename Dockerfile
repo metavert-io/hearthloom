@@ -16,11 +16,13 @@ COPY --from=build /src/target/release/hearthloom /usr/local/bin/hearthloom
 # deploy.env); empty means a plain self-hosted node.
 ARG HEARTHLOOM_REGISTRY_URL=""
 ARG HEARTHLOOM_PROVISIONER_URL=""
+ARG HEARTHLOOM_REGISTRY_KEY=""
 # The brain lives on the mounted volume — nothing precious in the image.
 ENV HEARTHLOOM_HOME=/data/.hearthloom \
     HEARTHLOOM_HOST=0.0.0.0 \
     HEARTHLOOM_PORT=43278 \
     HEARTHLOOM_REGISTRY_URL=${HEARTHLOOM_REGISTRY_URL} \
-    HEARTHLOOM_PROVISIONER_URL=${HEARTHLOOM_PROVISIONER_URL}
+    HEARTHLOOM_PROVISIONER_URL=${HEARTHLOOM_PROVISIONER_URL} \
+    HEARTHLOOM_REGISTRY_KEY=${HEARTHLOOM_REGISTRY_KEY}
 EXPOSE 43278
 CMD ["hearthloom", "daemon", "run"]

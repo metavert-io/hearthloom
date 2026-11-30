@@ -48,6 +48,7 @@ pub mod plugins;
 mod provenance;
 mod provisioner;
 pub mod registry_client;
+pub mod registry_trust;
 mod repair;
 mod retire;
 mod rlm;
