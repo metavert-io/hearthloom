@@ -15,16 +15,27 @@ use serde_json::{json, Value};
 
 use crate::AppState;
 
-/// The ember registry (and host-update channel) this node uses: the
-/// `HEARTHLOOM_REGISTRY_URL` setting — in `~/.hearthloom/.env`, the
-/// environment, or a hosted image's defaults. Unset means none: no gallery,
-/// no update check. A personal self-hosted node talks to no outside service
-/// its owner didn't configure (Hearthlaunch is one compatible registry).
+/// The ember registry this node's gallery, search and installs use:
+/// `HEARTHLOOM_EMBER_REGISTRY`, else the older `HEARTHLOOM_REGISTRY_URL` —
+/// in `~/.hearthloom/.env`, the environment, or a hosted image's defaults
+/// (`public` names the public registry). Unset means none: no gallery. A
+/// personal self-hosted node talks to no outside service its owner didn't
+/// configure (Hearthlaunch is one compatible registry). Host updates and
+/// sign-in relays have settings of their own (`update_channel`, `relay`).
 pub fn configured_registry() -> Option<String> {
-    std::env::var("HEARTHLOOM_REGISTRY_URL")
-        .ok()
-        .map(|u| u.trim().trim_end_matches('/').to_string())
-        .filter(|u| !u.is_empty())
+    hearthloom_core::registry::ember_registry()
+}
+
+/// Where the host's update check looks (`HEARTHLOOM_UPDATE_CHANNEL_URL`,
+/// else the older setting). None: no update check.
+pub fn update_channel() -> Option<String> {
+    hearthloom_core::registry::update_channel()
+}
+
+/// Where the shared Google sign-in client and the ember sign-in relays live
+/// (`HEARTHLOOM_RELAY_URL`, else the older setting).
+pub fn relay() -> Option<String> {
+    hearthloom_core::registry::relay()
 }
 
 fn http() -> reqwest::Client {
@@ -295,9 +306,9 @@ pub async fn stage(
     if !crate::plugins::valid_ember_name(name) {
         bail!("{name:?} isn't an ember name (1-40 chars of [a-z0-9-])");
     }
-    let root = root
-        .or_else(configured_registry)
-        .ok_or_else(|| anyhow!("no ember registry is configured (set HEARTHLOOM_REGISTRY_URL)"))?;
+    let root = root.or_else(configured_registry).ok_or_else(|| {
+        anyhow!("no ember registry is configured (set HEARTHLOOM_EMBER_REGISTRY, or `public`)")
+    })?;
     let (base, org_key) = discover(&root).await;
     let http = http();
     let page: Value = http
@@ -515,11 +526,10 @@ pub fn approval_payload(sha256_hex: &str, approved_at: &str, operator: &str) -> 
     format!("hearth-ember-approval.v1\nsha256={sha256_hex}\napprovedAt={approved_at}\noperator={operator}\n")
 }
 
-/// The `hearthloom` release block from the configured registry's
-/// well-known doc (host self-update channel). Cached ~1h. None when no
-/// registry is configured.
+/// The `hearthloom` release block from the update channel's well-known
+/// doc. Cached ~1h. None when no channel is configured.
 pub async fn host_release() -> Option<Value> {
-    let registry = configured_registry()?;
+    let registry = update_channel()?;
     use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
     type Cached = Option<(Instant, Option<Value>)>;
@@ -578,7 +588,7 @@ pub async fn version_info() -> Value {
         // where updates come from (None = no channel configured), and
         // whether this node is a hosted instance (the dashboard words its
         // upgrade advice from this, never from the hostname)
-        "channel": configured_registry(),
+        "channel": update_channel(),
         "hosted": is_cloud(),
         // self-update verifies a release signature only with a pinned key
         "signature_pinned": update_signing_key().is_some(),

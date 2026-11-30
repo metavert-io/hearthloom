@@ -20789,10 +20789,10 @@ async fn plugin_oauth_relay(
     let (base, st, reach) = match hosted {
         Some((base, st)) => (base, st, "any browser"),
         None => {
-            let base = crate::registry_client::configured_registry().ok_or_else(|| {
+            let base = crate::registry_client::relay().ok_or_else(|| {
                 ApiError(
                     StatusCode::CONFLICT,
-                    "no relay here: this node isn't hosted and has no registry configured — register this node's own /plugins/<name>/oauth/callback address with the provider".into(),
+                    "no relay here: this node isn't hosted and has no relay configured (HEARTHLOOM_RELAY_URL) — register this node's own /plugins/<name>/oauth/callback address with the provider".into(),
                 )
             })?;
             let port = std::env::var("HEARTHLOOM_PORT")

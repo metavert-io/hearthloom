@@ -6,6 +6,18 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+### Changed
+- **The registry setting is split in three.** `HEARTHLOOM_EMBER_REGISTRY`
+  picks where the ember gallery, search and installs come from (`public`
+  names the public ember registry), `HEARTHLOOM_UPDATE_CHANNEL_URL` where
+  the host checks for updates, and `HEARTHLOOM_RELAY_URL` where the shared
+  Google sign-in client and the ember sign-in relays live. Each falls back
+  to the older `HEARTHLOOM_REGISTRY_URL`, so nothing changes for a node
+  that sets only that; a node can now add a public gallery without moving
+  its updates or sign-in relays. The CLI's `--registry` takes `public` too.
+
 ## 0.5.102 — 2026-11-30
 
 Agent recipes and checks, embers that bring recipes and skills, tool

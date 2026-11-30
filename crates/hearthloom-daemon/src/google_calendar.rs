@@ -153,7 +153,7 @@ async fn shared(state: &AppState, force: bool) -> Option<(String, String)> {
     if fresh && !force {
         return shared_saved();
     }
-    let Some(base) = crate::registry_client::configured_registry() else {
+    let Some(base) = crate::registry_client::relay() else {
         return shared_saved();
     };
     let fetched = async {
@@ -263,7 +263,7 @@ fn source() -> Option<&'static str> {
         Some("own")
     } else if crate::provisioner::provisioner_url().is_some() {
         Some("hosted")
-    } else if crate::registry_client::configured_registry().is_some() || shared_saved().is_some() {
+    } else if crate::registry_client::relay().is_some() || shared_saved().is_some() {
         Some("shared")
     } else {
         None

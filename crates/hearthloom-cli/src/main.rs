@@ -137,7 +137,7 @@ enum Cmd {
     },
     /// Diagnostics — every wedge we've ever debugged, as checks.
     Doctor,
-    /// Embers: search/install from a registry (--registry or HEARTHLOOM_REGISTRY_URL) + dev tools.
+    /// Embers: search/install from a registry (--registry, `public`, or HEARTHLOOM_EMBER_REGISTRY) + dev tools.
     Ember {
         #[command(subcommand)]
         command: EmberCmd,
@@ -1249,11 +1249,12 @@ enum EmberCmd {
         #[arg(long)]
         remove: Vec<String>,
     },
-    /// Search the ember registry (--registry or HEARTHLOOM_REGISTRY_URL).
+    /// Search the ember registry (--registry, or HEARTHLOOM_EMBER_REGISTRY).
     Search {
         query: Vec<String>,
-        /// Another registry's URL (must serve /.well-known/hearth-registry).
-        #[arg(long, env = "HEARTHLOOM_REGISTRY_URL")]
+        /// A registry: `public`, or a URL serving /.well-known/hearth-registry
+        /// (default: HEARTHLOOM_EMBER_REGISTRY, else HEARTHLOOM_REGISTRY_URL).
+        #[arg(long, env = "HEARTHLOOM_EMBER_REGISTRY")]
         registry: Option<String>,
         /// Only embers approved for hosted (cloud) nodes.
         #[arg(long)]
@@ -1262,7 +1263,7 @@ enum EmberCmd {
     /// An ember's registry page: versions, scopes, review status.
     Info {
         name: String,
-        #[arg(long, env = "HEARTHLOOM_REGISTRY_URL")]
+        #[arg(long, env = "HEARTHLOOM_EMBER_REGISTRY")]
         registry: Option<String>,
     },
     /// Install or upgrade an ember: a registry name (fetched, verified —
@@ -1283,7 +1284,7 @@ enum EmberCmd {
         /// A specific version (registry installs; default: latest).
         #[arg(long)]
         version: Option<String>,
-        #[arg(long, env = "HEARTHLOOM_REGISTRY_URL")]
+        #[arg(long, env = "HEARTHLOOM_EMBER_REGISTRY")]
         registry: Option<String>,
         /// Skip the confirmation prompt (scripting).
         #[arg(long)]
@@ -1324,7 +1325,7 @@ enum EmberCmd {
         /// Report only; change nothing.
         #[arg(long)]
         check: bool,
-        #[arg(long, env = "HEARTHLOOM_REGISTRY_URL")]
+        #[arg(long, env = "HEARTHLOOM_EMBER_REGISTRY")]
         registry: Option<String>,
         /// Answer for a script: an update keeps what it holds, and gets
         /// wider scopes only when --grant names them.
