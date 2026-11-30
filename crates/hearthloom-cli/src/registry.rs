@@ -109,11 +109,15 @@ impl Registry {
             path.push_str("&context=cloud");
         }
         let res = self.get(&path).await?;
-        let embers = res
+        // a static registry returns the whole list: filter here too
+        let embers: Vec<Value> = res
             .get("embers")
             .and_then(|v| v.as_array())
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| hearthloom_daemon::registry_client::index_entry_matches(e, query, cloud))
+            .collect();
         if embers.is_empty() {
             println!("nothing matched {query:?} at {}", self.base);
             return Ok(());
@@ -200,7 +204,7 @@ impl Registry {
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false)
                 {
-                    "  ✓ registry-reviewed"
+                    "  ✓ registry-approved"
                 } else {
                     ""
                 },
@@ -483,19 +487,20 @@ impl Registry {
             .to_string();
         let sig = record.get("signature").cloned().unwrap_or_default();
         let key_id = sig.get("keyId").and_then(|v| v.as_str()).unwrap_or("");
+        // a handle goes into a registry URL: a plain one only
+        if !hearthloom_daemon::plugins::valid_ember_name(&publisher) {
+            bail!(
+                "the version record names {publisher:?}, which isn't a publisher handle — refusing"
+            );
+        }
         let pub_doc = self.get(&format!("/publishers/{publisher}")).await?;
-        let pubkey = pub_doc
-            .get("keys")
-            .and_then(|v| v.as_array())
-            .and_then(|keys| {
-                keys.iter()
-                    .find(|k| k.get("keyId").and_then(|v| v.as_str()) == Some(key_id))
-            })
-            .and_then(|k| k.get("publicKey"))
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                anyhow!("publisher {publisher} has no active key {key_id} — refusing")
-            })?;
+        let pubkey = hearthloom_daemon::registry_client::publisher_key(
+            &pub_doc,
+            &publisher,
+            key_id,
+            record.get("publishedAt").and_then(|v| v.as_str()),
+        )?;
+        let pubkey = pubkey.as_str();
         let mut scopes: Vec<String> = record
             .get("scopes")
             .and_then(|v| v.as_array())
@@ -656,9 +661,9 @@ impl Registry {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            "✓ verified by the node · ✓ registry-reviewed"
+            "✓ verified by the node · ✓ registry-approved"
         } else {
-            "✓ verified by the node · NOT registry-reviewed"
+            "✓ verified by the node · NOT registry-approved"
         };
         Self::approve(
             staged,
@@ -887,9 +892,9 @@ struct Verified {
 impl Verified {
     fn trust_line(&self) -> &'static str {
         if self.reviewed {
-            "✓ signature verified · ✓ registry-reviewed (counter-signed)"
+            "✓ signature verified · ✓ registry-approved (counter-signed)"
         } else {
-            "✓ signature verified · NOT registry-reviewed — you trust this publisher"
+            "✓ signature verified · NOT registry-approved — you trust this publisher"
         }
     }
 }
