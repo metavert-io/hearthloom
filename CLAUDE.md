@@ -43,7 +43,8 @@ file read (most of the path-injection alerts dismissed before
 2026-11-17). The model pack in `.github/codeql/extensions/hearthloom-models/`
 (code scanning loads it by itself) marks what `Home`'s folder methods
 return as safe for path injection; a new `Home` method that returns a
-folder gets a row there. Path parts that come from a request are still
+folder gets a row there, and so does `plugins::in_package` (a package
+path checked to stay inside the package, `package.model.yml`). Path parts that come from a request are still
 tracked. CodeQL runs from `.github/workflows/codeql.yml` (advanced
 setup; GitHub's default setup stays off, or it refuses the workflow's
 results), whose Rust extractor leaves out `#[cfg(test)]` code

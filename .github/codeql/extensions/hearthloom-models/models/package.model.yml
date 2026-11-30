@@ -1,0 +1,15 @@
+# A path inside an ember's package is not outside input once checked.
+#
+# An uploaded package's manifest names paths inside the package (its
+# recipes and skills), so CodeQL reads every file reached through one as
+# user-controlled. `plugins::in_package` is the check: it refuses an empty,
+# absolute, `.`- or `..`-holding or dot-named segment (`safe_rel_path`) and
+# any link along the way (each part's `symlink_metadata`), so what it
+# returns is inside the package folder. Only its return value is a
+# barrier: a name joined onto it later is still tracked.
+extensions:
+  - addsTo:
+      pack: codeql/rust-all
+      extensible: barrierModel
+    data:
+      - ["hearthloom_daemon::plugins::in_package", "ReturnValue", "path-injection", "manual"]
