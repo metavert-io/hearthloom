@@ -115,6 +115,17 @@ pub const AUTOMATIONS: &[Automation] = &[
         default_tier: Tier::Low,
     },
     Automation {
+        key: "ember_removals",
+        label: "Ember removals",
+        detail: "Once a day, reads the ember registry's signed removals list and \
+                 acts on embers installed here: a blocked one is switched off and \
+                 what it brings stops being used (its data is kept); you're told \
+                 either way. Runs only when an ember registry is configured.",
+        default_frequency: "daily",
+        llm: false,
+        default_tier: Tier::Low,
+    },
+    Automation {
         key: "gmail_pull",
         label: "Gmail live pull",
         detail: "Pulls new mail from each connected Gmail mailbox over \
@@ -376,6 +387,7 @@ pub async fn run_automation(state: &AppState, key: &str, actor: &Actor) -> anyho
                     .await??;
             json!({ "days_minted": minted, "days_superseded": superseded })
         }
+        "ember_removals" => crate::registry_client::check_installed_removals(state).await?,
         "gmail_pull" => {
             let st = state.clone();
             let (fetched, eps, more) =
@@ -931,6 +943,19 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
         }
     }
     clock.lap("gmail_pull");
+
+    // 3.97157 Ember removals: the configured registry's signed removals
+    // list, acted on for embers installed here (registry_client). A no-op
+    // with no registry configured.
+    if crate::registry_client::configured_registry().is_some() {
+        if let Some(_g) = due_claim(state, "ember_removals") {
+            match crate::registry_client::check_installed_removals(state).await {
+                Ok(_) => automation_ran(&state.store, "ember_removals"),
+                Err(err) => tracing::warn!("ember removals check failed: {err:#}"),
+            }
+        }
+    }
+    clock.lap("ember_removals");
 
     // 3.9716 Friend activity: notify on changes to what connected
     // brains share with us (network reads; block_in_place inside).

@@ -771,3 +771,69 @@ fn test_pack_refuses_a_key_file() {
         .to_string();
     assert!(err.contains("private key"), "{err}");
 }
+
+/// A BLOCKED VERSION IS SWITCHED OFF AND WHAT IT BRINGS STOPS BEING USED,
+/// once: the owner of a self-hosted node may switch it back on; a hosted
+/// instance never does. A yanked one is only told about. Data is kept.
+#[tokio::test]
+async fn test_a_blocked_ember_is_switched_off_and_unadopted() {
+    use crate::registry_trust::{Removal, Revocations};
+    let (state, tmp) = state();
+    crate::plugins::install_from_dir(&state, &package(tmp.path(), "1.0.0", RECIPE, false), None)
+        .unwrap();
+    let owner = Actor::new("human:dashboard");
+    let item = state.store.ember_contributions(Some("deps-pack")).unwrap();
+    let recipe = item.iter().find(|c| c.kind == "recipe").unwrap();
+    state
+        .store
+        .adopt_contribution(
+            &owner,
+            "deps-pack",
+            "recipe",
+            &recipe.item,
+            true,
+            &recipe.digest,
+            &[],
+        )
+        .unwrap();
+    let removal = |action: &str| Revocations {
+        version: 1,
+        entries: vec![Removal {
+            name: "deps-pack".into(),
+            version: "1.0.0".into(),
+            sha256: None,
+            action: action.into(),
+            reason: "malware".into(),
+            at: "2026-12-01T00:00:00Z".into(),
+        }],
+        revoked_keys: vec![],
+    };
+    // yanked: told, nothing switched off
+    let acted = crate::registry_client::apply_removals(&state, &removal("yanked"), false).unwrap();
+    assert_eq!(acted.len(), 1);
+    assert!(state.store.plugin("deps-pack").unwrap().unwrap().enabled);
+    // blocked: off, unadopted, blocked recorded
+    let acted = crate::registry_client::apply_removals(&state, &removal("blocked"), false).unwrap();
+    assert_eq!(acted.len(), 1);
+    assert!(!state.store.plugin("deps-pack").unwrap().unwrap().enabled);
+    assert!(state
+        .store
+        .ember_contributions(Some("deps-pack"))
+        .unwrap()
+        .iter()
+        .all(|c| !c.adopted()));
+    assert!(crate::registry_client::is_blocked(
+        &state,
+        "deps-pack",
+        "1.0.0"
+    ));
+    // the owner switches it back on; the next check leaves it be
+    crate::plugins::set_enabled(&state, "deps-pack", true).unwrap();
+    let acted = crate::registry_client::apply_removals(&state, &removal("blocked"), false).unwrap();
+    assert!(acted.is_empty());
+    assert!(state.store.plugin("deps-pack").unwrap().unwrap().enabled);
+    // a hosted instance acts every time
+    let acted = crate::registry_client::apply_removals(&state, &removal("blocked"), true).unwrap();
+    assert_eq!(acted.len(), 1);
+    assert!(!state.store.plugin("deps-pack").unwrap().unwrap().enabled);
+}

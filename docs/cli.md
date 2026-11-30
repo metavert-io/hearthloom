@@ -388,6 +388,7 @@ hearthloom ember config hpresence interval 15
 hearthloom ember config hpresence interval --unset
 hearthloom ember validate ./my-ember        # lint with the daemon's real parser
 hearthloom ember pack ./my-ember            # validate + zip for publishing
+hearthloom ember check                      # act on the registry's removals now (also daily)
 hearthloom ember keygen                     # once: your publisher key (~/.config/hearthloom/publisher.key; prints the public key)
 hearthloom ember sign my-ember-0.1.0.zip --json   # the signed release record
 hearthloom ember logs hpresence -f          # tail a sidecar's log

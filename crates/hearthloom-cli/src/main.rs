@@ -1390,6 +1390,11 @@ enum EmberCmd {
         #[arg(long)]
         publisher: Option<String>,
     },
+    /// Check the registry's removals against the embers installed on the
+    /// node, now (the node also does this once a day): a blocked version is
+    /// switched off and what it brings stops being used; you're told either
+    /// way. Its data is kept.
+    Check,
     /// Installed embers on the node.
     List,
     /// Tail an ember's sidecar log.
@@ -3085,6 +3090,38 @@ async fn main() -> Result<()> {
                 publisher.as_deref(),
                 as_json,
             )?,
+            EmberCmd::Check => {
+                let client = Client::with_url(home, url.clone())?;
+                let res = client
+                    .post("/v1/plugins/registry/check", &serde_json::json!({}))
+                    .await?;
+                if as_json {
+                    println!("{res}");
+                } else if res["checked"].as_bool() != Some(true) {
+                    println!("not checked: {}", res["why"].as_str().unwrap_or("?"));
+                } else {
+                    let acted = res["acted"].as_array().cloned().unwrap_or_default();
+                    if acted.is_empty() {
+                        println!(
+                            "✓ nothing installed here was removed from {}",
+                            res["registry"].as_str().unwrap_or("the registry")
+                        );
+                    }
+                    for a in acted {
+                        println!(
+                            "{} {} {} — {}",
+                            if a["action"] == "blocked" {
+                                "✗ blocked:"
+                            } else {
+                                "! withdrawn:"
+                            },
+                            a["name"].as_str().unwrap_or("?"),
+                            a["version"].as_str().unwrap_or("?"),
+                            a["reason"].as_str().unwrap_or("")
+                        );
+                    }
+                }
+            }
             EmberCmd::List => {
                 let client = Client::with_url(home, url.clone())?;
                 ops::ember_list(&client, as_json).await?;
