@@ -845,12 +845,18 @@ pub fn install_from_dir(
         sidecar_stop(&name);
     }
     // the version it replaces is kept, one back, for `ember rollback`
+    // (only for an upgrade: a package left from before an uninstall is no
+    // version of this install)
     let prev = dir.join(PREVIOUS_PKG);
     if pkg.exists() {
-        if prev.exists() {
-            std::fs::remove_dir_all(&prev)?;
+        if existing_row_present {
+            if prev.exists() {
+                std::fs::remove_dir_all(&prev)?;
+            }
+            std::fs::rename(&pkg, &prev)?;
+        } else {
+            std::fs::remove_dir_all(&pkg)?;
         }
-        std::fs::rename(&pkg, &prev)?;
     }
     copy_tree(src, &pkg)?;
     std::fs::create_dir_all(dir.join("data"))?;
@@ -1330,14 +1336,14 @@ pub fn stage_previous(state: &AppState, name: &str) -> Result<PathBuf> {
     if !prev.is_dir() {
         bail!("{name} keeps no earlier version (only an upgrade made here keeps one)");
     }
-    let staged = state
-        .home
-        .root()
-        .join("plugins")
-        .join(".staging")
-        .join(format!("rollback-{}", uuid::Uuid::new_v4().simple()));
-    copy_tree(&prev, &staged)?;
-    load_manifest(&staged)?;
+    let staging_root = plugins_root(state).join(".staging");
+    sweep_staging(&staging_root);
+    let staged = staging_root.join(format!("rollback-{}", uuid::Uuid::new_v4().simple()));
+    let made = copy_tree(&prev, &staged).and_then(|_| load_manifest(&staged).map(|_| ()));
+    if let Err(e) = made {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(e);
+    }
     Ok(staged)
 }
 

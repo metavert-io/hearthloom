@@ -19863,8 +19863,12 @@ async fn plugins_rollback_stage(
         "name": manifest.name, "version": manifest.version,
         "requested_scopes": manifest.scopes,
         "description": manifest.description,
+        // the same consent as an upload's (`plugins_upload`)
+        "publishes": manifest.publish.iter().map(|p| p.path.clone()).collect::<Vec<_>>(),
         "publisher": manifest.publisher,
+        "placement": manifest.effective_placement(),
         "runs": crate::plugins::launch_entry(&manifest),
+        "requires_host": manifest.host_requirement(),
         "reviewed": false,
         "installed": installed,
         "changes": changes,
@@ -19914,10 +19918,10 @@ async fn plugins_list(State(state): State<AppState>) -> Result<Json<Value>, ApiE
                 "installed_at": row.installed_at, "running": running,
                 "data_dir": data_dir.display().to_string(),
                 "pinned": pinned.contains(&row.name),
-                "previous": crate::plugins::plugin_dir(&state, &row.name)
-                    .join(crate::plugins::PREVIOUS_PKG)
-                    .join("hearthember.json")
-                    .is_file(),
+                "previous": crate::plugins::manifest_path(
+                    &crate::plugins::plugin_dir(&state, &row.name).join(crate::plugins::PREVIOUS_PKG),
+                )
+                .is_some(),
             })
         })
         .collect();

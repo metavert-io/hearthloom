@@ -50,6 +50,11 @@ pub struct RunIn {
     pub expect_objective: Option<String>,
     #[serde(default)]
     pub expect_agent: Option<String>,
+    /// The ask whose suggestion this is (Ask's `recipe` fence): when that
+    /// ask had read words the owner didn't write, the fields it filled in
+    /// may carry them, and the task is tainted.
+    #[serde(default)]
+    pub from_ask: Option<String>,
 }
 
 /// One recipe, read whole: the owner's own (a note), or one an installed
@@ -301,6 +306,17 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
                 e.ember
             );
         }
+    }
+    // a script check runs a script its recipe's writer chose, on this
+    // machine: only the owner chooses one (their own recipe, or an ember
+    // signed with their own key)
+    if loaded.from_ember.as_ref().is_some_and(|e| !e.owners_own)
+        && r.checks.iter().any(|c| matches!(c, Check::Script { .. }))
+    {
+        bail!(
+            "this ember's recipe carries a script check, which would run a script its publisher \
+             chose: only your own recipes (or an ember signed with your own key) may"
+        );
     }
     if input.order && r.schedule.is_none() {
         bail!(
@@ -565,6 +581,14 @@ pub fn run(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
         .as_str()
         .filter(|_| d["source"]["owners_own"] != json!(true))
         .map(String::from);
+    // a suggestion from an ask that read outside text: its fields can carry it
+    let ask_taint = match input.from_ask.as_deref().filter(|a| !a.trim().is_empty()) {
+        Some(ask) => match state.store.ask_turns_tainted(&[ask.to_string()]) {
+            Ok(t) => t.map(|why| format!("filled in by Ask after it read {why}")),
+            Err(_) => Some("filled in by an ask whose reads couldn't be told".to_string()),
+        },
+        None => None,
+    };
     let (tainted, taint_labels, brief_labels) = match &from_publisher {
         None => (None, vec![], vec![ContentLabel::owner_words(&objective)]),
         Some(ember) => {
@@ -591,6 +615,11 @@ pub fn run(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> {
             )
         }
     };
+    let (tainted, mut taint_labels) = (tainted, taint_labels);
+    let tainted = tainted.or_else(|| ask_taint.clone());
+    if let Some(why) = &ask_taint {
+        taint_labels.push(ContentLabel::outside(why, true));
+    }
     let task = state.store.create_agent_task_labelled(
         &actor,
         None,

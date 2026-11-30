@@ -194,7 +194,7 @@ async function bindCharts(root, charts, askId) {
       // words. The click opens its fields (theirs to check and change); a
       // draft shows exactly what a run would make; only "make it" makes it.
       if (spec.type === "recipe" && spec.recipe) {
-        bindRecipe(el, spec);
+        bindRecipe(el, spec, askId);
         return;
       }
       // "keep": file this whole answer back into the record as a
@@ -236,12 +236,22 @@ async function bindCharts(root, charts, askId) {
 }
 
 /* ————— a recipe Ask suggested → filled in, drafted, made by the owner ————— */
-function bindRecipe(el, spec) {
+function bindRecipe(el, spec, askId) {
   el.innerHTML = `<button class="btn ask-action-btn">🧾 fill in this recipe</button>
     <span class="meta"> — nothing is made unless you do</span>`;
-  el.querySelector(".ask-action-btn").onclick = () => openRecipeForm(el, spec);
+  el.querySelector(".ask-action-btn").onclick = () => openRecipeForm(el, spec, askId);
 }
-async function openRecipeForm(el, spec) {
+// a field as its kind asks: several lines for longtext, a choice of its options
+function recipeFieldInput(f, value) {
+  const attr = `data-recipe-field="${esc(f.key)}"`;
+  if (f.kind === "longtext") return `<textarea ${attr} rows="4" style="width:100%">${esc(value)}</textarea>`;
+  if (f.kind === "choice") {
+    return `<select ${attr}><option value=""></option>${(f.options || []).map((o) =>
+      `<option value="${esc(o)}"${o === value ? " selected" : ""}>${esc(o)}</option>`).join("")}</select>`;
+  }
+  return `<input ${attr} value="${esc(value)}">`;
+}
+async function openRecipeForm(el, spec, askId) {
   el.innerHTML = `<span class="meta">reading your recipes…</span>`;
   let recipe;
   try {
@@ -258,7 +268,7 @@ async function openRecipeForm(el, spec) {
   const given = spec.fields && typeof spec.fields === "object" ? spec.fields : {};
   const inputs = (recipe.fields || []).map((f) => `
     <label class="meta agent-field" style="display:block">${esc(f.label || f.key)}${f.optional ? " (optional)" : ""}
-      <input data-recipe-field="${esc(f.key)}" value="${esc(String(given[f.key] ?? ""))}"></label>`).join("");
+      ${recipeFieldInput(f, String(given[f.key] ?? ""))}</label>`).join("");
   el.innerHTML = `<div class="card"><b>${esc(recipe.title)}</b>
     ${recipe.ember ? `<p class="meta">from the ember ${esc(recipe.ember)}${recipe.owners_own ? " (your own)" : " — its publisher's words: a task from it asks before every action"}</p>` : ""}
     <p class="meta">Ask filled these in from what you said — check them:</p>${inputs || `<p class="meta">no fields</p>`}
@@ -289,6 +299,10 @@ async function openRecipeForm(el, spec) {
       <p class="meta">${(d.decisions || []).map((x) => `${esc(x.class)}: ${esc(x.decision)}`).join(" · ")}</p>
       ${d.refused ? `<p class="meta"><b>Its rules never allow this</b> (${esc(d.refused)}).</p>` : ""}
       ${(d.missing || []).length ? `<p class="meta"><b>It isn't given what this recipe needs:</b> ${(d.missing || []).map(esc).join("; ")}</p>` : ""}
+      ${(d.checks || []).length ? `<p class="meta">checks, fixed when it's made:</p><ul class="meta">${(d.checks || []).map((c) =>
+        c.kind === "owner" ? `<li>you're asked: ${esc(c.question)}</li>`
+          : c.kind === "script" ? `<li>the script <code>${esc(c.path)}</code> at ${esc(String(c.commit || "").slice(0, 12))} passes (sandboxed)</li>`
+            : `<li>the file <code>${esc(c.path)}</code> is there</li>`).join("")}</ul>` : ""}
       ${(d.notes || []).map((n) => `<p class="meta">${esc(n)}</p>`).join("")}
       ${blocked ? "" : `<button class="btn recipe-ask-run">make it</button>`}`;
     out.querySelector(".recipe-ask-run")?.addEventListener("click", async (ev) => {
@@ -299,6 +313,8 @@ async function openRecipeForm(el, spec) {
           expect_digest: d.recipe?.digest ?? null,
           expect_objective: d.objective ?? null,
           expect_agent: d.agent?.id ?? null,
+          // Ask filled these in: a run is tainted if that ask read outside text
+          from_ask: askId || null,
         });
         out.innerHTML = `<p class="meta">✓ handed to ${esc(res.task?.agent?.name || d.agent?.name || "the agent")} — ☰ → Agents shows it</p>`;
       } catch (err) {

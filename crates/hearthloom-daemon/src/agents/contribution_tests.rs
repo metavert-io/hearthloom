@@ -496,7 +496,10 @@ async fn test_asks_recipes_handle_marks_whose_words_it_shows() {
             .ends_with(super::coordinator::OWNERS_WORDS_ONLY),
         "{only_mine}"
     );
-    assert!(only_mine.contains("repo (Repository, text)"), "{only_mine}");
+    assert!(
+        only_mine.contains("repo (\"Repository\", text)"),
+        "{only_mine}"
+    );
     crate::plugins::install_from_dir(&state, &package(tmp.path(), "1.0.0", RECIPE, false), None)
         .unwrap();
     let unadopted = super::coordinator::run(&state, "recipes", &json!({})).unwrap();
@@ -563,4 +566,81 @@ async fn test_an_upgrade_keeps_one_version_back_and_a_pin_holds() {
     crate::plugins::uninstall(&state, "deps-pack").unwrap();
     assert!(crate::plugins::pinned(&state).is_empty());
     assert!(crate::plugins::stage_previous(&state, "deps-pack").is_err());
+}
+
+/// An ember's recipe can't carry a script check (its publisher would choose
+/// the script); a reinstall after an uninstall keeps no earlier version.
+#[tokio::test]
+async fn test_a_publishers_script_check_is_refused_and_reinstall_keeps_nothing() {
+    let (state, tmp) = state();
+    let scripted = RECIPE.replace(
+        "check: owner Did it list every advisory?\n",
+        &format!("check: script verify.sh @ {}\n", "a".repeat(40)),
+    );
+    crate::plugins::install_from_dir(
+        &state,
+        &package(tmp.path(), "1.0.0", &scripted, false),
+        None,
+    )
+    .unwrap();
+    state
+        .store
+        .adopt_contribution(
+            &Actor::new("human:dashboard"),
+            "deps-pack",
+            "recipe",
+            "recipes/deps-check.md",
+            true,
+            &read(&state),
+            &[],
+        )
+        .unwrap();
+    let refused = recipes::draft(&state, ID, &fields()).unwrap_err();
+    assert!(format!("{refused:#}").contains("script"), "{refused:#}");
+    // uninstall, then a fresh install: nothing to roll back to
+    crate::plugins::uninstall(&state, "deps-pack").unwrap();
+    let again = tmp.path().join("again");
+    std::fs::create_dir_all(&again).unwrap();
+    crate::plugins::install_from_dir(&state, &package(&again, "1.1.0", RECIPE, false), None)
+        .unwrap();
+    assert!(crate::plugins::stage_previous(&state, "deps-pack").is_err());
+}
+
+/// A recipe made from Ask's suggestion is tainted when that ask had read
+/// words the owner didn't write.
+#[tokio::test]
+async fn test_a_suggestion_from_a_tainted_ask_taints_its_task() {
+    let (state, tmp) = state();
+    new_agent(
+        &state,
+        "Desk hand",
+        json!({"workdir": tmp.path().display().to_string()}),
+    );
+    let made = super::recipes::create(
+        &state,
+        "Weekly deps",
+        "---recipe\nsummary: Lists updates.\nfield: repo | Repository | text\n---\nCheck {{repo}}.",
+        false,
+    )
+    .unwrap();
+    let ask = state
+        .store
+        .ask_start(&Actor::new("human:dashboard"), "check my deps", None)
+        .unwrap();
+    state.store.ask_set_tainted(&ask, "a web page").unwrap();
+    let mut input = fields();
+    input.from_ask = Some(ask);
+    let ran = recipes::run(&state, made["id"].as_str().unwrap(), &input).unwrap();
+    let task = state
+        .store
+        .agent_task(ran["task"]["task"]["id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        task.tainted
+            .as_deref()
+            .is_some_and(|t| t.contains("a web page")),
+        "{:?}",
+        task.tainted
+    );
 }

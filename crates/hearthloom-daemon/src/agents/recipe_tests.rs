@@ -365,3 +365,42 @@ async fn test_a_script_check_without_a_sandbox_is_never_a_pass() {
     let result = state.store.task_checks(&task_id).unwrap().results[0].clone();
     assert_eq!(result.passed, None, "{}", result.note);
 }
+
+/// A check script's background process ends with it, and one that says a
+/// lot still passes (its output is drained, not cut off).
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn test_a_check_scripts_children_end_with_it_and_a_long_output_passes() {
+    let (state, tmp) = state();
+    let work = tmp.path().join("work");
+    let commit = super::order_tests::repo(
+        &work,
+        "#!/bin/sh\nsleep 60 &\necho $! > \"$TMPDIR/child.pid\"\ncp \"$TMPDIR/child.pid\" /dev/null\nhead -c 200000 /dev/zero | tr '\\0' x\necho\necho pid $(cat \"$TMPDIR/child.pid\")\nexit 0\n",
+    );
+    let agent = new_agent(
+        &state,
+        "Desk hand",
+        json!({"workdir": work.display().to_string()}),
+    );
+    let body = format!("---recipe\nsummary: x.\ncheck: script run.sh @ {commit}\n---\nDo it.");
+    let made = recipes::create(&state, "Chatty", &body, false).unwrap();
+    let ran = recipes::run(&state, made["id"].as_str().unwrap(), &RunIn::default()).unwrap();
+    let task_id = ran["task"]["task"]["id"].as_str().unwrap().to_string();
+    let task = state
+        .store
+        .set_agent_task_status(&owner(), &task_id, "done", Some("done"), None, None)
+        .unwrap();
+    checks::after_run(&state, &agent, &task, true);
+    let result = state.store.task_checks(&task_id).unwrap().results[0].clone();
+    assert_eq!(result.passed, Some(true), "{}", result.note);
+    let pid: i32 = result
+        .note
+        .rsplit("pid ")
+        .next()
+        .and_then(|p| p.trim().parse().ok())
+        .expect("the script said its child's pid");
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    // SAFETY: signal 0 only asks whether the process exists
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(!alive, "the check's background child outlived it");
+}

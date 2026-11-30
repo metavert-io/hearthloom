@@ -728,12 +728,12 @@ pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> V
             // labelled by their ids below)
             "recipes" => {
                 let held = state.store.usable_ember_contributions().unwrap_or_default();
-                for word in result
-                    .split_whitespace()
-                    .filter(|w| w.starts_with("ember:"))
-                {
+                // each recipe is one line, `- <id> "<title>" …` (an item's
+                // path can hold spaces: matched as the line's start)
+                for line in result.lines().filter(|l| l.starts_with("- ember:")) {
                     let found = held.iter().find(|c| {
-                        c.kind == "recipe" && word == format!("ember:{}:{}", c.ember, c.item)
+                        c.kind == "recipe"
+                            && line.starts_with(&format!("- ember:{}:{} \"", c.ember, c.item))
                     });
                     match found {
                         Some(c) => carried.push(ContentLabel::package_words(&c.ember, &c.digest)),

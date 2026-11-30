@@ -1332,9 +1332,12 @@ the design log 2026-07-14.
   HANDLES, READS ONLY — and `recipes {query?}` (0.5.102: the owner's
   recipes and the ember recipes they adopted; its first line carries
   `OWNERS_WORDS_ONLY` only when no publisher's recipe is shown, and an
-  ember recipe shown is a `PACKAGE_WORDS` label in `transcript_reads`; Ask
+  ember recipe shown is a `PACKAGE_WORDS` label in `transcript_reads`; its
+  publisher's title, summary, labels and options are written `quoted`; Ask
   suggests one only as a `recipe` action fence, which the owner fills in,
-  drafts and makes through the recipe routes — Ask never starts it) — `agents {query?, state?, after?}` (find), `agent
+  drafts and makes through the recipe routes — Ask never starts it — and a
+  run made from it names the ask (`RunIn::from_ask`): an ask that had read
+  outside text taints the task, since its fields can carry that text) — `agents {query?, state?, after?}` (find), `agent
   {name, section?, from?}` (describe), `board {name?, before?, entry?,
   from?}` (read) — in the
   RLM's handle set, never MCP tools; a later kind of agent (Claude Code sessions) joins
@@ -2293,7 +2296,14 @@ the design log 2026-07-14.
   writable (`tools::seatbelt_profile`/`bwrap_args` with no working folder),
   no network, no secrets, its own session killed at every end, two
   minutes (`checks::script_passes`); exit 0 passes; no sandbox, root, or a
-  commit it can't read is "can't be told" — never a pass. A task's checks set after a
+  commit it can't read is "can't be told" — never a pass. Its end is seen
+  WITHOUT reaping (`ended_unreaped`), its group killed, then it is reaped
+  within a few seconds or left (never an unbounded wait); both pipes are
+  drained to the end, keeping the last 64 KB (a pipe closed early kills a
+  passing script with SIGPIPE); its folder is a run folder
+  (`envelope::run_folders`, `check-…`), so no other run reaches it. ONLY THE
+  OWNER CHOOSES A SCRIPT: an ember recipe carrying a script check is
+  refused at draft unless signed with the owner's own key. A task's checks set after a
   peer took it reach that peer whatever the stamps (`set_task_checks`
   stamps the task forward, and the agents leg fills checks a node holds
   none of); two answers in one second settle by the whole answer
