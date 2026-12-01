@@ -6,9 +6,10 @@
 //! endpoints. The daemon's install path is unchanged — a registry
 //! install is a verified sideload with a human scope grant.
 //!
-//! No default registry: `--registry <url>` (or HEARTHLOOM_REGISTRY_URL)
-//! points anywhere that serves /.well-known/hearth-registry
-//! (feature-detect: a missing well-known degrades to `<url>/registry/v1`).
+//! No default registry: `--registry <url>` (or HEARTHLOOM_EMBER_REGISTRY,
+//! else the older HEARTHLOOM_REGISTRY_URL) points anywhere that serves
+//! /.well-known/hearth-registry (feature-detect: a missing well-known
+//! degrades to `<url>/registry/v1`); `public` names the public registry.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
@@ -38,16 +39,20 @@ pub struct Registry {
 
 impl Registry {
     pub async fn connect(url: Option<String>) -> Result<Self> {
-        // `--registry` or HEARTHLOOM_REGISTRY_URL (clap reads the env);
-        // there is no built-in default — self-hosting talks to no outside
-        // registry unless its owner chooses one.
+        // `--registry` or HEARTHLOOM_EMBER_REGISTRY (clap reads the env),
+        // else the older HEARTHLOOM_REGISTRY_URL; there is no built-in
+        // default — self-hosting talks to no outside registry unless its
+        // owner chooses one.
         let root = url
-            .filter(|u| !u.trim().is_empty())
+            .and_then(|u| hearthloom_core::registry::registry_root(&u))
+            .or_else(|| {
+                std::env::var(hearthloom_core::registry::LEGACY_SETTING)
+                    .ok()
+                    .and_then(|u| hearthloom_core::registry::registry_root(&u))
+            })
             .ok_or_else(|| {
-                anyhow!("no ember registry: pass --registry <url> or set HEARTHLOOM_REGISTRY_URL")
-            })?
-            .trim_end_matches('/')
-            .to_string();
+                anyhow!("no ember registry: pass --registry <url> (or `public`), or set HEARTHLOOM_EMBER_REGISTRY")
+            })?;
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(120))
             .build()?;

@@ -392,9 +392,10 @@ hearthloom ember logs hpresence -f          # tail a sidecar's log
 ```
 
 `search`/`info`/`install` talk to an ember registry — the one set in
-`HEARTHLOOM_REGISTRY_URL`, or any URL serving `/.well-known/hearth-registry`
-via `--registry` (there is no default; Hearthlaunch is one compatible
-registry). `install` follows the registry spec's client contract: it
+`HEARTHLOOM_EMBER_REGISTRY` (else the older `HEARTHLOOM_REGISTRY_URL`), or
+via `--registry`: `public` for the public ember registry, or any URL serving
+`/.well-known/hearth-registry` (there is no default; Hearthlaunch is one
+compatible registry). `install` follows the registry spec's client contract: it
 downloads the package, verifies the sha256 against the registry record,
 verifies the publisher's Ed25519 release signature (and the registry's
 counter-signature when present — shown as "registry-reviewed"), then

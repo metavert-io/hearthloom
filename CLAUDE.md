@@ -425,8 +425,12 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   __runner lease), sync mirror|local-only, and config[] (declarative
   settings the card renders into the ember's config KV); an ember
   REGISTRY is any server speaking the registry protocol (Hearthlaunch is
-  one), configured by `registry.url` / `HEARTHLOOM_REGISTRY_URL` and OFF
-  by default; CLI installs verify sha256 + Ed25519 signatures; reference
+  one), configured by `HEARTHLOOM_EMBER_REGISTRY` (`public` = the public
+  registry) and OFF by default — the update channel and the sign-in relays
+  have their own settings (`HEARTHLOOM_UPDATE_CHANNEL_URL`,
+  `HEARTHLOOM_RELAY_URL`); all three fall back to the older
+  `HEARTHLOOM_REGISTRY_URL` (hearthloom-core `registry.rs`), so never read
+  that variable directly; CLI installs verify sha256 + Ed25519 signatures; reference
   plugin: https://github.com/metavert-io/hpresence),
   v41 private-id partial index (`idx_episodes_private_id`
   — vault guards over episode_entities aggregates are `episode_id NOT IN

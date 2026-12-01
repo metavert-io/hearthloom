@@ -854,7 +854,10 @@ adding one line never loses another.
 | `HEARTHLOOM_LLM`, `ANTHROPIC_API_KEY` | The model provider for idle-time passes and Ask (`none` by default). Per-tier models: `HEARTHLOOM_MODEL_LOW` / `_MEDIUM` / `HEARTHLOOM_MODEL` (high); blank uses the provider's defaults. |
 | `HEARTHLOOM_HOST`, `HEARTHLOOM_PORT` | Where the daemon listens (`127.0.0.1:43278`). |
 | `HEARTHLOOM_DASHBOARD_URL` | The address you open the dashboard at (`http://127.0.0.1:43278` by default; `scripts/install.sh` asks). A node without a login answers keyless calls only there and on loopback, so set it when you reach the dashboard by another name (a LAN host, say) — and set a password if that name is reachable from other machines. |
-| `HEARTHLOOM_REGISTRY_URL` | An ember registry, also used to check for host updates. None by default. Hearthlaunch is one compatible registry. |
+| `HEARTHLOOM_EMBER_REGISTRY` | Where the ember gallery, search and installs come from: `public` (the public ember registry) or a registry's URL. None by default. |
+| `HEARTHLOOM_UPDATE_CHANNEL_URL` | Where the host checks for its own updates. None by default. |
+| `HEARTHLOOM_RELAY_URL` | Where the shared Google sign-in client and the ember sign-in relays live. None by default. |
+| `HEARTHLOOM_REGISTRY_URL` | The older single setting: picks all three of the above when they're unset. Hearthlaunch is one compatible service. |
 | `HEARTHLOOM_UPDATE_SIGNING_KEY` | A base64 Ed25519 public key; when set, self-update also requires a valid release signature. |
 | `HEARTHLOOM_PROVISIONER_URL`, `HEARTHLOOM_PROVISIONER_SECRET` | Only for nodes run by a hosting provisioner (the control plane). |
 | `GMAIL_IMAP_USER`, `GMAIL_IMAP_PASSWORD` | Live Gmail pull with an app password (the first mailbox; others connected later are sealed as `HEARTHLOOM_MAIL_<ID>_USER`/`_PASSWORD` — use the card or `hearthloom gmail connect`). |

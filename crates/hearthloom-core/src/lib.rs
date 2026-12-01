@@ -20,6 +20,7 @@ pub mod machine;
 pub mod paths;
 pub mod provider;
 pub mod recipe;
+pub mod registry;
 pub mod sealbox;
 pub mod secrets;
 pub mod store;
