@@ -6,15 +6,18 @@
 //! self-hosted node contacts none of them unless its owner chooses.
 
 /// The public ember registry's address, named `public` in any registry
-/// setting or `--registry` flag. Empty until the address is settled: until
-/// then `public` names nothing.
-pub const PUBLIC_REGISTRY: &str = "";
+/// setting or `--registry` flag. Naming it is never using it: a node
+/// contacts it only when its owner sets a registry setting to `public` (or
+/// to this address). What it serves is trusted only through its root key,
+/// pinned in `PUBLIC_ROOT_KEYS`.
+pub const PUBLIC_REGISTRY: &str = "https://hearthloom.metavert.io";
 
-/// The public registry's root key fingerprints (`ed25519:` + 32 hex), which
-/// its `keys.json` must be signed by (daemon `registry_trust.rs`). Empty
-/// until its keys are made: until then the public registry's approvals
-/// count for nothing on any node.
-pub const PUBLIC_ROOT_KEYS: &[&str] = &[];
+/// The public registry's root key fingerprints (`ed25519:` + the first 32
+/// hex digits of the SHA-256 of the key's 32 bytes), which its `keys.json`
+/// must be signed by (daemon `registry_trust.rs`). The root is kept offline;
+/// a rotation lists the new root here beside the old one for a release,
+/// since `keys.json` carries both signatures through it.
+pub const PUBLIC_ROOT_KEYS: &[&str] = &["ed25519:2e2f2e2522c81b5d848202ce78e246e3"];
 
 /// The older setting that picks all three when the newer ones are unset.
 pub const LEGACY_SETTING: &str = "HEARTHLOOM_REGISTRY_URL";
