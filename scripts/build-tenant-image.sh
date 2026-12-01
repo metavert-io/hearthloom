@@ -4,7 +4,8 @@
 #
 # Configuration comes from `deploy.env` at the repo root (gitignored; copy
 # deploy.env.example) or the environment: TENANT_ORG and TENANT_APP are
-# required; HEARTHLOOM_REGISTRY_URL / HEARTHLOOM_PROVISIONER_URL are
+# required; HEARTHLOOM_REGISTRY_URL / HEARTHLOOM_PROVISIONER_URL /
+# HEARTHLOOM_REGISTRY_KEY (the registry's approval key, pinned) are
 # optional defaults baked into the image.
 #
 # Usage: scripts/build-tenant-image.sh [tag]   (default: latest git tag)
@@ -37,7 +38,8 @@ fly apps create "$TENANT_APP" --org "$TENANT_ORG" 2>/dev/null \
 fly deploy --app "$TENANT_APP" --config fly.example.toml --dockerfile Dockerfile \
   --build-only --push --image-label "$TAG" --remote-only \
   --build-arg "HEARTHLOOM_REGISTRY_URL=${HEARTHLOOM_REGISTRY_URL:-}" \
-  --build-arg "HEARTHLOOM_PROVISIONER_URL=${HEARTHLOOM_PROVISIONER_URL:-}"
+  --build-arg "HEARTHLOOM_PROVISIONER_URL=${HEARTHLOOM_PROVISIONER_URL:-}" \
+  --build-arg "HEARTHLOOM_REGISTRY_KEY=${HEARTHLOOM_REGISTRY_KEY:-}"
 
 echo
 echo "published: registry.fly.io/${TENANT_APP}:${TAG} (org ${TENANT_ORG})"

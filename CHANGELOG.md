@@ -32,6 +32,12 @@ pin release tags, never a branch.
   update signed with another key, or naming another publisher, is shown as
   such and needs review: a scripted `--yes` refuses it (exit 4,
   `needs_review`) unless `--accept-changes` is given.
+- **Registry keys are pinned.** The public registry's root key is built
+  into Hearthloom: its signed key list must verify under it (or under a
+  root a verified list added), must not have expired or gone back, and
+  must name the key its approvals are signed with. Another registry's
+  approval key can be pinned with `HEARTHLOOM_REGISTRY_KEY` (hosted images
+  set it); without a pin the consent screen says the key isn't pinned.
 - **Retired and revoked publisher keys.** A registry may list a
   publisher's `retiredKeys` (still good for releases published before
   they were retired, so a key change doesn't strand older versions) and

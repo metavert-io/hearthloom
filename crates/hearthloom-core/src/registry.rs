@@ -10,6 +10,12 @@
 /// then `public` names nothing.
 pub const PUBLIC_REGISTRY: &str = "";
 
+/// The public registry's root key fingerprints (`ed25519:` + 32 hex), which
+/// its `keys.json` must be signed by (daemon `registry_trust.rs`). Empty
+/// until its keys are made: until then the public registry's approvals
+/// count for nothing on any node.
+pub const PUBLIC_ROOT_KEYS: &[&str] = &[];
+
 /// The older setting that picks all three when the newer ones are unset.
 pub const LEGACY_SETTING: &str = "HEARTHLOOM_REGISTRY_URL";
 

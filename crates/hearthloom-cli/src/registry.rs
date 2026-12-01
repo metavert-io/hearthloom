@@ -34,6 +34,9 @@ pub struct Registry {
     base: String,
     /// org counter-sign key (base64 ed25519), when the registry has one
     countersign_key: Option<String>,
+    /// What the approval prompt says about the registry's key (not pinned,
+    /// or pinned and not matching), when anything (`registry_trust`).
+    key_note: Option<String>,
     http: reqwest::Client,
 }
 
@@ -61,9 +64,11 @@ impl Registry {
             .get(format!("{root}/.well-known/hearth-registry"))
             .send()
             .await;
+        let mut well_known_doc: Option<Value> = None;
         let (base, countersign_key) = match well_known {
             Ok(res) if res.status().is_success() => {
                 let doc: Value = res.json().await.unwrap_or_default();
+                well_known_doc = Some(doc.clone());
                 let base = doc
                     .get("base")
                     .and_then(|b| b.as_str())
@@ -78,10 +83,56 @@ impl Registry {
             }
             _ => (format!("{root}/registry/v1"), None),
         };
+        // whose approvals count: the public registry's through its root
+        // key, another's through HEARTHLOOM_REGISTRY_KEY (the node does
+        // the same, and remembers what a verified key list taught it)
+        let standing = {
+            use hearthloom_daemon::registry_trust as trust;
+            let requires_root =
+                hearthloom_core::registry::public_registry().as_deref() == Some(root.as_str());
+            let roots = trust::trusted_roots(&root, &[]);
+            let keys_url = well_known_doc
+                .as_ref()
+                .and_then(|doc| doc.get("keys"))
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let keys_doc = match keys_url {
+                Some(url)
+                    if (requires_root || !roots.is_empty())
+                        && hearthloom_daemon::registry_client::same_origin(&url, &root) =>
+                {
+                    match http.get(&url).send().await {
+                        Ok(res) if res.status().is_success() => res.json::<Value>().await.ok(),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let pin =
+                if hearthloom_core::registry::ember_registry().as_deref() == Some(root.as_str()) {
+                    trust::configured_pin()
+                } else {
+                    None
+                };
+            trust::settle(
+                &root,
+                countersign_key.as_deref(),
+                keys_doc.as_ref(),
+                requires_root,
+                &roots,
+                None,
+                pin.as_deref(),
+                chrono::Utc::now(),
+            )
+        };
+        let countersign_key = standing
+            .approval_key(countersign_key.as_deref())
+            .map(String::from);
         Ok(Registry {
             root,
             base,
             countersign_key,
+            key_note: standing.note(),
             http,
         })
     }
@@ -259,7 +310,7 @@ impl Registry {
             &staged,
             &v.scopes,
             &v.publisher,
-            v.trust_line(),
+            &v.trust_line(self.key_note.as_deref()),
             "",
             opts,
             None,
@@ -416,7 +467,7 @@ impl Registry {
                         &staged,
                         &v.scopes,
                         &v.publisher,
-                        v.trust_line(),
+                        &v.trust_line(self.key_note.as_deref()),
                         "",
                         opts,
                         Some(&held),
@@ -656,20 +707,23 @@ impl Registry {
             .get("publisher")
             .and_then(|v| v.as_str())
             .unwrap_or("?");
-        let trust = if staged
+        let mut trust = if staged
             .get("reviewed")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            "✓ verified by the node · ✓ registry-approved"
+            "✓ verified by the node · ✓ registry-approved".to_string()
         } else {
-            "✓ verified by the node · NOT registry-approved"
+            "✓ verified by the node · NOT registry-approved".to_string()
         };
+        if let Some(note) = staged.get("registry_note").and_then(|v| v.as_str()) {
+            trust.push_str(&format!("\n  ⚠ {note}"));
+        }
         Self::approve(
             staged,
             &scopes,
             publisher,
-            trust,
+            &trust,
             &format!(" → {}", client.base_url()),
             opts,
             held,
@@ -890,11 +944,15 @@ struct Verified {
 }
 
 impl Verified {
-    fn trust_line(&self) -> &'static str {
-        if self.reviewed {
+    fn trust_line(&self, key_note: Option<&str>) -> String {
+        let line = if self.reviewed {
             "✓ signature verified · ✓ registry-approved (counter-signed)"
         } else {
             "✓ signature verified · NOT registry-approved — you trust this publisher"
+        };
+        match key_note {
+            Some(note) => format!("{line}\n  ⚠ {note}"),
+            None => line.to_string(),
         }
     }
 }
