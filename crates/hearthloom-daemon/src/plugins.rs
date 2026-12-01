@@ -1828,6 +1828,45 @@ pub fn stage_zip(state: &AppState, bytes: &[u8]) -> Result<PathBuf> {
     bail!("the zip has no hearthember.json at its root")
 }
 
+/// A package zip's manifest, parsed and validated, read straight from the
+/// archive: at its root, or in one top-level folder (the shapes
+/// `stage_zip` accepts). For signing a release (`hearthloom ember sign`),
+/// where nothing is unpacked.
+pub fn manifest_from_zip(bytes: &[u8]) -> Result<Manifest> {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
+    let mut found: Option<(usize, usize, usize)> = None; // (depth, name rank, index)
+    for i in 0..archive.len() {
+        let file = archive.by_index(i)?;
+        if file.is_dir() {
+            continue;
+        }
+        let Some(rel) = file.enclosed_name() else {
+            continue;
+        };
+        let depth = rel.components().count().saturating_sub(1);
+        let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let Some(rank) = MANIFEST_NAMES.iter().position(|m| *m == name) else {
+            continue;
+        };
+        if depth <= 1 && found.is_none_or(|(d, r, _)| (depth, rank) < (d, r)) {
+            found = Some((depth, rank, i));
+        }
+    }
+    let (_, _, index) =
+        found.ok_or_else(|| anyhow!("the zip has no hearthember.json at its root"))?;
+    let mut raw = String::new();
+    archive
+        .by_index(index)?
+        .take(1024 * 1024)
+        .read_to_string(&mut raw)
+        .context("its hearthember.json isn't readable text")?;
+    let manifest: Manifest =
+        serde_json::from_str(&raw).context("its hearthember.json didn't parse")?;
+    manifest.validate()?;
+    Ok(manifest)
+}
+
 /// Path-traversal guard for plugin file storage: a clean relative path
 /// under data/files/. Rejects absolute paths, .., empty, and dotfiles
 /// at the root (the `key` file lives beside data/).

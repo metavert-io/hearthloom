@@ -53,8 +53,11 @@ zip upload), with `hearthloom ember install <name>` from the
 line" below) — every way, they see exactly what you requested before
 granting anything. Registry-distributed embers are
 sha256- and Ed25519-verified against your published release signature
-(see your registry's protocol documentation: you sign each release
-with your own Ed25519 publisher key, kept outside the repo); side-loaded
+(`docs/registry-protocol.md`): make a publisher key once with `hearthloom
+ember keygen` (kept outside the repo; register its public key with the
+registry), then `hearthloom ember pack ./my-ember` and `hearthloom ember
+sign my-ember-1.0.0.zip --key ember.key --json` for each release, and
+send the registry that record with the zip; side-loaded
 installs are labeled *"unreviewed — you
 trust its author with your machine."*
 
@@ -291,7 +294,8 @@ node. Ask the daemon first: `POST /v1/plugins/self/oauth/relay` →
 provider, build your authorize URL with that `state`, and continue at
 step 1. On a hosted node the state is signed by the node, and the relay
 forwards the sign-in to this node's `/plugins/<name>/oauth/callback`
-from any browser. On a local node with a registry configured, the relay
+from any browser. On a local node with a relay configured
+(`HEARTHLOOM_RELAY_URL`, or the older `HEARTHLOOM_REGISTRY_URL`), the relay
 can only bounce the browser to this machine's own loopback, so the user
 signs in from a browser on the same machine (`works_from` says which).
 A node with neither answers 409: use the node's own callback address.
