@@ -21281,6 +21281,7 @@ async fn plugins_registry_stage(
         "contributions": staged.contributions,
         "knowledge_only": staged.knowledge_only,
         "registry_note": staged.registry_note,
+        "review": staged.review,
     })))
 }
 

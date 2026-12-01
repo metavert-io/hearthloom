@@ -44,6 +44,15 @@ pin release tags, never a branch.
   while no public registry is set is refused rather than sent elsewhere. A
   hosted instance installs only from the registry it was set up with, and
   `HEARTHLOOM_REGISTRY_KEY` holds for every registry a node uses.
+- **Snapshots, removals and per-version approvals.** From a registry
+  pinned by its root key (the public registry), every file an install
+  reads must match the registry's signed snapshot, which must not have
+  expired or gone back; a version the registry withdrew, or one signed with
+  a key it revoked, is refused; and the consent screen says
+  "reviewed by a person at the registry" only when a signed per-version
+  approval says so. A pinned registry that publishes no snapshot or
+  removals list counts for nothing. A hosted instance whose registry
+  approves versions for hosted use one by one installs only those.
 - **Retired and revoked publisher keys.** A registry may list a
   publisher's `retiredKeys` (still good for releases published before
   they were retired, so a key change doesn't strand older versions) and

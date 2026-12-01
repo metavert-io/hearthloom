@@ -318,6 +318,281 @@ pub fn trusted_roots(registry: &str, known: &[String]) -> Roots {
     }
 }
 
+/* ————— approval v2, snapshot, revocations (protocol §3.4, §4.2, §4.3) ————— */
+
+/// The v2 approval payload (`hearth-ember-approval.v2`): frozen.
+#[allow(clippy::too_many_arguments)]
+pub fn approval_v2_payload(
+    name: &str,
+    version: &str,
+    sha256: &str,
+    publisher: &str,
+    publisher_key: &str,
+    class: &str,
+    audience: &str,
+    reviewed: &str,
+    approved_at: &str,
+    approver: &str,
+) -> String {
+    format!(
+        "hearth-ember-approval.v2\nname={name}\nversion={version}\nsha256={sha256}\npublisher={publisher}\npublisherKey={publisher_key}\nclass={class}\naudience={audience}\nreviewed={reviewed}\napprovedAt={approved_at}\napprover={approver}\n"
+    )
+}
+
+/// What a version record's v2 approvals say, once checked.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Approvals {
+    /// The record carries v2 approvals at all (the registry publishes them).
+    pub present: bool,
+    /// A valid `audience=public` approval: `Some(true)` when a person
+    /// reviewed this version (`reviewed=human`), `Some(false)` when not.
+    pub public: Option<bool>,
+    /// A valid `audience=hosted` approval of this exact version.
+    pub hosted: bool,
+}
+
+/// Check a version record's `approvals` against what this node verified
+/// itself: the package's sha256, the fingerprint of the key the release
+/// verified under, and its publisher. `public_keys` sign public approvals
+/// (a registry's approval keys), `hosted_keys` hosted ones (the hosted
+/// provider's key). An approval that doesn't verify is ignored.
+pub fn check_approvals(
+    record: &Value,
+    sha256: &str,
+    publisher_key: &str,
+    public_keys: &[String],
+    hosted_keys: &[String],
+) -> Approvals {
+    let list = record
+        .get("approvals")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Approvals {
+        present: !list.is_empty(),
+        ..Approvals::default()
+    };
+    let field = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let name = field(record, "name");
+    let version = field(record, "version");
+    let publisher = field(record, "publisher");
+    for a in &list {
+        let (class, audience, reviewed) = (
+            field(a, "class"),
+            field(a, "audience"),
+            field(a, "reviewed"),
+        );
+        if !matches!(class.as_str(), "text" | "code")
+            || !matches!(audience.as_str(), "public" | "hosted")
+            || !matches!(reviewed.as_str(), "human" | "auto")
+        {
+            continue;
+        }
+        let payload = approval_v2_payload(
+            &name,
+            &version,
+            sha256,
+            &publisher,
+            publisher_key,
+            &class,
+            &audience,
+            &reviewed,
+            &field(a, "approvedAt"),
+            &field(a, "approver"),
+        );
+        let keys = if audience == "public" {
+            public_keys
+        } else {
+            hosted_keys
+        };
+        let sig = field(a, "sig");
+        if !keys
+            .iter()
+            .any(|k| crate::registry_client::verify_ed25519(k, &payload, &sig).is_ok())
+        {
+            continue;
+        }
+        if audience == "public" {
+            out.public = Some(out.public.unwrap_or(false) || reviewed == "human");
+        } else {
+            out.hosted = true;
+        }
+    }
+    out
+}
+
+/// A verified snapshot: the files it vouches for, by read-API path.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Snapshot {
+    pub version: u64,
+    pub files: std::collections::HashMap<String, String>,
+}
+
+impl Snapshot {
+    /// Does `bytes`, read from `path` (relative to the read API's base),
+    /// match what the snapshot says is served there?
+    pub fn vouches(&self, path: &str, bytes: &[u8]) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let path = path.trim_start_matches('/');
+        let want = self
+            .files
+            .get(path)
+            .ok_or_else(|| anyhow!("the registry's snapshot doesn't list {path}"))?;
+        let got = format!("{:x}", Sha256::digest(bytes));
+        if &got != want {
+            bail!("{path} isn't what the registry's snapshot says it serves");
+        }
+        Ok(())
+    }
+}
+
+/// Check a `snapshot.json`: signed by a snapshot key, of this registry, not
+/// expired, not older than the last one seen.
+pub fn verify_snapshot(
+    doc: &Value,
+    snapshot_keys: &[String],
+    registry: &str,
+    last_version: Option<u64>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Snapshot> {
+    let payload = verify_envelope(doc, SNAPSHOT_TYPE, snapshot_keys)?;
+    if let Some(named) = payload.get("registry").and_then(|v| v.as_str()) {
+        if named.trim_end_matches('/') != registry.trim_end_matches('/') {
+            bail!("the registry's snapshot is for {named}, not {registry}");
+        }
+    }
+    let expires = payload
+        .get("expires")
+        .and_then(|v| v.as_str())
+        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        .ok_or_else(|| anyhow!("the registry's snapshot has no expiry"))?;
+    if expires < now {
+        bail!("the registry's snapshot expired at {expires}: it may be holding back newer files");
+    }
+    let version = payload
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| anyhow!("the registry's snapshot has no version"))?;
+    if let Some(last) = last_version {
+        if version < last {
+            bail!("the registry's snapshot went back from version {last} to {version}");
+        }
+    }
+    let files = payload
+        .get("files")
+        .and_then(|v| v.as_object())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|h| (k.clone(), h.to_string())))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Snapshot { version, files })
+}
+
+/// One removal a registry published.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Removal {
+    pub name: String,
+    /// A version, or `*` for every version.
+    pub version: String,
+    pub sha256: Option<String>,
+    /// `yanked` (don't install it) | `blocked` (also switch installed copies off).
+    pub action: String,
+    pub reason: String,
+    pub at: String,
+}
+
+/// A verified removals list.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Revocations {
+    pub version: u64,
+    pub entries: Vec<Removal>,
+    /// `(publisher, fingerprint)` of keys the registry revoked.
+    pub revoked_keys: Vec<(String, String)>,
+}
+
+impl Revocations {
+    /// The removal that covers this version (and these bytes, when known):
+    /// a `blocked` entry wins over a `yanked` one.
+    pub fn covering(&self, name: &str, version: &str, sha256: Option<&str>) -> Option<&Removal> {
+        let mut found: Option<&Removal> = None;
+        for e in &self.entries {
+            let version_matches = e.version == "*" || e.version == version;
+            let bytes_match = match (&e.sha256, sha256) {
+                (Some(want), Some(got)) => want == got,
+                (Some(_), None) => true, // can't tell: the entry stands
+                (None, _) => true,
+            };
+            if e.name == name
+                && version_matches
+                && bytes_match
+                && found.is_none_or(|f| f.action != "blocked")
+            {
+                found = Some(e);
+            }
+        }
+        found
+    }
+
+    /// Did the registry revoke this publisher key?
+    pub fn key_revoked(&self, publisher: &str, fingerprint: &str) -> bool {
+        self.revoked_keys
+            .iter()
+            .any(|(p, f)| p == publisher && f == fingerprint)
+    }
+}
+
+/// Check a `revocations.json`: signed by one of `keys`, of this registry.
+pub fn verify_revocations(doc: &Value, keys: &[String], registry: &str) -> Result<Revocations> {
+    let payload = verify_envelope(doc, REVOCATIONS_TYPE, keys)?;
+    if let Some(named) = payload.get("registry").and_then(|v| v.as_str()) {
+        if named.trim_end_matches('/') != registry.trim_end_matches('/') {
+            bail!("the registry's removals are for {named}, not {registry}");
+        }
+    }
+    let field = |v: &Value, k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let entries = payload
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|e| {
+                    let action = field(e, "action");
+                    let name = field(e, "name");
+                    (matches!(action.as_str(), "yanked" | "blocked") && !name.is_empty()).then(
+                        || Removal {
+                            name,
+                            version: Some(field(e, "version"))
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or_else(|| "*".into()),
+                            sha256: e.get("sha256").and_then(|v| v.as_str()).map(String::from),
+                            action,
+                            reason: field(e, "reason"),
+                            at: field(e, "at"),
+                        },
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let revoked_keys = payload
+        .get("revokedKeys")
+        .and_then(|v| v.as_array())
+        .map(|list| {
+            list.iter()
+                .map(|k| (field(k, "publisher"), field(k, "fingerprint")))
+                .filter(|(p, f)| !p.is_empty() && !f.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Revocations {
+        version: payload.get("version").and_then(|v| v.as_u64()).unwrap_or(0),
+        entries,
+        revoked_keys,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -580,6 +855,162 @@ mod tests {
             unpinned.approval_key(Some(&approval_pub)),
             Some(approval_pub.as_str())
         );
+    }
+
+    #[test]
+    fn test_a_v2_approval_counts_only_for_these_bytes_and_this_signer() {
+        let (approver, approver_pub, _) = key(3);
+        let (hosted, hosted_pub, _) = key(6);
+        let sign_approval = |sk: &SigningKey,
+                             audience: &str,
+                             reviewed: &str,
+                             sha: &str,
+                             fp: &str| {
+            let payload = approval_v2_payload(
+                "x",
+                "1.0.0",
+                sha,
+                "p",
+                fp,
+                "text",
+                audience,
+                reviewed,
+                "2026-12-01T00:00:00Z",
+                "jon",
+            );
+            json!({"alg": "ed25519", "keyId": "a", "class": "text", "audience": audience,
+                   "reviewed": reviewed, "approvedAt": "2026-12-01T00:00:00Z", "approver": "jon",
+                   "sig": base64::engine::general_purpose::STANDARD.encode(sk.sign(payload.as_bytes()).to_bytes())})
+        };
+        let record = |approvals: Vec<Value>| json!({"name": "x", "version": "1.0.0", "publisher": "p", "approvals": approvals});
+        let keys = (vec![approver_pub.clone()], vec![hosted_pub.clone()]);
+        let r = record(vec![
+            sign_approval(&approver, "public", "human", "aa", "ed25519:fp"),
+            sign_approval(&hosted, "hosted", "human", "aa", "ed25519:fp"),
+        ]);
+        let a = check_approvals(&r, "aa", "ed25519:fp", &keys.0, &keys.1);
+        assert_eq!(
+            a,
+            Approvals {
+                present: true,
+                public: Some(true),
+                hosted: true
+            }
+        );
+        // other bytes, another signer's key, or a key in the wrong role: nothing
+        assert_eq!(
+            check_approvals(&r, "bb", "ed25519:fp", &keys.0, &keys.1).public,
+            None
+        );
+        assert_eq!(
+            check_approvals(&r, "aa", "ed25519:other", &keys.0, &keys.1).public,
+            None
+        );
+        let swapped = check_approvals(&r, "aa", "ed25519:fp", &keys.1, &keys.0);
+        assert_eq!((swapped.public, swapped.hosted), (None, false));
+        // an automatic approval is an approval, not a review
+        let auto = record(vec![sign_approval(
+            &approver,
+            "public",
+            "auto",
+            "aa",
+            "ed25519:fp",
+        )]);
+        assert_eq!(
+            check_approvals(&auto, "aa", "ed25519:fp", &keys.0, &keys.1).public,
+            Some(false)
+        );
+        assert!(!check_approvals(&json!({}), "aa", "fp", &keys.0, &keys.1).present);
+    }
+
+    #[test]
+    fn test_a_snapshot_vouches_for_exact_bytes_and_never_goes_back() {
+        use sha2::{Digest, Sha256};
+        let (sk, public, _) = key(7);
+        let file = br#"{"ember": {}}"#;
+        let snap = |version: u64, expires: &str| {
+            sign(
+                SNAPSHOT_TYPE,
+                &json!({
+            "type": SNAPSHOT_TYPE, "registry": "https://r.example", "version": version,
+            "issuedAt": "2026-12-01T00:00:00Z", "expires": expires,
+            "files": {"embers/x": format!("{:x}", Sha256::digest(file))}}),
+                &[&sk],
+            )
+        };
+        let s = verify_snapshot(
+            &snap(5, "2026-12-08T00:00:00Z"),
+            std::slice::from_ref(&public),
+            "https://r.example",
+            Some(4),
+            now(),
+        )
+        .unwrap();
+        assert!(s.vouches("embers/x", file).is_ok());
+        assert!(s.vouches("/embers/x", file).is_ok());
+        assert!(s.vouches("embers/x", b"tampered").is_err());
+        assert!(s.vouches("embers/y", file).is_err());
+        assert!(verify_snapshot(
+            &snap(5, "2026-12-01T12:00:00Z"),
+            std::slice::from_ref(&public),
+            "https://r.example",
+            None,
+            now()
+        )
+        .is_err());
+        assert!(verify_snapshot(
+            &snap(3, "2026-12-08T00:00:00Z"),
+            std::slice::from_ref(&public),
+            "https://r.example",
+            Some(4),
+            now()
+        )
+        .is_err());
+        assert!(verify_snapshot(
+            &snap(5, "2026-12-08T00:00:00Z"),
+            std::slice::from_ref(&public),
+            "https://other.example",
+            None,
+            now()
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_removals_cover_versions_bytes_and_keys() {
+        let (sk, public, _) = key(8);
+        let doc = sign(
+            REVOCATIONS_TYPE,
+            &json!({
+                "type": REVOCATIONS_TYPE, "registry": "https://r.example", "version": 2, "issuedAt": "x",
+                "entries": [
+                    {"name": "a", "version": "1.0.0", "action": "yanked", "reason": "bug", "at": "t"},
+                    {"name": "a", "version": "*", "action": "blocked", "reason": "malware", "at": "t"},
+                    {"name": "b", "version": "2.0.0", "sha256": "cc", "action": "blocked", "reason": "r", "at": "t"},
+                    {"name": "c", "version": "1.0.0", "action": "deleted", "reason": "not an action", "at": "t"}
+                ],
+                "revokedKeys": [{"publisher": "p", "fingerprint": "ed25519:k", "reason": "lost", "at": "t"}]
+            }),
+            &[&sk],
+        );
+        let r =
+            verify_revocations(&doc, std::slice::from_ref(&public), "https://r.example").unwrap();
+        assert_eq!(
+            r.covering("a", "1.0.0", None).map(|e| e.action.as_str()),
+            Some("blocked")
+        );
+        assert_eq!(
+            r.covering("a", "9.9.9", None).map(|e| e.reason.as_str()),
+            Some("malware")
+        );
+        assert!(r.covering("b", "2.0.0", Some("dd")).is_none());
+        assert!(r.covering("b", "2.0.0", Some("cc")).is_some());
+        assert!(r.covering("b", "2.0.0", None).is_some());
+        assert!(r.covering("c", "1.0.0", None).is_none());
+        assert!(r.key_revoked("p", "ed25519:k") && !r.key_revoked("q", "ed25519:k"));
+        let (other, other_pub, _) = key(9);
+        let _ = other;
+        assert!(verify_revocations(&doc, &[other_pub], "https://r.example").is_err());
     }
 
     #[test]

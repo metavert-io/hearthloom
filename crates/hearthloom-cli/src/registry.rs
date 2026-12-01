@@ -37,6 +37,14 @@ pub struct Registry {
     /// What the approval prompt says about the registry's key (not pinned,
     /// or pinned and not matching), when anything (`registry_trust`).
     key_note: Option<String>,
+    /// The registry's snapshot, removals and v2 approval keys, checked
+    /// (`registry_trust`; a root-pinned registry must publish the first two).
+    snapshot: Option<hearthloom_daemon::registry_trust::Snapshot>,
+    removals: Option<hearthloom_daemon::registry_trust::Revocations>,
+    public_keys: Vec<String>,
+    /// Why nothing installs from this registry, when that's so (a pinned
+    /// registry whose snapshot or removals didn't check out).
+    refused: Option<String>,
     http: reqwest::Client,
 }
 
@@ -121,11 +129,74 @@ impl Registry {
         let countersign_key = standing
             .approval_key(countersign_key.as_deref())
             .map(String::from);
+        // the registry's snapshot and removals, as the node checks them
+        // (without the node's memory of versions seen)
+        let (snapshot, removals, public_keys, refused) = {
+            use hearthloom_daemon::registry_trust::{self as trust, KeyStanding};
+            let doc = well_known_doc.clone().unwrap_or_default();
+            let fetch = |field: &'static str| {
+                let url = doc
+                    .get(field)
+                    .and_then(|v| v.as_str())
+                    .filter(|u| hearthloom_daemon::registry_client::same_origin(u, &root))
+                    .map(String::from);
+                let http = http.clone();
+                async move {
+                    match url {
+                        Some(url) => match http.get(&url).send().await {
+                            Ok(res) if res.status().is_success() => res.json::<Value>().await.ok(),
+                            _ => None,
+                        },
+                        None => None,
+                    }
+                }
+            };
+            let now = chrono::Utc::now();
+            match &standing {
+                KeyStanding::PinnedRoot(keys) => {
+                    let snapshot = match fetch("snapshot").await {
+                        Some(d) => trust::verify_snapshot(&d, &keys.snapshot, &root, None, now)
+                            .map_err(|e| format!("{e:#}")),
+                        None => Err("it publishes no snapshot this CLI can read".to_string()),
+                    };
+                    let removals = match fetch("revocations").await {
+                        Some(d) => trust::verify_revocations(&d, &keys.approval, &root)
+                            .map_err(|e| format!("{e:#}")),
+                        None => Err("it publishes no removals list this CLI can read".to_string()),
+                    };
+                    let refused = snapshot.as_ref().err().or(removals.as_ref().err()).cloned();
+                    (snapshot.ok(), removals.ok(), keys.approval.clone(), refused)
+                }
+                KeyStanding::PinnedKey => {
+                    let keys: Vec<String> = countersign_key.iter().cloned().collect();
+                    let removals = match fetch("revocations").await {
+                        Some(d) => trust::verify_revocations(&d, &keys, &root).ok(),
+                        None => None,
+                    };
+                    (None, removals, keys, None)
+                }
+                KeyStanding::Unpinned => {
+                    (None, None, countersign_key.iter().cloned().collect(), None)
+                }
+                KeyStanding::Refused(_) => (None, None, Vec::new(), None),
+            }
+        };
+        if matches!(
+            standing,
+            hearthloom_daemon::registry_trust::KeyStanding::PinnedRoot(_)
+        ) && !hearthloom_daemon::registry_client::same_origin(&base, &root)
+        {
+            bail!("the registry's read API isn't on its own address — refusing");
+        }
         Ok(Registry {
             root,
             base,
             countersign_key,
             key_note: standing.note(),
+            snapshot,
+            removals,
+            public_keys,
+            refused,
             http,
         })
     }
@@ -144,7 +215,16 @@ impl Registry {
         if !status.is_success() {
             bail!("the registry answered {status}");
         }
-        res.json().await.map_err(Into::into)
+        let bytes = res.bytes().await?;
+        // read-API files the snapshot vouches for (the index isn't needed
+        // for a decision, and a dynamic registry's answer depends on its query)
+        if let Some(snapshot) = &self.snapshot {
+            let file = path.trim_start_matches('/');
+            if !file.starts_with("index") {
+                snapshot.vouches(file, &bytes)?;
+            }
+        }
+        serde_json::from_slice(&bytes).map_err(|_| anyhow!("the registry's answer isn't JSON"))
     }
 
     pub async fn search(&self, query: &str, cloud: bool) -> Result<()> {
@@ -499,6 +579,9 @@ impl Registry {
     /// §5 steps 2–4: download, hash-check, developer-signature-check,
     /// counter-signature-check. Everything install and update share.
     async fn fetch_and_verify(&self, name: &str, version: &str) -> Result<Verified> {
+        if let Some(why) = &self.refused {
+            bail!("nothing installs from this registry: {why} — refusing");
+        }
         let record = self.get(&format!("/embers/{name}/{version}")).await?;
         let download = record
             .get("download")
@@ -595,6 +678,34 @@ impl Registry {
             }
             _ => false,
         };
+        // what the registry withdrew, and keys it revoked, install nowhere
+        let signer =
+            hearthloom_daemon::registry_client::key_fingerprint(pubkey).unwrap_or_default();
+        if let Some(removals) = &self.removals {
+            if let Some(e) = removals.covering(name, version, Some(&digest)) {
+                bail!(
+                    "the registry withdrew {name} {version} ({}): {} — refusing",
+                    e.action,
+                    if e.reason.is_empty() {
+                        "no reason given"
+                    } else {
+                        &e.reason
+                    }
+                );
+            }
+            if removals.key_revoked(&publisher, &signer) {
+                bail!("the registry revoked the key {name} {version} is signed with — refusing");
+            }
+        }
+        let approvals = hearthloom_daemon::registry_trust::check_approvals(
+            &record,
+            &digest,
+            &signer,
+            &self.public_keys,
+            &[],
+        );
+        let reviewed = reviewed || approvals.public.is_some();
+        let human_review = approvals.public == Some(true);
         let requires_host = record
             .get("manifest")
             .and_then(|m| m.get("requires"))
@@ -602,6 +713,7 @@ impl Registry {
             .and_then(|h| h.as_str())
             .map(String::from);
         Ok(Verified {
+            human_review,
             bytes: bytes.to_vec(),
             scopes,
             publisher,
@@ -700,7 +812,10 @@ impl Registry {
             .get("publisher")
             .and_then(|v| v.as_str())
             .unwrap_or("?");
-        let mut trust = if staged
+        let mut trust = if staged.get("review").and_then(|v| v.as_str()) == Some("human") {
+            "✓ verified by the node · ✓ registry-reviewed (a person reviewed this version)"
+                .to_string()
+        } else if staged
             .get("reviewed")
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
@@ -933,12 +1048,16 @@ struct Verified {
     sig: String,
     protocol: i64,
     reviewed: bool,
+    /// A person at the registry reviewed this version (a v2 approval).
+    human_review: bool,
     requires_host: Option<String>,
 }
 
 impl Verified {
     fn trust_line(&self, key_note: Option<&str>) -> String {
-        let line = if self.reviewed {
+        let line = if self.human_review {
+            "✓ signature verified · ✓ registry-reviewed (a person reviewed this version)"
+        } else if self.reviewed {
             "✓ signature verified · ✓ registry-approved (counter-signed)"
         } else {
             "✓ signature verified · NOT registry-approved — you trust this publisher"
