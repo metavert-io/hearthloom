@@ -688,8 +688,8 @@ fn review_of(state: &AppState, dir: &Path) -> Vec<String> {
 
 /// AN UPDATE SIGNED BY ANOTHER KEY OR PUBLISHER IS NEVER TAKEN SILENTLY:
 /// the node remembers who signed the version it installed, and an update
-/// signed otherwise needs review; the same signer, or a package with no
-/// checked signature (a sideload, a rollback), adds nothing.
+/// signed otherwise — or not signed at all, where the installed one was —
+/// needs review; the same signer adds nothing.
 #[tokio::test]
 async fn test_an_update_from_another_signer_needs_review() {
     let (state, tmp) = state();
@@ -718,7 +718,8 @@ async fn test_an_update_from_another_signer_needs_review() {
     );
 
     let unsigned = package(&tmp.path().join("e"), "1.1.0", RECIPE, false);
-    assert!(review_of(&state, &unsigned).is_empty());
+    let why = review_of(&state, &unsigned);
+    assert!(why.iter().any(|w| w.contains("no signature")), "{why:?}");
     // installing it unsigned keeps the last signer known
     crate::plugins::install_from_dir(&state, &unsigned, None).unwrap();
     assert_eq!(
@@ -730,4 +731,43 @@ async fn test_an_update_from_another_signer_needs_review() {
     // an uninstall forgets it
     crate::plugins::uninstall(&state, "deps-pack").unwrap();
     assert_eq!(crate::plugins::installed_signer(&state, "deps-pack"), None);
+}
+
+/// A package with its manifest in two top-level folders is refused: which
+/// one would be installed, or signed, is in doubt.
+#[tokio::test]
+async fn test_a_package_with_two_manifests_is_refused() {
+    use std::io::Write;
+    let (state, _tmp) = state();
+    let manifest = r#"{"protocol":1,"name":"two","version":"1.0.0","publisher":"p","scopes":[]}"#;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = zip::ZipWriter::new(&mut buf);
+        let opts = zip::write::SimpleFileOptions::default();
+        for folder in ["a", "b"] {
+            zip.start_file(format!("{folder}/hearthember.json"), opts)
+                .unwrap();
+            zip.write_all(manifest.as_bytes()).unwrap();
+        }
+    }
+    let bytes = buf.into_inner();
+    assert!(crate::plugins::manifest_from_zip(&bytes).is_err());
+    assert!(crate::plugins::stage_zip(&state, &bytes).is_err());
+}
+
+/// A private key never ships in a package.
+#[test]
+fn test_pack_refuses_a_key_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("hearthember.json"),
+        r#"{"protocol":1,"name":"k","version":"1.0.0","scopes":[]}"#,
+    )
+    .unwrap();
+    assert!(crate::plugins::pack_dir(tmp.path()).is_ok());
+    std::fs::write(tmp.path().join("ember.key"), "c2VjcmV0").unwrap();
+    let err = crate::plugins::pack_dir(tmp.path())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("private key"), "{err}");
 }

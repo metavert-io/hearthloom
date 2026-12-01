@@ -1373,17 +1373,19 @@ enum EmberCmd {
     /// (only you can read it; an existing file is never replaced), and the
     /// public key it prints is what you register with a registry.
     Keygen {
-        #[arg(long, default_value = "ember.key")]
-        out: PathBuf,
+        /// Default: ~/.config/hearthloom/publisher.key.
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
     /// Sign a package zip (from `ember pack`) for a registry: prints its
     /// release record — name, version, scopes, sha256 and the signature
     /// every node checks (with --json, the record a registry takes).
     Sign {
         package: PathBuf,
-        /// Your key file (from `ember keygen`).
-        #[arg(long, default_value = "ember.key")]
-        key: PathBuf,
+        /// Your key file (from `ember keygen`; default
+        /// ~/.config/hearthloom/publisher.key).
+        #[arg(long)]
+        key: Option<PathBuf>,
         /// Your publisher handle (default: the manifest's `publisher`).
         #[arg(long)]
         publisher: Option<String>,
@@ -3070,12 +3072,19 @@ async fn main() -> Result<()> {
             }
             EmberCmd::Validate { path } => ops::ember_validate(&path)?,
             EmberCmd::Pack { path, out } => ops::ember_pack(&path, out)?,
-            EmberCmd::Keygen { out } => publish::keygen(&out, as_json)?,
+            EmberCmd::Keygen { out } => {
+                publish::keygen(&out.unwrap_or_else(publish::default_key_path), as_json)?
+            }
             EmberCmd::Sign {
                 package,
                 key,
                 publisher,
-            } => publish::sign(&package, &key, publisher.as_deref(), as_json)?,
+            } => publish::sign(
+                &package,
+                &key.unwrap_or_else(publish::default_key_path),
+                publisher.as_deref(),
+                as_json,
+            )?,
             EmberCmd::List => {
                 let client = Client::with_url(home, url.clone())?;
                 ops::ember_list(&client, as_json).await?;

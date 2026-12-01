@@ -40,9 +40,9 @@ pub fn release_payload(
     sha256_hex: &str,
     publisher: &str,
 ) -> String {
+    // sorted, duplicates kept: the frozen format every signer and node uses
     let mut sorted = scopes.to_vec();
     sorted.sort();
-    sorted.dedup();
     hearthloom_daemon::registry_client::release_payload(
         name, version, protocol, &sorted, sha256_hex, publisher,
     )
@@ -76,8 +76,15 @@ pub fn load_key(path: &Path) -> Result<SigningKey> {
 /// public key to register.
 pub fn keygen(out: &Path, as_json: bool) -> Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let key = SigningKey::from_bytes(&random_seed()?);
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .with_context(|| format!("couldn't make {}", parent.display()))?;
+    }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -118,12 +125,18 @@ pub fn keygen(out: &Path, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-/// A publisher handle: 1–40 of `[a-z0-9-]`, as registries name them.
+/// A publisher handle, by the rule nodes check it with (an ember name's).
 fn valid_handle(handle: &str) -> bool {
-    (1..=40).contains(&handle.len())
-        && handle
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    hearthloom_daemon::plugins::valid_ember_name(handle)
+}
+
+/// Where a publisher key lives unless `--key`/`--out` says otherwise:
+/// outside any package folder (`ember pack` refuses a key file anyway).
+pub fn default_key_path() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_default()
+        .join(".config/hearthloom/publisher.key")
 }
 
 /// The release record for `package` signed with `key`: name, version,
@@ -147,7 +160,6 @@ pub fn sign_release(bytes: &[u8], key: &SigningKey, publisher: Option<&str>) -> 
         .collect();
     let mut scopes = manifest.scopes.clone();
     scopes.sort();
-    scopes.dedup();
     let payload = release_payload(
         &manifest.name,
         &manifest.version,
@@ -249,14 +261,15 @@ mod tests {
         let bytes = package(MANIFEST);
         let release = sign_release(&bytes, &key, None).unwrap();
         assert_eq!(release["name"], "steer-pack");
-        assert_eq!(release["scopes"], json!(["notify", "read"]));
+        // sorted, duplicates kept (the format the older signer and nodes use)
+        assert_eq!(release["scopes"], json!(["notify", "read", "read"]));
         assert_eq!(release["publisher"], "jon");
         // the node's own check, on the node's own payload
         let payload = hearthloom_daemon::registry_client::release_payload(
             "steer-pack",
             "1.2.0",
             1,
-            &["notify".into(), "read".into()],
+            &["notify".into(), "read".into(), "read".into()],
             release["artifactSha256"].as_str().unwrap(),
             "jon",
         );
@@ -278,6 +291,7 @@ mod tests {
         let other = sign_release(&bytes, &key, Some("someone")).unwrap();
         assert_ne!(other["signature"]["sig"], release["signature"]["sig"]);
         assert!(sign_release(&bytes, &key, Some("Not A Handle")).is_err());
+        assert!(sign_release(&bytes, &key, Some("-leading")).is_err());
     }
 
     #[test]

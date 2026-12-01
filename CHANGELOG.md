@@ -16,8 +16,9 @@ pin release tags, never a branch.
   that keep a file's old date (unpacking an archive, `cp -p`, `rsync -a`).
   A node older than this ignores `any-age` and keeps the stricter rule.
 - **Publishing tools in the CLI.** `hearthloom ember keygen` makes a
-  publisher key (the private part goes to a file only you can read, never
-  replacing one), and `hearthloom ember sign <zip>` prints the release
+  publisher key (the private part goes to `~/.config/hearthloom/publisher.key`,
+  a file only you can read, never replacing one; `ember pack` refuses a
+  folder holding a key file), and `hearthloom ember sign <zip>` prints the release
   record a registry takes: name, version, scopes, sha256 and the Ed25519
   signature every node checks. Keys from the older `ember-sign` tool work
   as they are, and signatures are byte-for-byte the same.
@@ -29,8 +30,9 @@ pin release tags, never a branch.
 
 - **An update signed by someone else needs your eyes.** The node
   remembers which key and publisher signed each ember it installed, and an
-  update signed with another key, or naming another publisher, is shown as
-  such and needs review: a scripted `--yes` refuses it (exit 4,
+  update signed with another key, naming another publisher, or carrying no
+  checked signature at all (a sideload or rollback) is shown as such and
+  needs review: a scripted `--yes` refuses it (exit 4,
   `needs_review`) unless `--accept-changes` is given.
 - **Registry keys are pinned.** The public registry's root key is built
   into Hearthloom: its signed key list must verify under it (or under a
@@ -38,6 +40,10 @@ pin release tags, never a branch.
   must name the key its approvals are signed with. Another registry's
   approval key can be pinned with `HEARTHLOOM_REGISTRY_KEY` (hosted images
   set it); without a pin the consent screen says the key isn't pinned.
+- **Registry addresses have one spelling**, and a request naming `public`
+  while no public registry is set is refused rather than sent elsewhere. A
+  hosted instance installs only from the registry it was set up with, and
+  `HEARTHLOOM_REGISTRY_KEY` holds for every registry a node uses.
 - **Retired and revoked publisher keys.** A registry may list a
   publisher's `retiredKeys` (still good for releases published before
   they were retired, so a key change doesn't strand older versions) and

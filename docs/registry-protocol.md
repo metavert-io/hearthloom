@@ -251,8 +251,11 @@ before parsing the payload.
 - A node pins a registry's root (by fingerprint, shipped in the binary for a
   named registry, or remembered at first use). `keys.json` must carry a
   signature by a pinned root key.
-- To rotate the root, a new `keys.json` lists the new root and is signed by
-  both the old and the new root keys; nodes then pin the new one.
+- To rotate the root, a new `keys.json` lists the new root under `root` and
+  the outgoing one under `retiredRoot`, and is signed by both. A node checks
+  the signature against roots it trusts (built in, or named by the last list
+  it verified), then trusts only the roots the new list names: a root a list
+  drops stops counting.
 - `version` never goes down; a node refuses a lower one than it has seen.
 - Discovery's `counterSign.publicKey` must be one of the `approval` keys.
 

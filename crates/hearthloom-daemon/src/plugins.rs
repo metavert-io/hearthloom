@@ -1055,10 +1055,11 @@ pub fn with_contributions(
 
 /// WHO SIGNED EACH INSTALLED EMBER (0.5.103): the key fingerprint and
 /// publisher of the last release signature this node checked for each
-/// ember it installed — `{name: {fingerprint, publisher}}`. An install of a
+/// ember it installed — `embers.signers.<name>` = `{fingerprint, publisher}`. An install of a
 /// package whose signature was checked replaces its entry; one without
-/// (a sideload, a rollback) leaves it, so the next signed update is still
-/// compared with the last signer known. Node-local, like `plugins`
+/// (a sideload, a rollback — which needs review, `signer_change`) leaves
+/// it, so the next signed update is still compared with the last signer
+/// known. Node-local, like `plugins`
 /// (`consolidation_state`).
 pub const SIGNERS: &str = "embers.signers";
 
@@ -1069,19 +1070,20 @@ pub struct Signer {
     pub publisher: Option<String>,
 }
 
-fn signers(state: &AppState) -> std::collections::BTreeMap<String, Signer> {
-    state
-        .store
-        .consolidation_state(SIGNERS)
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+/// One entry per ember (`embers.signers.<name>`): two installs at once
+/// never write over each other's.
+fn signer_key(name: &str) -> String {
+    format!("{SIGNERS}.{name}")
 }
 
 /// The last checked signer of an installed ember, if any.
 pub fn installed_signer(state: &AppState, name: &str) -> Option<Signer> {
-    signers(state).remove(name)
+    state
+        .store
+        .consolidation_state(&signer_key(name))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
 }
 
 /// Who signed a staged package, as this process checked it.
@@ -1093,21 +1095,32 @@ pub fn staged_signer(src: &Path) -> Option<Signer> {
 }
 
 fn record_signer(state: &AppState, name: &str, signer: Signer) -> Result<()> {
-    let mut all = signers(state);
-    all.insert(name.to_string(), signer);
     state
         .store
-        .set_consolidation_state(SIGNERS, &serde_json::to_string(&all)?)
+        .set_consolidation_state(&signer_key(name), &serde_json::to_string(&signer)?)
 }
 
-/// An update signed by another key, or naming another publisher, than the
-/// last release this node checked for the ember: worth the owner's eyes,
-/// never taken silently (`needs_review`).
+fn forget_signer(state: &AppState, name: &str) {
+    // an empty value reads as no entry (`installed_signer` parses nothing)
+    let _ = state.store.set_consolidation_state(&signer_key(name), "");
+}
+
+/// An update signed by another key, naming another publisher, or carrying
+/// no checked signature at all, where the last release this node checked
+/// for the ember was signed: worth the owner's eyes, never taken silently
+/// (`needs_review`).
 pub fn signer_change(was: Option<&Signer>, now: Option<&Signer>) -> Option<String> {
-    let (was, now) = (was?, now?);
     let who = |s: &Signer| match &s.publisher {
         Some(p) => format!("{p} ({})", s.fingerprint),
         None => s.fingerprint.clone(),
+    };
+    let was = was?;
+    let Some(now) = now else {
+        // a sideload, a rollback, a package from an unsigned source
+        return Some(format!(
+            "the version you have was signed by {}; this one carries no signature this node checked",
+            who(was)
+        ));
     };
     if was.fingerprint != now.fingerprint {
         Some(format!(
@@ -1485,12 +1498,7 @@ pub fn uninstall(state: &AppState, name: &str) -> Result<PathBuf> {
     let _ = std::fs::remove_dir_all(plugin_dir(state, name).join(PREVIOUS_PKG));
     let _ = set_pinned(state, name, false);
     // and who signed it: a later install of the name starts afresh
-    let mut all = signers(state);
-    if all.remove(name).is_some() {
-        if let Ok(raw) = serde_json::to_string(&all) {
-            let _ = state.store.set_consolidation_state(SIGNERS, &raw);
-        }
-    }
+    forget_signer(state, name);
     Ok(plugin_dir(state, name).join("data"))
 }
 
@@ -1820,6 +1828,15 @@ pub fn ui_contributions(state: &AppState) -> Result<Value> {
 /// Zip a package folder in memory (what `hearthloom ember install <folder>`
 /// uploads): every regular file under `dir`, relative paths, deflated.
 /// Hidden files and folders (`.git`, `.DS_Store`) are left out.
+/// A file name that holds a private key by convention (`ember.key`, a
+/// `.pem`): `pack_dir` refuses to ship one.
+pub fn is_key_file(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    [".key", ".pem", ".p8", ".p12", ".pfx"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
+}
+
 pub fn pack_dir(dir: &Path) -> Result<Vec<u8>> {
     use std::io::Write;
     fn walk(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -1834,7 +1851,15 @@ pub fn pack_dir(dir: &Path) -> Result<Vec<u8>> {
             if kind.is_dir() {
                 walk(root, &entry.path(), out)?;
             } else if kind.is_file() {
-                out.push(entry.path().strip_prefix(root)?.to_path_buf());
+                let rel = entry.path().strip_prefix(root)?.to_path_buf();
+                // a private key never ships in a package
+                if is_key_file(&name.to_string_lossy()) {
+                    bail!(
+                        "{} looks like a private key file — move it out of the package folder (a package is public)",
+                        rel.display()
+                    );
+                }
+                out.push(rel);
             }
         }
         Ok(())
@@ -1912,14 +1937,20 @@ pub fn stage_zip(state: &AppState, bytes: &[u8]) -> Result<PathBuf> {
     if manifest_path(&staging).is_some() {
         return Ok(staging);
     }
-    // one nested top-level dir is the common zip shape
+    // one nested top-level dir is the common zip shape — one, never a
+    // choice between several (`manifest_from_zip` reads the same one)
+    let mut nested = Vec::new();
     for entry in std::fs::read_dir(&staging)? {
         let path = entry?.path();
         if path.is_dir() && manifest_path(&path).is_some() {
-            return Ok(path);
+            nested.push(path);
         }
     }
-    bail!("the zip has no hearthember.json at its root")
+    match nested.len() {
+        1 => Ok(nested.remove(0)),
+        0 => bail!("the zip has no hearthember.json at its root"),
+        _ => bail!("the zip has a manifest in more than one top-level folder"),
+    }
 }
 
 /// A package zip's manifest, parsed and validated, read straight from the
@@ -1930,6 +1961,7 @@ pub fn manifest_from_zip(bytes: &[u8]) -> Result<Manifest> {
     use std::io::Read;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
     let mut found: Option<(usize, usize, usize)> = None; // (depth, name rank, index)
+    let mut folders = std::collections::BTreeSet::new();
     for i in 0..archive.len() {
         let file = archive.by_index(i)?;
         if file.is_dir() {
@@ -1943,9 +1975,19 @@ pub fn manifest_from_zip(bytes: &[u8]) -> Result<Manifest> {
         let Some(rank) = MANIFEST_NAMES.iter().position(|m| *m == name) else {
             continue;
         };
+        if depth == 1 {
+            if let Some(top) = rel.components().next() {
+                folders.insert(top.as_os_str().to_os_string());
+            }
+        }
         if depth <= 1 && found.is_none_or(|(d, r, _)| (depth, rank) < (d, r)) {
             found = Some((depth, rank, i));
         }
+    }
+    // with no manifest at the root, exactly one folder may hold one — the
+    // shape `stage_zip` installs; more would leave which one in doubt
+    if found.is_some_and(|(d, _, _)| d == 1) && folders.len() > 1 {
+        bail!("the zip has a manifest in more than one top-level folder");
     }
     let (_, _, index) =
         found.ok_or_else(|| anyhow!("the zip has no hearthember.json at its root"))?;
