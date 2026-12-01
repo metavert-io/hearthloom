@@ -361,6 +361,108 @@ fn survey_install(dir: &Path, pins: &Pins) -> Survey {
     }
 }
 
+/// The vetted `config.toml` (the install script copies this same file):
+/// Codex's own safety settings live only there, so a run needs the live one
+/// to hold every one of them (`config_holds`).
+pub const VETTED_CONFIG: &str = include_str!("codex-config.toml");
+
+/// Settings the owner may set otherwise, and to what.
+const OWNERS_CHOICE: &[(&str, &[&str])] =
+    &[("cli_auth_credentials_store", &["\"file\"", "\"keyring\""])];
+
+/// Settings the owner may add (they choose a model, nothing about safety).
+const MAY_ADD: &[&str] = &["model", "model_reasoning_effort"];
+
+/// A config file's settings, `section.key` → value as written: the flat
+/// TOML the vetted file uses (sections, one-line values, comments). Anything
+/// else — arrays of tables, values over several lines, a key twice — can't
+/// be checked, and so doesn't pass.
+pub fn toml_settings(text: &str) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut section = String::new();
+    for (n, raw) in text.lines().enumerate() {
+        // a comment starts at a # outside quotes
+        let mut quoted = false;
+        let mut cut = raw.len();
+        for (i, c) in raw.char_indices() {
+            match c {
+                '"' => quoted = !quoted,
+                '#' if !quoted => {
+                    cut = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let line = raw[..cut].trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("[[") {
+            return Err(format!(
+                "line {}: an array of tables, which Hearthloom can't check",
+                n + 1
+            ));
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name.trim().to_string();
+            continue;
+        }
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("line {} isn't a setting", n + 1))?;
+        let value = value.trim();
+        if value.starts_with("\"\"\"")
+            || value.starts_with("'''")
+            || (value.starts_with('[') && !value.ends_with(']'))
+            || (value.starts_with('{') && !value.ends_with('}'))
+        {
+            return Err(format!(
+                "line {}: a value over several lines, which Hearthloom can't check",
+                n + 1
+            ));
+        }
+        let full = if section.is_empty() {
+            key.trim().to_string()
+        } else {
+            format!("{section}.{}", key.trim())
+        };
+        if out.insert(full.clone(), value.to_string()).is_some() {
+            return Err(format!("{full} is set twice"));
+        }
+    }
+    Ok(out)
+}
+
+/// Does Codex's live `config.toml` hold every vetted setting, add nothing
+/// but a model choice, and differ only where the owner may choose?
+pub fn config_holds(text: &str) -> Result<(), String> {
+    let vetted = toml_settings(VETTED_CONFIG).map_err(|e| format!("the vetted file: {e}"))?;
+    let live = toml_settings(text)?;
+    for (key, want) in &vetted {
+        match live.get(key) {
+            None => return Err(format!("it doesn't set {key} (the vetted value is {want})")),
+            Some(got) if got == want => {}
+            Some(got)
+                if OWNERS_CHOICE
+                    .iter()
+                    .any(|(k, ok)| k == key && ok.contains(&got.as_str())) => {}
+            Some(got) => {
+                return Err(format!(
+                    "it sets {key} = {got} (the vetted value is {want})"
+                ))
+            }
+        }
+    }
+    if let Some(extra) = live
+        .keys()
+        .find(|k| !vetted.contains_key(*k) && !MAY_ADD.contains(&k.as_str()))
+    {
+        return Err(format!("it sets {extra}, which Hearthloom didn't vet"));
+    }
+    Ok(())
+}
+
 /// Look at Codex's home: there, with `config.toml`, holding none of
 /// `HOME_REFUSED` (each looked for without following a link). Signed in or
 /// not is `auth.json` EXISTING — never opened or read.
@@ -379,10 +481,29 @@ fn survey_home(home: &Path) -> (Vec<Line>, bool) {
     let config = home.join("config.toml");
     lines.push(
         if std::fs::symlink_metadata(&config).is_ok_and(|m| m.is_file()) {
-            line(
-                true,
-                format!("Codex's home: {}, with config.toml", home.display()),
-            )
+            use std::io::Read;
+            let mut text = String::new();
+            let read = std::fs::File::open(&config)
+                .and_then(|f| f.take(1024 * 1024).read_to_string(&mut text));
+            match read
+                .map_err(|e| e.to_string())
+                .and_then(|_| config_holds(&text))
+            {
+                Ok(()) => line(
+                    true,
+                    format!(
+                        "Codex's home: {}, its config.toml holds the vetted settings",
+                        home.display()
+                    ),
+                ),
+                Err(why) => line(
+                    false,
+                    format!(
+                        "Codex's config.toml in {} doesn't hold the vetted settings: {why}",
+                        home.display()
+                    ),
+                ),
+            }
         } else {
             line(
                 false,
@@ -560,4 +681,41 @@ pub async fn check(agent: &AgentRow, pins: &'static Pins) -> (bool, Option<Strin
     }
     let ok = lines.iter().all(|l| l.ok);
     (ok, version.filter(|v| *v == want), lines)
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn test_only_the_vetted_config_passes() {
+        assert_eq!(config_holds(VETTED_CONFIG), Ok(()));
+        // the owner may keep the sign-in in the keychain, and pick a model
+        let keyring = VETTED_CONFIG.replace(
+            "cli_auth_credentials_store = \"file\"",
+            "cli_auth_credentials_store = \"keyring\"",
+        );
+        assert_eq!(config_holds(&keyring), Ok(()));
+        assert_eq!(
+            config_holds(&format!("model = \"gpt-x\"\n{VETTED_CONFIG}")),
+            Ok(())
+        );
+        // a weaker sandbox, a missing switch, an added server: refused
+        let weaker = VETTED_CONFIG.replace(
+            "sandbox_mode = \"read-only\"",
+            "sandbox_mode = \"danger-full-access\"",
+        );
+        assert!(config_holds(&weaker).unwrap_err().contains("sandbox_mode"));
+        let missing = VETTED_CONFIG.replace("request_permissions_tool = false\n", "");
+        assert!(config_holds(&missing)
+            .unwrap_err()
+            .contains("request_permissions_tool"));
+        let added = format!("{VETTED_CONFIG}\n[mcp_servers.x]\ncommand = \"x\"\n");
+        assert!(config_holds(&added)
+            .unwrap_err()
+            .contains("mcp_servers.x.command"));
+        // what can't be read can't pass; a key twice can't either
+        assert!(config_holds(&format!("{VETTED_CONFIG}\nnotify = [\n\"a\"\n]\n")).is_err());
+        assert!(config_holds(&format!("web_search = \"live\"\n{VETTED_CONFIG}")).is_err());
+    }
 }

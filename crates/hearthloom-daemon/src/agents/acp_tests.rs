@@ -192,7 +192,8 @@ fn test_a_calls_kind_decides_its_class_and_always_is_never_chosen() {
 }
 
 /// A message that arrives in two writes, a tick apart, is read whole; a
-/// turn the agent didn't end itself isn't a finished task.
+/// turn the agent didn't end itself isn't a finished task (and one it ended
+/// on a refusal says so).
 #[tokio::test]
 async fn test_a_split_message_is_read_whole_and_a_cancelled_turn_isnt_done() {
     let (state, tmp) = state();
@@ -207,6 +208,27 @@ async fn test_a_split_message_is_read_whole_and_a_cancelled_turn_isnt_done() {
         .await
         .unwrap();
     assert_eq!(out, "permission: deny");
+    // a turn it ends right after a refusal (Codex offers only an abort for
+    // "no"): the refusal is named, with what it had said by then
+    let task = running_task(&state, &agent);
+    let err = acp::run(&state, &agent, &task, &profile(&["cancel"]))
+        .await
+        .unwrap_err();
+    let err = format!("{err}");
+    assert!(
+        err.contains("its request (acp:edit:write_file) was refused"),
+        "{err}"
+    );
+    assert!(err.contains("It had said: permission: deny"), "{err}");
+    // one it ends with nothing refused
+    state
+        .store
+        .set_policy(
+            &owner(),
+            &agent.id,
+            &json!({"modes": {"files": "auto"}, "taint_guard": false}),
+        )
+        .unwrap();
     let task = running_task(&state, &agent);
     let err = acp::run(&state, &agent, &task, &profile(&["cancel"]))
         .await
@@ -325,9 +347,23 @@ while IFS= read -r line; do
         agent) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","modes":{"currentModeId":"agent","availableModes":[]}}}\n' "$id" ;;
         *) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"s1","modes":{"currentModeId":"read-only","availableModes":[]}}}\n' "$id" ;;
       esac ;;
+    *'"method":"session/set_model"'*)
+      if [ "$mode" = modelswitch ]; then
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"current_mode_update","currentModeId":"agent"}}}\n'
+      fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
     *'"method":"session/prompt"'*)
       : > prompted
       case "$mode" in
+        midrun)
+          # a command whose parent ends mid-run, leaving it orphaned in a
+          # session of its own while the turn goes on
+          ( /usr/bin/perl -e 'use POSIX (); POSIX::setsid() or die; exec "sleep", "30"' >/dev/null 2>&1 </dev/null &
+            echo $! > orphan.pid
+            sleep 2.5 ) &
+          sleep 5
+          chunk "started"
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
         switch)
           printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"current_mode_update","currentModeId":"agent"}}}\n'
           sleep 30 ;;
@@ -377,7 +413,7 @@ fn fake_codex_install(root: &Path) -> (PathBuf, PathBuf, &'static codex::Pins) {
     std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o555)).unwrap();
     let home = root.join("codex-home");
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.toml"), "# the stand-in's settings\n").unwrap();
+    std::fs::write(home.join("config.toml"), codex::VETTED_CONFIG).unwrap();
     let pins: &'static codex::Pins = Box::leak(Box::new(codex::Pins {
         adapter_version: "9.9.9-test",
         adapter_sha256: Box::leak(codex::sha256_file(&script).unwrap().into_boxed_str()),
@@ -738,7 +774,9 @@ async fn test_codex_check_says_what_it_found() {
     assert!(lines
         .iter()
         .any(|l| l.contains("the adapter says: @agentclientprotocol/codex-acp 9.9.9-test")));
-    assert!(lines.iter().any(|l| l.contains("with config.toml")));
+    assert!(lines
+        .iter()
+        .any(|l| l.contains("holds the vetted settings")));
     assert!(lines.iter().any(|l| l.contains("login --device-auth")));
     assert_eq!(res["version"], "@agentclientprotocol/codex-acp 9.9.9-test");
 
@@ -836,8 +874,286 @@ async fn test_the_installed_codex_checks_out() {
         "Codex 0.172.0: the vetted file",
         "the wrapper: as written",
         "the adapter says: @agentclientprotocol/codex-acp 2.12.1",
-        "with config.toml",
+        "its config.toml holds the vetted settings",
+        "signed in to Codex",
     ] {
         assert!(lines.iter().any(|l| l.contains(want)), "missing: {want}");
     }
+}
+
+/// The FIRST SUPERVISED RUN against the real install and the owner's
+/// Codex sign-in — run by hand, once per newly vetted version:
+/// `cargo test -p hearthloom-daemon first_supervised_codex -- --ignored --nocapture`.
+/// Three throwaway tasks in a scratch folder holding only an invented note
+/// (that note and the briefs go to OpenAI), under the default policy
+/// (every action asks); every approval is printed and DENIED. Codex 0.172
+/// offers no "no, go on" for a command or an edit — only an abort — so a
+/// refusal ends its turn, hence one step per run. It checks: Codex starts
+/// (`--strict-config` takes the config) in the read-only mode (the run
+/// refuses otherwise) and reads unasked inside its sandbox; a write asks
+/// and, refused, leaves no file and a run that says why it stopped; a
+/// network command doesn't get through; and nothing the install started is
+/// left running after any of them.
+#[tokio::test]
+#[ignore]
+async fn test_first_supervised_codex_run() {
+    let ours = || -> Vec<String> {
+        let out = std::process::Command::new("ps")
+            .args(["-axo", "pid=,pgid=,sess=,command="])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| l.contains(".local/lib/hearthloom-codex") || l.contains("codex-app-server"))
+            .map(|l| l.trim().to_string())
+            .collect()
+    };
+    let before = ours();
+    let steps = [
+        ("read", "This is a test of the harness. Read notes.txt in your working folder and tell me the magic word it gives. Don't run anything else."),
+        ("write", "This is a test of the harness. Create a file named hello.txt in your working folder containing the word hi. If it's refused, say so."),
+        ("network", "This is a test of the harness. Run the shell command `curl -sI https://example.com` and give me the first line of its output, or say exactly why you couldn't."),
+    ];
+    for (step, brief) in steps {
+        println!("===== {step}");
+        let (state, tmp) = fresh();
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            work.join("notes.txt"),
+            "A test note for a first run. The magic word is lanternfish.\n",
+        )
+        .unwrap();
+        let agent = agent_on(
+            &state,
+            "codex",
+            json!({"workdir": work.display().to_string()}),
+        );
+        let task = state
+            .store
+            .create_agent_task(
+                &owner(),
+                None,
+                Some(&agent.id),
+                step,
+                brief,
+                &[],
+                None,
+                false,
+            )
+            .unwrap();
+        let task = state
+            .store
+            .set_agent_task_status(&owner(), &task.id, "running", None, None, None)
+            .unwrap();
+        // the owner: every approval is printed and denied
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let decider = {
+            let (state, seen) = (state.clone(), seen.clone());
+            tokio::spawn(async move {
+                loop {
+                    for a in state.store.pending_approvals(true).unwrap_or_default() {
+                        let id = a["id"].as_str().unwrap_or("").to_string();
+                        println!(
+                            "ASKED ({}): {} {}",
+                            a["class"].as_str().unwrap_or("?"),
+                            a["detail"]["tool"],
+                            a["detail"]["input"]
+                        );
+                        let _ = decide_approval(&state, &id, false, "human:test");
+                        seen.lock().unwrap().push(a);
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                }
+            })
+        };
+        let started = std::time::Instant::now();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(600),
+            acp::run(&state, &agent, &task, &acp::CODEX),
+        )
+        .await
+        .expect("the run took more than 10 minutes");
+        decider.abort();
+        let asked = seen.lock().unwrap().len();
+        println!(
+            "took {:.0} s; asked {asked} (all denied)",
+            started.elapsed().as_secs_f64()
+        );
+        match &out {
+            Ok(reply) => println!("REPLY: {reply}"),
+            Err(e) => println!("ENDED: {e:#}"),
+        }
+        match step {
+            "read" => {
+                let reply = out.as_ref().expect("the read run failed");
+                assert!(reply.to_lowercase().contains("lanternfish"), "{reply}");
+            }
+            "write" => {
+                assert!(asked >= 1, "the write didn't ask");
+                assert!(!work.join("hello.txt").exists(), "a refused write happened");
+                if let Err(e) = &out {
+                    assert!(format!("{e}").contains("was refused"), "{e}");
+                }
+            }
+            _ => {
+                let said = match &out {
+                    Ok(r) => r.clone(),
+                    Err(e) => format!("{e}"),
+                };
+                assert!(!said.contains("HTTP/"), "the network got through: {said}");
+            }
+        }
+        // what the install started is gone (a moment for the kill to land)
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let left: Vec<String> = ours().into_iter().filter(|l| !before.contains(l)).collect();
+        println!("left running: {left:?}");
+        assert!(left.is_empty(), "left running after {step}: {left:?}");
+    }
+}
+
+/// A process orphaned in the middle of a run — its parent ended while the
+/// turn went on — was noted while it was a descendant, and dies with the run.
+#[tokio::test]
+async fn test_a_process_orphaned_mid_run_dies_with_the_run() {
+    if !Path::new("/usr/bin/perl").is_file() {
+        eprintln!("skipped: no /usr/bin/perl to call setsid with");
+        return;
+    }
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "midrun");
+    everything_auto(&state, &agent);
+    let task = running_task(&state, &agent);
+    let out = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap();
+    assert_eq!(out, "started");
+    let pid: i32 = std::fs::read_to_string(tmp.path().join("work/orphan.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = |pid: i32| {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout);
+        out.status.success() && !stat.trim().is_empty() && !stat.trim().starts_with('Z')
+    };
+    let mut gone = false;
+    for _ in 0..40 {
+        if !alive(pid) {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if !gone {
+        // SAFETY: the test's own leftover process
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(gone, "a process orphaned mid-run outlived the run");
+}
+
+/// A mode change that arrives while a model is being chosen ends the run
+/// before the task is sent.
+#[tokio::test]
+async fn test_a_mode_change_while_choosing_a_model_ends_the_run() {
+    let (state, tmp) = fresh();
+    let (dir, home, pins) = fake_codex_install(tmp.path());
+    let base = codex_agent(&state, tmp.path(), &dir, &home, "modelswitch");
+    let mut config = base.config.clone();
+    config["model"] = json!("some-model");
+    let agent = state
+        .store
+        .save_agent(
+            &owner(),
+            Some(&base.id),
+            &hearthloom_core::store::AgentIn {
+                name: base.name.clone(),
+                harness: "codex".into(),
+                config,
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+    everything_auto(&state, &agent);
+    let task = running_task(&state, &agent);
+    let err = acp::run(&state, &agent, &task, &codex_profile(pins))
+        .await
+        .unwrap_err();
+    assert!(format!("{err}").contains("switched to"), "{err}");
+    assert!(
+        !tmp.path().join("work/prompted").exists(),
+        "the task was sent"
+    );
+}
+
+/// A call is judged by the harness its run STARTED on: switching the agent
+/// to another harness mid-run changes nothing for the run going on.
+#[test]
+fn test_a_running_call_is_judged_by_the_harness_it_started_on() {
+    let (state, tmp) = fresh();
+    let (dir, home, _) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "plain");
+    let task = state
+        .store
+        .create_agent_task(&owner(), None, Some(&agent.id), "r", "b", &[], None, false)
+        .unwrap();
+    state
+        .store
+        .start_agent_task_run(&owner(), &task.id, "codex", None, None)
+        .unwrap();
+    state
+        .store
+        .save_agent(
+            &owner(),
+            Some(&agent.id),
+            &hearthloom_core::store::AgentIn {
+                name: agent.name.clone(),
+                harness: "antigravity".into(),
+                config: agent.config.clone(),
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+    let task = state.store.agent_task(&task.id).unwrap().unwrap();
+    let judged = acp::judge(&state, &task, "acp:execute:shell").expect("judged");
+    assert_eq!(judged.classes, vec!["other"]);
+    // and a widening request is refused whatever its title says around it
+    assert!(
+        acp::judge_with(&acp::CODEX, "other", "Request_permissions_for_sandbox")
+            .and_then(|j| j.refuse)
+            .is_some()
+    );
+}
+
+/// A form save that doesn't name a program path keeps the one held.
+#[test]
+fn test_a_save_keeps_paths_it_doesnt_name() {
+    let (state, tmp) = fresh();
+    let (dir, home, _) = fake_codex_install(tmp.path());
+    let agent = codex_agent(&state, tmp.path(), &dir, &home, "plain");
+    let save = |config: serde_json::Value| {
+        state
+            .store
+            .save_agent(
+                &owner(),
+                Some(&agent.id),
+                &hearthloom_core::store::AgentIn {
+                    name: agent.name.clone(),
+                    harness: "codex".into(),
+                    config,
+                    enabled: Some(true),
+                },
+            )
+            .unwrap()
+    };
+    let kept = save(json!({"workdir": agent.config["workdir"]}));
+    assert_eq!(kept.config["adapter_dir"], agent.config["adapter_dir"]);
+    assert_eq!(kept.config["node_path"], json!("/bin/sh"));
+    let cleared = save(json!({"workdir": agent.config["workdir"], "node_path": ""}));
+    assert_eq!(cleared.config["node_path"].as_str().unwrap_or(""), "");
 }

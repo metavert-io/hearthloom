@@ -236,12 +236,24 @@ pub fn judge(
     tool: &str,
 ) -> Option<super::envelope::Judgement> {
     let rest = tool.strip_prefix("acp:")?;
-    let profile = task
-        .agent_id
-        .as_deref()
-        .and_then(|id| state.store.agent(id).ok().flatten())
-        .and_then(|a| super::harness_of(&a))
-        .and_then(|h| h.acp);
+    // the harness the run STARTED on (kept with the task), never the
+    // agent's setting now: the owner can change that while a run goes on
+    let started = state
+        .store
+        .agent_task_harness(&task.id)
+        .ok()
+        .flatten()
+        .and_then(|h| super::harness(&h));
+    let profile = match started {
+        Some(h) => h.acp,
+        // a run that kept no harness: the agent's, as before
+        None => task
+            .agent_id
+            .as_deref()
+            .and_then(|id| state.store.agent(id).ok().flatten())
+            .and_then(|a| super::harness_of(&a))
+            .and_then(|h| h.acp),
+    };
     let Some(profile) = profile else {
         return Some(super::envelope::Judgement {
             classes: vec!["other"],
@@ -262,10 +274,12 @@ pub fn judge_with(profile: &Profile, kind: &str, name: &str) -> Option<super::en
             .map(|c| c.to_ascii_lowercase())
             .collect::<String>()
     };
+    // the name is the agent's (often a free-text title): any name that
+    // carries a refused tool's name counts
     if profile
         .refused_tools
         .iter()
-        .any(|t| squash(t) == squash(name))
+        .any(|t| squash(name).contains(&squash(t)))
     {
         return Some(super::envelope::Judgement {
             classes: vec!["other"],
@@ -404,6 +418,9 @@ impl Watch<'_> {
 }
 
 /// How long `session/cancel` may take to write at the end of a run.
+/// How often a run's descendants are noted while it goes on.
+const NOTE_EVERY: Duration = Duration::from_secs(1);
+
 const CANCEL_WAIT: Duration = Duration::from_secs(2);
 /// How long a harness is given to end by itself once its input is closed,
 /// before everything it started is killed.
@@ -493,8 +510,30 @@ pub async fn run(
     let mut child = command
         .spawn()
         .with_context(|| format!("couldn't start {}", profile.label))?;
+    // what it starts is noted all the while it runs (a command left running
+    // in a session of its own is orphaned the moment its parent ends —
+    // looked for only at the end, it would be missed)
+    let tree = std::sync::Arc::new(std::sync::Mutex::new(crate::child_env::Descendants::new(
+        child.id(),
+    )));
+    let watching = {
+        let tree = tree.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(NOTE_EVERY).await;
+                let tree = tree.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(mut t) = tree.lock() {
+                        t.note();
+                    }
+                })
+                .await;
+            }
+        })
+    };
     let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-        end(&mut child, None, None).await;
+        watching.abort();
+        end(&mut child, None, None, tree).await;
         bail!("couldn't talk to {}", profile.label);
     };
     let mut lines = read_lines(stdout);
@@ -512,7 +551,8 @@ pub async fn run(
     )
     .await;
     // whatever happened, it and everything it started end now
-    end(&mut child, Some(wire), session.as_deref()).await;
+    watching.abort();
+    end(&mut child, Some(wire), session.as_deref(), tree).await;
     result
 }
 
@@ -555,19 +595,23 @@ fn read_lines(stdout: tokio::process::ChildStdout) -> tokio::sync::mpsc::Receive
 /// every descendant noted, and its own group, is killed
 /// (`Descendants::kill_all`), then its group (`kill_group`) — all BEFORE it
 /// is waited on (`kill_group`'s rule).
-async fn end(child: &mut tokio::process::Child, wire: Option<Wire>, session: Option<&str>) {
+async fn end(
+    child: &mut tokio::process::Child,
+    wire: Option<Wire>,
+    session: Option<&str>,
+    tree: std::sync::Arc<std::sync::Mutex<crate::child_env::Descendants>>,
+) {
     let pid = child.id();
-    // each look runs `ps` off the runtime (a lost look keeps nothing: it
-    // only panics if the system can't start a thread)
-    let noted = |mut tree: crate::child_env::Descendants| async move {
-        tokio::task::spawn_blocking(move || {
-            tree.note();
-            tree
+    // each look runs `ps` off the runtime, adding to what the run noted
+    let noted = |tree: std::sync::Arc<std::sync::Mutex<crate::child_env::Descendants>>| async move {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut t) = tree.lock() {
+                t.note();
+            }
         })
-        .await
-        .unwrap_or_else(|_| crate::child_env::Descendants::new(pid))
+        .await;
     };
-    let mut tree = noted(crate::child_env::Descendants::new(pid)).await;
+    noted(tree.clone()).await;
     if let Some(mut wire) = wire {
         if let Some(session) = session {
             let _ = tokio::time::timeout(
@@ -587,9 +631,14 @@ async fn end(child: &mut tokio::process::Child, wire: Option<Wire>, session: Opt
             break;
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-        tree = noted(tree).await;
+        noted(tree.clone()).await;
     }
-    let _ = tokio::task::spawn_blocking(move || tree.kill_all()).await;
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(mut t) = tree.lock() {
+            t.kill_all();
+        }
+    })
+    .await;
     crate::child_env::kill_group(pid);
     let _ = child.kill().await;
     let _ = child.wait().await;
@@ -627,7 +676,15 @@ async fn converse(
                 "fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}),
         )
         .await?;
-    let said = answer_to(&watch, lines, wire, hello, HELLO_WAIT).await?;
+    let said = answer_to(
+        &watch,
+        lines,
+        wire,
+        hello,
+        HELLO_WAIT,
+        profile.required_mode,
+    )
+    .await?;
     if said["protocolVersion"].as_u64() != Some(1) {
         bail!("it speaks ACP version {}, not 1", said["protocolVersion"]);
     }
@@ -637,7 +694,7 @@ async fn converse(
             json!({"cwd": workdir.display().to_string(), "mcpServers": []}),
         )
         .await?;
-    let opened = answer_to(&watch, lines, wire, new, HELLO_WAIT).await?;
+    let opened = answer_to(&watch, lines, wire, new, HELLO_WAIT, profile.required_mode).await?;
     let session = opened["sessionId"]
         .as_str()
         .map(String::from)
@@ -662,9 +719,12 @@ async fn converse(
                 json!({"sessionId": session, "modelId": model}),
             )
             .await?;
-        // a harness that can't choose keeps its own
-        if let Err(e) = answer_to(&watch, lines, wire, set, HELLO_WAIT).await {
-            if format!("{e}") == "stopped" || format!("{e}").contains("time limit") {
+        // a harness that can't choose keeps its own — but only its own
+        // "no" is passed over: a stop, the time limit or a mode change ends
+        // the run here
+        if let Err(e) = answer_to(&watch, lines, wire, set, HELLO_WAIT, profile.required_mode).await
+        {
+            if e.downcast_ref::<Declined>().is_none() {
                 return Err(e);
             }
         }
@@ -678,6 +738,9 @@ async fn converse(
         )
         .await?;
     let mut reply = String::new();
+    // the last request Hearthloom refused: Codex offers no "no, go on" for
+    // a command or an edit, only an abort, so a refusal ends its turn
+    let mut refused: Option<String> = None;
     let ended = loop {
         let line = match watch.next_line(lines).await {
             Ok(line) => line,
@@ -689,10 +752,10 @@ async fn converse(
         if let Some(method) = message.get("method").and_then(|m| m.as_str()) {
             match message.get("id").cloned() {
                 Some(id) => {
-                    if let Err(e) =
-                        answer_request(&watch, task, wire, method, id, &message["params"]).await
-                    {
-                        break Err(e);
+                    match answer_request(&watch, task, wire, method, id, &message["params"]).await {
+                        Ok(Some(what)) => refused = Some(what),
+                        Ok(None) => {}
+                        Err(e) => break Err(e),
                     }
                 }
                 None => {
@@ -726,7 +789,10 @@ async fn converse(
             break match message["result"]["stopReason"].as_str().unwrap_or("") {
                 "end_turn" => Ok(()),
                 "refusal" => Err(anyhow!("it refused the task")),
-                "cancelled" => Err(anyhow!("it stopped before finishing")),
+                "cancelled" => Err(match refused.take() {
+                    Some(what) => anyhow!("{}", stopped_on_refusal(&what, &reply)),
+                    None => anyhow!("it stopped before finishing"),
+                }),
                 "max_tokens" | "max_turn_requests" => Err(anyhow!(
                     "it ran out of room before finishing ({})",
                     message["result"]["stopReason"].as_str().unwrap_or("")
@@ -769,6 +835,7 @@ async fn answer_to(
     wire: &mut Wire,
     id: u64,
     wait: Duration,
+    required_mode: Option<&str>,
 ) -> Result<Value> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
@@ -783,22 +850,47 @@ async fn answer_to(
                 wire.send(&json!({"jsonrpc": "2.0", "id": their,
                     "error": {"code": -32601, "message": "not supported"}}))
                     .await?;
+            } else if let Some(mode) = required_mode {
+                // the mode is held while waiting too (a model choice can
+                // come with a mode change)
+                let update = &message["params"]["update"];
+                if message["method"].as_str() == Some("session/update")
+                    && update["sessionUpdate"].as_str() == Some("current_mode_update")
+                {
+                    mode_held(&update["currentModeId"], mode, "switched to")?;
+                }
             }
             continue;
         }
         if message.get("id") == Some(&json!(id)) {
             if let Some(err) = message.get("error") {
-                bail!("{}", err["message"].as_str().unwrap_or("an error"));
+                return Err(anyhow::Error::new(Declined(
+                    err["message"].as_str().unwrap_or("an error").to_string(),
+                )));
             }
             return Ok(message.get("result").cloned().unwrap_or(Value::Null));
         }
     }
 }
 
+/// The agent answered a request with an error of its own (it declined it):
+/// the only failure of an optional step (choosing a model) that the run
+/// goes on after — a stop, the time limit or a mode change never is one.
+#[derive(Debug)]
+struct Declined(String);
+
+impl std::fmt::Display for Declined {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Declined {}
+
 /// What the agent asks of the client during the turn: a permission is
 /// decided by Hearthloom — within the run's deadline (the owner's answer can
 /// take minutes; a stop is seen by `tool_permission` itself) — and nothing
-/// else is offered.
+/// else is offered. Says which request it refused, if it refused one.
 async fn answer_request(
     watch: &Watch<'_>,
     task: &AgentTaskRow,
@@ -806,12 +898,12 @@ async fn answer_request(
     method: &str,
     id: Value,
     params: &Value,
-) -> Result<()> {
+) -> Result<Option<String>> {
     if method != "session/request_permission" {
-        return wire
-            .send(&json!({"jsonrpc": "2.0", "id": id,
-                "error": {"code": -32601, "message": "not supported"}}))
-            .await;
+        wire.send(&json!({"jsonrpc": "2.0", "id": id,
+            "error": {"code": -32601, "message": "not supported"}}))
+            .await?;
+        return Ok(None);
     }
     let (tool, input) = decided_as(&params["toolCall"]);
     let decided = tokio::time::timeout_at(
@@ -833,7 +925,42 @@ async fn answer_request(
     wire.send(&json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}))
         .await?;
     // a stop seen while the owner was asked ends the run now
-    watch.check()
+    watch.check()?;
+    Ok((!allowed).then(|| request_label(params, &tool)))
+}
+
+/// Why a run that ended its turn right after a refusal stopped, with what
+/// it had said by then (its words, cut short): the refusal ended the task,
+/// not a fault.
+fn stopped_on_refusal(what: &str, reply: &str) -> String {
+    let said = reply.trim();
+    let mut out =
+        format!("it stopped when its request ({what}) was refused: it ends its turn on a refusal");
+    if !said.is_empty() {
+        let cut: String = said.chars().take(REFUSAL_REPLY_CHARS).collect();
+        let more = if said.chars().count() > REFUSAL_REPLY_CHARS {
+            "…"
+        } else {
+            ""
+        };
+        out.push_str(&format!(". It had said: {cut}{more}"));
+    }
+    out
+}
+
+/// How much of what it had said a refusal's stop keeps.
+const REFUSAL_REPLY_CHARS: usize = 1500;
+
+/// A request named for the owner in one short line: its title, else the
+/// tool it was decided as.
+fn request_label(params: &Value, tool: &str) -> String {
+    let title = params["toolCall"]["title"].as_str().unwrap_or(tool);
+    let line: String = title
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(120)
+        .collect();
+    line.trim().to_string()
 }
 
 /// Keep the agent's reply as it streams (its message chunks only — its
