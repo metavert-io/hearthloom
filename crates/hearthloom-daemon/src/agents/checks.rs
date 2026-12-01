@@ -362,10 +362,12 @@ pub fn after_run(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, ok: bo
             continue;
         }
         match check {
-            Check::File { path } => {
+            Check::File { path, any_age } => {
+                // `any-age`: a file already there counts too
+                let since = if *any_age { None } else { made_at(state, task) };
                 let (passed, note) = match &folder {
                     Err(why) => (None, (*why).to_string()),
-                    Ok(dir) => match file_present(dir, path, made_at(state, task)) {
+                    Ok(dir) => match file_present(dir, path, since) {
                         None => (None, format!("{path} couldn't be read in time")),
                         Some(Ok(())) => (Some(true), format!("{path} is there")),
                         Some(Err(why)) => (Some(false), why),

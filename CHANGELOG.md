@@ -6,6 +6,16 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+### Added
+- **`check: file <path> any-age`.** A file check normally passes only for a
+  file written since the task was made, so a file an earlier run left
+  doesn't count. `any-age` lets a file already there count too, for work
+  whose right outcome can be "already fine, nothing to change" or tools
+  that keep a file's old date (unpacking an archive, `cp -p`, `rsync -a`).
+  A node older than this ignores `any-age` and keeps the stricter rule.
+
 ## 0.5.102 — 2026-11-30
 
 Agent recipes and checks, embers that bring recipes and skills, tool

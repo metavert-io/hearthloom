@@ -16184,7 +16184,7 @@ async fn orders_create(
 
 #[derive(Deserialize)]
 struct OrderChecksBody {
-    /// `file <path>` | `owner <question>`; empty drops them.
+    /// `file <path> [any-age]` | `owner <question>`; empty drops them.
     checks: Vec<String>,
 }
 

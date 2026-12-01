@@ -774,7 +774,10 @@ them. When a run ends well, its host answers each `file` check: a regular,
 non-empty file at that path inside the agent's working folder, links
 resolved and never out of it, written no earlier than the task was made (a
 file an earlier run left doesn't count), read in a child process within
-two seconds. A fetch task, or a harness with no working folder here,
+two seconds. `check: file <path> any-age` drops the last condition, for work
+whose right outcome can be "already fine, nothing to change", or tools that
+keep a file's old date (unpacking an archive, `cp -p`, `rsync -a`); a node
+older than 0.5.103 ignores `any-age` and keeps the stricter rule. A fetch task, or a harness with no working folder here,
 answers "can't be told". A procedure's file checks look in its agent's
 working folder too (`HEARTHLOOM_WORKDIR`), where it writes.
 

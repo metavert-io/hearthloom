@@ -408,7 +408,7 @@ function draftView(d) {
   const checks = (d.checks || []).map((c) => c.kind === "script"
     ? `<li>the script <code>${esc(c.path)}</code> at ${esc((c.commit || "").slice(0, 12))} passes — run in a sandbox that reads the folder, writes none of it, and has no network</li>`
     : c.kind === "file"
-    ? `<li>the file <code>${esc(c.path)}</code> is there, not empty, and written since the task was made, when it's done</li>`
+    ? `<li>the file <code>${esc(c.path)}</code> is there and not empty${c.any_age ? " (a file already there counts too)" : ", and written since the task was made"}, when it's done</li>`
     : `<li>you're asked: ${esc(c.question)}</li>`).join("");
   const order = d.order ? `<p class="meta">a standing order <b>${esc(d.order.name)}</b>${d.order.schedule
     ? `, ${esc(d.order.schedule.kind === "hours" ? `every ${d.order.schedule.every} hours`

@@ -69,8 +69,15 @@ pub struct Field {
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Check {
     /// A file the run must leave, non-empty, at this path inside its
-    /// working folder.
-    File { path: String },
+    /// working folder, written since the task was made unless `any_age`
+    /// (`check: file <path> any-age`: a file already there counts too, for
+    /// work whose right outcome can be "nothing to change"). An older node
+    /// ignores `any_age` and keeps the stricter rule.
+    File {
+        path: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        any_age: bool,
+    },
     /// A yes/no question the owner answers once the run is done.
     Owner { question: String },
     /// A script of the agent's repository, at the commit the owner names
@@ -81,16 +88,24 @@ pub enum Check {
 }
 
 impl Check {
-    /// Read one `check:` line's value (`file <path>` | `owner <question>` |
-    /// `script <path> @ <commit>`).
+    /// Read one `check:` line's value (`file <path> [any-age]` |
+    /// `owner <question>` | `script <path> @ <commit>`).
     pub fn parse(spec: &str) -> Result<Check> {
         let spec = spec.trim();
         let (kind, rest) = spec.split_once(char::is_whitespace).unwrap_or((spec, ""));
         let rest = rest.trim();
         match kind {
             "file" => {
-                check_relative_path(rest)?;
-                Ok(Check::File { path: rest.into() })
+                // a last word `any-age` lets a file already there count
+                let (path, any_age) = match rest.rsplit_once(char::is_whitespace) {
+                    Some((path, "any-age")) => (path.trim_end(), true),
+                    _ => (rest, false),
+                };
+                check_relative_path(path)?;
+                Ok(Check::File {
+                    path: path.into(),
+                    any_age,
+                })
             }
             "owner" => {
                 if rest.is_empty() || rest.chars().count() > 300 {
@@ -122,7 +137,7 @@ impl Check {
                 })
             }
             other => bail!(
-                "a check is `file <path>`, `owner <question>` or `script <path> @ <commit>`, not {other:?}"
+                "a check is `file <path> [any-age]`, `owner <question>` or `script <path> @ <commit>`, not {other:?}"
             ),
         }
     }
@@ -535,6 +550,50 @@ mod tests {
         ] {
             assert!(Check::parse(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn test_a_file_check_may_let_a_file_already_there_count() {
+        assert_eq!(
+            Check::parse("file report.md").unwrap(),
+            Check::File {
+                path: "report.md".into(),
+                any_age: false
+            }
+        );
+        assert_eq!(
+            Check::parse("file  reports/deps.md   any-age ").unwrap(),
+            Check::File {
+                path: "reports/deps.md".into(),
+                any_age: true
+            }
+        );
+        // only a last word of its own; a file named any-age is a path
+        assert_eq!(
+            Check::parse("file any-age").unwrap(),
+            Check::File {
+                path: "any-age".into(),
+                any_age: false
+            }
+        );
+        assert!(Check::parse("file ../x.md any-age").is_err());
+        assert!(Check::parse("file any-age any-age").is_ok());
+        // the wire keeps today's shape unless asked, and reads it back
+        let strict = serde_json::to_value(Check::parse("file a.md").unwrap()).unwrap();
+        assert_eq!(strict, serde_json::json!({"kind": "file", "path": "a.md"}));
+        let loose = serde_json::to_value(Check::parse("file a.md any-age").unwrap()).unwrap();
+        assert_eq!(
+            loose,
+            serde_json::json!({"kind": "file", "path": "a.md", "any_age": true})
+        );
+        let back: Check = serde_json::from_value(strict).unwrap();
+        assert_eq!(
+            back,
+            Check::File {
+                path: "a.md".into(),
+                any_age: false
+            }
+        );
     }
 
     #[test]
