@@ -1584,6 +1584,12 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
     if let Some(bridged) = super::tools::judge(state, task, tool) {
         return bridged;
     }
+    // an ACP harness's call where its profile says more than the kind it
+    // gives: refused outright, or a kind whose approval leaves the
+    // harness's own sandbox (acp.rs `judge`)
+    if let Some(acp) = super::acp::judge(state, task, tool) {
+        return acp;
+    }
     let base = super::classify_call(tool, input);
     let Some(agent) = task
         .agent_id

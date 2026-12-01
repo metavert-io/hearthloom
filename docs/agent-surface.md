@@ -649,7 +649,7 @@ All of these are the owner's (`require_owner`), off the ember read list,
 and in no key's table: no agent, ember, friend, peer or scoped key reaches
 them.
 
-## Agents through the Agent Client Protocol (Antigravity)
+## Agents through the Agent Client Protocol (Antigravity, Codex)
 
 An agent of harness `antigravity` runs Google's Gemini coding agent on this
 machine through the Agent Client Protocol (`agy acp --disable-telemetry
@@ -659,22 +659,93 @@ session lists), `timeout_secs`, `agy_path` (the program, if it isn't on
 the PATH). A run:
 
 - starts the agent in the working folder with a clean environment (none
-  of the run's secrets), in a session of its own, killed with everything
-  it started at every end;
+  of the run's secrets), in a session of its own;
 - opens one ACP session with no MCP servers, sends the preamble and the
   brief as one prompt, and keeps the agent's message chunks as the task's
   result (its thoughts and tool calls are not the result);
 - decides every `session/request_permission` with `tool_permission`
   under `acp:<kind>:<tool>`: the kind the agent gives the call decides
-  its class (`read`/`search`/`think` → read, `fetch` → web,
-  `edit`/`delete`/`move`/`execute` → files, anything else → other), and
-  the answer is the agent's own "allow once" or "reject once" option,
-  never an "always" one;
-- offers no file or terminal methods of the client's own.
+  its class (`read`/`search`/`think`/`edit`/`delete`/`move`/`execute` →
+  files, `fetch` → web, anything else → other), unless the harness's
+  profile says more (Codex, below), and the answer is the agent's own
+  "allow once" or "reject once" option, never an "always" one;
+- offers no file or terminal methods of the client's own;
+- ends the same way every time — its turn finished, a stop, the time
+  limit, a failure: `session/cancel`, its input closed, a few seconds'
+  grace, then everything it started is killed — what it started in
+  sessions of its own too (noted while it was alive, each with its own
+  group), then its own group — before it is waited on.
 
 Depth is **partial**: the agent reads files and runs its own hooks and
 settings without asking, so its tasks are tainted from the start and
 dispatch judges every kind of action it can take. There is no envelope.
+
+### Codex (OpenAI)
+
+An agent of harness `codex` runs OpenAI's Codex through
+`@agentclientprotocol/codex-acp`, a Node script that starts `codex
+app-server`. Hearthloom runs it only from a vetted, pinned install
+(daemon `agents/codex.rs`):
+
+- **Install**: `scripts/install-codex-acp.sh` downloads exactly
+  `@agentclientprotocol/codex-acp` 2.12.1 and `@openai/codex` 0.172.0 for
+  Apple silicon, checks each tarball's sha512, the sha256 of the two files
+  that run and the binary's signature (OpenAI's TeamIdentifier
+  `2DC432GLL2`), unpacks them into a read-only, versioned folder under
+  `~/.local/lib/hearthloom-codex/` (with `current` pointing at it), writes
+  the wrapper `codex-app-server` (the binary with `--strict-config`, so a
+  settings file Codex can't read stops it instead of falling back to its
+  defaults), creates `~/.codex-hearthloom` (mode 0700) with the vetted
+  `config.toml` if it has none, and prints the one sign-in command you run
+  yourself (`CODEX_HOME=… <codex> login --device-auth`). The sign-in is
+  kept in `~/.codex-hearthloom/auth.json`; Hearthloom only checks that it
+  exists.
+- **Config**: `workdir` (required), `timeout_secs`, `model` (Codex wants
+  the form `model[effort]`; a plain name is refused and Codex keeps its
+  default), and three paths you normally leave unset: `node_path` (else
+  the first of `/opt/homebrew/opt/node@22/bin/node`,
+  `/opt/homebrew/bin/node`, `/usr/local/bin/node`), `adapter_dir` (else
+  `~/.local/lib/hearthloom-codex/current`) and `codex_home` (else
+  `~/.codex-hearthloom`).
+- **Before every start** the adapter's script and the Codex binary are
+  hashed against the pinned versions and the wrapper's text is checked;
+  Codex's home must exist with its `config.toml` and hold no `.env`,
+  `rules` or `AGENTS.md`; the working folder must hold no `.codex` (looked
+  for without following a link — the adapter trusts every session's
+  folder, so a `.codex` there would bring its own rules, hooks and MCP
+  servers). Any of these failing refuses the run.
+- **Environment**: what any child may inherit plus exactly `CODEX_HOME`,
+  `CODEX_PATH` (the wrapper), `INITIAL_AGENT_MODE=read-only`,
+  `NO_BROWSER=1`, `CODEX_ACP_PROMPT_SUGGESTIONS=false` and
+  `CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED=1`. `CODEX_CONFIG`,
+  `DEFAULT_AUTH_REQUEST`, `MODEL_PROVIDER`, `APP_SERVER_LOGS`,
+  `CODEX_API_KEY` and `OPENAI_API_KEY` never reach it.
+- **Mode**: the session must open in Codex's `read-only` mode (every turn
+  asks the user, never Codex's automatic reviewer) or the run ends before
+  the task is sent; reporting another mode later ends it at once.
+- **What asks, what doesn't**: in that mode every file change, network
+  use and command outside Codex's sandbox comes back to Hearthloom. Other
+  commands run **without asking** inside Codex's read-only, no-network
+  sandbox, which can read any file your account can — their output goes to
+  OpenAI. Approving a command card runs that command **outside** the
+  sandbox, with network and write access, so `acp:execute:*` is decided as
+  `other` for Codex and the card says so. Codex's whole-turn permission
+  request (`acp:other:request_permissions`) is refused before any policy.
+- **Not available** on a hosted node (an agent's own program paths are
+  ignored there) or anywhere but an Apple silicon Mac.
+- **Still traffic you can't turn off**: Codex's account lookup at start, a
+  model-list refresh every few minutes, token refresh, and a hidden title
+  request after the first turn (the first 4,000 characters of the brief).
+  Transcripts are kept in `~/.codex-hearthloom/sessions/`.
+- **Not added**: Codex's optional deny-read permission profile (which
+  would keep folders such as `~/.hearthloom` and `~/.ssh` unreadable even
+  to unasked commands) needs a supervised test first.
+
+The Agents page's **test** lists each finding on its own line: Node, both
+files matching their pins, the wrapper, the adapter's own `--version`
+(run only when its script matched), Codex's home, and whether it is
+signed in. Updating Codex means vetting the new versions, then changing
+the pins in `codex.rs` and the install script together.
 
 ## Tool servers and skills in runs
 

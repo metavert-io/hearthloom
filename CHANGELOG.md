@@ -93,6 +93,27 @@ pin release tags, never a branch.
   to the older `HEARTHLOOM_REGISTRY_URL`, so nothing changes for a node
   that sets only that; a node can now add a public gallery without moving
   its updates or sign-in relays. The CLI's `--registry` takes `public` too.
+- **Codex (OpenAI) as an agent.** Add it on ☰ → Agents like Antigravity:
+  it runs on this Mac, in a folder you choose, through the Agent Client
+  Protocol. Hearthloom runs it only from a vetted install —
+  `scripts/install-codex-acp.sh` downloads exact versions of the adapter
+  and of OpenAI's Codex, checks their hashes and OpenAI's signature, makes
+  the files read-only, sets up Codex's own settings folder
+  (`~/.codex-hearthloom`) and prints the one sign-in command you run
+  yourself — and checks the files again before every run. Every file
+  change, network use and command outside Codex's sandbox asks you; other
+  commands run without asking inside Codex's read-only, no-network
+  sandbox, which can read any file your account can, so its tasks count as
+  having read outside words from the start. Approving one of its command
+  cards runs that command outside the sandbox, so it is decided as
+  "anything else" and the card says so. It never runs in a folder holding
+  a `.codex` folder, nor in any mode but Codex's read-only one. The Agents
+  page's test lists what it found, one line each, including whether
+  you're signed in. Not available on hosted nodes.
+- **Agents that speak the Agent Client Protocol end with everything they
+  started.** At the end of every run Hearthloom cancels the session, gives
+  the agent a few seconds, then kills every process it started — also
+  ones it started in sessions of their own, which used to outlive it.
 
 ## 0.5.102 — 2026-11-30
 

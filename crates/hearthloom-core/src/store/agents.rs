@@ -66,6 +66,7 @@ pub const HARNESSES: &[&str] = &[
     "hermes",
     "openclaw",
     "antigravity",
+    "codex",
     "internal",
 ];
 
@@ -435,6 +436,10 @@ const CONFIG_KEYS: &[&str] = &[
     "notes",
     "claude_path",
     "agy_path",
+    // Codex (daemon agents/codex.rs): Node, the vetted install, its home
+    "node_path",
+    "adapter_dir",
+    "codex_home",
     "timeout_secs",
     "areas",
 ];

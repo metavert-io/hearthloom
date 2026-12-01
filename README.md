@@ -341,17 +341,21 @@ set in `HEARTHLOOM_DASHBOARD_URL` (see Configuration).
 
 Ask answers questions; ask it to *do* something ("email Ada the summary",
 "tidy my downloads folder") and it hands a self-contained task to one of
-your agents — Claude Code or Antigravity (Gemini) on this Mac, Hermes, or OpenClaw — and shows a
+your agents — Claude Code, Antigravity (Gemini) or Codex (OpenAI) on this Mac, Hermes, or OpenClaw — and shows a
 card you can approve, follow and stop. ☰ → Agents (behind the vault)
 sets them up and sets the rules: for each kind of action (look things up,
 send messages, calendar, spend money, change files, use websites…)
 "do it", "ask me first" or "never", starting on "ask me first". After a
 task has read things you didn't write, every action asks you first,
 whatever you set (a switch on the same page turns that off). Hermes,
-OpenClaw and Antigravity count as having read such things from the moment they start, since
-Hearthloom can't see all they read. Antigravity runs through the Agent Client
-Protocol: every action it asks permission for is decided by your rules, and
-a refusal is answered with its own "reject once". Each agent reads your record through its own
+OpenClaw, Antigravity and Codex count as having read such things from the moment they start, since
+Hearthloom can't see all they read. Antigravity and Codex run through the Agent Client
+Protocol: every action they ask permission for is decided by your rules, and
+a refusal is answered with their own "reject once". Codex runs only from the vetted
+install `scripts/install-codex-acp.sh` makes, in its read-only mode: commands that stay
+inside its read-only, no-network sandbox run without asking (they can read any file your
+account can), and approving one that leaves the sandbox counts as "anything else" (see
+`docs/agent-surface.md`). Each agent reads your record through its own
 read-only key, limited to what you choose (everything but the vault, some
 life areas, sources and Projects, or nothing); a new agent starts with
 nothing — no key, and its tasks carry only your own words — until you

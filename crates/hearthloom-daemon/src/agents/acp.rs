@@ -1,8 +1,9 @@
 //! THE ACP BRIDGE (0.5.102): a harness that speaks the Agent Client
 //! Protocol (JSON-RPC over stdio — `initialize`, `session/new`,
 //! `session/prompt`, the agent asking `session/request_permission`), run
-//! with Hearthloom as the client. First profile: Antigravity's `agy acp`
-//! (Google's Gemini agent).
+//! with Hearthloom as the client. Profiles: Antigravity's `agy acp`
+//! (Google's Gemini agent) and Codex (OpenAI's, codex.rs — only from its
+//! vetted, pinned install).
 //!
 //! What it holds, and what it doesn't — depth PARTIAL (the catalog):
 //! - every permission the agent asks for is decided by `tool_permission`
@@ -19,10 +20,23 @@
 //!   session gets no MCP servers: nothing of the record or the tool bridge
 //!   reaches it yet;
 //! - the process starts with a clean environment (`child_env::inherited()`
-//!   — never a run's secrets), in the agent's working folder, a session of
-//!   its own, with the harness's own sandbox flag; it is killed with
+//!   plus only what its profile adds — never a run's secrets, never a name
+//!   the profile forbids), in the agent's working folder, a session of its
+//!   own, with the harness's own sandbox flag; it is killed with
 //!   everything it started at every end (a stop, the time limit, the end of
-//!   the turn).
+//!   the turn) — THE END SEQUENCE (`end`): `session/cancel`, its input
+//!   closed, a few seconds' grace, then every descendant noted while it was
+//!   alive is killed with its own group (`child_env::Descendants`: a harness
+//!   can start commands in sessions of their own, which `kill_group`
+//!   misses), then its group, before it is waited on;
+//! - a profile can require a session MODE (`required_mode`: the run ends
+//!   before the prompt unless `session/new` reports it, and as soon as the
+//!   agent reports another), refuse a working folder holding certain
+//!   entries (`refused_entries`, looked for without following a link, in a
+//!   child process), decide kinds whose approval runs OUTSIDE the harness's
+//!   own sandbox as `other` with a note on the card (`unsandboxed_kinds`),
+//!   and refuse some calls before any policy (`refused_tools`) — all in
+//!   `judge`, which `envelope::judge` asks first.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -35,24 +49,88 @@ use hearthloom_core::store::{AgentRow, AgentTaskRow};
 
 use crate::AppState;
 
-/// How one ACP harness is started.
+/// How one ACP harness is started and held.
 pub struct Profile {
-    /// Its program, found on the PATH (or the agent's `path_key` setting).
-    pub program: &'static str,
-    pub args: &'static [&'static str],
-    /// The config key that names the program by its absolute path.
-    pub path_key: &'static str,
-    /// What the Agents page calls it.
+    /// What the Agents page and its errors call it.
     pub label: &'static str,
+    pub launch: Launch,
+    /// The session mode the agent must report after `session/new` (and
+    /// keep): the run ends before the prompt otherwise. None: any.
+    pub required_mode: Option<&'static str>,
+    /// Entries in the working folder that refuse the run (each looked for
+    /// without following a link).
+    pub refused_entries: &'static [&'static str],
+    /// Kinds whose approval runs the call OUTSIDE the harness's own
+    /// sandbox: decided as `other`, with `unsandboxed_note` on the card.
+    pub unsandboxed_kinds: &'static [&'static str],
+    pub unsandboxed_note: &'static str,
+    /// Tool names (the part after the kind, compared without case or
+    /// punctuation) refused before any policy, whatever kind they come with.
+    pub refused_tools: &'static [&'static str],
+    /// Environment names the harness is never given, whatever adds them.
+    pub forbidden_env: &'static [&'static str],
+}
+
+/// How its process is started.
+pub enum Launch {
+    /// A program found on the PATH (or by the agent's `path_key` setting,
+    /// an absolute path), with fixed arguments.
+    OnPath {
+        program: &'static str,
+        args: &'static [&'static str],
+        path_key: &'static str,
+    },
+    /// Codex: Node by its absolute path running the adapter's script, from
+    /// the vetted install only (codex.rs).
+    PinnedCodex(&'static super::codex::Pins),
+}
+
+/// What starts one run: the program (an absolute path), its arguments and
+/// what its environment gets on top of `child_env::inherited()`.
+pub struct Start {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
 }
 
 /// Antigravity's ACP server: no telemetry, its terminal sandbox on, never
 /// its "skip permissions" flag.
 pub const ANTIGRAVITY: Profile = Profile {
-    program: "agy",
-    args: &["acp", "--disable-telemetry", "--sandbox"],
-    path_key: "agy_path",
     label: "Antigravity",
+    launch: Launch::OnPath {
+        program: "agy",
+        args: &["acp", "--disable-telemetry", "--sandbox"],
+        path_key: "agy_path",
+    },
+    required_mode: None,
+    refused_entries: &[],
+    unsandboxed_kinds: &[],
+    unsandboxed_note: "",
+    refused_tools: &[],
+    forbidden_env: &[],
+};
+
+/// Codex (OpenAI) through `@agentclientprotocol/codex-acp`, from the vetted
+/// install only (codex.rs). Its read-only mode is required: a missing or
+/// misspelled one falls back to "Auto review", where a model approves
+/// escalations in the owner's place. A `.codex` folder in the working
+/// folder would be loaded as trusted settings (the adapter trusts every
+/// session's folder) — rules that skip approval, hooks, MCP servers — so it
+/// refuses the run. In this mode Codex runs ordinary commands unasked
+/// inside its read-only, no-network sandbox and asks only to leave it:
+/// approving a command card runs that command unsandboxed, so `execute` is
+/// decided as `other`. Its whole-turn permission requests are never granted
+/// (the profile's config turns that tool off; refused if it comes anyway).
+pub const CODEX: Profile = Profile {
+    label: "Codex",
+    launch: Launch::PinnedCodex(&super::codex::PINS),
+    required_mode: Some(super::codex::MODE),
+    refused_entries: &[".codex"],
+    unsandboxed_kinds: &["execute"],
+    unsandboxed_note: "approving this runs the command outside Codex's sandbox, with network \
+                       access and write access everywhere your account can write",
+    refused_tools: &["request_permissions"],
+    forbidden_env: super::codex::FORBIDDEN_ENV,
 };
 
 /// A line from the agent is at most this long (a reply chunk, a tool call).
@@ -63,11 +141,11 @@ const HELLO_WAIT: Duration = Duration::from_secs(60);
 
 /// The program to run: the agent's setting (an absolute path), else the
 /// PATH and the usual places a launchd daemon's short PATH leaves out.
-pub fn find_program(agent: &AgentRow, profile: &Profile) -> Result<PathBuf> {
+pub fn find_program(agent: &AgentRow, program: &str, path_key: &str) -> Result<PathBuf> {
     // a hosted node runs only what it was set up with: an agent's own path
     // to a program is ignored there, as Claude Code's is (`find_claude`)
     let named = if crate::registry_client::unreviewed_install_allowed() {
-        agent.config[profile.path_key].as_str()
+        agent.config[path_key].as_str()
     } else {
         None
     };
@@ -87,14 +165,126 @@ pub fn find_program(agent: &AgentRow, profile: &Profile) -> Result<PathBuf> {
     dirs.push("/opt/homebrew/bin".into());
     dirs.push("/usr/local/bin".into());
     dirs.into_iter()
-        .map(|d| d.join(profile.program))
+        .map(|d| d.join(program))
         .find(|p| p.is_file())
-        .ok_or_else(|| {
-            anyhow!(
-                "{} isn't installed where Hearthloom can find it",
-                profile.program
-            )
-        })
+        .ok_or_else(|| anyhow!("{program} isn't installed where Hearthloom can find it"))
+}
+
+/// What starts this agent's run on `profile`.
+pub async fn start_for(agent: &AgentRow, profile: &Profile) -> Result<Start> {
+    match &profile.launch {
+        Launch::OnPath {
+            program,
+            args,
+            path_key,
+        } => Ok(Start {
+            program: find_program(agent, program, path_key)?,
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: Vec::new(),
+        }),
+        Launch::PinnedCodex(pins) => super::codex::start(agent, pins).await,
+    }
+}
+
+/// The environment a run's process gets: what a child may inherit
+/// (`inherited`, `child_env::inherited()`) plus what its profile adds —
+/// never a name the profile forbids, whichever of the two holds it.
+pub fn run_env(
+    inherited: Vec<(String, String)>,
+    added: &[(String, String)],
+    forbidden: &[&str],
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = inherited
+        .into_iter()
+        .filter(|(k, _)| !added.iter().any(|(a, _)| a == k))
+        .collect();
+    env.extend(added.iter().cloned());
+    env.retain(|(k, _)| !forbidden.contains(&k.as_str()));
+    env
+}
+
+/// Is there anything at `path` — a file, a folder, a link (never followed,
+/// even one to nowhere)? Asked in a child process given two seconds (the
+/// path can be on a mount that stopped answering — `mount_alive`): None
+/// when it can't be told. Blocking.
+pub fn present(path: &std::path::Path) -> Option<bool> {
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .args(["-c", "test -e \"$1\" || test -L \"$1\"", "sh"])
+        .arg(path)
+        .env_clear()
+        .envs(crate::child_env::inherited());
+    match crate::child_env::run_within(command, None, Duration::from_secs(2)) {
+        Ok(out) => match out.status.code() {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// How a call an ACP harness asks about is judged where its profile says
+/// more than its kind (`classify_tool`'s `acp:` arm): refused outright
+/// (`refused_tools`), or a kind whose approval runs outside the harness's
+/// sandbox — decided as `other`, the card saying so (`unsandboxed_kinds`).
+/// None: by its kind alone. A call whose agent or harness can't be read is
+/// `other` (fail closed). `envelope::judge` asks this first.
+pub fn judge(
+    state: &AppState,
+    task: &AgentTaskRow,
+    tool: &str,
+) -> Option<super::envelope::Judgement> {
+    let rest = tool.strip_prefix("acp:")?;
+    let profile = task
+        .agent_id
+        .as_deref()
+        .and_then(|id| state.store.agent(id).ok().flatten())
+        .and_then(|a| super::harness_of(&a))
+        .and_then(|h| h.acp);
+    let Some(profile) = profile else {
+        return Some(super::envelope::Judgement {
+            classes: vec!["other"],
+            why: Some("Hearthloom couldn't read which harness asked".into()),
+            refuse: None,
+        });
+    };
+    let (kind, name) = rest.split_once(':').unwrap_or((rest, ""));
+    judge_with(profile, kind, name)
+}
+
+/// `judge` for a known profile: the call's kind and tool name as decided
+/// (`decided_as`).
+pub fn judge_with(profile: &Profile, kind: &str, name: &str) -> Option<super::envelope::Judgement> {
+    let squash = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    if profile
+        .refused_tools
+        .iter()
+        .any(|t| squash(t) == squash(name))
+    {
+        return Some(super::envelope::Judgement {
+            classes: vec!["other"],
+            why: None,
+            refuse: Some(format!(
+                "{} asked for wider permissions for the rest of its turn, which Hearthloom never \
+                 grants: it would let later actions skip asking",
+                profile.label
+            )),
+        });
+    }
+    if profile.unsandboxed_kinds.contains(&kind) {
+        return Some(super::envelope::Judgement {
+            classes: vec!["other"],
+            why: Some(profile.unsandboxed_note.to_string()),
+            refuse: None,
+        });
+    }
+    None
 }
 
 /// What a permission request is decided as: `acp:<kind>:<tool>` (the kind
@@ -213,6 +403,58 @@ impl Watch<'_> {
     }
 }
 
+/// How long `session/cancel` may take to write at the end of a run.
+const CANCEL_WAIT: Duration = Duration::from_secs(2);
+/// How long a harness is given to end by itself once its input is closed,
+/// before everything it started is killed.
+const GRACE: Duration = Duration::from_secs(3);
+
+/// Why the working folder refuses the run, if it does: not there or not
+/// answering (`mount_alive`, a child process), or holding an entry the
+/// profile refuses (`present`, a child process, never following a link).
+/// Blocking. (Err: whether the folder itself is there, and why.)
+fn folder_state(
+    dir: &std::path::Path,
+    refused: &[&str],
+    label: &str,
+) -> std::result::Result<(), (bool, String)> {
+    if !(crate::virtual_source::mount_alive(dir) && dir.is_dir()) {
+        return Err((
+            false,
+            format!(
+                "the working folder {} isn't there or doesn't answer",
+                dir.display()
+            ),
+        ));
+    }
+    for name in refused {
+        match present(&dir.join(name)) {
+            Some(false) => {}
+            Some(true) => {
+                return Err((
+                    true,
+                    format!(
+                        "the working folder {} holds {name}, which {label} would load as its own \
+                         trusted settings — remove it, or choose another folder",
+                        dir.display()
+                    ),
+                ))
+            }
+            None => {
+                return Err((
+                    true,
+                    format!(
+                        "couldn't tell whether the working folder {} holds {name}, so {label} \
+                         isn't started there",
+                        dir.display()
+                    ),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Run one task on an ACP harness and return the agent's reply.
 pub async fn run(
     state: &AppState,
@@ -222,27 +464,27 @@ pub async fn run(
 ) -> Result<String> {
     let workdir = super::workdir(&agent.config)
         .ok_or_else(|| anyhow!("choose a working folder for {}", agent.name))?;
-    // probed in a child process first: a folder on a mount that stopped
+    // probed in child processes first: a folder on a mount that stopped
     // answering would hold a thread for good (`mount_alive`)
     let probe = workdir.clone();
-    let alive = tokio::task::spawn_blocking(move || {
-        crate::virtual_source::mount_alive(&probe) && probe.is_dir()
-    })
-    .await
-    .unwrap_or(false);
-    if !alive {
-        bail!(
-            "the working folder {} isn't there or doesn't answer",
-            workdir.display()
-        );
+    let (refused, label) = (profile.refused_entries, profile.label);
+    let folder = tokio::task::spawn_blocking(move || folder_state(&probe, refused, label))
+        .await
+        .unwrap_or_else(|_| Err((false, "the working folder couldn't be looked at".into())));
+    if let Err((_, why)) = folder {
+        bail!("{why}");
     }
-    let program = find_program(agent, profile)?;
-    let mut command = tokio::process::Command::new(&program);
+    let start = start_for(agent, profile).await?;
+    let mut command = tokio::process::Command::new(&start.program);
     command
-        .args(profile.args)
+        .args(&start.args)
         .current_dir(&workdir)
         .env_clear()
-        .envs(crate::child_env::inherited())
+        .envs(run_env(
+            crate::child_env::inherited(),
+            &start.env,
+            profile.forbidden_env,
+        ))
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
@@ -251,28 +493,33 @@ pub async fn run(
     let mut child = command
         .spawn()
         .with_context(|| format!("couldn't start {}", profile.label))?;
-    let pid = child.id();
-    let result = converse(state, agent, task, &mut child, &workdir).await;
-    // whatever happened, it and everything it started end now — signalled
-    // before it is waited on (child_env::kill_group)
-    crate::child_env::kill_group(pid);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        end(&mut child, None, None).await;
+        bail!("couldn't talk to {}", profile.label);
+    };
+    let mut lines = read_lines(stdout);
+    let mut wire = Wire { stdin, next_id: 1 };
+    let mut session = None;
+    let result = converse(
+        state,
+        agent,
+        task,
+        profile,
+        &mut wire,
+        &mut lines,
+        &mut session,
+        &workdir,
+    )
+    .await;
+    // whatever happened, it and everything it started end now
+    end(&mut child, Some(wire), session.as_deref()).await;
     result
 }
 
-async fn converse(
-    state: &AppState,
-    agent: &AgentRow,
-    task: &AgentTaskRow,
-    child: &mut tokio::process::Child,
-    workdir: &std::path::Path,
-) -> Result<String> {
-    let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
-    let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
-    // ONE reader, never cancelled: whole lines (each at most LINE_BYTES)
-    // into a bounded queue — it stops reading while the queue is full
-    let (tx, mut lines) = tokio::sync::mpsc::channel::<String>(64);
+/// ONE reader, never cancelled: whole lines (each at most LINE_BYTES) into
+/// a bounded queue — it stops reading while the queue is full.
+fn read_lines(stdout: tokio::process::ChildStdout) -> tokio::sync::mpsc::Receiver<String> {
+    let (tx, lines) = tokio::sync::mpsc::channel::<String>(64);
     tokio::spawn(async move {
         use tokio::io::AsyncReadExt;
         let mut reader = BufReader::new(stdout);
@@ -296,7 +543,69 @@ async fn converse(
             }
         }
     });
-    let mut wire = Wire { stdin, next_id: 1 };
+    lines
+}
+
+/// THE END SEQUENCE, at every end of a run (its turn ended, a stop, the
+/// time limit, a failure): what it started is noted while it is alive;
+/// the session is cancelled and its input closed (an ACP agent then ends
+/// on its own); a few seconds' grace, noting again meanwhile — a harness
+/// that starts commands in sessions of their own (Codex) leaves them
+/// orphaned when it ends, and only what was noted before finds them; then
+/// every descendant noted, and its own group, is killed
+/// (`Descendants::kill_all`), then its group (`kill_group`) — all BEFORE it
+/// is waited on (`kill_group`'s rule).
+async fn end(child: &mut tokio::process::Child, wire: Option<Wire>, session: Option<&str>) {
+    let pid = child.id();
+    // each look runs `ps` off the runtime (a lost look keeps nothing: it
+    // only panics if the system can't start a thread)
+    let noted = |mut tree: crate::child_env::Descendants| async move {
+        tokio::task::spawn_blocking(move || {
+            tree.note();
+            tree
+        })
+        .await
+        .unwrap_or_else(|_| crate::child_env::Descendants::new(pid))
+    };
+    let mut tree = noted(crate::child_env::Descendants::new(pid)).await;
+    if let Some(mut wire) = wire {
+        if let Some(session) = session {
+            let _ = tokio::time::timeout(
+                CANCEL_WAIT,
+                wire.send(&json!({"jsonrpc": "2.0", "method": "session/cancel",
+                    "params": {"sessionId": session}})),
+            )
+            .await;
+        }
+        // its input closed
+        drop(wire);
+    }
+    let until = tokio::time::Instant::now() + GRACE;
+    while tokio::time::Instant::now() < until {
+        // ended (or not a child to ask about): no more waiting
+        if !matches!(crate::child_env::ended_unreaped(pid), Ok(false)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        tree = noted(tree).await;
+    }
+    let _ = tokio::task::spawn_blocking(move || tree.kill_all()).await;
+    crate::child_env::kill_group(pid);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn converse(
+    state: &AppState,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    profile: &Profile,
+    wire: &mut Wire,
+    lines: &mut tokio::sync::mpsc::Receiver<String>,
+    session_out: &mut Option<String>,
+    workdir: &std::path::Path,
+) -> Result<String> {
     let limit = Duration::from_secs(
         agent.config["timeout_secs"]
             .as_u64()
@@ -318,7 +627,7 @@ async fn converse(
                 "fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}),
         )
         .await?;
-    let said = answer_to(&watch, &mut lines, &mut wire, hello, HELLO_WAIT).await?;
+    let said = answer_to(&watch, lines, wire, hello, HELLO_WAIT).await?;
     if said["protocolVersion"].as_u64() != Some(1) {
         bail!("it speaks ACP version {}, not 1", said["protocolVersion"]);
     }
@@ -328,10 +637,21 @@ async fn converse(
             json!({"cwd": workdir.display().to_string(), "mcpServers": []}),
         )
         .await?;
-    let session = answer_to(&watch, &mut lines, &mut wire, new, HELLO_WAIT).await?["sessionId"]
+    let opened = answer_to(&watch, lines, wire, new, HELLO_WAIT).await?;
+    let session = opened["sessionId"]
         .as_str()
         .map(String::from)
         .ok_or_else(|| anyhow!("it opened no session"))?;
+    *session_out = Some(session.clone());
+    // THE MODE IT MUST BE IN, before anything is sent: a missing or other
+    // mode ends the run here (fail closed)
+    if let Some(mode) = profile.required_mode {
+        mode_held(
+            &opened["modes"]["currentModeId"],
+            mode,
+            "opened its session in",
+        )?;
+    }
     if let Some(model) = agent.config["model"]
         .as_str()
         .filter(|m| !m.trim().is_empty())
@@ -343,7 +663,7 @@ async fn converse(
             )
             .await?;
         // a harness that can't choose keeps its own
-        if let Err(e) = answer_to(&watch, &mut lines, &mut wire, set, HELLO_WAIT).await {
+        if let Err(e) = answer_to(&watch, lines, wire, set, HELLO_WAIT).await {
             if format!("{e}") == "stopped" || format!("{e}").contains("time limit") {
                 return Err(e);
             }
@@ -359,7 +679,7 @@ async fn converse(
         .await?;
     let mut reply = String::new();
     let ended = loop {
-        let line = match watch.next_line(&mut lines).await {
+        let line = match watch.next_line(lines).await {
             Ok(line) => line,
             Err(e) => break Err(e),
         };
@@ -370,15 +690,26 @@ async fn converse(
             match message.get("id").cloned() {
                 Some(id) => {
                     if let Err(e) =
-                        answer_request(&watch, task, &mut wire, method, id, &message["params"])
-                            .await
+                        answer_request(&watch, task, wire, method, id, &message["params"]).await
                     {
                         break Err(e);
                     }
                 }
                 None => {
                     if method == "session/update" {
-                        note_update(&message["params"]["update"], &mut reply);
+                        let update = &message["params"]["update"];
+                        // a profile's mode is kept for the whole turn: the
+                        // agent reporting another ends the run at once
+                        if let Some(mode) = profile.required_mode {
+                            if update["sessionUpdate"].as_str() == Some("current_mode_update") {
+                                if let Err(e) =
+                                    mode_held(&update["currentModeId"], mode, "switched to")
+                                {
+                                    break Err(e);
+                                }
+                            }
+                        }
+                        note_update(update, &mut reply);
                     }
                 }
             }
@@ -404,21 +735,29 @@ async fn converse(
             };
         }
     };
-    if let Err(e) = ended {
-        // a stop or the time limit: the agent is told, briefly, before the
-        // process is ended (`run`)
-        let _ = wire
-            .send(&json!({"jsonrpc": "2.0", "method": "session/cancel",
-                "params": {"sessionId": session}}))
-            .await;
-        return Err(e);
-    }
+    // a stop or the time limit: the agent is told, briefly, before the
+    // process is ended (`end`, which cancels the session first)
+    ended?;
     let reply = reply.trim();
     Ok(if reply.is_empty() {
         "(it finished without a reply)".to_string()
     } else {
         reply.chars().take(RESULT_CHARS).collect()
     })
+}
+
+/// Err unless `reported` is the mode `want` — a missing one too (fail
+/// closed: an ACP agent that can't take the mode asked for may fall back to
+/// a looser one without saying so).
+fn mode_held(reported: &Value, want: &str, did: &str) -> Result<()> {
+    match reported.as_str() {
+        Some(m) if m == want => Ok(()),
+        Some(m) => bail!(
+            "it {did} the mode {:?}, not {want:?}, so Hearthloom ended the run",
+            m.chars().take(64).collect::<String>()
+        ),
+        None => bail!("it reported no mode, not {want:?}, so Hearthloom ended the run"),
+    }
 }
 
 /// Wait for the answer to request `id` (answering what the agent asks
@@ -510,32 +849,64 @@ fn note_update(update: &Value, reply: &mut String) {
 }
 
 /// Is the harness here, as this agent is set up? (The Agents page's test.)
+/// `lines`: each finding in plain words, for a harness that has more than
+/// a program to find (Codex: its pinned files, its home, its sign-in).
 pub async fn check(agent: &AgentRow, profile: &Profile) -> Value {
     let workdir = super::workdir(&agent.config);
-    let workdir_ok = workdir.as_ref().is_some_and(|w| w.is_dir());
-    let version = match find_program(agent, profile) {
-        Ok(path) => tokio::process::Command::new(path)
-            .arg("--version")
-            .env_clear()
-            .envs(crate::child_env::inherited())
-            .output()
-            .await
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()),
-        Err(_) => None,
+    // looked at in child processes, as a run does (`folder_state`)
+    let folder = match workdir.clone() {
+        None => Err((false, "choose a working folder".to_string())),
+        Some(dir) => {
+            let (refused, label) = (profile.refused_entries, profile.label);
+            tokio::task::spawn_blocking(move || folder_state(&dir, refused, label))
+                .await
+                .unwrap_or_else(|_| Err((false, "the working folder couldn't be looked at".into())))
+        }
     };
-    let error = match (&workdir, workdir_ok, &version) {
-        (None, _, _) => Some("choose a working folder".to_string()),
-        (Some(dir), false, _) => Some(format!(
-            "the working folder {} doesn't exist",
-            dir.display()
-        )),
-        (_, _, None) => Some(format!(
-            "{} isn't installed where Hearthloom can find it",
-            profile.label
-        )),
-        _ => None,
+    let workdir_ok = match &folder {
+        Ok(()) => true,
+        Err((there, _)) => *there,
     };
-    json!({"ok": error.is_none(), "version": version, "workdir_ok": workdir_ok, "error": error})
+    let folder_error = folder.err().map(|(_, why)| why);
+    match &profile.launch {
+        Launch::OnPath {
+            program, path_key, ..
+        } => {
+            let version = match find_program(agent, program, path_key) {
+                Ok(path) => tokio::process::Command::new(path)
+                    .arg("--version")
+                    .env_clear()
+                    .envs(crate::child_env::inherited())
+                    .output()
+                    .await
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()),
+                Err(_) => None,
+            };
+            let error = folder_error.or_else(|| {
+                version.is_none().then(|| {
+                    format!(
+                        "{} isn't installed where Hearthloom can find it",
+                        profile.label
+                    )
+                })
+            });
+            json!({"ok": error.is_none(), "version": version, "workdir_ok": workdir_ok, "error": error})
+        }
+        Launch::PinnedCodex(pins) => {
+            let (_, version, found) = super::codex::check(agent, pins).await;
+            let mut lines: Vec<String> = Vec::new();
+            match (&workdir, &folder_error) {
+                (_, Some(why)) => lines.push(why.clone()),
+                (Some(dir), None) => lines.push(format!("working folder: {}", dir.display())),
+                (None, None) => {}
+            }
+            let first_bad = found.iter().find(|l| !l.ok).map(|l| l.text.clone());
+            lines.extend(found.into_iter().map(|l| l.text));
+            let error = folder_error.or(first_bad);
+            json!({"ok": error.is_none(), "version": version, "workdir_ok": workdir_ok,
+                   "error": error, "lines": lines})
+        }
+    }
 }

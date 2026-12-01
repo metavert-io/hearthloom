@@ -29,6 +29,7 @@ pub mod checks;
 pub mod claude_code;
 pub mod claude_pool;
 pub mod clearance;
+pub mod codex;
 #[cfg(test)]
 mod contribution_tests;
 pub mod coordination;
@@ -95,6 +96,10 @@ pub struct Harness {
     pub local_folder: bool,
     /// What runs a task on it.
     pub bridge: &'static dyn HarnessBridge,
+    /// It speaks the Agent Client Protocol: how it is started and held
+    /// (acp.rs — its mode, the folder entries and calls it refuses, the
+    /// kinds whose approval leaves its sandbox).
+    pub acp: Option<&'static acp::Profile>,
 }
 
 impl Harness {
@@ -244,21 +249,34 @@ impl HarnessBridge for OpenClawBridge {
     }
 }
 
-struct AntigravityBridge;
-impl HarnessBridge for AntigravityBridge {
+/// Every ACP harness: the profile its catalog entry names (`Harness::acp`).
+struct AcpBridge;
+impl HarnessBridge for AcpBridge {
     fn run<'a>(
         &'a self,
         run: BridgeRun<'a>,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
     {
-        Box::pin(acp::run(run.state, run.agent, run.task, &acp::ANTIGRAVITY))
+        Box::pin(async move {
+            let profile = harness_of(run.agent)
+                .and_then(|h| h.acp)
+                .ok_or_else(|| anyhow!("{} has no ACP profile", run.agent.harness))?;
+            acp::run(run.state, run.agent, run.task, profile).await
+        })
     }
 
     fn check<'a>(
         &'a self,
         agent: &'a AgentRow,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
-        Box::pin(acp::check(agent, &acp::ANTIGRAVITY))
+        Box::pin(async move {
+            match harness_of(agent).and_then(|h| h.acp) {
+                Some(profile) => acp::check(agent, profile).await,
+                None => {
+                    json!({"ok": false, "error": format!("{} has no ACP profile", agent.harness)})
+                }
+            }
+        })
     }
 }
 
@@ -288,6 +306,7 @@ pub const CATALOG: &[Harness] = &[
         stop_reach: None,
         local_folder: true,
         bridge: &ClaudeCodeBridge,
+        acp: None,
     },
     Harness {
         id: "hermes",
@@ -306,6 +325,7 @@ pub const CATALOG: &[Harness] = &[
         ),
         local_folder: false,
         bridge: &HermesBridge,
+        acp: None,
     },
     Harness {
         id: "openclaw",
@@ -325,6 +345,7 @@ pub const CATALOG: &[Harness] = &[
         ),
         local_folder: false,
         bridge: &OpenClawBridge,
+        acp: None,
     },
     // THE ACP BRIDGE (acp.rs): Hearthloom is the client of an agent that
     // speaks the Agent Client Protocol. Partial: every permission it asks for
@@ -344,7 +365,34 @@ pub const CATALOG: &[Harness] = &[
         reports_later: false,
         stop_reach: None,
         local_folder: true,
-        bridge: &AntigravityBridge,
+        bridge: &AcpBridge,
+        acp: Some(&acp::ANTIGRAVITY),
+    },
+    // Codex (OpenAI) through the same bridge, from its vetted install only
+    // (codex.rs). Partial like Antigravity: in its required read-only mode
+    // it runs ordinary commands unasked inside its own read-only, no-network
+    // sandbox — which can read any file the account can — and asks only for
+    // edits, network use and leaving the sandbox (decided as `other`).
+    Harness {
+        id: "codex",
+        label: "Codex (OpenAI)",
+        depth: "partial",
+        runs: "on this Mac, in a folder you choose",
+        good_for: &["read", "files"],
+        blurb:
+            "OpenAI's Codex coding agent, through the Agent Client Protocol, from a vetted install \
+                (scripts/install-codex-acp.sh). Every file change, network use and command outside \
+                its sandbox comes back to Hearthloom; other commands run without asking inside \
+                Codex's read-only, no-network sandbox, which can read any file your account can — \
+                so its tasks count as having read outside words from the start, and every action \
+                asks you first.",
+        envelope: false,
+        account_pool: false,
+        reports_later: false,
+        stop_reach: None,
+        local_folder: true,
+        bridge: &AcpBridge,
+        acp: Some(&acp::CODEX),
     },
 ];
 
@@ -2115,7 +2163,14 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
         detail["classes"] = json!(classes);
     }
     if let Some(why) = &judgement.why {
-        detail["envelope"] = json!(why);
+        // an ACP harness has no envelope: what its profile says of the call
+        // (acp.rs `judge`) is the harness's note, never "its envelope"
+        let key = if tool.starts_with("acp:") {
+            "harness"
+        } else {
+            "envelope"
+        };
+        detail[key] = json!(why);
     }
     // what the envelope forbids outright is refused before any policy
     if let Some(why) = judgement.refuse {

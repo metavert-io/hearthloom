@@ -30,7 +30,7 @@ const INHERITED: &[&str] = &[
     "SSH_AUTH_SOCK",
 ];
 
-fn allowed(name: &str) -> bool {
+pub(crate) fn allowed(name: &str) -> bool {
     INHERITED.contains(&name) || name.starts_with("LC_")
 }
 
@@ -151,6 +151,163 @@ pub fn ended_unreaped(pid: Option<u32>) -> std::io::Result<bool> {
     {
         let _ = pid;
         Err(std::io::Error::other("can't ask without waiting here"))
+    }
+}
+
+/// One process as `ps` lists it: its id, its parent's, its group's, and
+/// when it started — a pid seen again is the same process only with the
+/// same start (an id can be given to a new process once the old one is
+/// gone).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: i32,
+    pub ppid: i32,
+    pub pgid: i32,
+    pub started: String,
+}
+
+/// Every process on the machine, read by `ps` in a child within a few
+/// seconds (`run_within`: never on a thread that can be held). None when it
+/// can't be read.
+pub fn process_table() -> Option<Vec<Proc>> {
+    let mut command = std::process::Command::new("/bin/ps");
+    command
+        .args([
+            "-A", "-o", "pid=", "-o", "ppid=", "-o", "pgid=", "-o", "lstart=",
+        ])
+        .env_clear()
+        .envs(inherited())
+        // one spelling of the start time, whatever the owner's locale
+        .env("LC_ALL", "C");
+    let out = run_within(command, None, std::time::Duration::from_secs(3)).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(parse_table(&String::from_utf8_lossy(&out.stdout)))
+}
+
+fn parse_table(text: &str) -> Vec<Proc> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            let pid = words.next()?.parse().ok()?;
+            let ppid = words.next()?.parse().ok()?;
+            let pgid = words.next()?.parse().ok()?;
+            let started = words.collect::<Vec<_>>().join(" ");
+            Some(Proc {
+                pid,
+                ppid,
+                pgid,
+                started,
+            })
+        })
+        .collect()
+}
+
+/// EVERYTHING A RUN STARTED, EVEN IN SESSIONS OF ITS OWN: what descends from
+/// a run's process (an ACP harness), gathered while that process is still
+/// there. A harness can start each command in a session of its own (Codex
+/// does, with `setsid`): `kill_group` misses those, and macOS never ends an
+/// orphan whose parent died. So the run notes its descendants WHILE its
+/// process is alive (once it has ended, its children's parent is pid 1 and a
+/// new look finds them only through what was noted before), then
+/// `kill_all` ends each one still the same process, and its own group —
+/// always BEFORE the run's process is waited on (`kill_group`'s rule: its
+/// pid, and so the walk from it, can name nothing else until then).
+pub struct Descendants {
+    root: Option<i32>,
+    /// pid → when it started
+    seen: std::collections::HashMap<i32, String>,
+}
+
+impl Descendants {
+    pub fn new(root: Option<u32>) -> Descendants {
+        Descendants {
+            root: root.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1),
+            seen: Default::default(),
+        }
+    }
+
+    /// Note what descends from the run's process now, and from any process
+    /// noted before that is still the same one (a child whose parent ended
+    /// was handed to pid 1, and what it started still descends from it).
+    /// Blocking: it runs `ps`.
+    pub fn note(&mut self) {
+        if self.root.is_none() {
+            return;
+        }
+        if let Some(table) = process_table() {
+            self.note_from(&table);
+        }
+    }
+
+    fn note_from(&mut self, table: &[Proc]) {
+        let Some(root) = self.root else { return };
+        // what was noted and is gone, or whose id another process took,
+        // is forgotten
+        let now: std::collections::HashMap<i32, &str> =
+            table.iter().map(|p| (p.pid, p.started.as_str())).collect();
+        self.seen
+            .retain(|pid, started| now.get(pid) == Some(&started.as_str()));
+        let mut from: Vec<i32> = std::iter::once(root)
+            .chain(self.seen.keys().copied())
+            .collect();
+        while let Some(parent) = from.pop() {
+            for p in table.iter().filter(|p| p.ppid == parent) {
+                if p.pid > 1 && p.pid != root && !self.seen.contains_key(&p.pid) {
+                    self.seen.insert(p.pid, p.started.clone());
+                    from.push(p.pid);
+                }
+            }
+        }
+    }
+
+    /// What `kill_all` signals in `table`: each process noted that is still
+    /// the same one (by its start), and its own group — never the run's
+    /// group (`kill_group` ends that, knowing whether its leader was
+    /// reaped), this daemon's, its group, nor pid 1's.
+    fn targets(&mut self, table: &[Proc]) -> Vec<(i32, Option<i32>)> {
+        self.note_from(table);
+        let me = std::process::id() as i32;
+        #[cfg(unix)]
+        // SAFETY: getpgrp only reads this process's group id
+        let my_group = unsafe { libc::getpgrp() };
+        #[cfg(not(unix))]
+        let my_group = me;
+        let root = self.root.unwrap_or(0);
+        table
+            .iter()
+            .filter(|p| p.pid > 1 && p.pid != me && p.pid != root)
+            .filter(|p| self.seen.get(&p.pid) == Some(&p.started))
+            .map(|p| {
+                let group = Some(p.pgid).filter(|g| *g > 1 && *g != my_group && *g != root);
+                (p.pid, group)
+            })
+            .collect()
+    }
+
+    /// End everything noted, after one last look (it finds what they
+    /// started since). Call before the run's process is waited on. Blocking:
+    /// it runs `ps`.
+    pub fn kill_all(&mut self) {
+        if self.root.is_none() {
+            return;
+        }
+        let Some(table) = process_table() else { return };
+        let targets = self.targets(&table);
+        #[cfg(unix)]
+        for (pid, group) in targets {
+            // SAFETY: plain signals to processes that descend from the run,
+            // each checked by its start time a moment ago, and their groups
+            unsafe {
+                if let Some(group) = group {
+                    libc::kill(-group, libc::SIGKILL);
+                }
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = targets;
     }
 }
 
@@ -357,6 +514,154 @@ mod tests {
         assert!(ended_too, "what the run left in its group outlived it");
     }
 
+    /// What a run started is known by its start time as well as its id:
+    /// one orphaned since (its parent ended, pid 1 took it) is still the
+    /// run's, along with what it started; an id another process took since
+    /// is not; and neither the run's own group nor this daemon's is ever
+    /// signalled as a descendant's group.
+    #[test]
+    fn test_descendants_are_known_by_their_start() {
+        let p = |pid: i32, ppid: i32, pgid: i32, started: &str| Proc {
+            pid,
+            ppid,
+            pgid,
+            started: started.into(),
+        };
+        let table = parse_table(
+            "  100     1   100 Mon Nov 30 11:00:00 2026\n\
+             \x20 101   100   100 Mon Nov 30 11:00:01 2026\n\
+             \x20 102   101   102 Mon Nov 30 11:00:02 2026\n\
+             \x20 200     1   200 Mon Nov 30 10:00:00 2026\n",
+        );
+        assert_eq!(table[2], p(102, 101, 102, "Mon Nov 30 11:00:02 2026"));
+        let mut tree = Descendants::new(Some(100));
+        tree.note_from(&table);
+        assert_eq!(tree.seen.len(), 2, "101 and 102, never 200");
+
+        // the run's process ended: 101 went to pid 1 and started 103; 102
+        // ended and its id went to an unrelated process
+        let later = vec![
+            p(101, 1, 100, "Mon Nov 30 11:00:01 2026"),
+            p(103, 101, 103, "Mon Nov 30 11:00:05 2026"),
+            p(102, 1, 102, "Mon Nov 30 11:00:09 2026"),
+            p(200, 1, 200, "Mon Nov 30 10:00:00 2026"),
+        ];
+        let mut targets = tree.targets(&later);
+        targets.sort();
+        assert_eq!(
+            targets,
+            vec![(101, None), (103, Some(103))],
+            "the orphan and what it started; never the reused id or the run's own group"
+        );
+    }
+
+    /// A run (a session of its own, as the bridges start one) starts a
+    /// process that makes a SESSION OF ITS OWN — as Codex does for every
+    /// command — and then ends, leaving it to pid 1. `kill_group` can't
+    /// reach it (another group); noted while the run was alive, it is
+    /// killed at the end.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_what_a_run_started_in_a_session_of_its_own_dies_with_it() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let perl = std::path::Path::new("/usr/bin/perl");
+        if !perl.is_file() {
+            eprintln!("skipped: no /usr/bin/perl to call setsid with");
+            return;
+        }
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "/usr/bin/perl -e 'use POSIX (); POSIX::setsid() or die; exec \"sleep\", \"30\"' \
+                 >/dev/null 2>&1 </dev/null &\necho $!\nread line",
+            ])
+            .env_clear()
+            .envs(inherited())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        own_session(&mut command);
+        let mut run = command.spawn().unwrap();
+        let root = run.id();
+        let mut line = String::new();
+        tokio::io::BufReader::new(run.stdout.take().unwrap())
+            .read_line(&mut line)
+            .await
+            .unwrap();
+        let left: i32 = line.trim().parse().unwrap();
+        // wait until it has its own session (and so its own group)
+        let group_of = |pid: i32| -> Option<i32> {
+            let out = std::process::Command::new("ps")
+                .args(["-o", "pgid=", "-p", &pid.to_string()])
+                .output()
+                .ok()?;
+            String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+        };
+        let mut own = false;
+        for _ in 0..100 {
+            if group_of(left) == Some(left) {
+                own = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(own, "the grandchild made a session of its own");
+        assert_ne!(
+            Some(left),
+            root.map(|r| r as i32),
+            "another group than the run's"
+        );
+
+        // noted while the run is alive
+        let mut tree = Descendants::new(root);
+        let mut tree = tokio::task::spawn_blocking(move || {
+            tree.note();
+            tree
+        })
+        .await
+        .unwrap();
+        // the run ends (its input closed), leaving the grandchild to pid 1
+        let mut stdin = run.stdin.take().unwrap();
+        stdin.write_all(b"\n").await.unwrap();
+        drop(stdin);
+        let mut ended = false;
+        for _ in 0..200 {
+            if ended_unreaped(root).unwrap() {
+                ended = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(ended, "the run ended");
+        assert!(
+            running(left),
+            "its grandchild outlived it, as Codex's commands do"
+        );
+        // the group kill alone misses it
+        kill_group(root);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let missed = running(left);
+        let tree = tokio::task::spawn_blocking(move || {
+            tree.kill_all();
+            tree
+        })
+        .await
+        .unwrap();
+        drop(tree);
+        let died = gone(left).await;
+        run.wait().await.unwrap();
+        if !died {
+            // SAFETY: the test's own leftover process
+            unsafe { libc::kill(left, libc::SIGKILL) };
+        }
+        assert!(missed, "kill_group reached another session's group");
+        assert!(
+            died,
+            "what the run started in a session of its own outlived it"
+        );
+    }
+
     /// Every program started for an agent or an ember clears what it
     /// inherits; a new spawn in these files must too.
     #[test]
@@ -376,6 +681,9 @@ mod tests {
             ("agents/procedure.rs", include_str!("agents/procedure.rs")),
             // the read of a working folder's settings
             ("agents/envelope.rs", include_str!("agents/envelope.rs")),
+            // an ACP harness, and Codex's version check
+            ("agents/acp.rs", include_str!("agents/acp.rs")),
+            ("agents/codex.rs", include_str!("agents/codex.rs")),
         ] {
             let starts = src.matches("Command::new(").count();
             let clears = src.matches(".env_clear()").count();
