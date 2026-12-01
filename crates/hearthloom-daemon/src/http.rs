@@ -367,6 +367,7 @@ pub fn router(state: AppState) -> Router {
         // plugins: the registry gallery (session-authed; policy in registry_client)
         .route("/v1/plugins/registry/index", get(plugins_registry_index))
         .route("/v1/plugins/registry/stage", post(plugins_registry_stage))
+        .route("/v1/plugins/registry/check", post(plugins_registry_check))
         // what installed embers bring (recipes, skills), adopting one at its
         // text, and the owner's own publisher keys (0.5.102): the owner's,
         // the changes with the vault open
@@ -21283,6 +21284,19 @@ async fn plugins_registry_stage(
         "registry_note": staged.registry_note,
         "review": staged.review,
     })))
+}
+
+/// Check the registry's removals against what's installed here, now
+/// (`hearthloom ember check`). Owner only: it can switch embers off.
+async fn plugins_registry_check(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "check your embers against the registry's removals")?;
+    let out = crate::registry_client::check_installed_removals(&state)
+        .await
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(out))
 }
 
 /// What's installed HERE, for the counterpart's Integrations page

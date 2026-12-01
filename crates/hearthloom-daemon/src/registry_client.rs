@@ -494,6 +494,167 @@ async fn read_api(
     serde_json::from_slice(&bytes).map_err(|_| anyhow!("{path} isn't JSON"))
 }
 
+/// What this node did about removals for embers it has installed, keyed
+/// `name@version@action@at` — each removal is acted on once, so an owner
+/// who switches a blocked ember back on (a self-hosted node) isn't
+/// overruled the next day. Node-local.
+pub const REMOVALS_HANDLED: &str = "embers.removals_handled";
+
+/// Installed versions the registry blocked (`name@version`): a hosted
+/// instance never switches one back on (`plugins::set_enabled`).
+pub const BLOCKED: &str = "embers.blocked";
+
+fn string_set(state: &AppState, key: &str) -> std::collections::BTreeSet<String> {
+    state
+        .store
+        .consolidation_state(key)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save_string_set(state: &AppState, key: &str, set: &std::collections::BTreeSet<String>) {
+    if let Ok(raw) = serde_json::to_string(set) {
+        let _ = state.store.set_consolidation_state(key, &raw);
+    }
+}
+
+/// Is this installed version one the registry blocked?
+pub fn is_blocked(state: &AppState, name: &str, version: &str) -> bool {
+    string_set(state, BLOCKED).contains(&format!("{name}@{version}"))
+}
+
+/// Check the configured registry's removals against what this node has
+/// installed, and act (protocol §4.3): a `blocked` version — or one signed
+/// with a key the registry revoked — is switched off (its key refused, its
+/// pages' tokens revoked) and everything it brought un-adopted, and the
+/// owner is told; a `yanked` one is only told about. Data is never touched.
+/// Each removal is acted on once on a self-hosted node; a hosted instance
+/// acts every time. The daily `ember_removals` pass and `ember check` run it.
+pub async fn check_installed_removals(state: &AppState) -> Result<Value> {
+    let Some(root) = configured_registry() else {
+        return Ok(json!({"checked": false, "why": "no ember registry is configured"}));
+    };
+    let (_, doc) = discover(&root).await;
+    let standing = key_standing(state, &root, &doc).await;
+    let checks = registry_checks(state, &root, &doc, &standing).await?;
+    let Some(removals) = checks.revocations else {
+        return Ok(json!({"checked": false,
+            "why": "this registry publishes no removals list this node can trust"}));
+    };
+    let acted = apply_removals(state, &removals, is_cloud())?;
+    Ok(json!({"checked": true, "registry": root, "acted": acted}))
+}
+
+/// Act on a verified removals list for what's installed here (see
+/// `check_installed_removals`); what was acted on.
+pub fn apply_removals(
+    state: &AppState,
+    removals: &crate::registry_trust::Revocations,
+    cloud: bool,
+) -> Result<Vec<Value>> {
+    let mut handled = string_set(state, REMOVALS_HANDLED);
+    let mut blocked = string_set(state, BLOCKED);
+    let mut acted = Vec::new();
+    for row in state.store.list_plugins()? {
+        let signer = crate::plugins::installed_signer(state, &row.name);
+        let removal = removals
+            .covering(&row.name, &row.version, None)
+            .cloned()
+            .or_else(|| {
+                let s = signer.as_ref()?;
+                let publisher = s.publisher.as_deref()?;
+                removals.key_revoked(publisher, &s.fingerprint).then(|| {
+                    crate::registry_trust::Removal {
+                        name: row.name.clone(),
+                        version: row.version.clone(),
+                        sha256: None,
+                        action: "blocked".into(),
+                        reason: "the key it's signed with was revoked".into(),
+                        at: String::new(),
+                    }
+                })
+            });
+        let Some(removal) = removal else { continue };
+        let key = format!(
+            "{}@{}@{}@{}",
+            row.name, row.version, removal.action, removal.at
+        );
+        if handled.contains(&key) && !(cloud && removal.action == "blocked") {
+            continue;
+        }
+        let reason = if removal.reason.is_empty() {
+            "no reason given".to_string()
+        } else {
+            removal.reason.clone()
+        };
+        if removal.action == "blocked" {
+            blocked.insert(format!("{}@{}", row.name, row.version));
+            let mut done = Vec::new();
+            if row.enabled {
+                if let Err(e) = crate::plugins::set_enabled(state, &row.name, false) {
+                    tracing::warn!("couldn't switch off {}: {e:#}", row.name);
+                } else {
+                    done.push("switched it off");
+                }
+            }
+            let owner = hearthloom_core::store::Actor::new("system:registry");
+            let mut unadopted = 0;
+            for c in state.store.ember_contributions(Some(&row.name))? {
+                if c.adopted()
+                    && state
+                        .store
+                        .adopt_contribution(&owner, &row.name, &c.kind, &c.item, false, "", &[])
+                        .is_ok()
+                {
+                    unadopted += 1;
+                }
+            }
+            if unadopted > 0 {
+                done.push("stopped using what it brings");
+            }
+            if !handled.contains(&key) {
+                crate::provisioner::notify_system(
+                    state,
+                    "high",
+                    &format!("The registry blocked {} {}", row.name, row.version),
+                    &format!(
+                        "Reason: {reason}. Hearthloom {}; its data is kept.{}",
+                        if done.is_empty() {
+                            "found it already off".to_string()
+                        } else {
+                            done.join(" and ")
+                        },
+                        if cloud {
+                            ""
+                        } else {
+                            " You can switch it back on from Integrations → Embers if you trust it."
+                        }
+                    ),
+                    Some(&format!("registry-removal:{key}")),
+                );
+            }
+        } else if !handled.contains(&key) {
+            crate::provisioner::notify_system(
+                state,
+                "medium",
+                &format!("The registry withdrew {} {}", row.name, row.version),
+                &format!(
+                    "Reason: {reason}. It keeps running here, but the registry no longer offers this version."
+                ),
+                Some(&format!("registry-removal:{key}")),
+            );
+        }
+        handled.insert(key);
+        acted.push(json!({"name": row.name, "version": row.version,
+                          "action": removal.action, "reason": reason}));
+    }
+    save_string_set(state, REMOVALS_HANDLED, &handled);
+    save_string_set(state, BLOCKED, &blocked);
+    Ok(acted)
+}
+
 pub struct Staged {
     pub path: std::path::PathBuf,
     pub name: String,

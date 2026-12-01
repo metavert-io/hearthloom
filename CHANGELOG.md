@@ -53,6 +53,14 @@ pin release tags, never a branch.
   approval says so. A pinned registry that publishes no snapshot or
   removals list counts for nothing. A hosted instance whose registry
   approves versions for hosted use one by one installs only those.
+- **Removals reach installed embers.** Once a day (☰ → Settings →
+  Ember removals, on by default while an ember registry is set) and on
+  `hearthloom ember check`, the node reads its registry's signed removals
+  list: a blocked version installed here — or one signed with a key the
+  registry revoked — is switched off and what it brings stops being used,
+  its data kept, and you're told; a withdrawn ("yanked") one is only told
+  about. On your own node each removal is acted on once, so you can switch
+  it back on; a hosted instance never runs a blocked version.
 - **Retired and revoked publisher keys.** A registry may list a
   publisher's `retiredKeys` (still good for releases published before
   they were retired, so a key change doesn't strand older versions) and

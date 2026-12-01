@@ -1507,6 +1507,16 @@ pub fn set_enabled(state: &AppState, name: &str, enabled: bool) -> Result<()> {
         .store
         .plugin(name)?
         .ok_or_else(|| anyhow!("no installed plugin {name:?}"))?;
+    // a hosted instance never runs a version its registry blocked
+    if enabled
+        && crate::monitor::node_kind() == "cloud"
+        && crate::registry_client::is_blocked(state, name, &row.version)
+    {
+        bail!(
+            "the registry blocked {name} {}: it can't be switched on here",
+            row.version
+        );
+    }
     if !enabled {
         // Stop FIRST: the program gets SIGTERM while its key still
         // works, so its last flush lands (a disabled ember's key is
