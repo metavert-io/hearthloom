@@ -27,11 +27,28 @@ pin release tags, never a branch.
   and per-version approvals — that a registry may serve and older nodes
   ignore.
 
+- **An update signed by someone else needs your eyes.** The node
+  remembers which key and publisher signed each ember it installed, and an
+  update signed with another key, or naming another publisher, is shown as
+  such and needs review: a scripted `--yes` refuses it (exit 4,
+  `needs_review`) unless `--accept-changes` is given.
+- **Retired and revoked publisher keys.** A registry may list a
+  publisher's `retiredKeys` (still good for releases published before
+  they were retired, so a key change doesn't strand older versions) and
+  `revokedKeys` (good for nothing).
+
 ### Fixed
 - `hearthloom ember pack --out name.zip` (a file name with no folder)
   failed with "No such file or directory".
 
 ### Changed
+- **Search filters on the node.** The gallery and `ember search` filter a
+  registry's list by the words searched (and, on a hosted node, by what's
+  approved for hosted instances) themselves, so a registry served as
+  static files works too.
+- **"Registry-approved", not "registry-reviewed".** A registry's
+  countersignature says it approved those exact bytes, not that a person
+  read them, and the dashboard and CLI now say so.
 - **The registry setting is split in three.** `HEARTHLOOM_EMBER_REGISTRY`
   picks where the ember gallery, search and installs come from (`public`
   names the public ember registry), `HEARTHLOOM_UPDATE_CHANNEL_URL` where

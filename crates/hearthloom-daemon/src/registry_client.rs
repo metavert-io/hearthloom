@@ -118,6 +118,26 @@ fn signed_stages(
     SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// The publisher handle a staged package's verified release signature
+/// named (beside `verified_stages` / `signed_stages`, filled at the same
+/// two places). In memory, like them.
+fn stage_publishers(
+) -> &'static std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>> {
+    static SET: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
+    > = std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// The publisher a staged package's release signature named, as this
+/// process checked it (`verified_signer` holds the key). None when no
+/// signature was checked.
+pub fn verified_publisher(path: &std::path::Path) -> Option<String> {
+    let canon = path.canonicalize().ok()?;
+    verified_signer(&canon)?;
+    stage_publishers().lock().unwrap().get(&canon).cloned()
+}
+
 /// WHO SIGNED A STAGED PACKAGE, as this process checked it: the
 /// fingerprint (`key_fingerprint`) of the public key its release signature
 /// verified under — on the node's own registry stage, or from the proof an
@@ -186,6 +206,10 @@ pub fn check_upload_proof(
     );
     verify_ed25519(pubkey_b64, &payload, sig_b64).ok()?;
     let canon = staged.canonicalize().ok()?;
+    stage_publishers()
+        .lock()
+        .unwrap()
+        .insert(canon.clone(), publisher.to_string());
     signed_stages()
         .lock()
         .unwrap()
@@ -227,13 +251,17 @@ pub async fn index(root: Option<String>, q: &str) -> Result<Value> {
     if is_cloud() {
         url.push_str("&context=cloud");
     }
-    let value: Value = http()
+    let mut value: Value = http()
         .get(url)
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
+    let cloud = is_cloud();
+    if let Some(list) = value.get_mut("embers").and_then(|v| v.as_array_mut()) {
+        list.retain(|e| index_entry_matches(e, q, cloud));
+    }
     let mut c = cache.lock().unwrap();
     if c.len() > 32 {
         c.clear();
@@ -374,6 +402,10 @@ pub async fn stage(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    // a handle goes into a registry URL: a plain one only
+    if !crate::plugins::valid_ember_name(&publisher) {
+        bail!("the version record names {publisher:?}, which isn't a publisher handle — refusing");
+    }
     let sig = record.get("signature").cloned().unwrap_or_default();
     let key_id = sig.get("keyId").and_then(|v| v.as_str()).unwrap_or("");
     let pub_doc: Value = http
@@ -383,16 +415,12 @@ pub async fn stage(
         .error_for_status()?
         .json()
         .await?;
-    let pubkey = pub_doc
-        .get("keys")
-        .and_then(|v| v.as_array())
-        .and_then(|keys| {
-            keys.iter()
-                .find(|k| k.get("keyId").and_then(|v| v.as_str()) == Some(key_id))
-        })
-        .and_then(|k| k.get("publicKey"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("publisher {publisher} has no active key {key_id} — refusing"))?;
+    let pubkey = publisher_key(
+        &pub_doc,
+        &publisher,
+        key_id,
+        record.get("publishedAt").and_then(|v| v.as_str()),
+    )?;
     let mut scopes: Vec<String> = record
         .get("scopes")
         .and_then(|v| v.as_array())
@@ -412,7 +440,7 @@ pub async fn stage(
         &publisher,
     );
     verify_ed25519(
-        pubkey,
+        &pubkey,
         &payload,
         sig.get("sig").and_then(|v| v.as_str()).unwrap_or(""),
     )
@@ -473,10 +501,14 @@ pub async fn stage(
         bail!("{name} reads the user's own machine (placement: local) — it can't run on a hosted instance");
     }
     if let Ok(canon) = path.canonicalize() {
+        stage_publishers()
+            .lock()
+            .unwrap()
+            .insert(canon.clone(), publisher.clone());
         verified_stages()
             .lock()
             .unwrap()
-            .insert(canon, key_fingerprint(pubkey));
+            .insert(canon, key_fingerprint(&pubkey));
     }
     let publishes = manifest.publish.iter().map(|p| p.path.clone()).collect();
     let row = state.store.plugin(&manifest.name)?;
@@ -506,6 +538,84 @@ pub async fn stage(
         requires_host,
         publishes,
     })
+}
+
+/// The public key a release names (`signature.keyId`), from its
+/// publisher's record: an active key (`keys`), or one retired in good
+/// standing after the release was published (`retiredKeys`, `retiredAt`
+/// later than `publishedAt` — both must read as times). A revoked key
+/// (`revokedKeys`) verifies nothing, whatever list also names it.
+pub fn publisher_key(
+    publisher_doc: &Value,
+    publisher: &str,
+    key_id: &str,
+    published_at: Option<&str>,
+) -> Result<String> {
+    let find = |list: &str| {
+        publisher_doc
+            .get(list)
+            .and_then(|v| v.as_array())
+            .and_then(|keys| {
+                keys.iter()
+                    .find(|k| k.get("keyId").and_then(|v| v.as_str()) == Some(key_id))
+            })
+            .cloned()
+    };
+    let public_key = |k: &Value| {
+        k.get("publicKey")
+            .and_then(|v| v.as_str())
+            .filter(|k| !k.is_empty())
+            .map(String::from)
+    };
+    if let Some(revoked) = find("revokedKeys") {
+        let why = revoked
+            .get("reason")
+            .and_then(|v| v.as_str())
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        bail!("publisher {publisher}'s key {key_id} was revoked{why} — refusing");
+    }
+    if let Some(key) = find("keys").as_ref().and_then(public_key) {
+        return Ok(key);
+    }
+    if let Some(retired) = find("retiredKeys") {
+        let time = |s: Option<&str>| s.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        let retired_at = time(retired.get("retiredAt").and_then(|v| v.as_str()));
+        return match (time(published_at), retired_at, public_key(&retired)) {
+            (Some(published), Some(retired_at), Some(key)) if published < retired_at => Ok(key),
+            (Some(_), Some(_), Some(_)) => bail!(
+                "publisher {publisher}'s key {key_id} was retired before this release was published — refusing"
+            ),
+            _ => bail!(
+                "publisher {publisher}'s key {key_id} is retired, and when can't be told against this release — refusing"
+            ),
+        };
+    }
+    bail!("publisher {publisher} has no active key {key_id} — refusing")
+}
+
+/// Does an index entry answer a search for `q` (case-insensitive, in its
+/// name, display name or description; an empty `q` matches all), and may
+/// this node install it (on a hosted node, only what's approved for hosted
+/// instances)? A static registry ignores the query string, so every node
+/// filters for itself.
+pub fn index_entry_matches(entry: &Value, q: &str, cloud: bool) -> bool {
+    if cloud
+        && !entry
+            .get("cloudEligible")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        return false;
+    }
+    let q = q.trim().to_lowercase();
+    q.is_empty()
+        || ["name", "displayName", "description"].iter().any(|k| {
+            entry
+                .get(*k)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.to_lowercase().contains(&q))
+        })
 }
 
 pub fn release_payload(
@@ -644,6 +754,57 @@ fn valid_version(version: &str) -> bool {
 mod tests {
     use super::valid_version;
     use crate::plugins::valid_ember_name;
+
+    #[test]
+    fn test_a_release_verifies_only_under_a_key_in_good_standing() {
+        use serde_json::json;
+        let doc = json!({
+            "keys": [{"keyId": "ed25519:active", "publicKey": "A"}],
+            "retiredKeys": [
+                {"keyId": "ed25519:old", "publicKey": "O", "retiredAt": "2026-06-01T00:00:00Z"},
+                {"keyId": "ed25519:undated", "publicKey": "U"}
+            ],
+            "revokedKeys": [
+                {"keyId": "ed25519:stolen", "publicKey": "S", "reason": "leaked"},
+                {"keyId": "ed25519:active2", "publicKey": "A2"}
+            ]
+        });
+        let key = |id: &str, at: Option<&str>| super::publisher_key(&doc, "p", id, at);
+        assert_eq!(key("ed25519:active", None).unwrap(), "A");
+        // retired after the release: still good; before it: not
+        assert_eq!(
+            key("ed25519:old", Some("2026-05-01T00:00:00Z")).unwrap(),
+            "O"
+        );
+        assert!(key("ed25519:old", Some("2026-07-01T00:00:00Z")).is_err());
+        assert!(key("ed25519:old", None).is_err());
+        assert!(key("ed25519:undated", Some("2026-05-01T00:00:00Z")).is_err());
+        let revoked = key("ed25519:stolen", None).unwrap_err().to_string();
+        assert!(
+            revoked.contains("revoked") && revoked.contains("leaked"),
+            "{revoked}"
+        );
+        assert!(key("ed25519:unknown", None).is_err());
+        // a revoked key wins over any list that also names it
+        let both = json!({"keys": [{"keyId": "k", "publicKey": "K"}],
+                          "revokedKeys": [{"keyId": "k", "publicKey": "K"}]});
+        assert!(super::publisher_key(&both, "p", "k", None).is_err());
+    }
+
+    #[test]
+    fn test_every_node_filters_the_index_itself() {
+        use serde_json::json;
+        let e = json!({"name": "hpresence", "displayName": "Presence",
+                       "description": "Which app you're in", "cloudEligible": false});
+        assert!(super::index_entry_matches(&e, "", false));
+        assert!(super::index_entry_matches(&e, "PRES", false));
+        assert!(super::index_entry_matches(&e, "app you", false));
+        assert!(!super::index_entry_matches(&e, "tesla", false));
+        // a hosted node sees only what's approved for hosted instances
+        assert!(!super::index_entry_matches(&e, "", true));
+        let hosted = json!({"name": "x", "cloudEligible": true});
+        assert!(super::index_entry_matches(&hosted, "", true));
+    }
 
     #[test]
     fn test_a_package_must_ask_for_what_its_release_signed() {

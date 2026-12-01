@@ -644,3 +644,90 @@ async fn test_a_suggestion_from_a_tainted_ask_taints_its_task() {
         task.tainted
     );
 }
+
+/// Sign `dir`'s package as `publisher` with the key from `seed`, the way
+/// the CLI's registry install proves it (`check_upload_proof`).
+fn prove(dir: &Path, seed: u8, publisher: &str) -> String {
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+    use sha2::{Digest, Sha256};
+    let manifest = crate::plugins::load_manifest(dir).unwrap();
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+    let public = base64::engine::general_purpose::STANDARD.encode(sk.verifying_key().to_bytes());
+    let bytes = format!("bytes of {}", dir.display()).into_bytes();
+    let mut scopes = manifest.scopes.clone();
+    scopes.sort();
+    let payload = crate::registry_client::release_payload(
+        &manifest.name,
+        &manifest.version,
+        manifest.protocol,
+        &scopes,
+        &format!("{:x}", Sha256::digest(&bytes)),
+        publisher,
+    );
+    let sig =
+        base64::engine::general_purpose::STANDARD.encode(sk.sign(payload.as_bytes()).to_bytes());
+    crate::registry_client::check_upload_proof(
+        dir, &manifest, &bytes, publisher, &public, &sig, None,
+    )
+    .expect("the proof verifies")
+}
+
+fn review_of(state: &AppState, dir: &Path) -> Vec<String> {
+    let manifest = crate::plugins::load_manifest(dir).unwrap();
+    let row = state.store.plugin(&manifest.name).unwrap();
+    let (changes, _) = crate::plugins::with_contributions(
+        state,
+        crate::plugins::changes(row.as_ref(), &manifest),
+        &manifest,
+        dir,
+    )
+    .unwrap();
+    changes.needs_review
+}
+
+/// AN UPDATE SIGNED BY ANOTHER KEY OR PUBLISHER IS NEVER TAKEN SILENTLY:
+/// the node remembers who signed the version it installed, and an update
+/// signed otherwise needs review; the same signer, or a package with no
+/// checked signature (a sideload, a rollback), adds nothing.
+#[tokio::test]
+async fn test_an_update_from_another_signer_needs_review() {
+    let (state, tmp) = state();
+    let v1 = package(&tmp.path().join("a"), "1.0.0", RECIPE, false);
+    let first = prove(&v1, 7, "someone");
+    crate::plugins::install_from_dir(&state, &v1, None).unwrap();
+    assert_eq!(
+        crate::plugins::installed_signer(&state, "deps-pack").map(|s| s.fingerprint),
+        Some(first.clone())
+    );
+    let same = package(&tmp.path().join("b"), "1.1.0", RECIPE, false);
+    prove(&same, 7, "someone");
+    assert!(review_of(&state, &same).is_empty());
+
+    let other_key = package(&tmp.path().join("c"), "1.1.0", RECIPE, false);
+    prove(&other_key, 9, "someone");
+    let why = review_of(&state, &other_key);
+    assert!(why.iter().any(|w| w.contains("another key")), "{why:?}");
+
+    let other_publisher = package(&tmp.path().join("d"), "1.1.0", RECIPE, false);
+    prove(&other_publisher, 7, "someone-else");
+    let why = review_of(&state, &other_publisher);
+    assert!(
+        why.iter().any(|w| w.contains("another publisher")),
+        "{why:?}"
+    );
+
+    let unsigned = package(&tmp.path().join("e"), "1.1.0", RECIPE, false);
+    assert!(review_of(&state, &unsigned).is_empty());
+    // installing it unsigned keeps the last signer known
+    crate::plugins::install_from_dir(&state, &unsigned, None).unwrap();
+    assert_eq!(
+        crate::plugins::installed_signer(&state, "deps-pack").map(|s| s.fingerprint),
+        Some(first)
+    );
+    let why = review_of(&state, &other_key);
+    assert!(why.iter().any(|w| w.contains("another key")), "{why:?}");
+    // an uninstall forgets it
+    crate::plugins::uninstall(&state, "deps-pack").unwrap();
+    assert_eq!(crate::plugins::installed_signer(&state, "deps-pack"), None);
+}

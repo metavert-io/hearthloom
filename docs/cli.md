@@ -400,7 +400,7 @@ via `--registry`: `public` for the public ember registry, or any URL serving
 compatible registry). `install` follows the registry spec's client contract: it
 downloads the package, verifies the sha256 against the registry record,
 verifies the publisher's Ed25519 release signature (and the registry's
-counter-signature when present — shown as "registry-reviewed"), then
+counter-signature when present — shown as "registry-approved"), then
 shows the scopes it will hold and asks before installing. `--yes` skips
 the prompt for scripting. Installing stages through the daemon's normal
 install path — identical on-disk result to a dashboard install.
@@ -424,7 +424,7 @@ what the installed version holds, so `--yes` alone covers it unless the
 new version asks for more — then it installs without the extra, warns,
 and prints the command that grants it. Exit codes: 0 done; 3 done with
 scopes withheld; 4 nothing installed, approval missing; 5 refused by a
-hosted node (registry-reviewed embers only); 1 anything else. With
+hosted node (registry-approved embers only); 1 anything else. With
 `--json` the outcome is one object whose `status` names it
 (`installed`, `upgraded`, `installed_scopes_withheld`,
 `upgraded_scopes_withheld`, `needs_grant`, `needs_yes`,

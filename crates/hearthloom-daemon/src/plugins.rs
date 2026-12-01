@@ -26,7 +26,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::AppState;
@@ -896,6 +896,12 @@ pub fn install_from_dir(
         let _ = state.store.uninstall_plugin(&actor, &name);
         bail!("{name} reads the user's own machine (placement: local) — it can't run on a hosted instance");
     }
+    // who signed it, for the next update's consent (`signer_change`)
+    if let Some(signer) = staged_signer(src) {
+        if let Err(e) = record_signer(state, &name, signer) {
+            tracing::warn!("couldn't record who signed {name}: {e:#}");
+        }
+    }
     if manifest.placement_allows_here() && lease_allows_launch(state, &manifest) {
         sidecar_start(state, &manifest)?;
     }
@@ -1027,6 +1033,14 @@ pub fn with_contributions(
             adopted_changed.join(", ")
         ));
     }
+    if changes.upgrade {
+        if let Some(why) = signer_change(
+            installed_signer(state, &manifest.name).as_ref(),
+            staged_signer(src).as_ref(),
+        ) {
+            changes.needs_review.push(why);
+        }
+    }
     let shown = new
         .iter()
         .map(|n| {
@@ -1037,6 +1051,79 @@ pub fn with_contributions(
         })
         .collect();
     Ok((changes, shown))
+}
+
+/// WHO SIGNED EACH INSTALLED EMBER (0.5.103): the key fingerprint and
+/// publisher of the last release signature this node checked for each
+/// ember it installed — `{name: {fingerprint, publisher}}`. An install of a
+/// package whose signature was checked replaces its entry; one without
+/// (a sideload, a rollback) leaves it, so the next signed update is still
+/// compared with the last signer known. Node-local, like `plugins`
+/// (`consolidation_state`).
+pub const SIGNERS: &str = "embers.signers";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Signer {
+    pub fingerprint: String,
+    #[serde(default)]
+    pub publisher: Option<String>,
+}
+
+fn signers(state: &AppState) -> std::collections::BTreeMap<String, Signer> {
+    state
+        .store
+        .consolidation_state(SIGNERS)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// The last checked signer of an installed ember, if any.
+pub fn installed_signer(state: &AppState, name: &str) -> Option<Signer> {
+    signers(state).remove(name)
+}
+
+/// Who signed a staged package, as this process checked it.
+pub fn staged_signer(src: &Path) -> Option<Signer> {
+    Some(Signer {
+        fingerprint: crate::registry_client::verified_signer(src)?,
+        publisher: crate::registry_client::verified_publisher(src),
+    })
+}
+
+fn record_signer(state: &AppState, name: &str, signer: Signer) -> Result<()> {
+    let mut all = signers(state);
+    all.insert(name.to_string(), signer);
+    state
+        .store
+        .set_consolidation_state(SIGNERS, &serde_json::to_string(&all)?)
+}
+
+/// An update signed by another key, or naming another publisher, than the
+/// last release this node checked for the ember: worth the owner's eyes,
+/// never taken silently (`needs_review`).
+pub fn signer_change(was: Option<&Signer>, now: Option<&Signer>) -> Option<String> {
+    let (was, now) = (was?, now?);
+    let who = |s: &Signer| match &s.publisher {
+        Some(p) => format!("{p} ({})", s.fingerprint),
+        None => s.fingerprint.clone(),
+    };
+    if was.fingerprint != now.fingerprint {
+        Some(format!(
+            "it's signed with another key than the version you have: {} before, {} now",
+            who(was),
+            who(now)
+        ))
+    } else if was.publisher.is_some() && now.publisher.is_some() && was.publisher != now.publisher {
+        Some(format!(
+            "it names another publisher than the version you have: {} before, {} now",
+            who(was),
+            who(now)
+        ))
+    } else {
+        None
+    }
 }
 
 /// THE OWNER'S OWN PUBLISHER KEYS (0.5.102): the fingerprints of the
@@ -1397,6 +1484,13 @@ pub fn uninstall(state: &AppState, name: &str) -> Result<PathBuf> {
     // the version kept for a rollback, and a pin, go with it
     let _ = std::fs::remove_dir_all(plugin_dir(state, name).join(PREVIOUS_PKG));
     let _ = set_pinned(state, name, false);
+    // and who signed it: a later install of the name starts afresh
+    let mut all = signers(state);
+    if all.remove(name).is_some() {
+        if let Ok(raw) = serde_json::to_string(&all) {
+            let _ = state.store.set_consolidation_state(SIGNERS, &raw);
+        }
+    }
     Ok(plugin_dir(state, name).join("data"))
 }
 

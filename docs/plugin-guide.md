@@ -179,9 +179,12 @@ update settles each ember on its own and exits with the worst outcome.
 Every consent screen — this one, a registry install, `ember update` and
 the dashboard's update button — lists what an upgrade changes against the
 installed version: scopes added and dropped, a program it now starts,
-files it now publishes, dashboard pages added and removed. Two of those
-never ride `--yes` alone: **a program where the installed version ran
-none, and new public files**. A script that means to take them adds
+files it now publishes, dashboard pages added and removed. Some never
+ride `--yes` alone: **a program where the installed version ran none, new
+public files, changed text you adopted, and a release signed with another
+key or naming another publisher than the version you have** (the node
+remembers who signed what it installed; a package with no checked
+signature, such as a sideload or a rollback, is compared with nothing). A script that means to take them adds
 `--accept-changes`; without it nothing is upgraded (exit 4,
 `needs_review`). A new build of the program you already run is just an
 upgrade.

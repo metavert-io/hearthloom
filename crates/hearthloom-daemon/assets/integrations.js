@@ -1237,7 +1237,7 @@ async function paintPlugins(host) {
     review.innerHTML = `<div class="card">
       <p class="meta"><b>${esc(info.name)}</b> v${esc(info.version)}
         ${info.publisher ? `by ${esc(info.publisher)}` : ""} ${
-        info.reviewed ? "\u00b7 \u2713 reviewed by the registry" : "\u00b7 <b>unreviewed</b>"}</p>
+        info.reviewed ? "\u00b7 \u2713 approved by the registry" : "\u00b7 <b>not approved by the registry</b>"}</p>
       <p class="meta">it will be able to: ${scopeChips(scopes)}</p>
       ${scopes.includes("mail.watch") ? `<p class="meta">With <b>mail.watch</b> it sees the mail its watches match: who sent it, the subject and the first 300 characters, unless you change that (<code>hearthloom mail embers</code>). Private mail never reaches it.</p>` : ""}
       ${scopes.includes("mail.draft") ? `<p class="meta">With <b>mail.draft</b> it can leave a reply in your Gmail Drafts to mail its watches matched, to the sender only, up to 20 a day. Nothing is sent: you review and send it yourself.</p>` : ""}
