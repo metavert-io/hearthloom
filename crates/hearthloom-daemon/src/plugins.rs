@@ -1839,12 +1839,22 @@ pub fn ui_contributions(state: &AppState) -> Result<Value> {
 /// uploads): every regular file under `dir`, relative paths, deflated.
 /// Hidden files and folders (`.git`, `.DS_Store`) are left out.
 /// A file name that holds a private key by convention (`ember.key`, a
-/// `.pem`): `pack_dir` refuses to ship one.
+/// `.p12`): `pack_dir` refuses to ship one (and a `.pem` holding a private
+/// key, `is_private_pem`).
 pub fn is_key_file(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
-    [".key", ".pem", ".p8", ".p12", ".pfx"]
+    [".key", ".p8", ".p12", ".pfx"]
         .iter()
         .any(|ext| name.ends_with(ext))
+}
+
+/// A `.pem` holding a private key (a certificate alone is public).
+fn is_private_pem(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pem"))
+        && std::fs::read(path)
+            .map(|b| String::from_utf8_lossy(&b).contains("PRIVATE KEY"))
+            .unwrap_or(true)
 }
 
 pub fn pack_dir(dir: &Path) -> Result<Vec<u8>> {
@@ -1863,7 +1873,7 @@ pub fn pack_dir(dir: &Path) -> Result<Vec<u8>> {
             } else if kind.is_file() {
                 let rel = entry.path().strip_prefix(root)?.to_path_buf();
                 // a private key never ships in a package
-                if is_key_file(&name.to_string_lossy()) {
+                if is_key_file(&name.to_string_lossy()) || is_private_pem(&entry.path()) {
                     bail!(
                         "{} looks like a private key file — move it out of the package folder (a package is public)",
                         rel.display()

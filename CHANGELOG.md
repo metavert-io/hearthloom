@@ -18,7 +18,7 @@ pin release tags, never a branch.
 - **Publishing tools in the CLI.** `hearthloom ember keygen` makes a
   publisher key (the private part goes to `~/.config/hearthloom/publisher.key`,
   a file only you can read, never replacing one; `ember pack` refuses a
-  folder holding a key file), and `hearthloom ember sign <zip>` prints the release
+  folder holding a private key file), and `hearthloom ember sign <zip>` prints the release
   record a registry takes: name, version, scopes, sha256 and the Ed25519
   signature every node checks. Keys from the older `ember-sign` tool work
   as they are, and signatures are byte-for-byte the same.
@@ -52,7 +52,14 @@ pin release tags, never a branch.
   "reviewed by a person at the registry" only when a signed per-version
   approval says so. A pinned registry that publishes no snapshot or
   removals list counts for nothing. A hosted instance whose registry
-  approves versions for hosted use one by one installs only those.
+  approves versions for hosted use one by one installs only those (signed
+  with `HEARTHLOOM_REGISTRY_KEY` when it's set). Nothing installs from a
+  pinned registry whose keys don't check out, or whose published removals
+  list doesn't verify, matches the snapshot, or is older than one already
+  seen. Once a node has verified the public registry's key list, the root
+  keys that list names are the ones it trusts — a rotated-away root,
+  built-in or not, no longer counts — and the CLI installs from it through
+  the node, which remembers what it has seen.
 - **Removals reach installed embers.** Once a day (☰ → Settings →
   Ember removals, on by default while an ember registry is set) and on
   `hearthloom ember check`, the node reads its registry's signed removals
