@@ -73,26 +73,6 @@ pin release tags, never a branch.
   they were retired, so a key change doesn't strand older versions) and
   `revokedKeys` (good for nothing).
 
-### Fixed
-- `hearthloom ember pack --out name.zip` (a file name with no folder)
-  failed with "No such file or directory".
-
-### Changed
-- **Search filters on the node.** The gallery and `ember search` filter a
-  registry's list by the words searched (and, on a hosted node, by what's
-  approved for hosted instances) themselves, so a registry served as
-  static files works too.
-- **"Registry-approved", not "registry-reviewed".** A registry's
-  countersignature says it approved those exact bytes, not that a person
-  read them, and the dashboard and CLI now say so.
-- **The registry setting is split in three.** `HEARTHLOOM_EMBER_REGISTRY`
-  picks where the ember gallery, search and installs come from (`public`
-  names the public ember registry), `HEARTHLOOM_UPDATE_CHANNEL_URL` where
-  the host checks for updates, and `HEARTHLOOM_RELAY_URL` where the shared
-  Google sign-in client and the ember sign-in relays live. Each falls back
-  to the older `HEARTHLOOM_REGISTRY_URL`, so nothing changes for a node
-  that sets only that; a node can now add a public gallery without moving
-  its updates or sign-in relays. The CLI's `--registry` takes `public` too.
 - **Codex (OpenAI) as an agent.** Add it on ☰ → Agents like Antigravity:
   it runs on this Mac, in a folder you choose, through the Agent Client
   Protocol. Hearthloom runs it only from a vetted install —
@@ -113,8 +93,10 @@ pin release tags, never a branch.
   add a model choice, and keep the sign-in in the keychain instead). Its
   calls are judged by the harness the run started on, whatever the agent
   is switched to meanwhile. The Agents page's test lists what it found,
-  one line each, including whether you're signed in. Not available on
-  hosted nodes.
+  one line each, including whether you're signed in. Codex offers no "no,
+  go on" for a command or an edit, so a request you refuse ends its task,
+  and the task says which request it was and what Codex had said. Not
+  available on hosted nodes.
 - **Agents that speak the Agent Client Protocol end with everything they
   started.** At the end of every run Hearthloom cancels the session, gives
   the agent a few seconds, then kills every process it started — also
@@ -124,6 +106,27 @@ pin release tags, never a branch.
   still slip by).
 - Saving an agent from the dashboard keeps the program paths the form
   doesn't show (set through the API), instead of wiping them.
+
+### Fixed
+- `hearthloom ember pack --out name.zip` (a file name with no folder)
+  failed with "No such file or directory".
+
+### Changed
+- **Search filters on the node.** The gallery and `ember search` filter a
+  registry's list by the words searched (and, on a hosted node, by what's
+  approved for hosted instances) themselves, so a registry served as
+  static files works too.
+- **"Registry-approved", not "registry-reviewed".** A registry's
+  countersignature says it approved those exact bytes, not that a person
+  read them, and the dashboard and CLI now say so.
+- **The registry setting is split in three.** `HEARTHLOOM_EMBER_REGISTRY`
+  picks where the ember gallery, search and installs come from (`public`
+  names the public ember registry), `HEARTHLOOM_UPDATE_CHANNEL_URL` where
+  the host checks for updates, and `HEARTHLOOM_RELAY_URL` where the shared
+  Google sign-in client and the ember sign-in relays live. Each falls back
+  to the older `HEARTHLOOM_REGISTRY_URL`, so nothing changes for a node
+  that sets only that; a node can now add a public gallery without moving
+  its updates or sign-in relays. The CLI's `--registry` takes `public` too.
 
 ## 0.5.102 — 2026-11-30
 
