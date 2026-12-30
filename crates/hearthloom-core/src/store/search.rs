@@ -126,31 +126,41 @@ impl Store {
             return Ok(vec![]);
         }
         let guard = self.episode_guard("e");
-        let conn = self.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT f.episode_id, e.title, snippet(episode_fts, 1, '»', '«', '...', 32),
-                    bm25(episode_fts), e.source, e.kind, e.event_time, e.scope, e.trust
-             FROM episode_fts f
-             JOIN episodes e ON e.id = f.episode_id
-             WHERE episode_fts MATCH ?1 AND e.superseded_by IS NULL{guard}
-             ORDER BY bm25(episode_fts)
-             LIMIT ?2"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params![match_expr, limit as i64], |row| {
-            Ok(SearchHit {
-                episode_id: row.get(0)?,
-                title: row.get(1)?,
-                snippet: row.get(2)?,
-                rank: row.get(3)?,
-                source: row.get(4)?,
-                kind: row.get(5)?,
-                event_time: row.get(6)?,
-                scope: row.get(7)?,
-                trust: row.get(8)?,
-            })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+        let mut conn = self.lock();
+        // Joined by the FTS row (`e.fts_rowid = f.rowid`, the v45 index),
+        // never `e.id = f.episode_id`: reading `episode_id` from the FTS
+        // table reads each match's stored row — the whole body comes first
+        // — so a broad query read every matching document to rank twenty
+        // (14× the pages of this form on a synthetic 150k record; an MCP
+        // ask's search ran 89 s on a 1-CPU hosted node, 2026-12-30). The
+        // id, title and snippet come from the rows that survive the LIMIT.
+        // Bounded by the caller's query deadline, if it has one.
+        super::deadline::bounded(&mut conn, |conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT e.id, e.title, snippet(episode_fts, 1, '»', '«', '...', 32),
+                        bm25(episode_fts), e.source, e.kind, e.event_time, e.scope, e.trust
+                 FROM episode_fts f
+                 JOIN episodes e ON e.fts_rowid = f.rowid
+                 WHERE episode_fts MATCH ?1 AND e.superseded_by IS NULL{guard}
+                 ORDER BY bm25(episode_fts)
+                 LIMIT ?2"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params![match_expr, limit as i64], |row| {
+                Ok(SearchHit {
+                    episode_id: row.get(0)?,
+                    title: row.get(1)?,
+                    snippet: row.get(2)?,
+                    rank: row.get(3)?,
+                    source: row.get(4)?,
+                    kind: row.get(5)?,
+                    event_time: row.get(6)?,
+                    scope: row.get(7)?,
+                    trust: row.get(8)?,
+                })
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
     }
 }
 
@@ -252,5 +262,78 @@ mod tests {
             .unwrap();
         assert!(!hits.is_empty());
         assert_eq!(hits[0].episode_id, "ep_2");
+    }
+
+    /// The search joins episodes by the FTS row through
+    /// `idx_episodes_fts_rowid`, never by reading `episode_id` out of each
+    /// match's stored FTS row (which reads every matching body), and finds
+    /// the same memories as before.
+    #[test]
+    fn test_search_joins_by_the_fts_row() {
+        let store = Store::open_in_memory().unwrap();
+        seed(
+            &store,
+            "ep_1",
+            "Harbor walk",
+            "A long walk along the harbor",
+        );
+        seed(
+            &store,
+            "ep_2",
+            "Harbor dinner",
+            "Dinner by the harbor with friends",
+        );
+        let guard = store.episode_guard("e");
+        let plan: Vec<String> = {
+            let conn = store.lock();
+            let mut stmt = conn
+                .prepare(&format!(
+                    "EXPLAIN QUERY PLAN
+                     SELECT e.id FROM episode_fts f
+                     JOIN episodes e ON e.fts_rowid = f.rowid
+                     WHERE episode_fts MATCH 'harbor' AND e.superseded_by IS NULL{guard}
+                     ORDER BY bm25(episode_fts) LIMIT 20"
+                ))
+                .unwrap();
+            let rows = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap();
+            rows.map(|r| r.unwrap()).collect()
+        };
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_episodes_fts_rowid")),
+            "{plan:?}"
+        );
+        let source = include_str!("search.rs");
+        let run_match = &source[source.find("fn run_match").unwrap()..];
+        let run_match = &run_match[..run_match.find("\n    }\n").unwrap()];
+        assert!(run_match.contains("JOIN episodes e ON e.fts_rowid = f.rowid"));
+        assert!(!run_match.contains(concat!("ON e.id = f.", "episode_id")));
+        let mut ids: Vec<String> = store
+            .search("harbor", 10)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.episode_id)
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["ep_1", "ep_2"]);
+    }
+
+    /// Under a query deadline that has passed, a search doesn't run; with
+    /// none, it does.
+    #[test]
+    fn test_search_keeps_its_query_deadline() {
+        let store = Store::open_in_memory().unwrap();
+        seed(
+            &store,
+            "ep_1",
+            "Harbor walk",
+            "A long walk along the harbor",
+        );
+        assert_eq!(store.search("harbor", 10).unwrap().len(), 1);
+        let _deadline = crate::store::enter_query_deadline(
+            std::time::Instant::now() - std::time::Duration::from_secs(1),
+        );
+        let err = store.search("harbor", 10).unwrap_err();
+        assert!(crate::store::interrupted_by_deadline(&err), "{err:#}");
     }
 }

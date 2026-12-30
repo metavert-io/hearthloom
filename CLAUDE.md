@@ -3956,7 +3956,19 @@ the design log 2026-07-08 post-mortem)
   hosted tenant into a full wedge on 2026-07-28. Friend-surface
   handlers (network_search/network_fetch) are spawn_blocking'd — remote
   callers' timed-out retries must never stack grinders on runtime
-  workers.
+  workers. The main search (`search.rs::run_match`) joins this way too,
+  and selects `e.id`: reading `episode_id` from the FTS table reads each
+  match's whole stored row, body included (an MCP ask's search ran 89 s
+  on a 1-CPU hosted node, 2026-12-30).
+- **A TIMEOUT AROUND `spawn_blocking` DOESN'T STOP THE QUERY** — it stops
+  the wait, while the statement runs on with the store locked. Work with
+  a time limit sets a query deadline on its own thread
+  (`store::enter_query_deadline`: Ask lookups in `rlm::run_tool_bounded`,
+  the MCP memory reads in `mcp::call_tool`), and statements that can run
+  long go through `deadline::bounded` (the search, the guarded raw SQL).
+  Wrap only the long read, never a cleanup statement or a transaction's
+  rollback: cut off, it would leave its state on the shared connection.
+  Never hold the guard across an `.await`: it is the thread's.
 - **Any loop that repeatedly takes the store lock must sleep ≥40ms
   between batches AND keep each hold short** (embedding backfill, bulk
   applies, source refresh): HTTP handlers block on the lock inline on

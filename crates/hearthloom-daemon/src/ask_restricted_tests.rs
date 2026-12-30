@@ -887,6 +887,9 @@ impl LlmProvider for Slow {
 async fn test_an_ask_with_a_deadline_stops_in_time() {
     let mcp = AskLimits::mcp();
     assert!(mcp.deadline.unwrap() < std::time::Duration::from_secs(60));
+    // most of it for lookups, the end of it for the answer
+    assert!(mcp.answer_reserve * 2 < mcp.deadline.unwrap());
+    assert!(!mcp.answer_reserve.is_zero());
     assert!(mcp.rounds < AskLimits::default().rounds);
     let mut w = world();
     w.state.llm = Some(Arc::new(Slow));
@@ -902,6 +905,7 @@ async fn test_an_ask_with_a_deadline_stops_in_time() {
         AskLimits {
             rounds: 3,
             deadline: Some(std::time::Duration::from_millis(300)),
+            answer_reserve: std::time::Duration::ZERO,
         },
     )
     .await

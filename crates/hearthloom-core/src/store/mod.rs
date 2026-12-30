@@ -20,6 +20,7 @@ mod compartments;
 mod connections;
 mod contacts;
 mod coordination;
+mod deadline;
 mod device_state;
 mod episodes;
 mod export_all;
@@ -105,6 +106,7 @@ pub use coordination::{
     NewBoardEntry, NewMessage, BOARD_KIND, BOARD_PAGE, ENTRY_CHARS, MESSAGE_CHARS,
     MESSAGE_KEEP_DAYS, OWNER_WRITER,
 };
+pub use deadline::{enter_query_deadline, interrupted_by_deadline, QueryDeadline, DEADLINE_PASSED};
 pub use device_state::DeviceStateIn;
 pub use episodes::{printable_name, source_lines, EpisodeRow, PendingExtraction, SourceShare};
 pub use export_all::{is_internal_table, TableClass, TABLE_CLASSES};
@@ -3475,8 +3477,13 @@ impl Store {
             .execute_batch(&shadow.sql)
             .map_err(anyhow::Error::from)
             .and_then(|()| {
-                raw_sql::run_guarded(&mut conn, reader, &shadow, |conn, prepared| {
-                    Self::run_read_query(conn, trimmed, max_rows, prepared)
+                // under the caller's query deadline, if it has one (an Ask
+                // lookup): a query past it stops, and the views are dropped
+                // below with no deadline on that statement
+                deadline::bounded(&mut conn, |conn| {
+                    raw_sql::run_guarded(conn, reader, &shadow, |conn, prepared| {
+                        Self::run_read_query(conn, trimmed, max_rows, prepared)
+                    })
                 })
             });
         let dropped = conn.execute_batch(VAULT_SHADOW_DROP);

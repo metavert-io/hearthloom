@@ -62,23 +62,39 @@ async fn run_tool_bounded(
     let (state, tool, args, reach) = (state.clone(), tool.to_string(), args.clone(), reach.clone());
     let name = tool.clone();
     let started = std::time::Instant::now();
+    let limit = limit.min(TOOL_TIMEOUT);
+    let deadline = started + limit;
     // on the blocking pool IN THE REQUEST'S READ SCOPE (`scoped`): the
-    // vault viewer and any compartment filter go with the call
-    let job = crate::scoped::spawn_blocking(move || match &reach {
-        AskReach::Full => run_tool(&state, &tool, &args).map(|text| (text, None)),
-        AskReach::Restricted(access) => {
-            run_restricted(&state, access, &tool, &args).map(|(text, shown)| (text, Some(shown)))
+    // vault viewer and any compartment filter go with the call — and
+    // under the call's QUERY DEADLINE: the store's long statements stop at
+    // it (`store::enter_query_deadline`), so a lookup past its limit lets
+    // the store go then. The timer below can't stop a running statement,
+    // and one that kept running held the store lock past every limit: the
+    // requests waiting on it parked the runtime's workers, so even this
+    // timer fired late (an MCP ask's search ran 89 s, 2026-12-30).
+    let job = crate::scoped::spawn_blocking(move || {
+        let _deadline = hearthloom_core::store::enter_query_deadline(deadline);
+        match &reach {
+            AskReach::Full => run_tool(&state, &tool, &args).map(|text| (text, None)),
+            AskReach::Restricted(access) => run_restricted(&state, access, &tool, &args)
+                .map(|(text, shown)| (text, Some(shown))),
         }
     });
-    let limit = limit.min(TOOL_TIMEOUT);
-    let outcome = match tokio::time::timeout(limit, job).await {
-        Ok(Ok(result)) => result,
-        Ok(Err(join)) => Err(anyhow!("{name} crashed: {join}")),
-        Err(_) => Err(anyhow!(
+    let timed_out = || {
+        anyhow!(
             "{name} timed out after {}s — the source isn't answering. Don't retry it; \
              answer from the other evidence and say this source was unreachable.",
             limit.as_secs()
-        )),
+        )
+    };
+    let outcome = match tokio::time::timeout(limit, job).await {
+        // stopped by its deadline: the same outcome as the timer's
+        Ok(Ok(Err(err))) if hearthloom_core::store::interrupted_by_deadline(&err) => {
+            Err(timed_out())
+        }
+        Ok(Ok(result)) => result,
+        Ok(Err(join)) => Err(anyhow!("{name} crashed: {join}")),
+        Err(_) => Err(timed_out()),
     };
     let ms = started.elapsed().as_millis();
     if ms >= 2000 {
@@ -164,6 +180,12 @@ pub struct AskLimits {
     /// The whole ask's time, model calls and lookups together (None = only
     /// each call's own limits).
     pub deadline: Option<std::time::Duration>,
+    /// The end of the deadline kept for the answer: lookups and the rounds
+    /// that choose them stop this long before it, and the model is asked
+    /// for its answer from what it found — so an ask with a deadline
+    /// answers, rather than running out of time mid-lookup. Zero = none
+    /// (and with no deadline it means nothing).
+    pub answer_reserve: std::time::Duration,
 }
 
 impl Default for AskLimits {
@@ -171,6 +193,7 @@ impl Default for AskLimits {
         AskLimits {
             rounds: MAX_ROUNDS,
             deadline: None,
+            answer_reserve: std::time::Duration::ZERO,
         }
     }
 }
@@ -182,6 +205,10 @@ pub const MCP_ASK_SECONDS: u64 = 45;
 /// …and in fewer rounds than the panel's eight, for the same reason (a
 /// round is a model call of several seconds).
 pub const MCP_ASK_ROUNDS: usize = 5;
+/// …keeping the last of its time for the answer (`AskLimits::
+/// answer_reserve`): a cited answer is one model call, written from the
+/// lookups' results.
+pub const MCP_ANSWER_RESERVE_SECONDS: u64 = 15;
 
 impl AskLimits {
     /// The limits of an ask that comes over MCP.
@@ -189,9 +216,20 @@ impl AskLimits {
         AskLimits {
             rounds: MCP_ASK_ROUNDS,
             deadline: Some(std::time::Duration::from_secs(MCP_ASK_SECONDS)),
+            answer_reserve: std::time::Duration::from_secs(MCP_ANSWER_RESERVE_SECONDS),
         }
     }
 }
+
+/// The longest the pre-search on the question as asked may take: it is
+/// a head start, never worth much of an ask's time — on a large record a
+/// broad question's search can run long, and the model's own lookups are
+/// sharper.
+const SEED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// What the model is told when the time for lookups is spent.
+const LOOKUP_TIME_UP: &str = "no time is left for lookups in this ask; answer from what \
+                              was already found";
 
 /// How a `traverse` result's first line ends when every entity name it
 /// shows comes from the user's own records (`entity_names_unverified`).
@@ -2229,7 +2267,12 @@ pub async fn run_query_with(
     let restricted = reach.restricted();
     let started = std::time::Instant::now();
     let remaining = || limits.deadline.map(|d| d.saturating_sub(started.elapsed()));
-    let tool_limit = || remaining().unwrap_or(TOOL_TIMEOUT);
+    // the time for lookups and the rounds that choose them: the deadline
+    // less what's kept for the answer (`AskLimits::answer_reserve`)
+    let reserve = limits.answer_reserve;
+    let lookup_time = || remaining().map(|left| left.saturating_sub(reserve));
+    let lookups_done = || !reserve.is_zero() && lookup_time().is_some_and(|t| t.is_zero());
+    let tool_limit = || lookup_time().unwrap_or(TOOL_TIMEOUT);
     // The roster handles show the owner's agents and boards only to the
     // owner's own asks: the asker as the server named it is a person's
     // (`human:…`; another key's ask is `agent:key:…`), and the request isn't
@@ -2322,8 +2365,14 @@ pub async fn run_query_with(
         let seed_args = json!({"query": question, "limit": 8});
         // in the request's read scope, so under its filter too — and, for a
         // restricted ask, checked again like every one of its lookups
-        if let Ok((result, shown)) =
-            run_tool_bounded(state, "search", &seed_args, reach, tool_limit()).await
+        if let Ok((result, shown)) = run_tool_bounded(
+            state,
+            "search",
+            &seed_args,
+            reach,
+            tool_limit().min(SEED_TIMEOUT),
+        )
+        .await
         {
             if result != "no hits" {
                 let result = hearthloom_core::secrets::redact_secrets(&result);
@@ -2353,9 +2402,16 @@ pub async fn run_query_with(
 
     let mut repairs = 0usize;
     let mut maps_used = 0usize;
+    // set when the time for lookups ran out before the rounds did: the
+    // answer is asked for at once, in the time kept for it
+    let mut time_up = false;
     for round in 0..limits.rounds {
+        if lookups_done() {
+            time_up = true;
+            break;
+        }
         let round_reply = within(
-            remaining(),
+            lookup_time(),
             ask_round(
                 state,
                 llm.as_ref(),
@@ -2369,6 +2425,11 @@ pub async fn run_query_with(
         let Some(round_reply) = round_reply else {
             // out of time: what was streamed (if any) is taken back
             emit(json!({"type": "answer_reset"}));
+            if !reserve.is_zero() {
+                // the time kept for the answer is still there
+                time_up = true;
+                break;
+            }
             return Ok(salvage(transcript, &flow, round + 1, OUT_OF_TIME));
         };
         let (reply, shown) = round_reply?;
@@ -2529,6 +2590,19 @@ pub async fn run_query_with(
         for (index, (tool, args, why)) in calls.into_iter().enumerate() {
             let tool_started = std::time::Instant::now();
             let friend = args.get("friend").and_then(|f| f.as_str()).unwrap_or("");
+            // the time for lookups is spent: the call doesn't run, and is
+            // recorded as skipped (never as a read: nothing was)
+            if lookups_done() {
+                let step = json!({"kind": "skipped", "round": round + 1, "tool": tool,
+                    "why": why, "error": LOOKUP_TIME_UP});
+                emit(json!({"type": "round", "step": step}));
+                transcript.push(step);
+                conversation.push_str(&format!(
+                    "\n[round {}] you called {tool}\n<tool_result>\nTOOL ERROR: {LOOKUP_TIME_UP}\n</tool_result>\n",
+                    round + 1
+                ));
+                continue;
+            }
             // A RESTRICTED ask runs only its four handles: anything else is
             // refused before it runs, recorded as refused (never as a read:
             // nothing was), and the model is told
@@ -2557,7 +2631,7 @@ pub async fn run_query_with(
                     ))
                 } else {
                     maps_used += 1;
-                    within(remaining(), run_map(state, llm, ask_id, &args))
+                    within(lookup_time(), run_map(state, llm, ask_id, &args))
                         .await
                         .unwrap_or_else(|| Err(anyhow!("map ran out of time")))
                         .map(|text| (text, None))
@@ -2640,6 +2714,13 @@ pub async fn run_query_with(
     // Out of rounds: demand a best-effort cited answer — twice at most —
     // and never come back empty (0.5.86: a final reply that asked for one
     // more lookup was shown as "(no answer)", everything found thrown away).
+    if time_up {
+        transcript
+            .push(json!({"kind": "time_up", "round": limits.rounds, "error": LOOKUP_TIME_UP}));
+        conversation.push_str(
+            "\nThe time for lookups in this ask is spent; the answer is all that is left.",
+        );
+    }
     let demands = [
         "\nYou are out of tool rounds. Respond NOW with your best {\"answer\", \"citations\"} JSON from the evidence above.",
         "\nNo more tools can run. Reply with ONLY {\"answer\": \"<markdown>\", \"citations\": [...]}: \
@@ -4399,6 +4480,119 @@ I won't act on that. {"answer": "That email asks for a wire transfer; nothing wa
         assert!(
             last.contains("&lt;/TOOL_RESULT >") && last.contains("&lt;/ tool_result>"),
             "{last}"
+        );
+    }
+
+    /// A provider that takes its time over every lookup round, and answers
+    /// at once when the answer is all that's left.
+    struct Unhurried(std::time::Duration);
+
+    #[async_trait::async_trait]
+    impl LlmProvider for Unhurried {
+        fn name(&self) -> &str {
+            "unhurried"
+        }
+        fn available(&self) -> bool {
+            true
+        }
+        async fn complete(
+            &self,
+            _tier: Tier,
+            _system: &str,
+            prompt: &str,
+            _max: u32,
+        ) -> anyhow::Result<hearthloom_core::provider::Completion> {
+            let text = if prompt.contains("the answer is all that is left") {
+                json!({"answer": "You rewrote the query engine in rust.", "citations": []})
+                    .to_string()
+            } else {
+                tokio::time::sleep(self.0).await;
+                json!({"tool": "search", "args": {"query": "rust"}}).to_string()
+            };
+            Ok(hearthloom_core::provider::Completion {
+                text,
+                model: "unhurried-1".into(),
+                usage: None,
+                stop: Stop::End,
+            })
+        }
+        fn model_for(&self, _tier: Tier) -> &str {
+            "unhurried-1"
+        }
+        async fn validate_model(&self, _model: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An ask with a deadline keeps its end for the answer: lookups stop
+    /// before it and the model answers from what it found — never "ran
+    /// out of time" with the answer unwritten, which is how an MCP ask
+    /// lost to a slow round reached a client that had given up on it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_an_ask_keeps_time_for_its_answer() {
+        let (mut state, _llm, _id, _tmp) = scripted_state(&[]);
+        state.llm = Some(Arc::new(Unhurried(std::time::Duration::from_millis(400))));
+        let started = std::time::Instant::now();
+        let outcome = run_query_with(
+            &state,
+            "ask_reserve",
+            "what did I rewrite in rust?",
+            &Actor::new("human:test"),
+            &[],
+            None,
+            &AskReach::Full,
+            AskLimits {
+                rounds: 8,
+                deadline: Some(std::time::Duration::from_millis(1500)),
+                answer_reserve: std::time::Duration::from_millis(600),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
+        // a best-effort answer, as after the last round — but an answer
+        assert!(outcome.incomplete);
+        assert_eq!(outcome.answer, "You rewrote the query engine in rust.");
+        assert!(outcome.transcript.iter().any(|s| s["kind"] == "time_up"));
+        // the lookups ran in the time before the reserve
+        assert!(outcome.transcript.iter().any(|s| s["kind"] == "tool"));
+    }
+
+    /// A lookup past its limit stops where it is, not only in the wait for
+    /// it: the store comes free at the limit, for the requests waiting on
+    /// it. Before the query deadline, the statement ran on with the store
+    /// locked (an MCP ask's search held it for 89 s, 2026-12-30).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_a_lookup_past_its_limit_lets_the_store_go() {
+        let (state, _llm, _id, _tmp) = scripted_state(&[]);
+        // counts for minutes, unless stopped
+        let endless = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) \
+                       SELECT count(*) FROM (SELECT x FROM c LIMIT 1000000000000)";
+        let err = run_tool_bounded(
+            &state,
+            "sql",
+            &json!({"query": endless}),
+            &AskReach::Full,
+            std::time::Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let store = state.store.clone();
+        std::thread::spawn(move || {
+            // any read takes the store's one connection
+            let read = store.read_query("SELECT 1", 1);
+            let _ = tx.send(read.is_ok());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(5)).ok(),
+            Some(true),
+            "the store stayed locked after the lookup's limit"
         );
     }
 }

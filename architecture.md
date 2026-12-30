@@ -1817,6 +1817,7 @@ node)
 - Cap every traversal.
 - Never join FTS on an id; use the rowid pointer.
 - Heavy handlers and passes run on blocking threads and cache if polled.
+- A time limit stops the query itself, not only the wait for it.
 - Loops that retake the lock sleep between batches.
 
 **Interfaces**
