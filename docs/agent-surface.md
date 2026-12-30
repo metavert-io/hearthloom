@@ -7,14 +7,34 @@ rules are enforced at read time.
 
 ## The tools (MCP, `http://127.0.0.1:43278/mcp`)
 
-Four memory tools, permanently (add detail levels, not tools):
+Five memory tools (add detail levels, not tools):
 
 | tool | what it does | writes? |
 |---|---|---|
-| `search` | hybrid FTS+vector over episodes (`detail: summary\|full`) | no |
+| `search` | hybrid FTS+vector over the whole record (`detail: name\|summary\|full`) | no |
+| `fetch` | one memory in full by id: title, text, link, metadata | no |
 | `recall` | reconstruct a day/span/entity with citations | no |
 | `traverse` | capped bi-temporal graph walk (`as_of` time travel) | no |
 | `propose_memory` | *suggest* a memory | into **quarantine**, never the graph |
+
+Every tool carries MCP annotations: `readOnlyHint` is true on the four
+readers and false on every tool that writes (`propose_memory`, and
+`inbox`, `send` and `board` below — acknowledging writes), and no tool is
+destructive or open-world. Clients act on these (ChatGPT asks before any
+call not marked read-only). `initialize` returns `instructions`: for an
+agent's key, its agent's name, its role when its charter has one, what it
+may read (its memory level and compartments by name, never what they
+hold) and that what it writes waits for the owner; for the owner and
+other keys, the general guidance. They never change from call to call for
+the same key and clearance. Every result carries `structuredContent`
+beside the JSON text (`search` and `fetch` declare an `outputSchema`).
+`fetch` reads under exactly the guards `search` does — the key's grants,
+the vault locked for keys, its compartment filter, the backstop below,
+and taint for an agent reading others' words — and a memory the caller
+may not read is reported not found, exactly like one that doesn't exist.
+Search and fetch results carry `url` (`<base>/#/episode/<id>`) when
+`HEARTHLOOM_DASHBOARD_URL` is an https address; opening it needs the
+owner's sign-in.
 
 …plus one fixed **coordination set** (schema v79, see "Coordination"
 below) that only an agent's own key ever sees: `inbox`, `send`, `board`.

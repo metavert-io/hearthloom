@@ -9,6 +9,17 @@ pin release tags, never a branch.
 ## Unreleased
 
 ### Added
+- **MCP for every client: `fetch`, annotations, instructions, structured
+  results.** A fifth memory tool, `fetch {id}`, reads one memory in full
+  (id, title, text, link, source/kind/time/area) under exactly the guards
+  search uses; a memory the caller may not read is "not found", like one
+  that doesn't exist. Every tool now says whether it only reads (MCP
+  annotations, so ChatGPT no longer asks before each search), `initialize`
+  tells the caller how to use the tools (an agent's key also learns its
+  name, role and what it may read, by compartment name), every result
+  comes as `structuredContent` beside the text, and the descriptions say
+  what the record holds now. Search and fetch results link to the memory
+  on your dashboard when the node has a public https address.
 - **`check: file <path> any-age`.** A file check normally passes only for a
   file written since the task was made, so a file an earlier run left
   doesn't count. `any-age` lets a file already there count too, for work

@@ -49,7 +49,7 @@ use serde_json::{json, Value};
 use super::clearance::{KeyAccess, KeyReads};
 use crate::AppState;
 
-/// THE COORDINATION TOOL SET, beside the four memory tools: fixed.
+/// THE COORDINATION TOOL SET, beside the five memory tools: fixed.
 pub const TOOLS: &[&str] = &["inbox", "send", "board"];
 /// What `inbox` does.
 pub const INBOX_MODES: &[&str] = &["list", "read", "acknowledge"];

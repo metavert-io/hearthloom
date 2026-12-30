@@ -327,7 +327,7 @@ view.) Unlocking, and turning a key into a signed-in
 session, are the owner's alone (a signed-in session, an admin key, or a
 paired phone's key). While your view is locked you can move things into
 the vault but not out of it. A key minted for a connected friend reaches
-only the sharing routes. Over MCP the four tools are unchanged, but
+only the sharing routes. Over MCP the memory tools are unchanged, but
 `propose_memory` can add a task or note directly when the key holds
 write on that class; a proposal keeps only its words, and an accepted
 one lands as an agent-trust memory, never as your own.
@@ -506,7 +506,7 @@ filtered fallback.
   private`); `private` is the one *hidden* tier.
 - **The vault** defaults **locked**. While locked, every server-side read
   surface — search, recall, dossiers, traverse, ribbons, Browse, stats, the
-  four MCP tools, Ask history, and even raw read-only SQL (via transient
+  MCP memory tools, Ask history, and even raw read-only SQL (via transient
   view shadowing) — excludes `private`-scoped material with **zero leakage**
   (no "N hidden" counts). Unlock is a self-expiring window (15 min default,
   ≤60) via the masthead 🔒 or the Privacy page — and only by the owner
@@ -643,9 +643,17 @@ was remote-disabled on 2025-12-19 and took its users' recall with it
 own can't be written to by an agent, silently phoned home, or shut off.
 
 - **MCP** (streamable HTTP, stateless, `http://127.0.0.1:43278/mcp`):
-  four memory tools — `search`, `traverse`, `recall`, `propose_memory` —
-  plus, for an agent's own key only, the fixed coordination set (`inbox`,
-  `send`, `board`). Proposed memories land in a quarantine queue, never
+  five memory tools — `search`, `fetch` (one memory in full, by id),
+  `traverse`, `recall`, `propose_memory` — plus, for an agent's own key
+  only, the fixed coordination set (`inbox`, `send`, `board`). Every tool
+  says whether it only reads (MCP annotations: the four readers are
+  read-only, the writers aren't, none is destructive or reaches outside
+  your node), `initialize` tells each caller how to use them (an agent's
+  key also learns its name, its role and what it may read), and every
+  result comes as JSON text and as `structuredContent`. Search and fetch
+  results carry a link to the memory on your dashboard when the node has
+  a public https address (`HEARTHLOOM_DASHBOARD_URL`; opening it needs
+  your sign-in). Proposed memories land in a quarantine queue, never
   directly in the graph; messages and board entries are coordination, not
   the record.
 - **Agent access card** (Integrations): active keys + scopes, friend-key
@@ -683,7 +691,7 @@ anything that touches these paths. No LLM call is on any of them
 
 ```
 ┌──────────────────────────────────────────────────────────────┐
-│ INTERFACES   CLI · HTTP /v1 · MCP (4 tools) · BRAIN.md ·     │
+│ INTERFACES   CLI · HTTP /v1 · MCP (5 tools) · BRAIN.md ·     │
 │              SKILL.md · change feed (mutations cursor)       │
 ├──────────────────────────────────────────────────────────────┤
 │ COGNITION    consolidation loop: embeddings backfill ·       │

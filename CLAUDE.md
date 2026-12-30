@@ -576,7 +576,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   the same source_refs);
   adapters emit `EpisodeDraft`s and never touch the store
 - `crates/hearthloom-daemon` — axum HTTP API + stateless streamable-HTTP MCP
-  at `/mcp` (four memory tools: search, traverse, recall, propose_memory —
+  at `/mcp` (five memory tools: search, fetch, traverse, recall,
+  propose_memory — each with annotations, `instructions` in `initialize`,
+  `structuredContent` on every result —
   plus the fixed coordination set inbox, send, board, which only an
   agent's key sees, as its clearance allows; see COORDINATION);
   consolidation loop (source refresh ≤1/20h, location backfill,
@@ -3620,8 +3622,11 @@ the design log 2026-07-14.
 - BRAIN.md regeneration must stay byte-stable for unchanged store contents
   (≤200 lines / ≤25KB); the self-model section renders the latest stored
   consolidation digest, never fresh LLM output.
-- MCP keeps FOUR MEMORY TOOLS PLUS ONE FIXED COORDINATION SET (v79):
-  search, traverse, recall, propose_memory, and inbox, send, board — add
+- MCP keeps FIVE MEMORY TOOLS PLUS ONE FIXED COORDINATION SET (v79):
+  search, fetch, traverse, recall, propose_memory, and inbox, send, board
+  (every tool has a row in `mcp.rs::annotations`, every record read is in
+  `MEMORY_READS`, which the key gates, the backstop and the taint rule
+  read; `fetch` reads a memory it may not show as not found) — add
   detail levels and modes, never tools (search and recall both take
   `detail: summary|full`; summary is the default; inbox and board take
   `mode`). `agents/coordination_tests.rs` pins the names, the modes and

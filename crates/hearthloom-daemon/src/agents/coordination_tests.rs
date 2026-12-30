@@ -178,11 +178,11 @@ async fn tool(
     Ok(serde_json::from_str(&text).unwrap_or(Value::String(text)))
 }
 
-const MEMORY_TOOLS: [&str; 4] = ["search", "traverse", "recall", "propose_memory"];
+const MEMORY_TOOLS: [&str; 5] = ["search", "fetch", "traverse", "recall", "propose_memory"];
 
 /// THE TOOL SET IS FIXED (names and modes), and each caller sees exactly
 /// what its agent's clearance allows: a key that isn't an agent's sees the
-/// four memory tools alone; an agent's key sees `inbox`, `send` only with a
+/// five memory tools alone; an agent's key sees `inbox`, `send` only with a
 /// talk list, `board` only with a board. A hidden tool is refused when
 /// called, as an unknown one.
 #[tokio::test]
