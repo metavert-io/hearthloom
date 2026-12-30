@@ -154,6 +154,24 @@ impl Default for AskLimits {
     }
 }
 
+/// An ask that comes over MCP answers within this: MCP clients give a tool
+/// call a minute (Codex's default tool timeout is 60 s) and drop a slower
+/// one, its answer lost — so the ask stops in time to say what it found.
+pub const MCP_ASK_SECONDS: u64 = 45;
+/// …and in fewer rounds than the panel's eight, for the same reason (a
+/// round is a model call of several seconds).
+pub const MCP_ASK_ROUNDS: usize = 5;
+
+impl AskLimits {
+    /// The limits of an ask that comes over MCP.
+    pub fn mcp() -> Self {
+        AskLimits {
+            rounds: MCP_ASK_ROUNDS,
+            deadline: Some(std::time::Duration::from_secs(MCP_ASK_SECONDS)),
+        }
+    }
+}
+
 /// How a `traverse` result's first line ends when every entity name it
 /// shows comes from the user's own records (`entity_names_unverified`).
 /// Only this positive mark keeps an ask clean after a traverse.

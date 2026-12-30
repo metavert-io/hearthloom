@@ -536,3 +536,211 @@ fn test_the_backstop_refuses_what_the_access_does_not_admit() {
     )
     .is_err());
 }
+
+/* ————— the MCP `ask` tool ————— */
+
+/// One JSON-RPC call to /mcp through the whole router.
+async fn rpc(state: &AppState, secret: &str, method: &str, params: Value) -> Value {
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("authorization", format!("Bearer {secret}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string(),
+        ))
+        .unwrap();
+    let res = crate::http::router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn listed(reply: &Value) -> Vec<String> {
+    reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str().map(String::from))
+        .collect()
+}
+
+/// `ask` is listed only for a key whose grants include Ask, on a node that
+/// can answer, and `tools/call` agrees; it reads only, and answers with
+/// the memories it cites, by id and title, and the thread to carry on.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_mcp_ask_tool_is_only_for_keys_that_may_ask() {
+    let mut w = world();
+    let (_, agent_key) = work_agent(&w.state);
+    let reader = key(
+        &w.state,
+        "reader",
+        KeyGrants {
+            memory: Access::Read,
+            ..Default::default()
+        },
+    );
+    // without the grant: not listed, and unknown when called
+    let reply = rpc(&w.state, &reader, "tools/list", json!({})).await;
+    assert!(!listed(&reply).contains(&"ask".to_string()), "{reply}");
+    let reply = rpc(
+        &w.state,
+        &reader,
+        "tools/call",
+        json!({"name": "ask", "arguments": {"question": "what renews?"}}),
+    )
+    .await;
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("unknown tool")),
+        "{reply}"
+    );
+    // with it: listed, read-only, and it answers restricted
+    let reply = rpc(&w.state, &agent_key, "tools/list", json!({})).await;
+    let tool = reply["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ask")
+        .cloned()
+        .unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(tool["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool["annotations"]["openWorldHint"], false);
+    w.script.queue(&[
+        json!({"tool": "sql", "args": {"query": "SELECT 1"}}),
+        json!({"answer": "It renews in March.", "citations": [w.work, w.personal]}),
+    ]);
+    let from = w.script.seen_len();
+    let reply = rpc(
+        &w.state,
+        &agent_key,
+        "tools/call",
+        json!({"name": "ask", "arguments": {"question": "what renews in march?"}}),
+    )
+    .await;
+    let result = &reply["result"];
+    assert_eq!(result["isError"], false, "{reply}");
+    let structured = &result["structuredContent"];
+    assert!(
+        structured["answer"]
+            .as_str()
+            .unwrap()
+            .starts_with("It renews in March."),
+        "{structured}"
+    );
+    assert_eq!(
+        structured["citations"],
+        json!([{"id": w.work, "title": "quayside w1"}]),
+        "only what it may read is cited"
+    );
+    let thread = structured["thread"].as_str().unwrap().to_string();
+    assert!(result["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains(&thread));
+    assert!(w
+        .script
+        .seen_since(from)
+        .iter()
+        .all(|(system, _)| system == RESTRICTED_SYSTEM_PROMPT));
+    // a follow-up in its own thread
+    w.script
+        .queue(&[json!({"answer": "On the first.", "citations": []})]);
+    let reply = rpc(
+        &w.state,
+        &agent_key,
+        "tools/call",
+        json!({"name": "ask", "arguments": {"question": "which day?", "thread": thread}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        reply["result"]["structuredContent"]["thread"],
+        thread.as_str()
+    );
+    // a node with no AI provider lists no `ask`, and says why when called
+    w.state.llm = None;
+    let reply = rpc(&w.state, &agent_key, "tools/list", json!({})).await;
+    assert!(!listed(&reply).contains(&"ask".to_string()));
+    let reply = rpc(
+        &w.state,
+        &agent_key,
+        "tools/call",
+        json!({"name": "ask", "arguments": {"question": "what renews?"}}),
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("no AI provider"));
+}
+
+/// A provider that takes its time over every reply.
+struct Slow;
+
+#[async_trait::async_trait]
+impl LlmProvider for Slow {
+    fn name(&self) -> &str {
+        "slow"
+    }
+    fn available(&self) -> bool {
+        true
+    }
+    async fn complete(&self, _: Tier, _: &str, _: &str, _: u32) -> anyhow::Result<Completion> {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        Ok(Completion {
+            text: json!({"tool": "search", "args": {"query": "quayside"}}).to_string(),
+            model: "slow-1".into(),
+            usage: None,
+            stop: Stop::End,
+        })
+    }
+    fn model_for(&self, _tier: Tier) -> &str {
+        "slow-1"
+    }
+    async fn validate_model(&self, _model: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// An ask held to a deadline stops in time and says so, never running on
+/// past it (an MCP client would drop it, answer and all); MCP's limits are
+/// under a minute and fewer rounds than the panel's.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_ask_with_a_deadline_stops_in_time() {
+    let mcp = AskLimits::mcp();
+    assert!(mcp.deadline.unwrap() < std::time::Duration::from_secs(60));
+    assert!(mcp.rounds < AskLimits::default().rounds);
+    let mut w = world();
+    w.state.llm = Some(Arc::new(Slow));
+    let started = std::time::Instant::now();
+    let outcome = crate::rlm::run_query_with(
+        &w.state,
+        "ask_slow",
+        "what does the ledger say?",
+        &owner(),
+        &[],
+        None,
+        &AskReach::Full,
+        AskLimits {
+            rounds: 3,
+            deadline: Some(std::time::Duration::from_millis(300)),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    assert!(outcome.incomplete);
+    assert!(
+        outcome.answer.contains("ran out of time"),
+        "{}",
+        outcome.answer
+    );
+}

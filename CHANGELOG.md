@@ -34,6 +34,9 @@ pin release tags, never a branch.
   the key's own limit, with a prompt that holds nothing from the record,
   every result and citation checked again, and no hand-offs. It can carry
   on only conversations it started.
+- **An `ask` tool over MCP**, for keys with the Ask grant and the owner, on
+  a node with an AI provider: a question in, a cited answer and a thread to
+  follow up out, within about 45 seconds (MCP clients drop slower calls).
 - **`check: file <path> any-age`.** A file check normally passes only for a
   file written since the task was made, so a file an earlier run left
   doesn't count. `any-age` lets a file already there count too, for work

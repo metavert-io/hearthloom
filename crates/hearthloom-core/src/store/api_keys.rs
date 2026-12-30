@@ -265,10 +265,12 @@ impl KeyGrants {
         }
         if path == "/mcp" {
             // Tool-level checks (and the vault rule for its read tools)
-            // live in mcp.rs — the endpoint itself needs any data grant.
+            // live in mcp.rs — the endpoint itself needs any data grant,
+            // or Ask (its `ask` tool).
             let any = self.tasks != Access::None
                 || self.notes != Access::None
-                || self.memory != Access::None;
+                || self.memory != Access::None
+                || self.ask;
             return allow(any, false);
         }
         if path == "/v1/query" || path == "/v1/query/stream" {

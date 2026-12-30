@@ -1445,7 +1445,14 @@ the design log 2026-07-14.
   read replays without its answer (`turn_still_readable`). An agent's key
   that read outside text through Ask taints its running tasks
   (`agents::taint_from_ask`). A new handle joins `RESTRICTED_HANDLES` only
-  after every store read it makes is shown to go through the guards.
+  after every store read it makes is shown to go through the guards. MCP's
+  `ask` tool (`mcp_ask.rs`, `{question, thread?}` → `{answer, citations:
+  [{id, title}], thread}`) goes through the same `http::run_ask`, held to
+  `rlm::AskLimits::mcp` (`MCP_ASK_SECONDS`, `MCP_ASK_ROUNDS`: clients drop
+  a tool call after about a minute); listed only for a key whose grants
+  include Ask, or the owner, on a node with an AI provider, and refused as
+  unknown to anyone it isn't listed for (a node with no provider says so).
+  Its daily cap is counted there (`/mcp` skips the middleware's).
 - **AN ASK CONVERSATION IS PRIVATE AS A WHOLE (Jon 2026-10-06).** One
   turn asked with the vault open seals every turn of its thread:
   `ask_start` stamps `sensitive` across the thread, and EVERY ask_log

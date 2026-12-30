@@ -40,6 +40,7 @@ mod mailboxes;
 mod mbox_index;
 mod mbox_text;
 mod mcp;
+mod mcp_ask;
 mod mdvault;
 mod monitor;
 mod network_keys;
