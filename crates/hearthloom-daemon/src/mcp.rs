@@ -173,6 +173,10 @@ fn tools_listed(
 /// what they return meets the flow-check backstop and the taint rule.
 const MEMORY_READS: &[&str] = &["search", "fetch", "traverse", "recall"];
 
+/// The longest a memory read's long statements may run (see `call_tool`):
+/// MCP clients drop a call after about a minute.
+const MEMORY_READ_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// One tool's title and MCP annotations, by name — the ONE table, for the
 /// memory tools and the coordination set alike (their definitions stay in
 /// agents/coordination.rs). Clients act on these: ChatGPT asks before any
@@ -440,6 +444,15 @@ fn call_tool(
             });
         }
     }
+    // THE MEMORY READS RUN UNDER A QUERY DEADLINE (`MEMORY_READ_TIME`):
+    // they run here, inline on a runtime worker, holding the store lock,
+    // so a long statement stops at it (`store::enter_query_deadline`) and
+    // the store comes free — never held past the point a client has given
+    // up on the call. The deadline is this thread's, and this call doesn't
+    // yield, so no other request runs under it.
+    let deadline = MEMORY_READS.contains(&name).then(|| {
+        hearthloom_core::store::enter_query_deadline(std::time::Instant::now() + MEMORY_READ_TIME)
+    });
     let outcome = match name {
         "search" => tool_search(state, &args),
         "fetch" => tool_fetch(state, &args),
@@ -461,6 +474,17 @@ fn call_tool(
         }
         other => return Err(format!("unknown tool: {other}")),
     };
+    drop(deadline);
+    let outcome = outcome.map_err(|err| {
+        if hearthloom_core::store::interrupted_by_deadline(&err) {
+            anyhow::anyhow!(
+                "{name} ran past its {}s limit and was stopped — try narrower words or a smaller limit",
+                MEMORY_READ_TIME.as_secs()
+            )
+        } else {
+            err
+        }
+    });
     // THE FLOW CHECK on what an agent's key read (agents/clearance.rs): the
     // key's SQL filter already narrowed the read to its clearance; this
     // checks every memory it returned again, under the access the

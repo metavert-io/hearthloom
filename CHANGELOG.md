@@ -6,6 +6,24 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+## 0.5.104 — 2026-12-30
+
+Ask over MCP answers in time on a large record. No schema change (v84).
+
+### Fixed
+- **Ask over MCP no longer times out on a large record.** Three causes:
+  the main search read the whole stored text of every match to rank it
+  (now it reads only the ones it returns: about 14 times fewer pages on
+  a synthetic record of 150,000 memories); a lookup past its time limit
+  kept running and held the store, so everything else waited too (now
+  the query itself stops at the limit); and an ask could spend all its
+  time on lookups (now an ask over MCP starts no new lookup in its last
+  15 seconds, and the first search is held to 8). The memory tools' long
+  queries stop after 30 seconds. A search or a `map` that runs out of time
+  part-way hands over what it had found.
+
 ## 0.5.103 — 2026-12-30
 
 Connected apps: ChatGPT, claude.ai and other MCP clients sign in to a

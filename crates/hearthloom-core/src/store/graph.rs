@@ -1713,114 +1713,115 @@ impl Store {
             return Err(anyhow!("unknown entity: {start}"));
         }
         let edge_guard = self.scope_guard("scope");
-        let conn = self.lock();
-        let mut hops = Vec::new();
-        let mut visited = std::collections::HashSet::new();
-        visited.insert(start_row.id.clone());
-        let mut frontier = vec![start_row];
+        self.bounded_read(|conn| {
+            let mut hops = Vec::new();
+            let mut visited = std::collections::HashSet::new();
+            visited.insert(start_row.id.clone());
+            let mut frontier = vec![start_row];
 
-        for level in 1..=depth.max(1) {
-            let mut next = Vec::new();
-            for from in &frontier {
-                // Edges attached to any member of this entity's merge
-                // group count as its edges.
-                let group = merge_group(&conn, &from.id)?;
-                let marks = placeholders(group.len());
-                // Bare `?` placeholders bind in textual order: group twice
-                // (the two IN lists), relation twice, as_of three times.
-                // Over-fetch 3× by raw strength, then re-rank with the
-                // human's declared importance as the leading tier — a
-                // level-3 person beats any mailing list's edge count.
-                let cap = top
-                    .map(|t| format!(" ORDER BY strength DESC, rowid DESC LIMIT {}", t * 3))
-                    .unwrap_or_default();
-                let mut stmt = conn.prepare(&format!(
-                    "SELECT src, relation, dst, t_valid, t_invalid, strength FROM edges
+            for level in 1..=depth.max(1) {
+                let mut next = Vec::new();
+                for from in &frontier {
+                    // Edges attached to any member of this entity's merge
+                    // group count as its edges.
+                    let group = merge_group(conn, &from.id)?;
+                    let marks = placeholders(group.len());
+                    // Bare `?` placeholders bind in textual order: group twice
+                    // (the two IN lists), relation twice, as_of three times.
+                    // Over-fetch 3× by raw strength, then re-rank with the
+                    // human's declared importance as the leading tier — a
+                    // level-3 person beats any mailing list's edge count.
+                    let cap = top
+                        .map(|t| format!(" ORDER BY strength DESC, rowid DESC LIMIT {}", t * 3))
+                        .unwrap_or_default();
+                    let mut stmt = conn.prepare(&format!(
+                        "SELECT src, relation, dst, t_valid, t_invalid, strength FROM edges
                      WHERE (src IN ({marks}) OR dst IN ({marks})) AND t_expired IS NULL{edge_guard}
                        AND (? IS NULL OR relation = ?)
                        AND (? IS NULL OR
                             ((t_valid IS NULL OR t_valid <= ?)
                              AND (t_invalid IS NULL OR t_invalid > ?))){cap}"
-                ))?;
-                let params: Vec<Option<String>> = group
-                    .iter()
-                    .map(|g| Some(g.clone()))
-                    .chain(group.iter().map(|g| Some(g.clone())))
-                    .chain(
-                        [relation, relation, as_of, as_of, as_of]
-                            .iter()
-                            .map(|v| v.map(String::from)),
-                    )
-                    .collect();
-                let edges: Vec<EdgeTuple> = stmt
-                    .query_map(rusqlite::params_from_iter(params), |row| {
-                        Ok((
-                            row.get(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                            row.get(5)?,
-                        ))
-                    })?
-                    .collect::<std::result::Result<_, _>>()?;
-                let mut candidates: Vec<(TraverseHop, String, f64)> = Vec::new();
-                for (src, rel, dst, t_valid, t_invalid, strength) in edges {
-                    let (raw_other, direction) = if group.contains(&src) {
-                        (dst, "out")
-                    } else {
-                        (src, "in")
-                    };
-                    // Canonicalize the far end so merged identities appear
-                    // as their surviving entity.
-                    let other_id = resolve_merged(&conn, &raw_other)?;
-                    if other_id == from.id {
-                        continue; // intra-group edge after a merge
+                    ))?;
+                    let params: Vec<Option<String>> = group
+                        .iter()
+                        .map(|g| Some(g.clone()))
+                        .chain(group.iter().map(|g| Some(g.clone())))
+                        .chain(
+                            [relation, relation, as_of, as_of, as_of]
+                                .iter()
+                                .map(|v| v.map(String::from)),
+                        )
+                        .collect();
+                    let edges: Vec<EdgeTuple> = stmt
+                        .query_map(rusqlite::params_from_iter(params), |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                                row.get(5)?,
+                            ))
+                        })?
+                        .collect::<std::result::Result<_, _>>()?;
+                    let mut candidates: Vec<(TraverseHop, String, f64)> = Vec::new();
+                    for (src, rel, dst, t_valid, t_invalid, strength) in edges {
+                        let (raw_other, direction) = if group.contains(&src) {
+                            (dst, "out")
+                        } else {
+                            (src, "in")
+                        };
+                        // Canonicalize the far end so merged identities appear
+                        // as their surviving entity.
+                        let other_id = resolve_merged(conn, &raw_other)?;
+                        if other_id == from.id {
+                            continue; // intra-group edge after a merge
+                        }
+                        let Some(other) = entity_row(conn, &other_id)? else {
+                            continue;
+                        };
+                        if hidden(&other.scope) {
+                            continue;
+                        }
+                        candidates.push((
+                            TraverseHop {
+                                depth: level,
+                                from: from.clone(),
+                                relation: rel,
+                                direction: direction.into(),
+                                to: other,
+                                t_valid,
+                                t_invalid,
+                            },
+                            other_id,
+                            strength,
+                        ));
                     }
-                    let Some(other) = entity_row(&conn, &other_id)? else {
-                        continue;
-                    };
-                    if hidden(&other.scope) {
-                        continue;
+                    if let Some(t) = top {
+                        candidates.sort_by(|a, b| {
+                            b.0.to
+                                .declared_importance
+                                .cmp(&a.0.to.declared_importance)
+                                .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+                        });
+                        candidates.truncate(t);
                     }
-                    candidates.push((
-                        TraverseHop {
-                            depth: level,
-                            from: from.clone(),
-                            relation: rel,
-                            direction: direction.into(),
-                            to: other,
-                            t_valid,
-                            t_invalid,
-                        },
-                        other_id,
-                        strength,
-                    ));
+                    for (hop, other_id, _) in candidates {
+                        let fresh = visited.insert(other_id);
+                        let other = hop.to.clone();
+                        hops.push(hop);
+                        if fresh {
+                            next.push(other);
+                        }
+                    }
                 }
-                if let Some(t) = top {
-                    candidates.sort_by(|a, b| {
-                        b.0.to
-                            .declared_importance
-                            .cmp(&a.0.to.declared_importance)
-                            .then(b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
-                    });
-                    candidates.truncate(t);
-                }
-                for (hop, other_id, _) in candidates {
-                    let fresh = visited.insert(other_id);
-                    let other = hop.to.clone();
-                    hops.push(hop);
-                    if fresh {
-                        next.push(other);
-                    }
+                frontier = next;
+                if frontier.is_empty() {
+                    break;
                 }
             }
-            frontier = next;
-            if frontier.is_empty() {
-                break;
-            }
-        }
-        Ok(hops)
+            Ok(hops)
+        })
     }
 
     /// Of these entities, the first whose NAME can't be shown to come from

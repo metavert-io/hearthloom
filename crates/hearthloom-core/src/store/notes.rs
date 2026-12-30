@@ -1298,19 +1298,20 @@ impl Store {
             return Ok(vec![]);
         }
         let guard = self.note_guard("");
-        let conn = self.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {NOTE_COLUMNS} FROM notes_index
+        self.bounded_read(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {NOTE_COLUMNS} FROM notes_index
              WHERE status != 'deleted'{guard}
                AND id IN (SELECT note_id FROM notes_fts
                           WHERE notes_fts MATCH ?1 ORDER BY rank LIMIT {limit})
              LIMIT {limit}"
-        ))?;
-        let rows = stmt
-            .query_map([fts], note_from_row)
-            .map(|r| r.filter_map(|x| x.ok()).collect::<Vec<_>>())
-            .unwrap_or_default();
-        Ok(rows)
+            ))?;
+            let rows = stmt
+                .query_map([fts], note_from_row)
+                .map(|r| r.filter_map(|x| x.ok()).collect::<Vec<_>>())
+                .unwrap_or_default();
+            Ok(rows)
+        })
     }
 
     /// Notes mentioning an entity, newest first (the query the link
