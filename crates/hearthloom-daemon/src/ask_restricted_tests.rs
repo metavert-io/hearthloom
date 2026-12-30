@@ -21,21 +21,21 @@ use crate::AppState;
 /// A provider that answers from a script and keeps every (system, prompt)
 /// it was sent.
 #[derive(Default)]
-struct Script {
+pub(crate) struct Script {
     replies: Mutex<std::collections::VecDeque<String>>,
     seen: Mutex<Vec<(String, String)>>,
 }
 
 impl Script {
-    fn queue(&self, replies: &[Value]) {
+    pub(crate) fn queue(&self, replies: &[Value]) {
         let mut queued = self.replies.lock().unwrap();
         queued.clear();
         queued.extend(replies.iter().map(|r| r.to_string()));
     }
-    fn seen_since(&self, from: usize) -> Vec<(String, String)> {
+    pub(crate) fn seen_since(&self, from: usize) -> Vec<(String, String)> {
         self.seen.lock().unwrap()[from..].to_vec()
     }
-    fn seen_len(&self) -> usize {
+    pub(crate) fn seen_len(&self) -> usize {
         self.seen.lock().unwrap().len()
     }
 }

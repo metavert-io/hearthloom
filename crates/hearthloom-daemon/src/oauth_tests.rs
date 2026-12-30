@@ -290,6 +290,10 @@ async fn exchange(
 }
 
 fn mcp(token: Option<&str>) -> Request<Body> {
+    mcp_rpc(token, "tools/list", json!({}))
+}
+
+fn mcp_rpc(token: Option<&str>, method: &str, params: Value) -> Request<Body> {
     let mut request = Request::builder()
         .method("POST")
         .uri("/mcp")
@@ -300,7 +304,7 @@ fn mcp(token: Option<&str>) -> Request<Body> {
     }
     request
         .body(Body::from(
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).to_string(),
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string(),
         ))
         .unwrap()
 }
@@ -1395,4 +1399,73 @@ async fn test_each_app_signs_in_its_own_way() {
     .await;
     assert!(none["key"].is_null() && none["oauth"].is_null(), "{none}");
     assert_eq!(state.store.oauth_clients().unwrap().len(), 3);
+}
+
+/// ASK OVER OAUTH: a ChatGPT connection with Ask on signs in through the
+/// consent page, sees `ask` beside the memory tools, and its question is
+/// answered RESTRICTED (the fixed system prompt, nothing of the record
+/// but what its reach admits) — the token stands for the connection's
+/// key, so it asks as that key would.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_chatgpt_connection_with_ask_asks_restricted() {
+    let (mut state, _tmp, session) = node();
+    let script = std::sync::Arc::new(crate::ask_restricted_tests::Script::default());
+    state.llm = Some(script.clone());
+    let admin = owner_key_vault_open(&state);
+    let (status, made) = owner_post(
+        &state,
+        &admin,
+        "/v1/agents/connections",
+        json!({"name": "ChatGPT", "client": "chatgpt", "reach": "all",
+               "ask": true, "asks_per_day": 5}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["connection"]["ask"], true);
+    let client_id = made["oauth"]["client_id"].as_str().unwrap().to_string();
+    let secret = made["oauth"]["client_secret"].as_str().unwrap().to_string();
+    let code = approve(&state, &session, &client_id, CHATGPT, &[]).await;
+    let response = exchange(&state, (&client_id, &secret), &code, CHATGPT, VERIFIER).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let access = body_json(response).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let listed = body_json(send(&state, mcp(Some(&access))).await).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"ask") && names.contains(&"search"),
+        "{listed}"
+    );
+
+    script.queue(&[json!({"answer": "Nothing on that yet.", "citations": []})]);
+    let from = script.seen_len();
+    let reply = body_json(
+        send(
+            &state,
+            mcp_rpc(
+                Some(&access),
+                "tools/call",
+                json!({"name": "ask", "arguments": {"question": "what renews in march?"}}),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(reply["result"]["structuredContent"]["answer"]
+        .as_str()
+        .unwrap()
+        .starts_with("Nothing on that yet."));
+    let seen = script.seen_since(from);
+    assert!(!seen.is_empty());
+    assert!(seen
+        .iter()
+        .all(|(system, _)| system == crate::rlm::RESTRICTED_SYSTEM_PROMPT));
 }

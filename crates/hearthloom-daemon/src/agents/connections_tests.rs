@@ -515,10 +515,9 @@ async fn test_list_and_show_never_return_the_key() {
 }
 
 /// ASK FOR A CONNECTION: the key carries `ask` and its daily cap, and is
-/// still /mcp only. Needs Ask's restricted mode (another change), which
-/// lifts `KeyGrants::validate`'s refusal of Ask on an agent's key.
+/// still /mcp only (its asks run restricted — `ask_restricted_tests.rs`;
+/// over OAuth, `oauth_tests.rs`).
 #[tokio::test]
-#[ignore = "needs conn/02 (Ask for limited keys)"]
 async fn test_a_connection_with_ask_on() {
     let (state, _tmp) = state();
     let app = crate::http::router(state.clone());
@@ -554,33 +553,6 @@ async fn test_a_connection_with_ask_on() {
         StatusCode::FORBIDDEN,
         "Ask is reached through /mcp only"
     );
-}
-
-/// Until Ask's restricted mode lands, asking for Ask on a connection is
-/// refused with the store's reason, and nothing is left behind.
-#[tokio::test]
-async fn test_ask_refused_today_leaves_nothing_behind() {
-    let (state, _tmp) = state();
-    let app = crate::http::router(state.clone());
-    let (id, admin) = admin(&state);
-    unlock(&state, &id);
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/v1/agents/connections",
-        json!({"name": "chat-helper", "client": "claude_code", "reach": "all", "ask": true}),
-        &admin,
-    )
-    .await;
-    if status == StatusCode::OK {
-        return; // Ask for limited keys has landed: the ignored test covers it
-    }
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body["error"].as_str().unwrap().contains("can't be made"),
-        "{body}"
-    );
-    assert!(state.store.agents().unwrap().is_empty());
 }
 
 /// CHATGPT NEEDS OAUTH: on a node with no public https address it is
