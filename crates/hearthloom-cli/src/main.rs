@@ -8,6 +8,7 @@ mod calendar;
 mod charters;
 mod clearance;
 mod client;
+mod connections;
 mod coordinate;
 mod embers;
 mod eval;
@@ -81,6 +82,15 @@ enum Cmd {
     Orders {
         #[command(subcommand)]
         command: Option<OrdersCmd>,
+    },
+    /// Connected apps: ChatGPT, Claude, Claude Code, Codex or another MCP
+    /// client as one of your agents — Hearthloom never runs it; it calls
+    /// in with its own key, which reaches only /mcp and reads what its
+    /// clearance allows (never the vault). Adding one or replacing its key
+    /// needs the vault unlocked; the key is printed once.
+    Connections {
+        #[command(subcommand)]
+        command: Option<ConnectionsCmd>,
     },
     /// Messages between your agents and you: list them (the default), read
     /// a thread, acknowledge one sent to you, or send on / refuse one your
@@ -583,6 +593,58 @@ impl OrderFlags {
             paused: self.paused,
         }
     }
+}
+
+#[derive(Subcommand)]
+enum ConnectionsCmd {
+    /// Every connected app: what it reads, Ask, last used (the default).
+    List,
+    /// One connected app, and how to set it up.
+    Show { agent: String },
+    /// Connect an app: makes its agent and its key (printed once).
+    Add {
+        name: String,
+        /// chatgpt | claude | claude_code | codex | other
+        #[arg(long)]
+        client: String,
+        /// What it may read: none | everything_but_health (work, personal,
+        /// family — the suggestion for a general assistant) | all
+        /// (everything but the vault) | compartments (with --compartments).
+        #[arg(long, default_value = "everything_but_health")]
+        reach: String,
+        /// area:<area>,source:<name>,project:<Project name> (implies
+        /// --reach compartments).
+        #[arg(long)]
+        compartments: Option<String>,
+        /// What it is for (its charter's role).
+        #[arg(long)]
+        role: Option<String>,
+        /// Let it ask Hearthloom's Ask, within what it may read.
+        #[arg(long)]
+        ask: bool,
+        #[arg(long)]
+        asks_per_day: Option<u32>,
+        /// Let it propose memories (each waits for your yes on Tend).
+        #[arg(long)]
+        may_propose: bool,
+    },
+    /// Replace its key (printed once; the old one stops at once).
+    Key {
+        agent: String,
+        #[arg(long)]
+        ask: Option<bool>,
+        #[arg(long)]
+        asks_per_day: Option<u32>,
+        #[arg(long)]
+        may_propose: Option<bool>,
+    },
+    /// Revoke it: its key taken away and the agent stopped (its history
+    /// stays).
+    Revoke {
+        agent: String,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2522,6 +2584,56 @@ async fn main() -> Result<()> {
             };
             let client = Client::with_url(home, url.clone())?;
             mine::run(&client, op, as_json).await?;
+        }
+        Cmd::Connections { command } => {
+            let op = match command.unwrap_or(ConnectionsCmd::List) {
+                ConnectionsCmd::List => connections::Op::List,
+                ConnectionsCmd::Show { agent } => connections::Op::Show(agent),
+                ConnectionsCmd::Add {
+                    name,
+                    client,
+                    reach,
+                    compartments,
+                    role,
+                    ask,
+                    asks_per_day,
+                    may_propose,
+                } => {
+                    let compartments = compartments
+                        .as_deref()
+                        .map(clearance::list)
+                        .unwrap_or_default();
+                    let reach = if compartments.is_empty() {
+                        reach
+                    } else {
+                        "compartments".to_string()
+                    };
+                    connections::Op::Add(connections::AddSpec {
+                        name,
+                        client,
+                        role,
+                        reach,
+                        compartments,
+                        ask,
+                        asks_per_day,
+                        may_propose,
+                    })
+                }
+                ConnectionsCmd::Key {
+                    agent,
+                    ask,
+                    asks_per_day,
+                    may_propose,
+                } => connections::Op::Key {
+                    agent,
+                    ask,
+                    asks_per_day,
+                    may_propose,
+                },
+                ConnectionsCmd::Revoke { agent, yes } => connections::Op::Revoke { agent, yes },
+            };
+            let client = Client::with_url(home, url.clone())?;
+            connections::run(&client, op, as_json).await?;
         }
         Cmd::Orders { command } => {
             let op = match command.unwrap_or(OrdersCmd::List) {

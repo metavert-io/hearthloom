@@ -30,6 +30,9 @@ pub mod claude_code;
 pub mod claude_pool;
 pub mod clearance;
 pub mod codex;
+pub mod connections;
+#[cfg(test)]
+mod connections_tests;
 #[cfg(test)]
 mod contribution_tests;
 pub mod coordination;
@@ -100,6 +103,11 @@ pub struct Harness {
     /// (acp.rs — its mode, the folder entries and calls it refuses, the
     /// kinds whose approval leaves its sandbox).
     pub acp: Option<&'static acp::Profile>,
+    /// A CONNECTED APP (connections.rs): Hearthloom never runs it — no task
+    /// is dispatched to it, Ask never hands it work, no standing order
+    /// targets it, it has no envelope and no account seat. It comes in
+    /// only through its own key, to `/mcp`.
+    pub connected_app: bool,
 }
 
 impl Harness {
@@ -280,6 +288,37 @@ impl HarnessBridge for AcpBridge {
     }
 }
 
+/// A connected app's "bridge": there is nothing to run. Every path that
+/// would start a task refuses it first (`dispatch`, `ask_may_not_use`,
+/// standing orders); this refuses one that got here anyway.
+struct ConnectionBridge;
+impl HarnessBridge for ConnectionBridge {
+    fn run<'a>(
+        &'a self,
+        run: BridgeRun<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            Err(anyhow!(
+                "{} is a connected app: Hearthloom never runs it or hands it work — it calls \
+                 Hearthloom itself, with its own key",
+                run.agent.name
+            ))
+        })
+    }
+
+    fn check<'a>(
+        &'a self,
+        agent: &'a AgentRow,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
+        Box::pin(async move {
+            json!({"ok": agent.key_id.is_some(),
+                   "error": agent.key_id.is_none().then_some(
+                       "it has no key: connect it again under Connected apps")})
+        })
+    }
+}
+
 /// The harness an agent runs on, when this build has a bridge for it.
 pub fn harness_of(agent: &AgentRow) -> Option<&'static Harness> {
     harness(&agent.harness)
@@ -307,6 +346,7 @@ pub const CATALOG: &[Harness] = &[
         local_folder: true,
         bridge: &ClaudeCodeBridge,
         acp: None,
+        connected_app: false,
     },
     Harness {
         id: "hermes",
@@ -326,6 +366,7 @@ pub const CATALOG: &[Harness] = &[
         local_folder: false,
         bridge: &HermesBridge,
         acp: None,
+        connected_app: false,
     },
     Harness {
         id: "openclaw",
@@ -346,6 +387,7 @@ pub const CATALOG: &[Harness] = &[
         local_folder: false,
         bridge: &OpenClawBridge,
         acp: None,
+        connected_app: false,
     },
     // THE ACP BRIDGE (acp.rs): Hearthloom is the client of an agent that
     // speaks the Agent Client Protocol. Partial: every permission it asks for
@@ -367,6 +409,7 @@ pub const CATALOG: &[Harness] = &[
         local_folder: true,
         bridge: &AcpBridge,
         acp: Some(&acp::ANTIGRAVITY),
+        connected_app: false,
     },
     // Codex (OpenAI) through the same bridge, from its vetted install only
     // (codex.rs). Partial like Antigravity: in its required read-only mode
@@ -393,8 +436,39 @@ pub const CATALOG: &[Harness] = &[
         local_folder: true,
         bridge: &AcpBridge,
         acp: Some(&acp::CODEX),
+        connected_app: false,
+    },
+    // A CONNECTED APP (connections.rs): ChatGPT, Claude, Claude Code, Codex
+    // or another MCP client the owner connected. An agent like any other
+    // for its clearance, charter, coordination and the stop switch — but
+    // it runs nowhere Hearthloom starts it: it calls in with its own key.
+    Harness {
+        id: "connection",
+        label: "Connected app",
+        // nothing is sent to it: there is no run to decide
+        depth: "none",
+        runs: "in the app you connected, which calls Hearthloom with its own key",
+        good_for: &[],
+        blurb:
+            "A chat app or agent you connected (ChatGPT, Claude, Claude Code, Codex…). It reads \
+                what its clearance allows through Hearthloom's MCP endpoint, and what it offers \
+                waits for your yes. Hearthloom never hands it work.",
+        envelope: false,
+        account_pool: false,
+        reports_later: false,
+        stop_reach: None,
+        local_folder: false,
+        bridge: &ConnectionBridge,
+        acp: None,
+        connected_app: true,
     },
 ];
+
+/// Does Hearthloom never run this agent (a connected app, which only calls
+/// in with its own key)? Every rule that keeps work from it asks this.
+pub fn is_connected_app(agent: &AgentRow) -> bool {
+    harness_of(agent).is_some_and(|h| h.connected_app)
+}
 
 pub fn harness(id: &str) -> Option<&'static Harness> {
     CATALOG.iter().find(|h| h.id == id)
@@ -1302,6 +1376,7 @@ pub fn pick_agent(
 pub fn guidance(classes: &[String], have_agents: bool) -> Value {
     let fits: Vec<&Harness> = CATALOG
         .iter()
+        .filter(|h| !h.connected_app)
         .filter(|h| classes.iter().all(|c| h.good_for.contains(&c.as_str())))
         .collect();
     let recommended = fits.first().map(|h| h.id).unwrap_or("hermes");
@@ -1596,6 +1671,10 @@ pub(crate) fn hand_over(
 /// stopped it (v80), its charter's "Ask may use" is off (v75; fails
 /// closed), or it is switched off.
 pub fn ask_may_not_use(state: &AppState, agent: &AgentRow) -> Option<String> {
+    // a connected app is never handed work, whatever its charter says
+    if is_connected_app(agent) {
+        return Some(connected_app_takes_no_work(agent));
+    }
     if state.store.agent_stopped(&agent.id) {
         return Some(format!(
             "{} is stopped; start it again on the Agents page to hand it work",
@@ -1615,6 +1694,15 @@ pub fn ask_may_not_use(state: &AppState, agent: &AgentRow) -> Option<String> {
         ));
     }
     None
+}
+
+/// Why a connected app takes no task (the one wording, for Ask's refusal,
+/// dispatch's and a standing order's).
+pub fn connected_app_takes_no_work(agent: &AgentRow) -> String {
+    format!(
+        "{} is a connected app: it calls Hearthloom itself, and Hearthloom never hands it work",
+        agent.name
+    )
 }
 
 /// The agent the owner's words named that Ask may not use — stopped, not
@@ -1708,12 +1796,18 @@ pub(crate) fn dispatch(
     let request = task.request.as_str();
     let tainted = task.tainted.as_deref();
     // A STOPPED AGENT IS HANDED NOTHING (v80, supervision.rs) — before any
-    // policy: refused, saying so, never queued for the owner's OK
-    if state.store.agent_stopped(&agent.id) {
-        let reason = format!(
-            "{} is stopped; start it again on the Agents page to hand it work",
-            agent.name
-        );
+    // policy: refused, saying so, never queued for the owner's OK; nor is a
+    // connected app, which Hearthloom never runs (connections.rs)
+    let connected = is_connected_app(agent);
+    if connected || state.store.agent_stopped(&agent.id) {
+        let reason = if connected {
+            connected_app_takes_no_work(agent)
+        } else {
+            format!(
+                "{} is stopped; start it again on the Agents page to hand it work",
+                agent.name
+            )
+        };
         state.store.add_approval(
             &task.id,
             "dispatch",
@@ -1723,7 +1817,8 @@ pub(crate) fn dispatch(
                 agent.name,
                 hearthloom_core::unseen::reveal(&request.chars().take(160).collect::<String>())
             ),
-            &json!({"reason": reason, "agent": agent.name, "stopped": true}),
+            &json!({"reason": reason, "agent": agent.name, "stopped": !connected,
+                    "connected_app": connected}),
             "denied",
             Some("system:governance"),
         )?;
@@ -3562,6 +3657,17 @@ pub fn forget(state: &AppState, agent: &AgentRow) -> Result<()> {
 
 /// Refuse to move an agent that is in the middle of something.
 pub fn movable(state: &AppState, agent_id: &str) -> Result<()> {
+    // a connected app's key lives on the node that made it (keys never
+    // sync): moved, it would arrive with no way in
+    if let Ok(Some(agent)) = state.store.agent(agent_id) {
+        if is_connected_app(&agent) {
+            return Err(anyhow!(
+                "{} is a connected app: its key works only on this node — connect the app to \
+                 the other node instead",
+                agent.name
+            ));
+        }
+    }
     let busy = state
         .store
         .agent_tasks(200, true)?
@@ -3587,6 +3693,16 @@ pub fn classes_json() -> Value {
 /// no new key. An agent cleared for none of the record gets no key. The
 /// secret goes to .env.sealed; only the key id is stored on the agent.
 pub fn mint_agent_key(state: &AppState, agent: &AgentRow, actor: &Actor) -> Result<String> {
+    // a connected app's key is shown to the owner once and reaches only
+    // /mcp: it is made by connections.rs, never as a run's key
+    if is_connected_app(agent) {
+        return Err(anyhow!(
+            "{} is a connected app: replace its key under Connected apps (hearthloom \
+             connections key {})",
+            agent.name,
+            agent.name
+        ));
+    }
     clearance::adopt_legacy_areas(state, agent);
     if !may_read_memory(state, &agent.id) {
         return Err(anyhow!(

@@ -20,6 +20,14 @@ pin release tags, never a branch.
   comes as `structuredContent` beside the text, and the descriptions say
   what the record holds now. Search and fetch results link to the memory
   on your dashboard when the node has a public https address.
+- **Connected apps.** Connect ChatGPT, Claude, Claude Code, Codex or any
+  MCP client as one of your agents (☰ → Agents → Connected apps, or
+  `hearthloom connections add`). Hearthloom never runs it or hands it
+  work: it calls in with its own key, which reaches only `/mcp`, reads
+  what you chose (everything except health is the suggestion for a
+  general assistant; never the vault), and proposes memories for your
+  review only if you allow it. The key is shown once; stopping or
+  revoking the app cuts it off at once.
 - **`check: file <path> any-age`.** A file check normally passes only for a
   file written since the task was made, so a file an earlier run left
   doesn't count. `any-age` lets a file already there count too, for work

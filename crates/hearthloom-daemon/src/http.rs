@@ -548,6 +548,19 @@ pub fn router(state: AppState) -> Router {
         // the ember read list (/v1/agents) and in no key table.
         .route("/v1/agents/roster", get(agents_roster))
         .route("/v1/agents/stop", post(agents_stop))
+        // connected apps (agents/connections.rs): owner only, off the
+        // ember read list (under /v1/agents — `/v1/connections` is the
+        // social-network registry, which embers read), in no key table
+        .route(
+            "/v1/agents/connections",
+            get(connections_list).post(connections_create),
+        )
+        .route("/v1/agents/connections/{agent}", get(connections_show))
+        .route("/v1/agents/connections/{agent}/key", post(connections_key))
+        .route(
+            "/v1/agents/connections/{agent}/revoke",
+            post(connections_revoke),
+        )
         .route("/v1/agents/start", post(agents_start))
         .route("/v1/agents/digest", get(agents_digest))
         .route("/v1/agents/digest/seen", post(agents_digest_seen))
@@ -4100,7 +4113,7 @@ mod repairs_leg_tests {
 }
 
 #[cfg(test)]
-mod key_ceiling_tests {
+pub(crate) mod key_ceiling_tests {
     use super::{key_route_allowed, KEY_ROUTES};
 
     fn may(scopes: &[&str], method: &str, template: &str) -> bool {
@@ -4109,7 +4122,7 @@ mod key_ceiling_tests {
     }
 
     /// Every (method, template) the router registers, read from this file.
-    fn router_routes() -> Vec<(String, String)> {
+    pub(crate) fn router_routes() -> Vec<(String, String)> {
         let source = include_str!("http.rs");
         let body = source
             .split("pub fn router(")
@@ -4211,6 +4224,8 @@ mod key_ceiling_tests {
             "/v1/onboarding",
             "/v1/notes/vaulted",
             "/v1/agents",
+            "/v1/agents/connections",
+            "/v1/agents/connections/ag_x",
             "/v1/boards",
             "/v1/sources/virtual/x/search",
             "/v1/something-added-later",
@@ -14920,7 +14935,7 @@ async fn agents_view(
             json!({"id": h.id, "label": h.label, "depth": h.depth, "runs": h.runs,
                         "good_for": h.good_for, "blurb": h.blurb,
                         "local_folder": h.local_folder, "envelope": h.envelope,
-                        "account_pool": h.account_pool})
+                        "account_pool": h.account_pool, "connected_app": h.connected_app})
         })
         .collect();
     let approvals = state.store.pending_approvals(!locked)?;
@@ -15824,6 +15839,103 @@ async fn agents_stop(
     .map_err(anyhow::Error::from)?
     .map_err(|e| bad_request(format!("{e:#}")))?;
     Ok(Json(outcome))
+}
+
+/// CONNECTED APPS (agents/connections.rs). Every connection, for the
+/// owner — never a key's secret.
+async fn connections_list(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your connected apps")?;
+    let out = crate::scoped::spawn_blocking(move || crate::agents::connections::list(&state))
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(Json(out))
+}
+
+/// Connect an app: the owner with the vault open (it sets a clearance).
+/// The answer carries the key's secret ONCE.
+async fn connections_create(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<crate::agents::connections::ConnectIn>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "connect an app")?;
+    agents_vault_open(&state)?;
+    let out = crate::scoped::spawn_blocking(move || {
+        crate::agents::connections::create(&state, &body, &Actor::new("human:dashboard"))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(out))
+}
+
+/// One connected app, for the owner — never its key's secret.
+async fn connections_show(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(agent): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your connected apps")?;
+    let out = crate::scoped::spawn_blocking(move || -> anyhow::Result<Value> {
+        let found = crate::agents::connections::find(&state, &agent)?;
+        let mut view = crate::agents::connections::view(&state, &found)?;
+        let (url, public) = crate::agents::connections::mcp_url();
+        let client = view["client"].as_str().unwrap_or("other").to_string();
+        view["mcp_url"] = json!(url);
+        view["setup"] = crate::agents::connections::setup_hints(&client, &url, public);
+        Ok(view)
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(out))
+}
+
+/// Replace a connected app's key: the owner with the vault open. The new
+/// secret is in the answer ONCE; the old key stops working at once.
+async fn connections_key(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(agent): Path<String>,
+    body: Option<Json<crate::agents::connections::KeyIn>>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "replace a connected app's key")?;
+    agents_vault_open(&state)?;
+    let input = body.map(|Json(b)| b).unwrap_or_default();
+    let out = crate::scoped::spawn_blocking(move || -> anyhow::Result<Value> {
+        let found = crate::agents::connections::find(&state, &agent)?;
+        crate::agents::connections::replace_key(
+            &state,
+            &found,
+            &input,
+            &Actor::new("human:dashboard"),
+        )
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(out))
+}
+
+/// Revoke a connected app: its keys revoked and the agent stopped. The
+/// owner only — never the vault: a brake must not wait on an unlock.
+async fn connections_revoke(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(agent): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "revoke a connected app")?;
+    let out = crate::scoped::spawn_blocking(move || -> anyhow::Result<Value> {
+        let found = crate::agents::connections::find(&state, &agent)?;
+        crate::agents::connections::revoke(&state, &found, &Actor::new("human:dashboard"))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(out))
 }
 
 /// Start a stopped agent again: the owner with the vault open, like the
