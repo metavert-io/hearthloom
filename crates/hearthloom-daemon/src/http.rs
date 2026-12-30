@@ -391,6 +391,38 @@ pub fn router(state: AppState) -> Router {
         .route("/plugins/{name}/ui/{*path}", get(plugin_ui_asset))
         // plugins: the OAuth redirect address an ember registers with a provider (pre-auth)
         .route("/plugins/{name}/oauth/callback", get(plugin_oauth_callback))
+        // the node's OAuth server for MCP clients (oauth.rs): its documents
+        // are registered BEFORE embers' public files, which may never claim
+        // them (`plugins::valid_publish_path`); every route answers 404
+        // unless the node has a public https base
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(crate::oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp",
+            get(crate::oauth::protected_resource),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(crate::oauth::authorization_server),
+        )
+        .route(
+            "/oauth/authorize",
+            get(crate::oauth::authorize_get).post(crate::oauth::authorize_post),
+        )
+        .route("/oauth/token", post(crate::oauth::token))
+        .route("/oauth/revoke", post(crate::oauth::revoke))
+        // the owner's OAuth clients: owner (+ vault open to make one); in no
+        // key table, off the ember read list
+        .route(
+            "/v1/oauth/clients",
+            get(crate::oauth::clients_list).post(crate::oauth::clients_create),
+        )
+        .route(
+            "/v1/oauth/clients/{id}/revoke",
+            post(crate::oauth::client_revoke),
+        )
         // plugins: public files an ember declared in its manifest (pre-auth)
         .route("/.well-known/{*path}", get(well_known_asset))
         .route("/v1/network/hello", get(network_hello))
@@ -4631,6 +4663,10 @@ fn is_pre_auth_path(path: &str) -> bool {
         // a calendar sign-in back from Hearthlaunch's relay: its signed state
         // and this node's PKCE verifier are the credentials (google_calendar.rs)
         || path == "/oauth/google/callback"
+        // the node's OAuth server (oauth.rs): the token and revocation
+        // endpoints authenticate the client themselves, and the consent
+        // page checks the owner's session itself
+        || crate::oauth::is_pre_auth(path)
 }
 
 /// Static files only — the dashboard shell, its assets, plugin page
@@ -4648,7 +4684,7 @@ fn is_static_path(path: &str) -> bool {
 /// Did a web page on ANOTHER site make this request? Browsers say so in
 /// Sec-Fetch-Site; older ones only send an Origin, which must then be this
 /// host's own. Non-browser clients (CLI, curl, peers) send neither.
-fn foreign_browser_request(headers: &axum::http::HeaderMap) -> bool {
+pub(crate) fn foreign_browser_request(headers: &axum::http::HeaderMap) -> bool {
     if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
         return matches!(site, "cross-site" | "same-site");
     }
@@ -4729,6 +4765,29 @@ fn dashboard_host_ok(headers: &axum::http::HeaderMap, configured: Option<&str>) 
 ///   `require_scope`.
 async fn auth_middleware(
     State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let to_mcp = req.uri().path() == "/mcp";
+    let token_presented = req.headers().contains_key("authorization");
+    let mut response = authenticate(state, req, next).await;
+    // An MCP client without a usable token learns where to sign in (RFC
+    // 9728 §5.1) — only while the node's OAuth server is on; otherwise the
+    // answer is today's.
+    if to_mcp && response.status() == StatusCode::UNAUTHORIZED {
+        if let Some(value) = crate::oauth::www_authenticate(token_presented)
+            .and_then(|v| axum::http::HeaderValue::from_str(&v).ok())
+        {
+            response
+                .headers_mut()
+                .insert(axum::http::header::WWW_AUTHENTICATE, value);
+        }
+    }
+    response
+}
+
+async fn authenticate(
+    state: AppState,
     mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
@@ -4747,6 +4806,32 @@ async fn auth_middleware(
     let claims = match token {
         Some(token) => match state.store.verify_api_key(&token) {
             Ok(Some(claims)) => Some(claims),
+            // Not an API key: an access token the node's OAuth server issued
+            // (oauth.rs) stands for its client's key — looked up now, every
+            // request: the token live, its client and its key not revoked.
+            // Such a request reaches ONLY /mcp.
+            Ok(None)
+                if crate::oauth::looks_like_access_token(&token)
+                    && crate::oauth::public_base().is_some() =>
+            {
+                match state.store.oauth_access_claims(&token) {
+                    Ok(Some((claims, _client))) => {
+                        if req.uri().path() != "/mcp" {
+                            return ApiError(
+                                StatusCode::FORBIDDEN,
+                                "an OAuth token reaches only /mcp".into(),
+                            )
+                            .into_response();
+                        }
+                        Some(claims)
+                    }
+                    Ok(None) => {
+                        return ApiError(StatusCode::UNAUTHORIZED, "invalid token".into())
+                            .into_response()
+                    }
+                    Err(err) => return ApiError::from(err).into_response(),
+                }
+            }
             Ok(None) => {
                 return ApiError(StatusCode::UNAUTHORIZED, "invalid API key".into()).into_response()
             }
@@ -4775,7 +4860,13 @@ async fn auth_middleware(
         if !is_static_path(&path) {
             // The sign-in is the one path another site may reach (see
             // `is_sign_in`); auth_login admits only the issuer's token.
-            if foreign_browser_request(req.headers()) && !is_sign_in(req.method(), &path) {
+            // The OAuth consent page may be RENDERED for a top-level
+            // navigation from the client's site; its decision is a
+            // same-origin POST, which this rule still covers.
+            if foreign_browser_request(req.headers())
+                && !is_sign_in(req.method(), &path)
+                && !crate::oauth::is_consent_view(req.method(), &path)
+            {
                 return ApiError(
                     StatusCode::FORBIDDEN,
                     "a request from another site needs an API key".into(),
@@ -4813,8 +4904,10 @@ async fn auth_middleware(
             let require = std::env::var("HEARTHLOOM_REQUIRE_KEYS")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
-            let is_ui =
-                path == "/" || path.starts_with("/assets/") || path.starts_with("/.well-known/");
+            let is_ui = path == "/"
+                || path.starts_with("/assets/")
+                || path.starts_with("/.well-known/")
+                || crate::oauth::is_pre_auth(&path);
             if require && !is_ui {
                 return ApiError(
                     StatusCode::UNAUTHORIZED,
@@ -5110,7 +5203,7 @@ pub(crate) fn is_owner_claims(
 /// device's key. Every other key is refused, whatever else it can reach.
 /// A new route that reveals private material or grants the owner's reach
 /// belongs behind this, not behind `require_scope`.
-fn require_owner(auth: &AuthInfo, act: &str) -> Result<(), ApiError> {
+pub(crate) fn require_owner(auth: &AuthInfo, act: &str) -> Result<(), ApiError> {
     match &auth.0 {
         None => Ok(()),
         Some(claims) if is_owner_claims(claims, claims.grants.is_some()) => Ok(()),
@@ -5144,7 +5237,7 @@ pub fn claims(headers: &HeaderMap) -> TokenClaims {
 }
 
 /// Errors become JSON with a message, not bare 500 strings.
-struct ApiError(StatusCode, String);
+pub(crate) struct ApiError(pub(crate) StatusCode, pub(crate) String);
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
@@ -14911,7 +15004,7 @@ async fn nodes_set(
     })))
 }
 
-fn agents_vault_open(state: &AppState) -> Result<(), ApiError> {
+pub(crate) fn agents_vault_open(state: &AppState) -> Result<(), ApiError> {
     if state.store.vault_status().0 {
         return Err(ApiError(
             StatusCode::FORBIDDEN,

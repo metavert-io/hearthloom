@@ -149,6 +149,9 @@ const OPERATIONAL_TABLES: &[&str] = &[
     // GRANTS deliberately do NOT mirror: a grant pairs with the friend
     // KEY minted on that node (api_keys are node-local), and the table's
     // PK is `friend` not `id`, so the mirror's LWW gate can't protect it.
+    // v84's oauth_clients / oauth_tokens never mirror either (nor ride any
+    // leg): they are credentials for a key minted on this node, valid only
+    // on the node that issued them.
     "shared_items",
     "task_templates",
     "intents",

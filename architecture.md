@@ -351,7 +351,7 @@ the record.
   when the evidence can't tell) fill the gap. Trip refs carry a
   fingerprint of the day's output, so both nodes mint the same episodes,
   and the pass re-asserts its set if a peer's stale revision lands.
-- Access: `users`, `sessions`, `api_keys`, `grants`, `shared_items`.
+- Access: `users`, `sessions`, `api_keys`, `oauth_clients`, `oauth_tokens`, `grants`, `shared_items`.
 - `consolidation_state`: a key-value table for watermarks and settings.
 
 ### 4.6 Schema changes
@@ -811,6 +811,17 @@ Three rules sit above the lock state:
   episode reads apply all three kinds (`Store::episode_guard`), rows that
   carry only a life area (entities, notes, tasks, edges) apply the areas
   alone, and raw SQL and Ask are refused under it.
+- **OAuth for MCP clients** (v84, daemon `oauth.rs`, core
+  `store/oauth.rs`): a node with a public https address runs a small
+  OAuth 2.1 authorization server so apps that can't hold a key (ChatGPT)
+  or prefer to sign in (claude.ai, Claude Code, Codex) reach `/mcp`. The
+  owner registers a client for one connection's agent-bound key; its kind
+  (chatgpt, claude, local, other) fixes where a sign-in may return. The
+  owner approves on a consent page in their signed-in browser
+  (authorization code + PKCE S256). The tokens it issues are hashed,
+  node-local, stand for that key — its clearance, its stop switch — and
+  reach only `/mcp`; refresh tokens rotate, and revoking the key or the
+  client ends them at once.
 
 ### Agents: clearance, labels and the flow check
 

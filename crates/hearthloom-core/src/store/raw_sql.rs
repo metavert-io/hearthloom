@@ -471,6 +471,12 @@ pub const RAW_SQL_CLASSES: &[(&str, RawSqlClass, &str)] = &[
         Never,
         "an ember publisher's recipes and skills: words the owner didn't write, which raw SQL would hand Ask without the taint a memory carries",
     ),
+    (
+        "oauth_clients",
+        Never,
+        "OAuth client secret hashes and the keys they stand for",
+    ),
+    ("oauth_tokens", Never, "OAuth access and refresh token hashes"),
     ("sessions", Never, "session token hashes"),
     ("users", Never, "the owner's login and password hash"),
 ];
@@ -1633,7 +1639,14 @@ mod tests {
     fn test_credentials_are_never_read() {
         let (_tmp, store) = store_with_private_material();
         let check = |store: &Store| {
-            for table in ["sessions", "api_keys", "users", "key_requests"] {
+            for table in [
+                "sessions",
+                "api_keys",
+                "users",
+                "key_requests",
+                "oauth_clients",
+                "oauth_tokens",
+            ] {
                 for sql in [
                     format!("SELECT * FROM {table}"),
                     format!("SELECT count(*) FROM {table}"),

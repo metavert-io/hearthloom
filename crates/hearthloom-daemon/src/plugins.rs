@@ -155,6 +155,13 @@ pub fn valid_publish_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/.well-known/") else {
         return false;
     };
+    // The node's own OAuth documents (oauth.rs) and anything OpenID: an
+    // ember answering there could point MCP clients at an authorization
+    // server of its choosing. Compared ignoring case.
+    let first = rest.split('/').next().unwrap_or("").to_ascii_lowercase();
+    if first.starts_with("oauth-") || first.starts_with("openid-") {
+        return false;
+    }
     path.len() <= 200
         && !rest.is_empty()
         && rest.split('/').all(|seg| {

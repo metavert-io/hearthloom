@@ -4926,6 +4926,19 @@ async function configNudge() {
   } catch { /* daemon will say so elsewhere */ }
 }
 
+/* A sign-in that an app's OAuth consent page sent here (oauth.rs,
+   `/?next=/oauth/authorize?…`) goes back to that page once signed in. Only
+   that one same-origin path is ever followed. */
+function oauthReturn() {
+  const next = new URLSearchParams(location.search).get("next");
+  if (!next || !next.startsWith("/oauth/authorize?") || next.includes("\\")) return null;
+  try {
+    const url = new URL(next, location.origin);
+    if (url.origin !== location.origin || url.pathname !== "/oauth/authorize") return null;
+    return url.pathname + url.search;
+  } catch { return null; }
+}
+
 async function authGate() {
   let me = null;
   try {
@@ -4945,7 +4958,12 @@ async function authGate() {
       location.reload();
     };
   }
-  if (me.user) return; // live session — carry on
+  if (me.user) {
+    // signed in already: an app's consent page waiting on it gets the browser back
+    const back = oauthReturn();
+    if (back) location.replace(back);
+    return; // live session — carry on
+  }
   await new Promise(() => {
     const overlay = document.createElement("div");
     overlay.className = "note-overlay";
@@ -4975,7 +4993,11 @@ async function authGate() {
             password: overlay.querySelector("#login-pass").value,
           }),
         });
-        if (res.ok) { location.reload(); return; }
+        if (res.ok) {
+          const back = oauthReturn();
+          if (back) location.replace(back); else location.reload();
+          return;
+        }
         err.hidden = false;
         err.textContent = (await res.json()).error || "that didn't work";
       };
