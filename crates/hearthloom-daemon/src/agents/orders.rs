@@ -555,6 +555,13 @@ pub fn checked_input(
             .map_err(|_| anyhow!("the order's agent is gone — name another"))?,
         (None, None) => return Err(anyhow!("say which agent the order is for")),
     };
+    // a connected app is never handed work: no order runs for it
+    if super::is_connected_app(&agent) {
+        return Err(anyhow!(
+            "{} — a standing order needs an agent Hearthloom runs",
+            super::connected_app_takes_no_work(&agent)
+        ));
+    }
     let pick = |given: &Option<Value>, held: Option<&Option<Value>>| -> Option<Value> {
         match given {
             Some(Value::Null) => None,

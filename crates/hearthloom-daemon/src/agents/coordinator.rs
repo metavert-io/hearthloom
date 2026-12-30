@@ -743,6 +743,8 @@ fn description(
         match harness.map(|h| h.depth) {
             Some("full") => " — every action it wants comes back to Hearthloom for a decision",
             Some("partial") => " — Hearthloom decides what is sent and what it routes back",
+            Some("none") =>
+                " — a connected app: it calls Hearthloom itself, and is never handed work",
             Some(_) => " — Hearthloom decides what is sent; it can't see inside a run",
             None => "",
         }

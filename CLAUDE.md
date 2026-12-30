@@ -717,7 +717,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   `agents checks [answer]` (0.5.102, cli recipes.rs — a run as an order
   needs the vault open), `agents tools [list|add|remove|grant|revoke]`
   and `agents skills grant|revoke` (0.5.102, cli tools.rs — reads owner,
-  changes owner + vault open), `agents stop <agent>
+  changes owner + vault open), `connections list|add|show|key|revoke` (cli connections.rs — add and
+  key owner + vault open, the key printed once; `revoke` asks for
+  `--yes`), `agents stop <agent>
   [--why …]|start <agent>` (v80, cli supervision.rs — the roster and a
   stop need the owner, a start the vault open too), `repair mail|calendar
   --file <ics>…|chatgpt --export <path>|health --export <path>|copies|
@@ -3027,6 +3029,28 @@ the design log 2026-07-14.
   `grants` column that fails to parse reads as deny-all, never as an
   unscoped key. `key_requests` holds a minted secret for ONE collection
   and erases it.
+- **CONNECTED APPS ARE AGENTS HEARTHLOOM NEVER RUNS (daemon
+  `agents/connections.rs`).** ChatGPT, Claude, Claude Code, Codex or
+  another MCP client is an agent of harness `connection`
+  (`Harness::connected_app`, `agents::is_connected_app` — the one test;
+  never its name): `ask_may_not_use` refuses it whatever its charter says,
+  `dispatch` refuses it before any policy, `orders::checked_input` makes
+  no order for it, its bridge runs nothing, `guidance` never suggests it,
+  `movable` refuses to move it (its key is node-local) and
+  `mint_agent_key` refuses it. It keeps the clearance, charter, talk list,
+  boards and stop switch of every agent. Its ONE key is bound to it
+  (`grants.agent`), reads memory (proposes only when the owner allowed
+  it), no tasks/notes/capture, and carries `grants.mcp_only`: `permits`
+  refuses it on every path but `/mcp` (not even `/health`) —
+  `test_a_connections_key_is_refused_on_every_route_but_mcp` sends it to
+  every route the router registers. A stopped connection's key is refused
+  by `key_access` (as every agent's); revoking one revokes its keys and
+  stops it, keeping the row. Routes `/v1/agents/connections*` (under
+  `/v1/agents`, off the ember read list — `/v1/connections` is the social
+  registry, which embers read): list/show owner, create and replacing the
+  key owner + vault open (they set a clearance), revoke owner only. The
+  secret is in the create/key answer ONCE and nowhere else; grants are
+  checked before the agent is written, and a failure part way undoes it.
 - **AREA-LIMITED KEYS (`grants.areas`), GENERALISED TO COMPARTMENTS
   (v74, `store/compartments.rs`).** The limit is part of the per-THREAD
   read scope (`ReadScope` = vault viewer + compartment filter) that

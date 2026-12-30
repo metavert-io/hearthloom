@@ -792,7 +792,11 @@ Three rules sit above the lock state:
   capture) and reaches only a default-deny route table; it can expire,
   is rate-capped, never sees private material (it can't unlock), and
   everything it writes is attributed to it and can be undone. An agent
-  can request a scoped key and the owner approves it. A scoped key's
+  can request a scoped key and the owner approves it. A **connected app**
+  (ChatGPT, Claude, Claude Code, Codex, any MCP client) is an agent of
+  harness `connection` that Hearthloom never runs: it calls in with one
+  key bound to it, which reaches only `/mcp` (`grants.mcp_only`) and reads
+  under the agent's clearance (`agents/connections.rs`). A scoped key's
   reads can be limited to **compartments** (`store/compartments.rs`): life
   areas (`area:work`, the older `grants.areas` form), sources
   (`source:substack`) and Projects (`project:<name>`, the project and the

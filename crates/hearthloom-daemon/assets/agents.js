@@ -8,6 +8,8 @@
 //   the vault open, even just to look.
 // Everything here talks to /v1/agents*; the server enforces both layers.
 
+import { connectionsSection, wireConnections } from "/assets/connections.js";
+
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -155,6 +157,8 @@ async function load() {
       data.checks = (await api("/v1/agents/checks").catch(() => ({ tasks: [] }))).tasks || [];
       // tool servers and what each agent is given (0.5.102)
       data.tools = await api("/v1/agents/tools").catch(() => null);
+      // connected apps: agents Hearthloom never runs, which call in with a key
+      data.connections = await api("/v1/agents/connections").catch(() => null);
     }
   } catch (err) {
     view.querySelector("#agents-body").innerHTML = `<div class="card"><p class="meta">${esc(err.message)}</p></div>`;
@@ -338,7 +342,9 @@ function paint() {
     wireRoster(body);
     return;
   }
-  const elsewhere = (d.elsewhere || []).map((e) => `
+  // connected apps have a section of their own (connections.js)
+  const runs = (e) => !harnessOf(e.harness).connected_app;
+  const elsewhere = (d.elsewhere || []).filter(runs).map((e) => `
     <div class="card" data-elsewhere="${esc(e.id)}"><div class="task-row" style="align-items:baseline; flex-wrap:wrap">
       <b>${esc(e.name)}</b><span class="meta">${esc((d.catalog.find((c) => c.id === e.harness) || {}).label || e.harness)}
         on ${esc(e.node)}</span>${depthBadge(e.depth)}
@@ -352,10 +358,13 @@ function paint() {
     <div class="section-title" style="margin-top:var(--s5)">your agents
       <span class="meta" style="font-weight:400">— on this machine, <b id="agent-node-name">${esc(d.node?.name || "")}</b>
       <button class="linkish" id="agent-node-rename">rename</button></span></div>
-    ${(d.agents || []).map(agentCard).join("") || `<p class="meta">No agents on this machine yet. Until you add one,
+    ${(d.agents || []).filter((e) => runs(e.agent)).map(agentCard).join("") || `<p class="meta">No agents on this machine yet. Until you add one,
       Ask answers questions and explains what an agent would need when you ask it to do something.</p>`}
     ${elsewhere ? `<div class="section-title" style="margin-top:var(--s4)">on your other machines</div>${elsewhere}` : ""}
     ${addAgent()}
+    <div class="section-title" style="margin-top:var(--s5)">connected apps
+      <span class="meta" style="font-weight:400">— ChatGPT, Claude and other apps that read your record through Hearthloom</span></div>
+    ${connectionsSection(d.connections, d.compartment_choices)}
     <div class="section-title" style="margin-top:var(--s5)">messages${d.unread ? ` <span class="navbadge">${d.unread}</span>` : ""}</div>
     ${messagesCard()}
     <div class="section-title" style="margin-top:var(--s5)">rules for every agent</div>
@@ -369,6 +378,8 @@ function paint() {
     <div class="section-title" style="margin-top:var(--s5)">activity</div>
     ${activity()}`;
   wire(body);
+  wireConnections(body, { apiPost, confirmDanger, list: d.connections,
+    reload: (fetch) => (fetch ? load() : paint()) });
   wireRecipes(body);
   wireTools(body);
 }
@@ -1396,7 +1407,7 @@ function addAgent() {
     <p class="meta">What do you want agents to do? Hearthloom suggests a fit, and starts every agent on "ask me first"
       and with no memory of your record (you choose what it can read once it's added).</p>
     <div class="searchbar" style="flex-wrap:wrap">${goalBoxes}</div>
-    <div class="agent-catalog">${data.catalog.map((h) => `
+    <div class="agent-catalog">${data.catalog.filter((h) => !h.connected_app).map((h) => `
       <button class="agent-choice${pick === h.id ? " on" : ""}" data-harness="${esc(h.id)}">
         <b>${esc(h.label)}</b> ${depthBadge(h.depth)}
         ${fits.some((f) => f.id === h.id) ? `<span class="task-tag plain-tag">fits</span>` : ""}

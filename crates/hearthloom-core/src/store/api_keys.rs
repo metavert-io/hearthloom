@@ -99,6 +99,12 @@ pub struct KeyGrants {
     /// widens nothing this key can reach.
     #[serde(default)]
     pub own_device: bool,
+    /// A CONNECTED APP's key (ChatGPT, Claude, another MCP client — an
+    /// agent of harness `connection`, daemon `agents/connections.rs`): it
+    /// reaches `/mcp` and nothing else, whatever else it is granted
+    /// (`permits`). The tools there re-check the grants per call.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mcp_only: bool,
 }
 
 /// The middleware's answer for one request by a scoped key.
@@ -205,6 +211,11 @@ impl KeyGrants {
                 GrantVerdict::Denied
             }
         };
+        // a connected app's key reaches /mcp alone: not even the health
+        // check, so a leaked key opens no other door
+        if self.mcp_only && path != "/mcp" {
+            return GrantVerdict::Denied;
+        }
         if get && (path == "/health" || path == "/v1/version") {
             return allow(true, false);
         }
@@ -854,6 +865,59 @@ mod tests {
         ] {
             assert_eq!(all.permits("GET", p), GrantVerdict::Denied, "{p}");
         }
+    }
+
+    /// A connected app's key reaches /mcp and nothing else, whatever
+    /// else it holds; an older key without the field reads as before.
+    #[test]
+    fn test_an_mcp_only_key_reaches_only_mcp() {
+        let wide = KeyGrants {
+            memory: Access::Write,
+            tasks: Access::Write,
+            notes: Access::Write,
+            ask: true,
+            capture: true,
+            ..Default::default()
+        };
+        let only = KeyGrants {
+            mcp_only: true,
+            ..wide.clone()
+        };
+        assert!(matches!(
+            only.permits("POST", "/mcp"),
+            GrantVerdict::Allowed { .. }
+        ));
+        for (method, path) in [
+            ("GET", "/health"),
+            ("GET", "/v1/version"),
+            ("GET", "/v1/search"),
+            ("GET", "/v1/tasks"),
+            ("POST", "/v1/tasks"),
+            ("GET", "/v1/notes/n1"),
+            ("POST", "/v1/propose"),
+            ("POST", "/v1/query"),
+            ("POST", "/v1/ingest/capture"),
+            ("POST", "/mcp/governance"),
+            ("GET", "/"),
+        ] {
+            assert_eq!(
+                only.permits(method, path),
+                GrantVerdict::Denied,
+                "{method} {path}"
+            );
+            if path != "/mcp/governance" && path != "/" {
+                assert!(
+                    matches!(wide.permits(method, path), GrantVerdict::Allowed { .. }),
+                    "{method} {path}"
+                );
+            }
+        }
+        // stored before the field existed: not mcp-only, and not written out
+        let old: KeyGrants = serde_json::from_str(r#"{"memory":"read"}"#).unwrap();
+        assert!(!old.mcp_only);
+        assert!(!serde_json::to_string(&old).unwrap().contains("mcp_only"));
+        let kept: KeyGrants = serde_json::from_str(&serde_json::to_string(&only).unwrap()).unwrap();
+        assert!(kept.mcp_only);
     }
 
     #[test]

@@ -516,6 +516,8 @@ pub(crate) fn roster_on(state: &AppState, today: chrono::NaiveDate) -> Result<Va
             "harness": agent.harness,
             "harness_label": harness.map_or(agent.harness.as_str(), |h| h.label),
             "depth": harness.map(|h| h.depth),
+            // a connected app calls in with its own key; nothing runs it
+            "connected_app": harness.is_some_and(|h| h.connected_app),
             "enabled": agent.enabled,
             "host": host_json(state, &host, &knowing),
             "stopped": stop_json(state, &agent),

@@ -68,6 +68,10 @@ pub const HARNESSES: &[&str] = &[
     "antigravity",
     "codex",
     "internal",
+    // a connected app (ChatGPT, Claude, another MCP client): an agent
+    // Hearthloom never runs — it comes in by its own key (daemon
+    // `agents/connections.rs`)
+    "connection",
 ];
 
 pub const MODES: &[&str] = &["auto", "ask", "never"];
@@ -440,6 +444,8 @@ const CONFIG_KEYS: &[&str] = &[
     "node_path",
     "adapter_dir",
     "codex_home",
+    // a connected app: which client it is (daemon agents/connections.rs)
+    "client",
     "timeout_secs",
     "areas",
 ];
