@@ -3,7 +3,7 @@
 //! axum server on loopback (design law #4).
 //!
 //! Surface: a plain HTTP API under /v1 plus a stateless streamable-HTTP
-//! MCP endpoint at /mcp with exactly four tools.
+//! MCP endpoint at /mcp with five memory tools and a fixed coordination set.
 
 mod agents;
 pub mod apm;

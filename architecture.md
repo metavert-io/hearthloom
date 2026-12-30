@@ -1365,7 +1365,7 @@ Agents never talk to each other directly (v79; core
 `store/coordination.rs` stores, daemon `agents/coordination.rs` decides).
 Every agent, however it runs — a bridge Hearthloom drives (push mode) or
 an agent that checks in with its key (pull mode; later, Claude Code
-sessions) — uses one fixed tool set beside the four memory tools: `inbox`
+sessions) — uses one fixed tool set beside the five memory tools: `inbox`
 (list, read, acknowledge), `send`, and `board` (read, add, update_section,
 propose_post). Modes are parameters. A key sees only what its agent's
 clearance allows — `send` with a non-empty talk list, `board` with a named
@@ -1691,9 +1691,15 @@ and `/brain`, with the `friend` scope.
   priced at read time and broken down by day, model, purpose, provider
   and tier, with per-question costs and a CSV report. Locked with the
   vault.
-- **MCP** at `/mcp`: stateless, four memory tools (search, traverse,
-  recall, propose_memory) plus one fixed coordination set (inbox, send,
-  board) that only an agent's key sees, and only as its clearance allows.
+- **MCP** at `/mcp`: stateless, five memory tools (search, fetch,
+  traverse, recall, propose_memory) plus one fixed coordination set
+  (inbox, send, board) that only an agent's key sees, and only as its
+  clearance allows. Every tool carries annotations (read-only or not; none
+  destructive or open-world), `initialize` carries instructions (for an
+  agent's key: its name, role and what it may read, by compartment name),
+  and every result carries `structuredContent` beside its text. `fetch`
+  reads one memory by id under the same guards as search; a memory the
+  caller may not read is not found.
   New capability is added as parameters, not tools: `propose_memory` can
   also add a task or note directly when the calling key holds write on
   that class.
@@ -1784,7 +1790,7 @@ node)
 - Loops that retake the lock sleep between batches.
 
 **Interfaces**
-- MCP keeps four memory tools plus the one fixed coordination set
+- MCP keeps five memory tools plus the one fixed coordination set
   (inbox, send, board); modes are parameters, never new tools.
 - Wire formats are additive; unknown fields are ignored; a missing
   operation is skipped, not fatal.

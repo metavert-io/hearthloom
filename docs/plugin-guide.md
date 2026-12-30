@@ -683,7 +683,7 @@ The node handles this for you:
   node — degrade, don't die).
 - Be idle-friendly: the daemon runs on the user's machine. Prefer bus
   hints over tight polling; sleep generously; batch your writes.
-- The MCP surface is not extensible (four tools, by invariant), and
+- The MCP surface is not extensible (a fixed tool set, by invariant), and
   plugins can't add consolidation passes, enforce/verify design laws,
   or reach the vault, keys, export, or peering.
 
