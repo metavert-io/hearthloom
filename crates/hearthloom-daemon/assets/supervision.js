@@ -39,7 +39,7 @@ export function decisions(digest, checks, limit = 3) {
   if (!total) return `<p class="meta">Nothing is waiting for you.</p>`;
   return `<h2 class="section-title">Needs your decision</h2>
     <ul class="summary-list">${shown.map((i) => `<li><a href="${esc(i.kind === "held_entry" || i.kind === "proposal"
-      ? i.link : "#/agents/decisions")}">${esc(preview(decisionLine(i), 150))}</a></li>`).join("")}</ul>
+      ? i.link : "#/agents/decisions")}">${esc(preview(decisionLine(i), 120))}</a></li>`).join("")}</ul>
     <a class="section-link" href="#/agents/decisions">${total > shown.length
       ? `${total - shown.length} more · ` : ""}All decisions</a>`;
 }
@@ -50,7 +50,7 @@ export function changed(digest, limit = 2) {
     <ul class="summary-list">${items.map((i) => `<li><a href="${esc(i.link?.startsWith("#/agents")
       ? "#/agents/runs" : i.link || "#/agents/runs")}">${esc(preview(i.kind === "thread"
         ? `Thread settled: ${i.summary?.title || (i.between || []).join(" and ")}`
-        : `${i.agent} ${i.status === "failed" ? "couldn't finish" : "finished"}: ${i.report?.title || i.request}`, 150))}</a></li>`).join("")}</ul>
+        : `${i.agent} ${i.status === "failed" ? "couldn't finish" : "finished"}: ${i.report?.title || i.request}`, 120))}</a></li>`).join("")}</ul>
     ${items.length ? "" : `<p class="meta">No new results.</p>`}
     <a class="section-link" href="#/desk/updates">All updates${digest.counts?.moved > items.length
       ? ` · ${digest.counts.moved - items.length} more` : ""}</a>`;

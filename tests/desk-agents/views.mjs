@@ -64,6 +64,8 @@ assert.match(clipped, /&lt;script&gt;/);
 const whole = render.approvalRows([{ id: "a", input_shown: [{field: "command", text: "x⟦U+200B⟧"}] }]);
 assert.match(whole, /data-yes="1"/);
 assert.match(whole, /<mark class="unseen">/);
+assert.match(render.approvalRows([{ id: "a", agent_id: "ag_0", input_shown: [] }]), /Marketing lead: Allow this action/);
+assert.match(render.approvalRows([{ id: "a", input_shown: [{field: "c", text: "l\n".repeat(40)}] }]), /41 lines/);
 const checks = [{ id: "t", agent: "Tester", status: "done", checks: { checks: [
   {index: 0, check: {kind: "owner", question: "Ready?"}, answered: false},
   {index: 1, check: {kind: "owner", question: "Already answered"}, answered: true},
@@ -97,7 +99,7 @@ const deskContext = {...summaries, changed: summaries.changed, window: {}, locat
   sessionStorage: {getItem: () => null}, attachMentionTypeahead() {}, buildNoteEditor() {}, handOver() {}, openLinks() {}, MENTION_RE: /never/g};
 const desk = new Function(...Object.keys(deskContext), `${source("desk.js")}\nreturn {mount};`)(...Object.values(deskContext));
 const fixtures = {
-  "/v1/tasks?status=open&limit=5": {tasks: Array.from({length: 15}, (_, i) => ({id: `t${i}`, description: `Task ${i}`}))},
+  "/v1/tasks?status=open&limit=5": {tasks: Array.from({length: 15}, (_, i) => ({id: `t${i}`, kind: "plain", description: `Task ${i}`}))},
   "/v1/projects": {projects: Array.from({length: 12}, (_, i) => ({id: `p${i}`, name: `Project ${i}`}))},
   "/v1/notes?limit=3": {notes: Array.from({length: 12}, (_, i) => ({id: `n${i}`, title: `Note ${i}`}))},
   "/v1/agents/digest": digest,
@@ -105,9 +107,10 @@ const fixtures = {
 };
 await desk.mount(home, {api: async (url) => {assert.ok(fixtures[url], url); return fixtures[url];}});
 for (const [id, bound] of [["tasks", 5], ["projects", 3], ["notes", 3], ["decisions", 3], ["updates", 2]]) {
-  assert.equal((element(`#home-${id}`).innerHTML.match(/<li>/g) || []).length, bound, id);
+  assert.equal((element(`#home-${id}`).innerHTML.match(/<li[ >]/g) || []).length, bound, id);
 }
-assert.doesNotMatch(element("#home-tasks").innerHTML, /Due|today/);
+assert.doesNotMatch(element("#home-tasks").innerHTML, /due |today/i);
+assert.equal((element("#home-tasks").innerHTML.match(/data-done=/g) || []).length, 5, "tasks can be ticked off on the Desk");
 function snapshotHome() {
   let homeHTML = home.innerHTML.replace(/<div id="capture-fields"[\s\S]*?<p id="capture-status"/, '<p id="capture-status"');
 for (const id of ["tasks", "projects", "notes", "decisions", "updates"]) {
@@ -116,7 +119,7 @@ for (const id of ["tasks", "projects", "notes", "decisions", "updates"]) {
   return homeHTML;
 }
 const homeHTML = snapshotHome();
-assert.ok(count(homeHTML) <= 30, count(homeHTML));
+assert.ok(count(homeHTML) <= 34, count(homeHTML)) // five of them tick a task off;
 console.log(`Desk with every summary filled: ${count(homeHTML)} controls.`);
 const demoFixtures = {...fixtures, "/v1/agents/digest": {counts: {needs_you: 0, moved: 0}, needs_you: [], moved: []},
   "/v1/agents/checks": {tasks: []}};

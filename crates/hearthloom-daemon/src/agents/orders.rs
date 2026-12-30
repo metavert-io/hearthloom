@@ -1984,7 +1984,8 @@ fn view_with(state: &AppState, order: &OrderRow, now: DateTime<Utc>, hosts: &Hos
     let (status, why) = state_of(state, order, &host, open.as_ref(), last);
     let schedule = Schedule::of(order);
     let trigger = Trigger::of(order);
-    let next = schedule.as_ref().and_then(|s| {
+    // a paused order has no next run
+    let next = schedule.as_ref().filter(|_| order.enabled).and_then(|s| {
         let anchor = anchor(state, order);
         s.due(anchor, now)
             .or_else(|| s.next_after(now.max(anchor)))

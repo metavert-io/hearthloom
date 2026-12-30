@@ -35,13 +35,13 @@ const MODE_LABEL = { auto: "do it", ask: "ask me first", never: "never" };
 // What an agent may read of your record (its clearance — v74). Said
 // plainly: the vault never reaches any agent, whatever is chosen here.
 export const MEMORY_LEVEL = {
-  all: ["everything", "Your whole record — never what's in the vault. Its key reads it, and Ask may tell it what it found."],
+  all: ["all memories", "Every memory but the vault's. Its key reads them, and Ask may tell it what it found. It can't see your other agents, live notes, tasks or goals."],
   compartments: ["only what I choose", "Only the life areas, sources and Projects (with the repos you put under them) ticked below — never the vault. A task Ask hands it carries only what those allow, checked again when the task starts; anything more is cut back to your own words."],
   none: ["nothing", "None of your record: it gets no key, and a task Ask hands it carries only your own words. It still works under the rules below. Every new agent starts here."],
 };
 // Said wherever an agent is added or its clearance shown (v77).
 const STARTS_WITH_NONE = "A new agent starts with no memory of your record — no key, and a task Ask hands it "
-  + "carries only your own words — until you raise it: open Access & rules, choose \"everything\" or "
+  + "carries only your own words — until you raise it: open Access & rules, choose \"all memories\" or "
   + "\"only what I choose\" under \"What it can read of your record\", and save. From a terminal: "
   + "hearthloom agents clearance <agent> --memory all (or --compartments area:work,…).";
 export const DEPTH = {
@@ -70,8 +70,14 @@ const depthBadge = (depth) => depth && DEPTH[depth]
 // characters you couldn't otherwise see as ⟦U+…⟧ marks; they're
 // highlighted here, and a count above says they're there.
 const marked = (text) => esc(text).replace(/⟦U\+[0-9A-F]{4,6}⟧/g, (m) => `<mark class="unseen">${m}</mark>`);
-const shownBlock = (label, text) => `
-  <div class="agent-input">${label ? `<span class="meta">${marked(label)}</span>` : ""}<pre>${marked(text)}</pre></div>`;
+const shownBlock = (label, text) => {
+  // a long text scrolls in its box: say how long it is, so none is missed
+  const lines = String(text ?? "").split("\n").length;
+  const size = lines > 20 || String(text ?? "").length > 2000
+    ? ` <b>${lines.toLocaleString()} line${lines === 1 ? "" : "s"}, ${String(text).length.toLocaleString()} characters; scroll to read it all</b>` : "";
+  return `
+  <div class="agent-input">${label || size ? `<span class="meta">${marked(label || "")}${size}</span>` : ""}<pre tabindex="0">${marked(text)}</pre></div>`;
+};
 
 function approvalBody(a) {
   const parts = [];
@@ -92,11 +98,18 @@ function approvalBody(a) {
   return parts.join("");
 }
 
+/* which agent asks: its name where the page knows it (the Ask panel says it
+   on its own card) */
+function asker(a) {
+  const name = (data?.roster?.agents || []).find((x) => x.id === a.agent_id)?.name;
+  return name ? `${name}: ` : "";
+}
+
 export function approvalRows(approvals, { compact = false } = {}) {
   if (!approvals.length) return compact ? "" : `<p class="meta">No pending action approvals.</p>`;
   return approvals.map((a) => `
     <div class="agent-approval" data-approval="${esc(a.id)}">
-      <div><b>${esc(a.kind === "dispatch" ? "Start this task?" : "Allow this action?")}</b>
+      <div><b>${esc(asker(a))}${esc(a.kind === "dispatch" ? "Start this task?" : "Allow this action?")}</b>
         ${a.class ? `<span class="task-tag plain-tag">${esc(CLASS_LABEL[a.class] || a.class)}</span>` : ""}</div>
       <div class="meta">${marked(a.summary)}</div>
       ${a.detail?.reason ? `<div class="meta agent-why">${esc(a.detail.reason)}</div>` : ""}
@@ -283,20 +296,20 @@ function rosterCard(a) {
   const orders = a.orders || [];
   const next = orders.filter((o) => o.next_run).map((o) => o.next_run).sort()[0];
   const blockedOrder = orders.find((o) => o.state === "waiting" || o.state === "failing");
-  const doing = a.stopped ? "Stopped" : running.length
+  const doing = a.stopped ? "Stopped" : a.connected_app ? "Connected app: it calls in on its own" : running.length
     ? `${running.length > 1 ? `${running.length} running: ` : a.host?.live ? "Running: " : "Last reported running: "}${preview(running[0].request)}`
-    : a.queued_total ? `${a.queued_total} waiting to run` : "No run in progress";
+    : a.queued_total ? `${a.queued_total} waiting to run` : "Idle";
   const waitsForOwner = ownerChecks(data.checks).some((i) => i.agent === a.name)
     || (data.digest?.needs_you || []).some((i) => i.agent === a.name || i.from === a.name || i.writer === a.name);
   const blocker = a.approvals_total ? `Waiting on you: ${a.approvals_total} approval${a.approvals_total === 1 ? "" : "s"}`
-    : waitsForOwner ? "Waiting on your decision" : blocked.length ? preview(blocked[0].waiting) : blockedOrder ? preview(blockedOrder.why || blockedOrder.state) : data.errors.includes("decisions") || data.errors.includes("checks") ? "Couldn't load owner decisions" : "No blocker reported";
+    : waitsForOwner ? "Waiting on your decision" : blocked.length ? preview(blocked[0].waiting) : blockedOrder ? preview(blockedOrder.why || blockedOrder.state) : data.errors.includes("decisions") || data.errors.includes("checks") ? "Couldn't load owner decisions" : "";
   return `<article class="card roster-card" data-roster="${esc(a.id)}">
     <div class="roster-heading"><h2><a href="${link}">${esc(a.name)}</a></h2>
       ${a.stopped ? `<span>Stopped</span>` : `<button class="btn btn-quiet roster-stop">Stop…</button>`}</div>
     <p>${esc(a.charter ? preview(a.charter.role || orders.map((o) => o.name).join("; ") || "No role set", 100) : "Role: unlock the vault to see setup")}</p>
-    <p>${esc(doing)} · ${esc(blocker)}</p>
+    <p>${esc(doing)}${blocker ? ` · <b>${esc(blocker)}</b>` : ""}</p>
     <p>Last result: ${a.last_report ? `<a href="${esc(a.last_report.link)}">${esc(preview(a.last_report.title, 85))}</a>` : "No report yet"}</p>
-    <p class="meta">Next: ${next ? `${esc(shortTime(next))} UTC` : orders.length && orders.every((o) => !o.enabled) ? "Schedules paused" : "No timed run"} · ${esc(a.host?.node || "Unknown host")} · ${LIVE[!!a.host?.live]}</p>
+    <p class="meta">${a.connected_app ? "" : "Next: "}${a.connected_app ? "Never run by Hearthloom" : next ? esc(localTime(next)) : orders.length && orders.every((o) => !o.enabled) ? "Schedules paused" : "No timed run"} · ${esc(a.host?.node || "Unknown host")} · ${LIVE[!!a.host?.live]}</p>
     ${a.stopped?.reach ? `<p>${esc(a.stopped.reach)}</p>` : ""}
     ${a.host?.knows_stop === false ? `<p>Host needs an update to enforce Stop.</p>` : ""}
     <p class="meta roster-note" hidden></p>
@@ -381,7 +394,7 @@ function paint() {
       ${failed("approvals") ? `<div data-load-error="approvals"></div>` : approvalRows(d.approvals || [])}
       ${decisionPages(0, d.approvals_next)}
       <h3>Held messages</h3>
-      ${failed("held messages") ? `<div data-load-error="held messages"></div>` : heldMessageRows(d.held_messages || [])}
+      ${failed("held messages") ? `<div data-load-error="held messages"></div>` : heldMessageRows(d.held_messages || []) || `<p class="meta">No messages waiting.</p>`}
       ${decisionPages(1, d.messages_next)}
       <h3>Board entries</h3>
       ${!d.locked ? failed("boards") ? `<div data-load-error="boards"></div>`
@@ -389,12 +402,12 @@ function paint() {
         : failed("decisions") ? `<div data-load-error="decisions"></div>` : boardItems.map((i) => `<p><a href="${esc(i.link)}">${esc(decisionLine(i))}</a></p>`).join("")}
       <a class="section-link" href="#/notes">All boards in Notes</a>
       <h3>Checks to answer</h3>
-      ${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard(true)}`;
+      ${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard(true) || `<p class="meta">No checks waiting.</p>`}`;
   } else if (d.locked && !["work", "results"].includes(tab) || d.locked && agentViews.some(([key]) => key === part)) {
     content = restricted;
   } else if (part === "schedules") {
-    content = failed("schedules") ? `<div data-load-error="schedules"></div>` : agents.filter((a) => !harnessOf(a.harness).connected_app)
-      .map((a) => `<h2 class="section-title">${esc(a.name)}</h2>${ordersSection(a)}`).join("") || `<p>No agents with schedules.</p>`;
+    content = failed("schedules") ? `<div data-load-error="schedules"></div>` : `<p class="meta">Work an agent does on a schedule or trigger, under its own access and rules.</p>` + (agents.filter((a) => !harnessOf(a.harness).connected_app)
+      .map((a) => `<h2 class="section-title">${esc(a.name)}</h2>${ordersSection(a)}`).join("") || `<p>No agents with schedules.</p>`);
   } else if (part === "messages") {
     content = failed("messages") ? `<div data-load-error="messages"></div>` : messagesCard();
   } else if (part === "runs") {
@@ -890,19 +903,19 @@ function charterSection(id, c = {}, harness) {
         <label class="meta"><input type="checkbox" class="charter-pause" ${c.pause_at_budget ? "checked" : ""}>
           hold its new tasks once the budget is used</label>
       </div>
-      <p class="meta">You're told at 80% and at 100%${esc(spent)}. Runs on a Claude subscription count at what the
+      <details class="meta"><summary>You're told at 80% and at 100%${esc(spent)}</summary>Runs on a Claude subscription count at what the
         same tokens would cost through the API — estimated (subscription), from what each run reported; the
-        subscription itself isn't charged more, and its own limits still apply.</p>
+        subscription itself isn't charged more, and its own limits still apply.</details>
       ${harnessOf(harness).envelope ? `
       <label class="meta agent-field" style="display:block">commands that count as reading — one per line
         <textarea class="charter-reads" rows="3" placeholder="git log&#10;git status&#10;cargo tree">${esc(lines(c.read_commands))}</textarea></label>
-      <p class="meta">A Bash call that is one of these, read as plain words — no pipes, chaining, redirection,
+      <details class="meta"><summary>What counts</summary>A Bash call that is one of these, read as plain words — no pipes, chaining, redirection,
         variables or wildcards — is judged as "Look things up" instead of "Change files & run commands", when nothing
         about it crosses the agent's envelope. Only the whole line counts, word for word — never the line with more
         words after it, since any word can make a reading command write: an option
         (<code>git log --output=notes.md</code>), an output file (<code>uniq in.txt out.txt</code>), a name a
         subcommand creates (<code>git branch new</code>), a script (<code>sed -n 'w out.txt'</code>). So write each
-        command whole, options and arguments included (<code>git log --oneline -20</code>).</p>` : ""}
+        command whole, options and arguments included (<code>git log --oneline -20</code>).</details>` : ""}
       <button class="btn btn-quiet charter-save">save what it's for</button>
       <p class="meta charter-note" hidden></p>
     </div>`;
@@ -931,11 +944,12 @@ function envelopeSection(entry) {
     <b>${esc(NETWORK[key][0])}</b> — ${esc(NETWORK[key][1])}</label>`;
   return `
     <div class="agent-envelope">
-      <div class="meta" style="margin-top:var(--s3)"><b>Where it runs</b> — its envelope on this machine. Approvals
+      <div class="meta" style="margin-top:var(--s3)"><b>Where it runs</b>
+        <details><summary>How its envelope works</summary>Approvals
         cover what crosses it: a command that stays inside is judged by what it does; one that could reach a host
         or a folder outside it is judged as using websites or changing files, and a file edit aimed outside the
         working folder and the folders below is judged as "anything else". A task already running keeps the
-        envelope it started with: a change here holds from its next run.</div>
+        envelope it started with: a change here holds from its next run.</details></div>
       ${(enf.notes || []).map((n) => `<p class="agent-hidden">⚠ ${esc(n)}</p>`).join("")}
       <p class="meta">working folder: ${v.workdir ? `<code>${esc(v.workdir)}</code>` : `<a href="#/agents/${encodeURIComponent(entry.agent.id)}/setup">Set a working folder in Setup</a>`}</p>
       <div class="meta" style="margin-top:var(--s1)"><b>network</b></div>
@@ -1017,6 +1031,9 @@ function chainCard() {
    it. Moving an agent pauses its orders until you resume them where it
    lands. */
 const shortTime = (t) => (t || "").replace("T", " ").slice(0, 16);
+/* a coming run, in the reader's own time */
+const localTime = (t) => new Date(t).toLocaleString(undefined,
+  { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short" });
 
 function orderRow(o) {
   const ord = o.order;
@@ -1034,7 +1051,7 @@ function orderRow(o) {
       ${o.why ? `<div class="meta">${esc(o.why)}</div>` : ""}
       <div class="meta">${last ? `last run: ${esc(last.kind)} ${esc(shortTime(last.at))} UTC — ${esc(last.status)}${
         last.unenforced ? " (unenforced: it asked first)" : ""}` : "no runs yet"}${
-        o.next_run ? ` · next: ${esc(shortTime(o.next_run))} UTC` : ""}</div>
+        o.next_run ? ` · next: ${esc(localTime(o.next_run))}` : ""}</div>
       ${p ? `<div class="meta">procedure <code>${esc(p.path)}</code> ${p.commit
         ? `at <code>${esc(p.commit.slice(0, 12))}</code>` : "— no commit approved yet"}</div>` : ""}
       <div class="tend-actions">
@@ -1059,8 +1076,6 @@ function ordersSection(agent) {
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   return `
     <div class="agent-orders" data-orders-for="${esc(agent.id)}">
-      <p class="meta">Standing orders run on a schedule or trigger, under this agent's access and rules.
-        Reports keep the agent as their author.</p>
       ${list.map(orderRow).join("") || `<p class="meta">none yet</p>`}
       ${adding ? `
       <div class="order-form" style="margin-top:var(--s2)">
@@ -1284,7 +1299,7 @@ function clearanceSection(entry) {
       </div>
       ${level("none")}
       ${c.says ? `<p class="meta">Now it ${esc(c.says)}${c.set ? "." : " (nothing chosen yet — where every new agent starts)."}</p>` : ""}
-      ${c.memory === "none" ? `<p class="meta agent-starts-none">${esc(STARTS_WITH_NONE)}</p>` : ""}
+      ${c.memory === "none" ? `<details class="meta agent-starts-none"><summary>How to raise it</summary>${esc(STARTS_WITH_NONE)}</details>` : ""}
       <div class="searchbar" style="flex-wrap:wrap">
         <button class="btn btn-quiet agent-clearance-save">save what it can read</button>
         <button class="btn btn-quiet agent-mint" ${c.memory === "none" ? "disabled" : ""}>${entry.has_key ? "replace its key" : "give it its key"}</button>
@@ -1524,6 +1539,13 @@ function rules() {
   </div>`;
 }
 
+/* what a run said: a line, and all of it behind one click */
+function outcome(t) {
+  const text = String(t.result || t.error || "");
+  const line = preview(text, 160);
+  return line.endsWith("…") ? `<details><summary>${esc(line)}</summary>${esc(text)}</details>` : esc(text);
+}
+
 function activity(agentId = null) {
   const rows = (data.tasks || []).filter((t) => !agentId || t.agent_id === agentId).map((t) => {
     const agent = (data.agents || []).find((e) => e.agent.id === t.agent_id)?.agent;
@@ -1534,7 +1556,7 @@ function activity(agentId = null) {
         t.order_id ? `<span class="task-tag plain-tag" title="a run of a standing order">${t.preset === "procedure" ? "procedure" : "order"}</span> ` : ""}${esc(t.request)}${t.brief_limited
         ? `<div class="meta agent-limited">🔒 ${esc(t.brief_limited)}</div>` : ""}</td><td>${esc(agent?.name || "—")}</td>
       <td><span class="agent-status-tag" data-status="${esc(t.status)}">${esc(t.status)}</span></td>
-      <td class="meta">${esc(t.result || t.error || "")}</td>
+      <td class="meta">${outcome(t)}</td>
       <td>${live ? `<button class="linkish agent-cancel" data-task="${esc(t.id)}">stop</button>` : ""}</td></tr>`;
   }).join("");
   return rows
@@ -1991,8 +2013,9 @@ async function reviewProcedure(row, at, post, note, after) {
   box.innerHTML = `
     ${status.enforced ? `<p class="meta">The sandbox holds its writes and network inside its envelope.</p>`
       : (status.notes || []).map((n) => `<p class="agent-hidden">${esc(n)}</p>`).join("")}
-    <p>Reviewing <code>${esc(manifest.to)}</code>${manifest.from ? ` against <code>${esc(manifest.from)}</code>` : ": no approved commit; whole files shown"}.</p>
-    <p>${files.length} changed files${summary?.files ? ` · +${esc(summary.added)} −${esc(summary.removed)} lines` : ""}.
+    <p>Reviewing <code>${esc(manifest.to)}</code>${manifest.from_missing ? ": the commit you approved before is no longer in the folder, so whole files are shown"
+      : manifest.from ? ` against <code>${esc(manifest.from)}</code>` : ": no approved commit; whole files shown"}.</p>
+    <p>${files.length} changed file${files.length === 1 ? "" : "s"}${summary?.files ? ` · +${esc(summary.added)} −${esc(summary.removed)} lines` : ""}.
       Unseen characters appear as ⟦U+…⟧.</p>
     <div class="procedure-review">
       <div class="procedure-files">${files.map((f) => {
@@ -2009,7 +2032,7 @@ async function reviewProcedure(row, at, post, note, after) {
   const omissions = () => files.filter((f) => !seen.has(f.index) || unavailable.has(f.index));
   const update = () => {
     const missing = omissions();
-    approve.textContent = missing.length ? `Approve ${manifest.to.slice(0, 12)} with ${missing.length} files not shown…`
+    approve.textContent = missing.length ? `Approve ${manifest.to.slice(0, 12)} with ${missing.length} file${missing.length === 1 ? "" : "s"} not shown…`
       : `Approve ${manifest.to.slice(0, 12)}…`;
     statusLine.textContent = missing.length ? `Not shown: ${missing.map((f) => `${f.path} (${unavailable.get(f.index) || "not opened"})`).join("; ")}` : "Every changed file is shown.";
   };
@@ -2028,7 +2051,7 @@ async function reviewProcedure(row, at, post, note, after) {
       } else {
         unavailable.delete(f.index);
         seen.add(f.index);
-        host.innerHTML = `<h3>${marked(f.path)}</h3><pre>${marked(d.text)}</pre>`;
+        host.innerHTML = `<h3>${marked(f.path)}</h3>${d.is ? `<p class="meta">${esc(d.is)}</p>` : ""}<pre>${marked(d.text)}</pre>`;
       }
     } catch {
       if (turn !== selected) return;
@@ -2047,7 +2070,7 @@ async function reviewProcedure(row, at, post, note, after) {
       body: `This exact commit will run on the order's schedule. ${status.enforced
         ? "Its envelope holds here." : "Its envelope is not held here; each run asks first."}`
         + (missing.length ? ` Not shown: ${missing.map((f) => `${f.path} (${unavailable.get(f.index) || "not opened"})`).join("; ")}.` : " Every changed file was shown."),
-      action: missing.length ? `Approve with ${missing.length} files not shown` : "Approve commit",
+      action: missing.length ? `Approve with ${missing.length} file${missing.length === 1 ? "" : "s"} not shown` : "Approve commit",
     });
     if (ok && await post(at("/procedure"), { commit: manifest.to }, rowNote)) after("Approved — runs from its next slot");
   };

@@ -25,6 +25,12 @@ pin release tags, never a branch.
   warnings for files not shown. The read route has the approval's owner and
   vault gate. Clipped action inputs can only be declined, including through
   the API.
+- The access choices for connected apps and agents say what they cover: memories
+  only, not agents and their jobs, live notes, tasks or goals. Connected apps
+  and their Ask are told the same, so an old note about an agent is no longer
+  taken for its current state.
+- A paused schedule no longer shows a next run. Approvals name the agent that
+  asks and say how long a scrolling input is.
 - Desk and Agents use readable errors with Retry, reflowing layouts, larger
   phone controls and semantic headings. Shared dialogs contain focus and
   return it when closed; notification load failures are visible.

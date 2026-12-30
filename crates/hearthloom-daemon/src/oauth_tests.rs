@@ -660,9 +660,7 @@ async fn test_redirects_per_kind_and_never_to_a_bad_one() {
     );
     let html = text(response).await;
     assert!(html.contains("ChatGPT") && html.contains("Pocket assistant"));
-    assert!(
-        html.contains("chatgpt.com") && html.contains("Everything in your record except the vault")
-    );
+    assert!(html.contains("chatgpt.com") && html.contains("Every memory except the vault"));
     assert!(!html.contains("<script"));
 }
 

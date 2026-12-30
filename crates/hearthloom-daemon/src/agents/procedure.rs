@@ -363,6 +363,7 @@ pub fn diff_summary(cwd: &Path, from: Option<&str>, to: &str) -> Result<Value> {
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--no-relative",
             &from,
             &to,
         ],
@@ -397,8 +398,11 @@ pub fn review(cwd: &Path, from: Option<&str>, to: &str, file: Option<usize>) -> 
         return Err(anyhow!("review needs the exact commit id"));
     }
     let to = resolve(cwd, to)?;
-    let old = match from {
-        Some(commit) => tree(cwd, None, &resolve(cwd, commit)?)?,
+    // the approved commit can be gone from the folder (history rewritten):
+    // then there is nothing to compare with, and everything is shown
+    let base = from.and_then(|commit| resolve(cwd, commit).ok());
+    let old = match &base {
+        Some(commit) => tree(cwd, None, commit)?,
         None => Vec::new(),
     };
     let new = tree(cwd, None, &to)?;
@@ -441,7 +445,10 @@ pub fn review(cwd: &Path, from: Option<&str>, to: &str, file: Option<usize>) -> 
             })
         })
         .collect();
-    let mut out = json!({"from": from, "to": to, "files": files});
+    let mut out = json!({
+        "from": from, "to": to, "files": files,
+        "from_missing": from.is_some() && base.is_none(),
+    });
     let Some(index) = file else {
         return Ok(out);
     };
@@ -464,14 +471,14 @@ pub fn review(cwd: &Path, from: Option<&str>, to: &str, file: Option<usize>) -> 
                 return Err(anyhow!("Binary file: content is not shown"));
             }
             let text = String::from_utf8(blob).map_err(|_| anyhow!("File is not UTF-8 text"))?;
-            if from.is_none() {
-                whole = Some(text);
-            }
+            whole = Some(text);
         }
-        if let Some(text) = whole {
-            return Ok(text);
-        }
-        let literal = format!(":(literal){path}");
+        let Some(base) = &base else {
+            return whole.ok_or_else(|| anyhow!("The file couldn't be read"));
+        };
+        // from the repository's root, as `tree` names files: the working
+        // folder can be below it, and its config can ask for relative paths
+        let literal = format!(":(top,literal){path}");
         let bytes = git_ok(
             cwd,
             &[
@@ -481,8 +488,9 @@ pub fn review(cwd: &Path, from: Option<&str>, to: &str, file: Option<usize>) -> 
                 "--no-renames",
                 "--no-color",
                 "--text",
+                "--no-relative",
                 "--unified=3",
-                from.unwrap(),
+                base,
                 &to,
                 "--",
                 &literal,
@@ -491,8 +499,20 @@ pub fn review(cwd: &Path, from: Option<&str>, to: &str, file: Option<usize>) -> 
         if bytes.len() > REVIEW_DIFF_BYTES {
             return Err(anyhow!("Diff exceeds the 1,000,000 byte review limit"));
         }
+        // the two commits differ here, so a blank diff is a failed read
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Err(anyhow!("Git returned no text for this change"));
+        }
         String::from_utf8(bytes).map_err(|_| anyhow!("Diff is not UTF-8 text"))
     })();
+    if let (None, Some(e)) = (&base, after.get(path)) {
+        out["is"] = json!(match (e.mode.as_str(), e.size) {
+            ("120000", _) => "link to the path below",
+            ("100755", _) => "executable file",
+            (_, 0) => "file, empty",
+            _ => "file",
+        });
+    }
     match content {
         Ok(text) => {
             out["text"] = json!(hearthloom_core::unseen::reveal(&text));

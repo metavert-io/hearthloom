@@ -1608,6 +1608,16 @@ const deskLinks = `<nav class="view-links" aria-label="Desk views">
   <a href="#/desk/goals">Goals</a><a href="#/desk/updates">All updates</a>
   <a href="#/agents/schedules">Schedules</a><a href="#/desk/mail">Mail waiting for you</a><a href="#/desk/shared">Shared work</a><a href="#/desk/embers">Ember widgets</a></nav>`;
 
+/* a due day in words, by the reader's own calendar */
+function dueText(at) {
+  const day = at.slice(0, 10);
+  const now = new Date();
+  const iso = (n) => { const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() + n);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+  if (day < iso(0)) return `overdue since ${day}`;
+  return day === iso(0) ? "due today" : day === iso(1) ? "due tomorrow" : `due ${day}`;
+}
+
 async function mountHome(container) {
   container.innerHTML = `<h1 class="pagehead">Desk</h1>
     <form id="quick-capture" class="quick-capture">
@@ -1646,10 +1656,20 @@ async function mountHome(container) {
     try {
       const d = await api("/v1/tasks?status=open&limit=5");
       if (!host.isConnected) return;
-      host.innerHTML = `<ul class="summary-list">${(d.tasks || []).slice(0, 5).map((t) => `<li>
-        <a href="#/desk/tasks/${encodeURIComponent(t.id)}">${esc(preview(t.description, 120))}</a>
-        ${t.remind_at ? `<span class="meta"> · Due ${esc(t.remind_at.slice(0, 10))}</span>` : ""}</li>`).join("")}</ul>`
+      host.innerHTML = `<ul class="summary-list">${(d.tasks || []).slice(0, 5).map((t) => `<li class="home-task">
+        ${t.kind === "plain" ? `<button class="task-done-btn" data-done="${esc(t.id)}" aria-label="Complete: ${esc(preview(t.description, 80))}">✓</button>` : ""}
+        <a href="#/desk/tasks/${encodeURIComponent(t.id)}">${esc(preview(t.description, 110))}</a>
+        ${t.remind_at ? `<span class="meta">${esc(dueText(t.remind_at))}</span>` : ""}</li>`).join("")}</ul>`
         + (d.tasks?.length ? "" : `<p class="meta">No open tasks.</p>`);
+      host.querySelectorAll("[data-done]").forEach((b) => { b.onclick = async () => {
+        b.disabled = true;
+        try {
+          const done = await apiPost(`/v1/tasks/${encodeURIComponent(b.dataset.done)}/complete`, { actor: ACTOR });
+          toast("Done");
+          if (done?.note_prefill) buildNoteEditor(container, notes, confirmDanger)(null, done.note_prefill);
+          tasks();
+        } catch (err) { b.disabled = false; toast(`Couldn't complete task: ${err.message}`); }
+      }; });
     } catch { loadError(host, "tasks", tasks); }
   };
   const projects = async () => {

@@ -2132,7 +2132,7 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 /* the Agents page's test: a harness that reports what it found, one finding a line */
 .agent-status { white-space: pre-line; }
 .agent-input { margin: var(--s2) 0; }
-.agent-input pre { margin: 2px 0 0; max-height: 16em; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+.agent-input pre { margin: 2px 0 0; max-height: 60vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
   font-size: 0.85em; padding: var(--s1) var(--s2); background: var(--bg); border-radius: 4px; }
 .agent-input mark.unseen, .agent-approval mark.unseen { background: var(--chart-3, #d9a441); color: #000; border-radius: 2px; padding: 0 1px; }
 .agent-hidden { font-size: 0.9em; margin: var(--s1) 0; padding: 2px var(--s2); border-left: 3px solid var(--chart-3, #d9a441); }
@@ -2234,7 +2234,9 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .summary-list { list-style: none; margin: 0; padding: 0; }
 .summary-list li { border-bottom: 1px solid var(--line); padding: 4px 0; }
 .summary-list a, .summary-list button { display: inline-flex; align-items: center; min-width: 44px; min-height: 36px; color: var(--ink); text-align: left; }
-.section-link { display: inline-flex; align-items: center; min-height: 36px; font: 400 14px var(--font-body); margin-left: 8px; }
+.section-link { display: inline-flex; align-items: center; min-height: 36px; font: 400 14px var(--font-body); }
+.section-title .section-link { margin-left: 8px; }
+.section-link + .section-link { margin-left: 16px; }
 .roster-card { padding: 12px 16px; margin: 12px 0; }
 .roster-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .roster-heading h2 { font-size: 20px; margin: 0; }
@@ -2298,3 +2300,20 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .roster-heading h2 a { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; }
 
 .agents-view .task-row h2 { font-size: 20px; margin: 0; }
+
+/* links that sit in a list, a nav or a heading are plain until pointed at */
+.view-links a, .summary-list a, .summary-list .linkish, .roster-heading h2 a { text-decoration: none; }
+.view-links a { color: var(--ink-mute); }
+.view-links a[aria-current] { color: var(--ink); text-decoration: underline; text-underline-offset: 6px; }
+:is(.view-links, .summary-list, .roster-heading) a:is(:hover, :focus-visible) { text-decoration: underline; }
+.home-task { display: flex; align-items: center; gap: 12px; }
+.home-task a { flex: 1 1 auto; min-width: 0; }
+.home-task .meta { flex: 0 0 auto; }
+.agents-view details > summary { cursor: pointer; }
+.agents-view textarea { padding: 8px 12px; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; }
+.agents-view select { padding: 6px 8px; background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; }
+.summary-list .linkish { padding: 0; font: inherit; }
+.summary-list .task-done-btn { display: inline-flex; justify-content: center; flex: 0 0 auto; width: 36px; min-width: 36px; height: 36px; min-height: 36px; padding: 0; }
+@media (max-width: 700px) {
+  .summary-list .task-done-btn { width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
+}
