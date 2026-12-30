@@ -1,6 +1,8 @@
 // Hearthloom dashboard — hash-routed, dependency-free (three.js is the
 // one vendored library, loaded only on the constellation view).
 
+import { containDialog } from "/assets/dialogs.js";
+import { loadError } from "/assets/supervision.js";
 import { handOver, openLinks, openExternal } from "/assets/ember-shell.js";
 import {
   NEW_BOARD, agentChecker, planBoardChoice, planClean, planSteps, planText, postPlan,
@@ -688,11 +690,13 @@ function confirmDanger({ title, body, action, input }) {
     const ok = confirmOverlay.querySelector("#confirm-ok");
     const cancel = confirmOverlay.querySelector("#confirm-cancel");
     ok.textContent = action;
+    const releaseFocus = containDialog(confirmOverlay, () => done(false), title);
     confirmOverlay.hidden = false;
     (input ? field : cancel).focus();
     const done = (raw) => {
       const answer = raw && input ? (field.value.trim() || null) : raw;
       confirmOverlay.hidden = true;
+      releaseFocus();
       ok.removeEventListener("click", onOk);
       cancel.removeEventListener("click", onCancel);
       document.removeEventListener("keydown", onKey);
@@ -1105,11 +1109,12 @@ function setNav(name) {
 async function route() {
   // The Desk is home — the dominant surface, Jon's first go-to.
   const hash = location.hash || "#/desk";
-  const [, page, ...rest] = hash.split("/");
+  const [, rawPage, ...rest] = hash.split("/");
+  const page = (rawPage || "desk").split("#")[0];
   const arg = decodeURIComponent(rest.join("/") || "");
   view.className = "view";
   try {
-    if (page === "desk") return renderDesk();
+    if (page === "desk") return await renderDesk();
     if (page === "today") return renderDay(localToday());
     // The date comes from the URL: only YYYY-MM-DD reaches the Day view.
     if (page === "day") return renderDay(/^\d{4}-\d{2}-\d{2}$/.test(arg) ? arg : localToday());
@@ -1123,7 +1128,11 @@ async function route() {
     if (page === "biography") return renderBiography();
     if (page === "pulse") return renderPulse();
     if (page === "loom") return renderLoom();
-    if (page === "notes") return renderNotes();
+    if (page === "notes") {
+      await renderNotes();
+      if (arg) await window.__openNoteById?.(arg);
+      return;
+    }
     if (page === "relationships") return renderRelationships();
     if (page === "orrery") return renderOrrery();
     if (page === "analytics") return renderAnalytics();
@@ -1133,7 +1142,7 @@ async function route() {
     if (page === "network") return renderNetwork();
     if (page === "monitor") return renderMonitor();
     if (page === "spend") return renderSpend();
-    if (page === "agents") return renderAgents();
+    if (page === "agents") return await renderAgents();
     if (page === "about") return renderAbout();
     if (page === "settings") return renderSettings();
     if (page === "tend") return renderTend();
@@ -1141,9 +1150,10 @@ async function route() {
     if (page === "welcome") return renderWelcome();
     if (page === "upgrade") return renderUpgrade();
     if (page === "plugin") return renderPluginPage(arg);
-    return renderDesk();
+    return await renderDesk();
   } catch (err) {
-    view.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    if (page === "desk" || page === "agents") loadError(view, page === "desk" ? "Desk" : "agents", route);
+    else view.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
 }
 window.addEventListener("hashchange", route);
@@ -2136,11 +2146,8 @@ async function openPersonModal(name) {
     </div>`;
   document.body.appendChild(overlay);
   const close = () => overlay.remove();
+  containDialog(overlay, close, "Project or person details");
   overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
-  const onKey = (e) => {
-    if (e.key === "Escape") { close(); document.removeEventListener("keydown", onKey); }
-  };
-  document.addEventListener("keydown", onKey);
 
   const [dossier, rel, notes, tasks, conns, friendsData] = await Promise.allSettled([
     api(`/v1/entity/${encodeURIComponent(name)}`),
@@ -2150,9 +2157,9 @@ async function openPersonModal(name) {
     api(`/v1/connections?name=${encodeURIComponent(name)}`),
     api("/v1/friends"),
   ]).then((r) => r.map((x) => (x.status === "fulfilled" ? x.value : null)));
+  if (!overlay.isConnected || overlay.hidden) return;
   if (!dossier) {
-    overlay.querySelector(".person-card").innerHTML =
-      `<p class="meta">no dossier for ${esc(name)}</p>`;
+    loadError(overlay.querySelector(".person-card"), "project or person details", () => openPersonModal(name));
     return;
   }
   const entity = dossier.entity;
@@ -2163,6 +2170,11 @@ async function openPersonModal(name) {
   const projDetail = isProject
     ? await api(`/v1/projects/${encodeURIComponent(entity.id)}/detail`).catch(() => null)
     : null;
+  if (!overlay.isConnected || overlay.hidden) return;
+  if (isProject && !projDetail) {
+    loadError(overlay.querySelector(".person-card"), "project details", () => openPersonModal(name));
+    return;
+  }
   // a friend connection bound to this Person → the connected-brain chip
   const brainLink = (friendsData?.friends || []).find(
     (f) => f.entity && (f.entity === entity.id || f.entity === entity.name));
@@ -2210,23 +2222,23 @@ async function openPersonModal(name) {
     ${isProject ? `
     ${repoUrls.length ? `
     <div class="pm-section">
-      <div class="pm-section-title">is it yours?</div>
+      <h3 class="pm-section-title">is it yours?</h3>
       ${repoUrls.map((_, i) => `<div class="owned-repo" data-i="${i}"></div>`).join("")}
     </div>` : ""}
     <div class="pm-section">
-      <div class="pm-section-title">description</div>
+      <h3 class="pm-section-title">description</h3>
       ${projDetail?.primary_note
         ? `<button class="goal-note-open" id="pm-primary-open" data-note="${esc(projDetail.primary_note.id)}">✎ ${esc(projDetail.primary_note.title)}</button>
            ${projDetail.primary_note.excerpt ? `<div class="meta" style="margin-top:4px">${esc(projDetail.primary_note.excerpt)}${projDetail.primary_note.excerpt.length >= 240 ? "…" : ""}</div>` : ""}`
         : `<button class="btn btn-quiet" id="pm-primary-new">+ project note</button>`}
     </div>
     <div class="pm-section">
-      <div class="pm-section-title">repos in this project ${projDetail?.repos?.length ? `<span class="statchip">${projDetail.repos.length}</span>` : ""}</div>
+      <h3 class="pm-section-title">repos in this project ${projDetail?.repos?.length ? `<span class="statchip">${projDetail.repos.length}</span>` : ""}</h3>
       <div id="pm-repos">
         ${(projDetail?.repos || []).map((r) => `
           <div class="pm-task"><a class="mention no-modal" href="#/constellation/${encodeURIComponent(r.name)}">${esc(r.name)}</a>
             <button class="btn btn-quiet pm-detach" data-child="${esc(r.name)}" title="remove from this project">×</button></div>`).join("")
-          || `<p class="meta" style="color:var(--ink-faint)">no repos yet — compose one below.</p>`}
+          || `<p class="meta" style="color:var(--ink-mute)">no repos yet — compose one below.</p>`}
       </div>
       <div class="searchbar" style="margin-top:var(--s2); position:relative">
         <input id="pm-attach" placeholder="include a GitHub repo — name or URL…" autocomplete="off">
@@ -2234,7 +2246,7 @@ async function openPersonModal(name) {
       </div>
     </div>
     <div class="pm-section">
-      <div class="pm-section-title">goals it advances ${projDetail?.goals?.length ? `<span class="statchip">${projDetail.goals.length}</span>` : ""}</div>
+      <h3 class="pm-section-title">goals it advances ${projDetail?.goals?.length ? `<span class="statchip">${projDetail.goals.length}</span>` : ""}</h3>
       <div class="rel-chips" id="pm-proj-goals">
         ${(projDetail?.goals || []).map((gn) => `<span class="task-tag project-chip" data-goal="${esc(gn)}">⭑ ${esc(gn)}
           <button class="goal-proj-rm pm-goal-rm" data-goal="${esc(gn)}" title="unlink">×</button></span>`).join("")}
@@ -2242,7 +2254,7 @@ async function openPersonModal(name) {
       </div>
     </div>` : `
     <div class="pm-section">
-      <div class="pm-section-title">relationship</div>
+      <h3 class="pm-section-title">relationship</h3>
       <div class="rel-chips" id="pm-rel">
         ${(conns?.connections || []).map((c) => `<span class="task-tag plain-tag"
           title="from the ${esc(c.network)} connections list — a claim, not evidence">${esc(c.network)}
@@ -2265,16 +2277,16 @@ async function openPersonModal(name) {
         <div class="md">${md(rel.brief.body.split("\ndrawn from:")[0])}</div></div>` : ""}
     </div>`}
     <div class="pm-section">
-      <div class="pm-section-title">tasks mentioning them ${tasks?.tasks?.length ? `<span class="statchip">${tasks.tasks.length}</span>` : ""}</div>
-      ${taskRows || `<p class="meta" style="color:var(--ink-faint)">none open — @${esc(entity.name)} in a task links it here.</p>`}
+      <h3 class="pm-section-title">tasks mentioning them ${tasks?.tasks?.length ? `<span class="statchip">${tasks.tasks.length}</span>` : ""}</h3>
+      ${!tasks ? `<div data-person-error="tasks"></div>` : taskRows || `<p class="meta" style="color:var(--ink-mute)">none open — @${esc(entity.name)} in a task links it here.</p>`}
     </div>
     <div class="pm-section">
-      <div class="pm-section-title">notes mentioning them ${notes?.notes?.length ? `<span class="statchip">${notes.notes.length}</span>` : ""}
-        <button class="btn btn-quiet" id="pm-note-new">+ note</button></div>
-      ${noteRows || `<p class="meta" style="color:var(--ink-faint)">none yet — @${esc(entity.name)} in a note links it here.</p>`}
+      <h3 class="pm-section-title">notes mentioning them ${notes?.notes?.length ? `<span class="statchip">${notes.notes.length}</span>` : ""}
+        <button class="btn btn-quiet" id="pm-note-new">+ note</button></h3>
+      ${!notes ? `<div data-person-error="notes"></div>` : noteRows || `<p class="meta" style="color:var(--ink-mute)">none yet — @${esc(entity.name)} in a note links it here.</p>`}
     </div>
     <div class="pm-section">
-      <div class="pm-section-title">recent evidence <span class="statchip">${dossier.episode_count}</span></div>
+      <h3 class="pm-section-title">recent evidence <span class="statchip">${dossier.episode_count}</span></h3>
       ${recent || `<p class="meta">none</p>`}
     </div>
     <div class="pm-foot">
@@ -2282,6 +2294,13 @@ async function openPersonModal(name) {
       <a class="no-modal" href="#/constellation/${encodeURIComponent(entity.name)}">constellation ✦</a>
     </div>`;
 
+  overlay.querySelectorAll("[data-person-error]").forEach((el) =>
+    loadError(el, el.dataset.personError, () => openPersonModal(name)));
+  if (!rel || !conns || !friendsData) {
+    const error = document.createElement("div");
+    overlay.querySelector(".pm-head").after(error);
+    loadError(error, "relationships and sharing", () => openPersonModal(name));
+  }
   overlay.querySelector("#pm-close").onclick = close;
   wireOwnedRepos(overlay, repoUrls);
   // — sharing (v46): abbreviated two-way summary for a connected brain,
@@ -3564,6 +3583,10 @@ function paintVault(status) {
   // Every route to a lock change lands here (this button, the Privacy
   // card, the 30s poll that notices the timed relock).
   if (flipped) askVaultChanged().catch(() => {});
+  if (flipped && status.locked) {
+    document.querySelectorAll(".note-overlay").forEach((el) => { el.hidden = true; });
+    if (!confirmOverlay.hidden) confirmOverlay.querySelector("#confirm-cancel").click();
+  }
   if (status.locked) {
     vaultButton.textContent = "🔒";
     vaultButton.title = "the vault is locked — private is invisible everywhere. click to unlock for 15 minutes";
@@ -3577,7 +3600,14 @@ function paintVault(status) {
 }
 async function refreshVault() {
   try {
-    paintVault(await api("/v1/vault"));
+    const status = await api("/v1/vault");
+    const flipped = vaultLocked !== status.locked;
+    paintVault(status);
+    if (flipped && /^#\/(desk|agents)(?:[\/#]|$)/.test(location.hash || "#/desk")) {
+      bodyCache.clear();
+      refreshChips();
+      route();
+    }
   } catch { /* daemon warming up */ }
 }
 vaultButton.onclick = async () => {
@@ -5228,7 +5258,8 @@ async function refreshNotifBadge() {
     notifBadge.textContent = n > 99 ? "99+" : n;
     notifBell.classList.toggle("notif-critical",
       (d.notifications || []).some((x) => x.severity === "critical" && !x.read_at && !x.dismissed_at));
-  } catch { /* daemon warming up */ }
+    notifBell.title = "Notifications";
+  } catch { notifBell.title = "Couldn't load notifications. Open to retry."; }
 }
 function notifRow(n) {
   const when = (n.ts || "").slice(0, 16).replace("T", " ");
@@ -5247,9 +5278,15 @@ function notifRow(n) {
 async function openNotifPanel() {
   const existing = document.getElementById("notif-panel");
   if (existing) { existing.remove(); return; }
-  const d = await api("/v1/notifications").catch(() => ({ notifications: [] }));
+  let d, failed = false;
+  try { d = await api("/v1/notifications"); } catch { failed = true; }
   const panel = document.createElement("div");
   panel.id = "notif-panel";
+  if (failed) {
+    document.body.appendChild(panel);
+    loadError(panel, "notifications", () => { panel.remove(); openNotifPanel(); });
+    return;
+  }
   panel.innerHTML = `
     <div class="task-row" style="justify-content:space-between">
       <b>Notifications</b>

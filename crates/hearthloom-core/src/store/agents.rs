@@ -1680,11 +1680,7 @@ impl Store {
 
     /// Pending approvals, newest first, each with its task's request.
     pub fn pending_approvals(&self, include_sensitive: bool) -> Result<Vec<Value>> {
-        let rows = self.approvals_where("a.status = 'pending'", &[], 100)?;
-        Ok(rows
-            .into_iter()
-            .filter(|r| include_sensitive || r["sensitive"] == json!(false))
-            .collect())
+        Ok(self.pending_approvals_page(include_sensitive, 100)?.0)
     }
 
     /// A PAGE OF THE PENDING APPROVALS THE VIEWER MAY SEE, AND HOW MANY THERE
@@ -1692,17 +1688,25 @@ impl Store {
     /// only with `include_sensitive`, left out BEFORE the limit (never
     /// filtered after it, so hidden ones never stand in for those after
     /// them), the newest `limit` listed and every one counted. For the
-    /// digest, whose counts are every item (`pending_approvals` keeps its
-    /// newest hundred, then filters); the roster's cards, agent by agent,
+    /// digest, whose counts are every item; the roster's cards, agent by agent,
     /// read `pending_approvals_by_agent`.
     pub fn pending_approvals_page(
         &self,
         include_sensitive: bool,
         limit: usize,
     ) -> Result<(Vec<Value>, usize)> {
+        self.pending_approvals_window(include_sensitive, limit, 0)
+    }
+
+    pub fn pending_approvals_window(
+        &self,
+        include_sensitive: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<Value>, usize)> {
         let seen = pending_seen(include_sensitive);
         let clause = format!("a.status = 'pending'{seen}");
-        let rows = self.approvals_where(&clause, &[], limit)?;
+        let rows = self.approvals_where_offset(&clause, &[], limit, offset)?;
         let total: i64 = self.lock().query_row(
             &format!(
                 "SELECT COUNT(*) FROM agent_approvals a LEFT JOIN agent_tasks t ON t.id = a.task_id
@@ -1755,8 +1759,8 @@ impl Store {
     /// kind: (tasks to start, actions to allow) — every one counted, none
     /// listed (Ask's `agent` handle). The viewer's rule for a task of a
     /// vault-open ask (`pending_seen`, as the roster's and the digest's
-    /// reads) applies BEFORE the count — never the newest hundred
-    /// `pending_approvals` keeps, filtered after. One statement, searching
+    /// reads) applies BEFORE the count; a page's limit never bounds the
+    /// count. One statement, searching
     /// the agent's tasks by their index.
     pub fn pending_approval_counts(
         &self,
@@ -1773,11 +1777,21 @@ impl Store {
     }
 
     fn approvals_where(&self, clause: &str, params: &[&str], limit: usize) -> Result<Vec<Value>> {
+        self.approvals_where_offset(clause, params, limit, 0)
+    }
+
+    fn approvals_where_offset(
+        &self,
+        clause: &str,
+        params: &[&str],
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<Value>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT {APPROVAL_COLS}
              FROM agent_approvals a LEFT JOIN agent_tasks t ON t.id = a.task_id
-             WHERE {clause} ORDER BY a.created_at DESC LIMIT {limit}"
+             WHERE {clause} ORDER BY a.created_at DESC, a.id DESC LIMIT {limit} OFFSET {offset}"
         ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), row_to_approval)?;
         rows.collect::<std::result::Result<_, _>>()
@@ -1788,6 +1802,25 @@ impl Store {
     pub fn decide_approval(&self, id: &str, approve: bool, by: &str) -> Result<Value> {
         let now = now_utc();
         let conn = self.lock();
+        if approve {
+            let detail: Option<String> = conn
+                .query_row(
+                    "SELECT detail FROM agent_approvals WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(detail) = detail {
+                let parsed: Value = serde_json::from_str(&detail)
+                    .map_err(|_| anyhow!("the approval input cannot be read; decline it"))?;
+                if parsed.get("input_chars").is_some() {
+                    return Err(anyhow!(
+                        "the approval input is incomplete; decline it and request a smaller action"
+                    ));
+                }
+            }
+        }
         let changed = conn.execute(
             "UPDATE agent_approvals SET status = ?2, decided_by = ?3, decided_at = ?4, updated_at = ?4
              WHERE id = ?1 AND status = 'pending'",
@@ -2607,7 +2640,9 @@ fn fit_detail(detail: &Value) -> String {
         return text;
     }
     let Some(input) = detail.get("input") else {
-        return json!({"tool": detail.get("tool"), "reason": detail.get("reason")}).to_string();
+        return json!({"tool": detail.get("tool"), "reason": detail.get("reason"),
+            "input_chars": text.chars().count()})
+        .to_string();
     };
     let input_chars = input.to_string().chars().count();
     let mut fitted = detail.clone();
@@ -3189,6 +3224,36 @@ mod tests {
     }
 
     #[test]
+    fn test_pending_approval_pages_filter_private_before_the_limit() {
+        let s = store();
+        for (id, sensitive) in [("a", false), ("b", true), ("c", false), ("d", true)] {
+            let task = s
+                .create_agent_task(&actor(), None, None, id, id, &[], None, sensitive)
+                .unwrap();
+            let approval = s
+                .add_approval(&task.id, "dispatch", None, id, &json!({}), "pending", None)
+                .unwrap();
+            s.lock()
+                .execute(
+                    "UPDATE agent_approvals SET created_at = ?2 WHERE id = ?1",
+                    rusqlite::params![approval, id],
+                )
+                .unwrap();
+        }
+        let (first, total) = s.pending_approvals_window(false, 1, 0).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(first[0]["summary"], "c");
+        let (second, _) = s.pending_approvals_window(false, 1, 1).unwrap();
+        assert_eq!(second[0]["summary"], "a");
+        assert!(s
+            .pending_approvals_window(false, 1, 2)
+            .unwrap()
+            .0
+            .is_empty());
+        assert_eq!(s.pending_approvals_window(true, 1, 0).unwrap().1, 4);
+    }
+
+    #[test]
     fn test_an_approval_card_shows_the_whole_input_and_what_hides_in_it() {
         let s = store();
         let task = s
@@ -3273,6 +3338,14 @@ mod tests {
             .unwrap();
         assert_eq!(clipped["detail"]["reason"], "ask first");
         assert!(clipped["input_clipped"].as_u64().unwrap() > DETAIL_CHARS as u64);
+        let id = clipped["id"].as_str().unwrap();
+        assert!(s
+            .decide_approval(id, true, "human:test")
+            .unwrap_err()
+            .to_string()
+            .contains("incomplete"));
+        assert_eq!(s.approval(id).unwrap().unwrap()["status"], "pending");
+        s.decide_approval(id, false, "human:test").unwrap();
 
         // a long file body doesn't push the command out, and the end of a
         // long field still shows

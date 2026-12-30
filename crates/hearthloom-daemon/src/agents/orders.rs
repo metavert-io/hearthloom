@@ -688,6 +688,24 @@ fn switch_on_here(state: &AppState, agent: &AgentRow) -> Result<String> {
     }
 }
 
+pub fn procedure_review(
+    state: &AppState,
+    order: &OrderRow,
+    commit: &str,
+    file: Option<usize>,
+) -> Result<Value> {
+    let held = Procedure::of(order).ok_or_else(|| anyhow!("this order has no procedure"))?;
+    let agent = state
+        .store
+        .agent(&order.agent_id)?
+        .ok_or_else(|| anyhow!("review this procedure on its agent's host"))?;
+    let workdir = super::workdir(&agent.config).ok_or_else(|| anyhow!("no working folder"))?;
+    if !crate::virtual_source::mount_alive(&workdir) {
+        return Err(anyhow!("the working folder doesn't answer"));
+    }
+    procedure::review(&workdir, held.commit.as_deref(), commit, file)
+}
+
 /// Approve a commit of an order's procedure — where its agent lives (the
 /// folder is there). The commit must hold the script as an executable.
 pub fn approve(state: &AppState, order: &OrderRow, commit: &str) -> Result<OrderRow> {

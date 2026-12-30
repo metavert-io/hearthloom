@@ -1,3 +1,5 @@
+import { containDialog } from "/assets/dialogs.js";
+import { loadError } from "/assets/supervision.js";
 // notes.js — Notes as a first-class view, plus the shared slide-over
 // editor (the Desk imports both). Notes are markdown files the user
 // owns; quiet ones settle into the record as episodes. The editor keeps
@@ -272,6 +274,7 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
   document.body.appendChild(overlay);
 
   let current = null; // {id, version, linked_task}
+  let openTurn = 0;
   let openSelf; // the returned opener — connection chips reuse it
   const titleEl = overlay.querySelector("#ne-title");
   const bodyEl = overlay.querySelector("#ne-body");
@@ -291,8 +294,11 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
   const paintShareBadges = async () => {
     const host = overlay.querySelector("#ne-share-badges");
     if (!current?.id || !host) return;
-    const data = await api(`/v1/sharing?kind=note&item_id=${encodeURIComponent(current.id)}`)
-      .catch(() => ({ shares: [] }));
+    const id = current.id;
+    let data;
+    try { data = await api(`/v1/sharing?kind=note&item_id=${encodeURIComponent(id)}`); }
+    catch { loadError(host, "note sharing", paintShareBadges); return; }
+    if (current?.id !== id || overlay.hidden) return;
     host.innerHTML = (data.shares || []).map((s) =>
       `<span class="task-tag plain-tag">${esc(s.label || s.friend)}
         <button class="linkish ne-unshare" data-friend="${esc(s.friend)}" title="un-share">×</button></span>`).join(" ");
@@ -306,15 +312,14 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
       };
     });
   };
-  overlay.querySelector("#ne-share").onclick = async () => {
-    shareRow.hidden = !shareRow.hidden;
-    if (shareRow.hidden) return;
+  const loadShareTargets = async () => {
     const sel = overlay.querySelector("#ne-share-friend");
-    const [f, g, gr] = await Promise.all([
-      api("/v1/friends").catch(() => ({ friends: [] })),
-      api("/v1/grants").catch(() => ({ grants: [] })),
-      api("/v1/groups").catch(() => ({ groups: [] })),
-    ]);
+    const button = overlay.querySelector("#ne-share-go");
+    sel.disabled = true; button.disabled = true;
+    let f, g, gr;
+    try { [f, g, gr] = await Promise.all([api("/v1/friends"), api("/v1/grants"), api("/v1/groups")]); }
+    catch { loadError(statusEl, "sharing connections", loadShareTargets); return; }
+    sel.disabled = false; button.disabled = false;
     const names = [...new Set([
       ...(f.friends || []).map((x) => x.name),
       ...(g.grants || []).filter((x) => !x.revoked_at && x.friend !== "__default__")
@@ -325,6 +330,10 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
       ...names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`),
     ].join("") || `<option value="">no connections yet — see ☰ → Network</option>`;
     paintShareBadges();
+  };
+  overlay.querySelector("#ne-share").onclick = () => {
+    shareRow.hidden = !shareRow.hidden;
+    if (!shareRow.hidden) loadShareTargets();
   };
   overlay.querySelector("#ne-share-go").onclick = async () => {
     const friend = overlay.querySelector("#ne-share-friend").value;
@@ -407,7 +416,11 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
       return;
     }
     historyEl.innerHTML = `<p class="meta">reading the journal…</p>`;
-    const data = await api(`/v1/notes/${current.id}/versions`).catch(() => null);
+    const id = current.id;
+    let data;
+    try { data = await api(`/v1/notes/${id}/versions`); }
+    catch { loadError(historyEl, "note history", paintHistory); return; }
+    if (current?.id !== id || overlay.hidden) return;
     const versions = data?.versions || [];
     historyEl.innerHTML = versions.length ? versions.map((v) => `
       <div class="task-row ne-ver" data-entry="${esc(v.entry_id)}" style="cursor:pointer; gap:var(--s2)">
@@ -424,7 +437,10 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
         pre.hidden = false;
         pre.innerHTML = `<p class="meta">…</p>`;
         const v = await api(`/v1/notes/${current.id}/versions/${row.dataset.entry}`).catch(() => null);
-        if (!v) { pre.innerHTML = `<p class="meta">✗ couldn't load that version</p>`; return; }
+        if (!v) {
+          loadError(pre, "note version", () => { pre.hidden = true; row.click(); });
+          return;
+        }
         pre.innerHTML = `
           <div class="tend-actions" style="margin-bottom:var(--s2)">
             <button class="btn btn-quiet ne-ver-load">load this version into the editor</button>
@@ -481,7 +497,7 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
     return [...new Set([...fromInput, ...fromTitle])];
   };
 
-  const close = () => { flushSave(); overlay.hidden = true; current = null; refreshNotes(); };
+  const close = () => { flushSave(); openTurn++; overlay.hidden = true; current = null; refreshNotes(); };
   overlay.querySelector("#ne-close").onclick = close;
   overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
 
@@ -585,7 +601,8 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
       return;
     }
     const data = await api(boardUrl(note.board)).catch(() => null);
-    if (!data) { boardEl.hidden = true; return; }
+    if (overlay.hidden || current?.id !== note.id) return;
+    if (!data) { loadError(boardEl, "board entries", () => paintBoard(note, said)); return; }
     renderBoard(note, data, data.entries || [], data.earlier, said);
   };
   const renderBoard = (note, data, all, earlier, said) => {
@@ -630,7 +647,7 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
       let page;
       try {
         page = await api(boardUrl(note.board, earlier));
-      } catch (err) { say(`✗ ${err.message}`); return; }
+      } catch { say("Couldn't load earlier entries."); earlierBtn.textContent = "Retry earlier entries"; return; }
       renderBoard(note, data, [...(page.entries || []), ...all], page.earlier);
     };
     boardEl.querySelectorAll(".board-act").forEach((btn) => {
@@ -670,6 +687,7 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
   };
 
   openSelf = async function openNoteEditor(noteId, prefill) {
+    const turn = ++openTurn;
     // The singleton may have been replaced by another view's editor
     // (each mount removes the previous overlay) — a detached overlay
     // un-hides invisibly. Reclaim the body slot on every open.
@@ -677,13 +695,26 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
       document.getElementById("note-editor-overlay")?.remove();
       document.body.appendChild(overlay);
     }
+    if (overlay.hidden) containDialog(overlay, () => overlay.querySelector("#ne-close").click(), "Note editor");
     overlay.hidden = false;
     statusEl.textContent = "";
     suppress = true; // loading fields must not trigger autosave
     paintRefs(null);
     paintBoard(null);
     if (noteId) {
-      const data = await api(`/v1/notes/${noteId}`);
+      let data;
+      try { data = await api(`/v1/notes/${noteId}`); }
+      catch {
+        if (turn !== openTurn || overlay.hidden || !overlay.isConnected) return;
+        current = null;
+        titleEl.value = ""; bodyEl.value = ""; tagsEl.value = "";
+        scopeEl.value = "personal";
+        reflectVault();
+        setMode("visual");
+        loadError(statusEl, "note", () => openSelf(noteId, prefill));
+        return;
+      }
+      if (turn !== openTurn || overlay.hidden || !overlay.isConnected) return;
       current = { id: noteId, version: data.note.version };
       titleEl.value = data.note.title;
       bodyEl.value = data.body;

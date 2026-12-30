@@ -8,6 +8,27 @@ pin release tags, never a branch.
 
 ## Unreleased
 
+### Changed
+- Agents opens with owner decisions and one supervision row per agent. Work,
+  Results, Access & rules and Setup have linkable routes, alongside Schedules,
+  Messages, Runs, Recipes & tools, Connected apps, rules and adding an agent.
+  Decisions page through approvals and held messages, link waiting boards and
+  keep every unanswered owner check. Approval pages filter private items before
+  counting or limiting.
+- Desk shows quick capture, up to three decisions (with the exact remaining
+  count), five tasks, three projects, two updates and three recent notes.
+  Full inventories, goals, mail, shared work and ember widgets have named links.
+- The Desk due badge counts only open tasks due today or overdue. Undated
+  tasks stay in the list after due work; #today already assigns a date.
+- Procedure approval shows exact-commit changes one file at a time, whole
+  files on first approval, with unseen characters revealed and explicit
+  warnings for files not shown. The read route has the approval's owner and
+  vault gate. Clipped action inputs can only be declined, including through
+  the API.
+- Desk and Agents use readable errors with Retry, reflowing layouts, larger
+  phone controls and semantic headings. Shared dialogs contain focus and
+  return it when closed; notification load failures are visible.
+
 ## 0.5.104 — 2026-12-30
 
 Ask over MCP answers in time on a large record. No schema change (v84).

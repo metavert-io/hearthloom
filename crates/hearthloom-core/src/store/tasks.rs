@@ -440,6 +440,8 @@ impl Store {
         } else {
             sql.push_str(
                 " ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'backlog' THEN 1 ELSE 2 END,
+                  CASE WHEN remind_at IS NOT NULL
+                            AND substr(remind_at, 1, 10) <= date('now', 'localtime') THEN 0 ELSE 1 END,
                   CASE WHEN tags LIKE '%\"urgent\"%' THEN 0
                        WHEN tags LIKE '%\"important\"%' THEN 1 ELSE 2 END,
                   COALESCE(remind_at, '9999') , created_at DESC LIMIT ",
@@ -1042,8 +1044,8 @@ impl Store {
         Ok(minted)
     }
 
-    /// Open tasks that belong to today: due today, overdue, or carrying
-    /// no reminder at all (an unreminded open task IS today's desk).
+    /// Open tasks due today or overdue. #today sets a reminder when added;
+    /// undated work stays in the list but never contributes to this count.
     /// Vault-guarded — the nav badge must not count private tasks while
     /// locked.
     pub fn open_tasks_today(&self) -> Result<i64> {
@@ -1053,8 +1055,8 @@ impl Store {
             &format!(
                 "SELECT COUNT(*) FROM tasks
                  WHERE status = 'open'{guard}
-                   AND (remind_at IS NULL
-                        OR substr(remind_at, 1, 10) <= date('now', 'localtime'))"
+                   AND remind_at IS NOT NULL
+                   AND substr(remind_at, 1, 10) <= date('now', 'localtime')"
             ),
             [],
             |row| row.get(0),
@@ -1236,6 +1238,72 @@ mod tests {
         home.init().unwrap();
         let store = Store::open_in_memory().unwrap();
         (tmp, home, store)
+    }
+
+    #[test]
+    fn test_today_counts_only_due_open_tasks_and_orders_them_before_undated() {
+        let (_tmp, _home, store) = setup();
+        let today = chrono::Local::now()
+            .format("%Y-%m-%dT12:00:00Z")
+            .to_string();
+        for (id, status, due, tags, scope) in [
+            ("undated", "open", None, "[\"urgent\"]", "personal"),
+            ("due", "open", Some(today.as_str()), "[]", "personal"),
+            (
+                "late",
+                "open",
+                Some("2000-01-01T12:00:00Z"),
+                "[]",
+                "personal",
+            ),
+            (
+                "future",
+                "open",
+                Some("2999-01-01T12:00:00Z"),
+                "[]",
+                "personal",
+            ),
+            ("done", "done", Some(today.as_str()), "[]", "personal"),
+            ("backlog", "backlog", Some(today.as_str()), "[]", "personal"),
+            ("private", "open", Some(today.as_str()), "[]", "private"),
+        ] {
+            store
+                .lock()
+                .execute(
+                    "INSERT INTO tasks (id, kind, description, status, remind_at, tags, scope,
+                 frequency, created_at, updated_at) VALUES (?1, 'plain', ?1, ?2, ?3, ?4, ?5,
+                 'one-time', datetime('now'), datetime('now'))",
+                    rusqlite::params![id, status, due, tags, scope],
+                )
+                .unwrap();
+        }
+        assert_eq!(store.open_tasks_today().unwrap(), 2);
+        let tasks = store.list_tasks(Some("open"), 20).unwrap();
+        assert_eq!(tasks[0].id, "late");
+        assert_eq!(tasks[1].id, "due");
+        let tagged = store
+            .add_task(
+                &actor(),
+                "plain",
+                "Do this #today",
+                None,
+                None,
+                "one-time",
+                "personal",
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        assert!(store
+            .list_tasks(Some("open"), 20)
+            .unwrap()
+            .iter()
+            .find(|t| t.id == tagged)
+            .unwrap()
+            .remind_at
+            .is_some());
+        assert_eq!(store.open_tasks_today().unwrap(), 3);
     }
 
     #[test]

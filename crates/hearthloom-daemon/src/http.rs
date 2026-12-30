@@ -612,7 +612,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/orders/{id}/pause", post(orders_pause))
         .route("/v1/orders/{id}/resume", post(orders_resume))
         .route("/v1/orders/{id}/run", post(orders_run_now))
-        .route("/v1/orders/{id}/procedure", post(orders_approve))
+        .route(
+            "/v1/orders/{id}/procedure",
+            get(orders_procedure_review).post(orders_approve),
+        )
         .route("/v1/orders/{id}/checks", post(orders_checks_set))
         .route(
             "/v1/orders/{id}/inputs-changed",
@@ -15877,6 +15880,8 @@ struct MessagesQuery {
     #[serde(default)]
     held: bool,
     limit: Option<usize>,
+    #[serde(default)]
+    offset: usize,
 }
 
 /// Every message (☰ → Agents; `hearthloom inbox`), newest first.
@@ -15891,14 +15896,17 @@ async fn messages_list(
         Some(wanted) if !wanted.is_empty() => Some(agent_by_id_or_name(&state, wanted)?.id),
         _ => None,
     };
-    let rows =
-        state
-            .store
-            .messages_list(party.as_deref(), q.held, q.limit.unwrap_or(100).min(500))?;
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    let mut rows = state
+        .store
+        .messages_window(party.as_deref(), q.held, limit + 1, q.offset)?;
+    let more = rows.len() > limit;
+    rows.truncate(limit);
     let unread = state.store.inbox("owner", true, 500)?.len();
     Ok(Json(json!({
         "messages": rows.iter().map(message_view).collect::<Vec<_>>(),
         "unread": unread,
+        "next_offset": more.then_some(q.offset.saturating_add(limit)),
     })))
 }
 
@@ -16695,6 +16703,29 @@ struct ApproveBody {
     commit: String,
 }
 
+#[derive(Deserialize)]
+struct ProcedureReviewQuery {
+    commit: String,
+    file: Option<usize>,
+}
+
+async fn orders_procedure_review(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Query(query): Query<ProcedureReviewQuery>,
+) -> Result<Json<Value>, ApiError> {
+    orders_may_change(&state, &auth)?;
+    let order = order_by_id(&state, &id)?;
+    crate::scoped::spawn_blocking(move || {
+        crate::agents::orders::procedure_review(&state, &order, &query.commit, query.file)
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map(Json)
+    .map_err(|e| bad_request(format!("{e:#}")))
+}
+
 /// THE REVIEW GATE: approve a commit of an order's procedure, where its
 /// agent lives. Until then a changed procedure doesn't run.
 async fn orders_approve(
@@ -17017,12 +17048,26 @@ async fn agents_policy_set(
 async fn agents_approvals(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
+    Query(query): Query<ApprovalPage>,
 ) -> Result<Json<Value>, ApiError> {
     require_owner(&auth, "see what waits for your OK")?;
     let open = !state.store.vault_status().0;
+    let limit = query.limit.unwrap_or(100).clamp(1, 100);
+    let (approvals, total) = state
+        .store
+        .pending_approvals_window(open, limit, query.offset)?;
+    let next = query.offset.saturating_add(approvals.len());
     Ok(Json(
-        json!({"approvals": state.store.pending_approvals(open)?, "vault_open": open}),
+        json!({"approvals": approvals, "vault_open": open, "total": total,
+        "next_offset": (next < total).then_some(next)}),
     ))
+}
+
+#[derive(Deserialize)]
+struct ApprovalPage {
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: usize,
 }
 
 #[derive(Deserialize)]

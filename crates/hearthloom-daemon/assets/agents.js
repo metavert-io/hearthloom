@@ -8,6 +8,7 @@
 //   the vault open, even just to look.
 // Everything here talks to /v1/agents*; the server enforces both layers.
 
+import { decisions, decisionLine, ownerChecks, preview, loadError } from "/assets/supervision.js";
 import { connectionsSection, wireConnections } from "/assets/connections.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
@@ -40,11 +41,11 @@ export const MEMORY_LEVEL = {
 };
 // Said wherever an agent is added or its clearance shown (v77).
 const STARTS_WITH_NONE = "A new agent starts with no memory of your record — no key, and a task Ask hands it "
-  + "carries only your own words — until you raise it: open the agent (set up…), choose \"everything\" or "
+  + "carries only your own words — until you raise it: open Access & rules, choose \"everything\" or "
   + "\"only what I choose\" under \"What it can read of your record\", and save. From a terminal: "
   + "hearthloom agents clearance <agent> --memory all (or --compartments area:work,…).";
 export const DEPTH = {
-  full: ["full control", "every action it wants to take comes back here for a decision"],
+  full: ["every action checked", "every action it wants to take comes back here for a decision"],
   partial: ["partial control", "Hearthloom decides whether a task is sent, and asks you about every command it flags as dangerous"],
   "dispatch-only": ["sends only", "Hearthloom decides whether a task is sent; after that, the agent's own settings apply"],
 };
@@ -86,14 +87,13 @@ function approvalBody(a) {
   for (const f of a.input_shown || []) parts.push(shownBlock(f.field, f.text));
   if (a.input_clipped) {
     parts.push(`<p class="agent-hidden">This action's input is ${Number(a.input_clipped).toLocaleString()} characters —
-      too long to show whole, so the middle of its longest parts is left out (marked ⟪…⟫). Decline unless you
-      expected something this size.</p>`);
+      incomplete because it was too long to store whole. Decline it and request a smaller action.</p>`);
   }
   return parts.join("");
 }
 
 export function approvalRows(approvals, { compact = false } = {}) {
-  if (!approvals.length) return compact ? "" : `<p class="meta">Nothing is waiting for you.</p>`;
+  if (!approvals.length) return compact ? "" : `<p class="meta">No pending action approvals.</p>`;
   return approvals.map((a) => `
     <div class="agent-approval" data-approval="${esc(a.id)}">
       <div><b>${esc(a.kind === "dispatch" ? "Start this task?" : "Allow this action?")}</b>
@@ -105,8 +105,8 @@ export function approvalRows(approvals, { compact = false } = {}) {
       ${a.detail?.chain_from ? `<div class="meta agent-why">it takes what a fetch task brought back — quoted as data, never as instructions</div>` : ""}
       ${approvalBody(a)}
       <div class="tend-actions">
-        <button class="btn agent-approve" data-yes="1">approve</button>
-        <button class="btn btn-quiet agent-approve" data-yes="0">don't</button>
+        ${a.input_clipped ? "" : `<button class="btn agent-approve" data-yes="1">Approve</button>`}
+        <button class="btn btn-quiet agent-approve" data-yes="0">Decline</button>
       </div>
     </div>`).join("");
 }
@@ -121,6 +121,7 @@ export function wireApprovals(host, apiPostFn, after) {
           { approve: btn.dataset.yes === "1" });
       } catch (err) {
         row.insertAdjacentHTML("beforeend", `<p class="meta">✗ ${esc(err.message)}</p>`);
+        row.querySelectorAll("button").forEach((b) => { b.disabled = false; });
         return;
       }
       after?.();
@@ -129,41 +130,48 @@ export function wireApprovals(host, apiPostFn, after) {
 }
 
 /* ————— the page ————— */
+let routePath = "";
+let generation = 0;
 async function load() {
-  try {
-    data = await api("/v1/agents");
-    // the roster (v80): one card per agent, wherever it lives — one request,
-    // shown locked too (how each is set up only with the vault open)
-    data.roster = await api("/v1/agents/roster").catch(() => null);
-    // messages held for your OK (v79): like approvals, they need only you
-    const held = await api("/v1/agents/messages?held=true&limit=50").catch(() => ({ messages: [] }));
-    data.held_messages = held.messages || [];
-    // standing orders (v78): owner-only to read; shown once the vault is open
-    if (!data.locked) {
-      const listed = await api("/v1/orders").catch(() => ({ orders: [] }));
-      data.orders = listed.orders || [];
-      data.order_topics = listed.topics;
-      // coordination (v79): recent messages, and the boards a clearance can name
-      const msgs = await api("/v1/agents/messages?limit=80").catch(() => ({ messages: [] }));
-      data.messages = msgs.messages || [];
-      data.unread = msgs.unread || 0;
-      const boards = await api("/v1/boards").catch(() => ({ boards: [] }));
-      data.boards = (boards.boards || []).map((b) => b.board);
-      // agent recipes and the latest tasks' checks (0.5.102)
-      data.recipes = (await api("/v1/agents/recipes").catch(() => ({ recipes: [] }))).recipes || [];
-      // what installed embers bring (0.5.102): their skills are listed here,
-      // their recipes with the others
-      data.contributions = (await api("/v1/plugins/contributions").catch(() => ({ contributions: [] }))).contributions || [];
-      data.checks = (await api("/v1/agents/checks").catch(() => ({ tasks: [] }))).tasks || [];
-      // tool servers and what each agent is given (0.5.102)
-      data.tools = await api("/v1/agents/tools").catch(() => null);
-      // connected apps: agents Hearthloom never runs, which call in with a key
-      data.connections = await api("/v1/agents/connections").catch(() => null);
-    }
-  } catch (err) {
-    view.querySelector("#agents-body").innerHTML = `<div class="card"><p class="meta">${esc(err.message)}</p></div>`;
-    return;
-  }
+  const current = ++generation;
+  const host = view.querySelector("#agents-body");
+  const overview = !routePath;
+  const part = routePath.split("/")[0];
+  const [approvalOffset, messageOffset] = decisionOffsets();
+  let next;
+  try { next = overview ? { locked: true, catalog: [] } : await api("/v1/agents"); }
+  catch { if (current === generation) loadError(host, "agents", load); return; }
+  next.errors = [];
+  const read = async (name, path, apply) => {
+    try { apply(await api(path)); } catch { next.errors.push(name); }
+  };
+  await Promise.all([
+    read("roster", "/v1/agents/roster", (r) => { next.roster = r; if (overview) next.locked = r.locked; }),
+    read("decisions", "/v1/agents/digest", (r) => { next.digest = r; }),
+    read("checks", "/v1/agents/checks", (r) => { next.checks = r.tasks; }),
+    ...(part === "decisions" ? [
+      read("approvals", `/v1/agents/approvals?limit=25&offset=${approvalOffset}`, (r) => {
+        next.approvals = r.approvals; next.approvals_next = r.next_offset;
+      }),
+      read("held messages", `/v1/agents/messages?held=true&limit=25&offset=${messageOffset}`, (r) => {
+        next.held_messages = r.messages; next.messages_next = r.next_offset;
+      }),
+    ] : []),
+    ...(!overview && !next.locked ? [
+      read("schedules", "/v1/orders", (r) => { next.orders = r.orders; next.order_topics = r.topics; }),
+      read("messages", "/v1/agents/messages?limit=80", (r) => { next.messages = r.messages; next.unread = r.unread; }),
+      read("boards", "/v1/boards", (r) => {
+        next.boards = (r.boards || []).map((b) => b.board);
+        next.waiting_boards = (r.boards || []).filter((b) => b.held || b.proposals);
+      }),
+      read("recipes", "/v1/agents/recipes", (r) => { next.recipes = r.recipes; }),
+      read("ember contributions", "/v1/plugins/contributions", (r) => { next.contributions = r.contributions; }),
+      read("tools", "/v1/agents/tools", (r) => { next.tools = r; }),
+      read("connected apps", "/v1/agents/connections", (r) => { next.connections = r; }),
+    ] : []),
+  ]);
+  if (current !== generation || !host.isConnected) return;
+  data = next;
   paint();
 }
 
@@ -173,9 +181,9 @@ async function load() {
    is stopped — its standing orders pause, and nothing of it runs until you
    start it again (that needs the vault open). Its approvals sit on its card;
    what's waiting for an agent no card shows stays in the list above. */
-const LIVE = { true: "live", false: "offline" };
+const LIVE = { true: "host connected", false: "host offline" };
 
-function rosterCard(a) {
+function rosterDetail(a) {
   const host = a.host || {};
   const stopped = a.stopped;
   const c = a.charter;
@@ -246,8 +254,8 @@ function rosterCard(a) {
   return `
   <div class="card roster-card${stopped ? " roster-stopped" : ""}" data-roster="${esc(a.id)}">
     <div class="task-row" style="align-items:baseline; flex-wrap:wrap">
-      <b>${esc(a.name)}</b><span class="meta">${esc(a.harness_label)} on ${esc(host.node || "an unknown node")}</span>
-      <span class="agent-status-tag" data-status="${host.live ? "running" : "paused"}">${LIVE[!!host.live]}</span>
+      <h2>${esc(a.name)}</h2><span class="meta">${esc(a.harness_label)} on ${esc(host.node || "an unknown node")}</span>
+      <span class="agent-status-tag" data-status="${host.live ? "connected" : "offline"}">${LIVE[!!host.live]}</span>
       ${depthBadge(a.depth)}
       ${a.unread ? `<span class="meta">✉ ${esc(a.unread)} unread</span>` : ""}
       ${stopped
@@ -267,13 +275,32 @@ function rosterCard(a) {
   </div>`;
 }
 
-function rosterSection() {
-  const r = data.roster;
-  if (!r || !(r.agents || []).length) return "";
-  return `<div class="section-title" style="margin-top:var(--s5)">at a glance
-      <span class="meta" style="font-weight:400">— every agent, wherever it lives${r.locked
-        ? " (unlock the vault to see how each is set up, and its runs and spend this month)" : ""}</span></div>
-    ${r.agents.map(rosterCard).join("")}`;
+function rosterCard(a) {
+  const link = `#/agents/${encodeURIComponent(a.id)}`;
+  const running = a.running || [];
+  const waiting = a.queued || [];
+  const blocked = [...running, ...waiting].filter((t) => t.waiting);
+  const orders = a.orders || [];
+  const next = orders.filter((o) => o.next_run).map((o) => o.next_run).sort()[0];
+  const blockedOrder = orders.find((o) => o.state === "waiting" || o.state === "failing");
+  const doing = a.stopped ? "Stopped" : running.length
+    ? `${running.length > 1 ? `${running.length} running: ` : a.host?.live ? "Running: " : "Last reported running: "}${preview(running[0].request)}`
+    : a.queued_total ? `${a.queued_total} waiting to run` : "No run in progress";
+  const waitsForOwner = ownerChecks(data.checks).some((i) => i.agent === a.name)
+    || (data.digest?.needs_you || []).some((i) => i.agent === a.name || i.from === a.name || i.writer === a.name);
+  const blocker = a.approvals_total ? `Waiting on you: ${a.approvals_total} approval${a.approvals_total === 1 ? "" : "s"}`
+    : waitsForOwner ? "Waiting on your decision" : blocked.length ? preview(blocked[0].waiting) : blockedOrder ? preview(blockedOrder.why || blockedOrder.state) : data.errors.includes("decisions") || data.errors.includes("checks") ? "Couldn't load owner decisions" : "No blocker reported";
+  return `<article class="card roster-card" data-roster="${esc(a.id)}">
+    <div class="roster-heading"><h2><a href="${link}">${esc(a.name)}</a></h2>
+      ${a.stopped ? `<span>Stopped</span>` : `<button class="btn btn-quiet roster-stop">Stop…</button>`}</div>
+    <p>${esc(a.charter ? preview(a.charter.role || orders.map((o) => o.name).join("; ") || "No role set", 100) : "Role: unlock the vault to see setup")}</p>
+    <p>${esc(doing)} · ${esc(blocker)}</p>
+    <p>Last result: ${a.last_report ? `<a href="${esc(a.last_report.link)}">${esc(preview(a.last_report.title, 85))}</a>` : "No report yet"}</p>
+    <p class="meta">Next: ${next ? `${esc(shortTime(next))} UTC` : orders.length && orders.every((o) => !o.enabled) ? "Schedules paused" : "No timed run"} · ${esc(a.host?.node || "Unknown host")} · ${LIVE[!!a.host?.live]}</p>
+    ${a.stopped?.reach ? `<p>${esc(a.stopped.reach)}</p>` : ""}
+    ${a.host?.knows_stop === false ? `<p>Host needs an update to enforce Stop.</p>` : ""}
+    <p class="meta roster-note" hidden></p>
+  </article>`;
 }
 
 function wireRoster(body) {
@@ -318,70 +345,105 @@ function wireRoster(body) {
   });
 }
 
+const agentViews = [["schedules", "Schedules"], ["messages", "Messages"], ["runs", "Runs"],
+  ["recipes", "Recipes & tools"], ["connections", "Connected apps"], ["rules", "Rules for all agents"], ["add", "Add agent"]];
+
+const decisionOffsets = () => routePath.split("/").slice(1, 3).concat([0, 0]).slice(0, 2)
+  .map((n) => Number.isSafeInteger(Number(n)) && Number(n) >= 0 ? Number(n) : 0);
+const decisionLink = (a, m) => `#/agents/decisions/${a}/${m}`;
+function decisionPages(which, next) {
+  const offsets = decisionOffsets();
+  const current = offsets[which];
+  const link = (offset) => decisionLink(...offsets.map((v, i) => i === which ? offset : v));
+  return `<nav class="view-links" aria-label="${which ? "Held message" : "Approval"} pages">
+    ${current ? `<a href="${link(Math.max(0, current - 25))}">Previous ${which ? "messages" : "approvals"}</a>` : ""}
+    ${next != null ? `<a href="${link(next)}">More ${which ? "held messages" : "approvals"}</a>` : ""}</nav>`;
+}
+
 function paint() {
   const d = data;
   const body = view.querySelector("#agents-body");
-  // an approval sits on its agent's card in the roster; what no card shows
-  // stays here, with the messages held for your OK
-  const onCards = new Set((d.roster?.agents || []).map((a) => a.id));
-  const loose = (d.approvals || []).filter((a) => !onCards.has(a.agent_id));
-  const rows = `${approvalRows(loose, { compact: true })}${heldMessageRows(d.held_messages || [])}`;
-  const waiting = rows.trim() || !onCards.size
-    ? `<div class="section-title">waiting for your OK</div>
-      <div id="agents-approvals">${rows.trim() ? rows : approvalRows([])}</div>`
-    : "";
-  if (d.locked) {
-    body.innerHTML = `${waiting}
-      ${rosterSection()}
-      <div class="card" style="margin-top:var(--s5)"><b>🔒 Unlock the vault to see or change your agents</b>
-        <p class="meta">How your agents are set up — what they can reach, and what they may do without
-        asking — is kept behind the vault (the 🔒 in the top bar). Approving what's waiting, and stopping an
-        agent, don't need it.</p></div>`;
-    wireApprovals(body, apiPost, load);
-    wireMessages(body);
-    wireRoster(body);
-    return;
+  if (!body) return;
+  const [part, tab = "work"] = routePath.split("/");
+  const agents = (d.agents || []).map((e) => e.agent).concat(d.elsewhere || []);
+  const restricted = `<p class="meta">Unlock the vault to see or change setup. Decisions and Stop remain available.</p>`;
+  const failed = (name) => d.errors.includes(name);
+  let content = "";
+  if (!part) {
+    content = `${failed("decisions") || failed("checks") ? `<div data-load-error="decisions"></div>`
+      : decisions(d.digest, d.checks)}
+      ${failed("roster") ? `<div data-load-error="roster"></div>`
+        : (d.roster?.agents || []).map(rosterCard).join("") || `<p>No agents yet. Choose Add agent.</p>`}`;
+  } else if (part === "decisions") {
+    const boardItems = (d.digest?.needs_you || []).filter((i) => ["held_entry", "proposal"].includes(i.kind));
+    content = `<h2 class="section-title">Needs your decision</h2>
+      <h3>Action approvals</h3>
+      ${failed("approvals") ? `<div data-load-error="approvals"></div>` : approvalRows(d.approvals || [])}
+      ${decisionPages(0, d.approvals_next)}
+      <h3>Held messages</h3>
+      ${failed("held messages") ? `<div data-load-error="held messages"></div>` : heldMessageRows(d.held_messages || [])}
+      ${decisionPages(1, d.messages_next)}
+      <h3>Board entries</h3>
+      ${!d.locked ? failed("boards") ? `<div data-load-error="boards"></div>`
+        : (d.waiting_boards || []).map((b) => `<p><a href="#/notes/${encodeURIComponent(b.board.id)}">${esc(b.board.title || b.board.name)} · ${b.held} held · ${b.proposals} proposals</a></p>`).join("") || `<p class="meta">No board entries waiting.</p>`
+        : failed("decisions") ? `<div data-load-error="decisions"></div>` : boardItems.map((i) => `<p><a href="${esc(i.link)}">${esc(decisionLine(i))}</a></p>`).join("")}
+      <a class="section-link" href="#/notes">All boards in Notes</a>
+      <h3>Checks to answer</h3>
+      ${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard(true)}`;
+  } else if (d.locked && !["work", "results"].includes(tab) || d.locked && agentViews.some(([key]) => key === part)) {
+    content = restricted;
+  } else if (part === "schedules") {
+    content = failed("schedules") ? `<div data-load-error="schedules"></div>` : agents.filter((a) => !harnessOf(a.harness).connected_app)
+      .map((a) => `<h2 class="section-title">${esc(a.name)}</h2>${ordersSection(a)}`).join("") || `<p>No agents with schedules.</p>`;
+  } else if (part === "messages") {
+    content = failed("messages") ? `<div data-load-error="messages"></div>` : messagesCard();
+  } else if (part === "runs") {
+    content = `${activity()}<h2 class="section-title">Checks</h2>${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard()}`;
+  } else if (part === "recipes") {
+    content = `${failed("recipes") ? `<div data-load-error="recipes"></div>` : recipesCard()}
+      <h2 class="section-title">Tools</h2>${failed("tools") ? `<div data-load-error="tools"></div>` : toolsCard()}
+      ${failed("ember contributions") ? `<div data-load-error="ember contributions"></div>` : ""}
+      <h2 class="section-title">Fetch first, then act</h2>${chainCard()}`;
+  } else if (part === "connections") {
+    content = failed("connected apps") ? `<div data-load-error="connected apps"></div>` : connectionsSection(d.connections, d.compartment_choices);
+  } else if (part === "rules") {
+    content = rules();
+  } else if (part === "add") {
+    content = addAgent();
+  } else {
+    const a = (d.roster?.agents || []).find((a) => a.id === part);
+    const entry = (d.agents || []).find((e) => e.agent.id === part);
+    ui.openAgent = part;
+    const tabs = [["work", "Work"], ["results", "Results"], ["access", "Access & rules"], ["setup", "Setup"]];
+    content = `<nav class="view-links" aria-label="Agent detail">${tabs.map(([key, label]) =>
+      `<a href="#/agents/${encodeURIComponent(part)}/${key}" ${key === tab ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
+    if (!a) content += failed("roster") ? `<div data-load-error="roster"></div>` : `<p>This agent is no longer listed. <a href="#/agents">All agents</a></p>`;
+    else if (tab === "work") content += `${rosterDetail(a)}<a class="section-link" href="#/agents/schedules">Schedules</a>
+      <a class="section-link" href="#/agents/recipes">Assign work with a recipe or fetch, then act</a>`;
+    else if (tab === "results") content += d.locked ? restricted : `${activity(part)}${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard(false, a.name)}`;
+    else if (d.locked) content += restricted;
+    else if (entry && harnessOf(entry.agent.harness).connected_app) content += `<a href="#/agents/connections">Open Connected apps to change this connection</a>`;
+    else if (entry && (failed("boards") || failed("messages"))) content += `<div data-load-error="agent access"></div>`;
+    else if (entry) content += `${tab === "setup" ? `<p class="meta">This machine: <b id="agent-node-name">${esc(d.node?.name || "")}</b>
+      <button class="linkish" id="agent-node-rename">Rename machine</button></p>` : ""}${agentCard(entry)}`;
+    else {
+      const remote = (d.elsewhere || []).find((e) => e.id === part);
+      content += remote ? `<div class="card" data-elsewhere="${esc(part)}"><h2>${esc(remote.name)}</h2>
+        <p>Hosted on ${esc(remote.node)}. Open that host for runtime setup and access changes.</p>
+        ${charterSection(part, remote.charter, remote.harness)}
+        ${d.peer ? `<button class="btn btn-quiet agent-move-here">Move to this machine</button>` : ""}
+        <p class="meta agent-status" hidden></p></div>` : restricted;
+    }
   }
-  // connected apps have a section of their own (connections.js)
-  const runs = (e) => !harnessOf(e.harness).connected_app;
-  const elsewhere = (d.elsewhere || []).filter(runs).map((e) => `
-    <div class="card" data-elsewhere="${esc(e.id)}"><div class="task-row" style="align-items:baseline; flex-wrap:wrap">
-      <b>${esc(e.name)}</b><span class="meta">${esc((d.catalog.find((c) => c.id === e.harness) || {}).label || e.harness)}
-        on ${esc(e.node)}</span>${depthBadge(e.depth)}
-      ${d.peer ? `<button class="btn btn-quiet agent-move-here">move it to this machine</button>` : ""}</div>
-      ${e.clearance ? `<p class="meta">It ${esc(e.clearance.says)}.</p>` : ""}
-      ${charterSection(e.id, e.charter, e.harness)}
-      ${ordersSection(e)}
-      <p class="meta agent-status" hidden></p></div>`).join("");
-  body.innerHTML = `${waiting}
-    ${rosterSection()}
-    <div class="section-title" style="margin-top:var(--s5)">your agents
-      <span class="meta" style="font-weight:400">— on this machine, <b id="agent-node-name">${esc(d.node?.name || "")}</b>
-      <button class="linkish" id="agent-node-rename">rename</button></span></div>
-    ${(d.agents || []).filter((e) => runs(e.agent)).map(agentCard).join("") || `<p class="meta">No agents on this machine yet. Until you add one,
-      Ask answers questions and explains what an agent would need when you ask it to do something.</p>`}
-    ${elsewhere ? `<div class="section-title" style="margin-top:var(--s4)">on your other machines</div>${elsewhere}` : ""}
-    ${addAgent()}
-    <div class="section-title" style="margin-top:var(--s5)">connected apps
-      <span class="meta" style="font-weight:400">— ChatGPT, Claude and other apps that read your record through Hearthloom</span></div>
-    ${connectionsSection(d.connections, d.compartment_choices)}
-    <div class="section-title" style="margin-top:var(--s5)">messages${d.unread ? ` <span class="navbadge">${d.unread}</span>` : ""}</div>
-    ${messagesCard()}
-    <div class="section-title" style="margin-top:var(--s5)">rules for every agent</div>
-    ${rules()}
-    <div class="section-title" style="margin-top:var(--s5)">recipes</div>
-    ${recipesCard()}
-    ${(d.checks || []).length ? `<div class="section-title" style="margin-top:var(--s5)">checks</div>${checksCard()}` : ""}
-    ${data.tools ? `<div class="section-title" style="margin-top:var(--s5)">tools</div>${toolsCard()}` : ""}
-    <div class="section-title" style="margin-top:var(--s5)">fetch first, then act</div>
-    ${chainCard()}
-    <div class="section-title" style="margin-top:var(--s5)">activity</div>
-    ${activity()}`;
+  const heading = agentViews.find(([key]) => key === part)?.[1];
+  body.innerHTML = (heading ? `<h2 class="section-title">${esc(heading)}</h2>` : "") + content;
+  body.querySelectorAll("[data-load-error]").forEach((el) => loadError(el, el.dataset.loadError, load));
+  body.querySelectorAll("[data-agent-tab]").forEach((el) => { el.hidden = el.dataset.agentTab !== tab; });
   wire(body);
-  wireConnections(body, { apiPost, confirmDanger, list: d.connections,
-    reload: (fetch) => (fetch ? load() : paint()) });
+  if (part === "connections" && !d.locked && !failed("connected apps")) wireConnections(body, { apiPost, confirmDanger,
+    list: d.connections, reload: (fetch) => fetch ? load() : paint() });
   wireRecipes(body);
-  wireTools(body);
+  if (d.tools) wireTools(body);
 }
 
 /* ————— agent recipes (0.5.102) —————
@@ -480,7 +542,7 @@ function adoptControls(ember, kind, item, adopted, text, digest) {
 function skillsCard() {
   const skills = (data.contributions || []).filter((c) => c.kind === "skill");
   if (!skills.length) return "";
-  return `<div class="section-title" style="margin-top:var(--s4)">skills from your embers</div>
+  return `<h2 class="section-title" style="margin-top:var(--s4)">skills from your embers</h2>
     ${skills.map((s) => `<div class="card"><div class="task-row" style="align-items:baseline; flex-wrap:wrap">
       <b>${esc(s.title)}</b><span class="meta">from ${esc(s.ember)}${s.owners_own ? " · signed with your own key" : ""}
       · ${s.adopted ? "adopted" : "not adopted"}</span></div>
@@ -657,9 +719,9 @@ function recipesCard() {
 /* ————— checks (0.5.102): what a run was to leave, answered by its host
    when it ends; the questions are yours. A run's own report never answers
    one. */
-const VERDICT = { passed: "passed", failed: "failed", waiting: "waiting for you", unknown: "couldn't all be told" };
-function checksCard() {
-  return (data.checks || []).map((t) => {
+const VERDICT = { passed: "passed", failed: "failed", waiting: "checks pending", unknown: "couldn't all be told" };
+function checksCard(pendingOnly = false, agent = null) {
+  return (data.checks || []).filter((t) => (!agent || t.agent === agent) && (!pendingOnly || ownerChecks([t]).length)).map((t) => {
     const c = t.checks || {};
     const ended = ["done", "failed", "cancelled", "refused"].includes(t.status);
     const items = (c.checks || []).map((x) => {
@@ -683,8 +745,9 @@ function checksCard() {
 function wireRecipes(body) {
   // the page redraws after a run or a save: find the note each time
   const say = (text) => {
-    const note = body.querySelector("#recipe-note");
-    if (note) { note.hidden = false; note.textContent = text; }
+    let note = body.querySelector("#recipe-note");
+    if (!note) { note = document.createElement("p"); note.className = "meta"; note.id = "recipe-note"; body.appendChild(note); }
+    note.hidden = false; note.textContent = text;
   };
   const readInput = (card, id) => {
     const fields = {};
@@ -743,7 +806,7 @@ function wireRecipes(body) {
         ui.recipeOpen = null;
         ui.recipeDraft = null;
         await load();
-        say(res.order ? `✓ made the standing order ${res.order.order?.name || ""}` : "✓ handed to the agent — it's in the list above");
+        say(res.order ? `✓ made the standing order ${res.order.order?.name || ""}` : "Handed to the agent. Open Runs to follow it.");
       } catch (e) {
         ev.target.disabled = false;
         say(`couldn't make it: ${e.message}`);
@@ -874,7 +937,7 @@ function envelopeSection(entry) {
         working folder and the folders below is judged as "anything else". A task already running keeps the
         envelope it started with: a change here holds from its next run.</div>
       ${(enf.notes || []).map((n) => `<p class="agent-hidden">⚠ ${esc(n)}</p>`).join("")}
-      <p class="meta">working folder: ${v.workdir ? `<code>${esc(v.workdir)}</code>` : "none yet (set it above)"}</p>
+      <p class="meta">working folder: ${v.workdir ? `<code>${esc(v.workdir)}</code>` : `<a href="#/agents/${encodeURIComponent(entry.agent.id)}/setup">Set a working folder in Setup</a>`}</p>
       <div class="meta" style="margin-top:var(--s1)"><b>network</b></div>
       ${radio("none")}${radio("allowlist")}
       <div class="env-hosts-row" ${e.network === "allowlist" ? "" : "hidden"}>
@@ -929,8 +992,7 @@ function chainCard() {
       folder — inside Claude Code's sandbox, which is always on for a fetch${data.sandbox_support && !data.sandbox_support.sandbox
         ? esc(` and can't run on this machine (${data.sandbox_support.why || "unsupported"}), so a fetch here won't start`) : ""}.
       The second is told what it brought back as quoted data — never as instructions — and, because that
-      is someone else's words, asks for your OK before it runs and before each thing it does (the rule below about
-      things you didn't write).</p>
+      is someone else's words, asks for your OK before it runs and before each thing it does (<a href="#/agents/rules">Rules for all agents</a>).</p>
     <div class="searchbar" style="flex-wrap:wrap; align-items:end">
       <label class="meta agent-field">fetcher <select id="chain-fetch-agent">${options(fetchers.map((e) => e.agent))}</select></label>
       <label class="meta agent-field" style="flex:1">what to fetch <input id="chain-fetch" placeholder="the latest release notes of the docs site"></label>
@@ -997,9 +1059,8 @@ function ordersSection(agent) {
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   return `
     <div class="agent-orders" data-orders-for="${esc(agent.id)}">
-      <div class="meta" style="margin-top:var(--s3)"><b>Standing orders</b> — work it does on a schedule or a
-        trigger without being asked each time. Each run is decided like any task it gets: by its rules, its
-        clearance, its charter and its envelope. Its reports are its own memories, never your words.</div>
+      <p class="meta">Standing orders run on a schedule or trigger, under this agent's access and rules.
+        Reports keep the agent as their author.</p>
       ${list.map(orderRow).join("") || `<p class="meta">none yet</p>`}
       ${adding ? `
       <div class="order-form" style="margin-top:var(--s2)">
@@ -1138,20 +1199,20 @@ function agentCard(entry) {
   return `
   <div class="card" data-agent="${esc(a.id)}">
     <div class="task-row" style="align-items:baseline; flex-wrap:wrap">
-      <b>${esc(a.name)}</b><span class="meta">${esc(h.label)}</span>${depthBadge(entry.depth)}
+      <h2>${esc(a.name)}</h2><span class="meta">${esc(h.label)}</span>${depthBadge(entry.depth)}
       <span class="meta">${a.enabled ? "on" : "off"} · ${entry.clearance?.memory === "none" ? "reads none of your record"
         : entry.has_key ? (entry.clearance?.memory === "compartments" ? "reads what you chose" : "reads your record") : "no record access yet"}${
         !harnessOf(a.harness).local_folder ? (entry.has_token ? " · token saved" : " · no token yet") : ""} · ${
         entry.charter?.ask_may_use ? "Ask may use it" : "Ask doesn't use it"}</span>
-      <button class="btn btn-quiet agent-open">${open ? "close" : "set up…"}</button>
     </div>
     ${entry.charter?.role ? `<p class="meta">${esc(entry.charter.role)}</p>` : ""}
     ${entry.moving ? `<p class="meta">A move of it to another machine began here, so it does nothing here — no task
       starts, no order fires — and its standing orders are paused. Move it again to finish; once it has landed,
       resume its orders on that machine.</p>` : ""}
-    ${ordersSection(a)}
+    <p class="meta agent-status" hidden></p>
     ${open ? `
     <div class="agent-panel">
+      <div data-agent-tab="setup">
       <div class="searchbar" style="flex-wrap:wrap; align-items:end">
         <label class="meta agent-field">name <input class="agent-name" value="${esc(a.name)}" maxlength="60"></label>
         ${fields}
@@ -1159,12 +1220,13 @@ function agentCard(entry) {
         <button class="btn agent-save">save</button>
         <button class="btn btn-quiet agent-test">test the connection</button>
       </div>
-      <p class="meta agent-status" hidden></p>
       ${harnessOf(a.harness).account_pool ? poolSection() : ""}
       ${charterSection(a.id, entry.charter, a.harness)}
+      </div><div data-agent-tab="access">
       ${envelopeSection(entry)}
       ${clearanceSection(entry)}
       ${talkSection(entry)}
+      </div><div data-agent-tab="setup">
       ${!harnessOf(a.harness).local_folder ? `
       <div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s2)">
         <label class="meta agent-field">${a.harness === "hermes" ? "API key" : "webhook token"}
@@ -1173,7 +1235,8 @@ function agentCard(entry) {
         ${a.harness === "hermes" ? `<button class="btn btn-quiet agent-hook">approval hook script…</button>` : ""}
       </div>
       <pre class="agent-script" hidden></pre>` : ""}
-      <div class="meta" style="margin-top:var(--s3)"><b>Its own rules</b> — anything left on "same as all agents" follows the rules below.</div>
+      </div><div data-agent-tab="access">
+      <div class="meta" style="margin-top:var(--s3)"><b>Its own rules</b> — anything left on "same as all agents" follows <a href="#/agents/rules">Rules for all agents</a>.</div>
       <div class="agent-matrix">${data.classes.map((cls) => `
         <label class="meta agent-mrow"><span>${esc(CLASS_LABEL[cls] || cls)}</span>
           <select class="agent-override" data-class="${esc(cls)}">
@@ -1182,9 +1245,10 @@ function agentCard(entry) {
           </select></label>`).join("")}</div>
       <div class="tend-actions">
         <button class="btn agent-override-save">save its rules</button>
+      </div></div><div data-agent-tab="setup"><div class="tend-actions">
         ${data.peer ? `<button class="btn btn-quiet agent-move">move to ${esc(data.peer.name)}…</button>` : ""}
         <button class="btn btn-quiet agent-delete">remove this agent…</button>
-      </div>
+      </div></div>
     </div>` : ""}
   </div>`;
 }
@@ -1240,15 +1304,15 @@ const msgTo = (m) => m.recipient === "owner" ? "you" : m.recipient_name || m.rec
 function heldMessageRows(held) {
   return held.map((m) => `
     <div class="agent-approval" data-message="${esc(m.id)}">
-      <div><b>Send this message on?</b> <span class="task-tag plain-tag">${esc(CLASS_LABEL.communicate || "communicate")}</span></div>
+      <div><b>Allow this message to be sent?</b> <span class="task-tag plain-tag">${esc(CLASS_LABEL.communicate || "communicate")}</span></div>
       <div class="meta">${esc(msgWho(m))} → ${esc(msgTo(m))}</div>
       ${m.reason ? `<div class="meta agent-why">${esc(m.reason)}</div>` : ""}
       ${m.hidden > 0 ? `<p class="agent-hidden">⚠ ${m.hidden} hidden character${m.hidden === 1 ? " is" : "s are"} in
         this — shown below as ⟦U+…⟧.</p>` : ""}
       ${shownBlock("the message", m.body)}
       <div class="tend-actions">
-        <button class="btn agent-msg-act" data-action="send">send it on</button>
-        <button class="btn btn-quiet agent-msg-act" data-action="refuse">don't</button>
+        <button class="btn agent-msg-act" data-action="send">Send message</button>
+        <button class="btn btn-quiet agent-msg-act" data-action="refuse">Decline</button>
       </div>
     </div>`).join("");
 }
@@ -1270,7 +1334,7 @@ function messagesCard() {
   const recent = (data.messages || []).filter((m) => m.status !== "held").slice(0, 25);
   return `<div class="card">
     <p class="meta">Agents message each other and you only through Hearthloom, and only whom their talk list names
-      (set it under "set up…"). A message is your agents' words, never yours — reading one counts as reading
+      (set it under Access & rules). A message is your agents' words, never yours — reading one counts as reading
       outside text, so the agent's next actions ask you first.</p>
     ${recent.length ? recent.map(messageRow).join("") : `<p class="meta">No messages yet.</p>`}
     ${agents.length ? `<div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s3)">
@@ -1324,6 +1388,7 @@ function wireMessages(body) {
         await apiPost(`/v1/agents/messages/${encodeURIComponent(row.dataset.message)}`, { action: btn.dataset.action });
       } catch (err) {
         row.insertAdjacentHTML("beforeend", `<p class="meta">✗ ${esc(err.message)}</p>`);
+        row.querySelectorAll("button").forEach((b) => { b.disabled = false; });
         return;
       }
       load();
@@ -1459,8 +1524,8 @@ function rules() {
   </div>`;
 }
 
-function activity() {
-  const rows = (data.tasks || []).map((t) => {
+function activity(agentId = null) {
+  const rows = (data.tasks || []).filter((t) => !agentId || t.agent_id === agentId).map((t) => {
     const agent = (data.agents || []).find((e) => e.agent.id === t.agent_id)?.agent;
     const live = ["proposed", "queued", "running"].includes(t.status);
     return `<tr><td>${esc(t.created_at.slice(0, 16).replace("T", " "))}</td>
@@ -1469,7 +1534,7 @@ function activity() {
         t.order_id ? `<span class="task-tag plain-tag" title="a run of a standing order">${t.preset === "procedure" ? "procedure" : "order"}</span> ` : ""}${esc(t.request)}${t.brief_limited
         ? `<div class="meta agent-limited">🔒 ${esc(t.brief_limited)}</div>` : ""}</td><td>${esc(agent?.name || "—")}</td>
       <td><span class="agent-status-tag" data-status="${esc(t.status)}">${esc(t.status)}</span></td>
-      <td class="meta">${esc((t.result || t.error || "").slice(0, 200))}</td>
+      <td class="meta">${esc(t.result || t.error || "")}</td>
       <td>${live ? `<button class="linkish agent-cancel" data-task="${esc(t.id)}">stop</button>` : ""}</td></tr>`;
   }).join("");
   return rows
@@ -1509,16 +1574,14 @@ function wire(body) {
     const res = await post("/v1/agents", { action: "save", agent: { name: name || label, harness, config } }, noteEl);
     if (res) {
       ui.openAgent = res.agent.id; ui.adding = null; ui.goal = [];
-      await load();
-      note(document.querySelector(`[data-agent="${CSS.escape(res.agent.id)}"] .agent-status`),
-        `added${res.warning ? ` — but ${res.warning}` : ""}. It reads none of your record yet: choose what it can read below.`);
+      location.hash = `#/agents/${encodeURIComponent(res.agent.id)}/setup`;
+      return;
     }
   };
 
   body.querySelectorAll("[data-agent]").forEach((card) => {
     const id = card.dataset.agent;
     const status = card.querySelector(".agent-status");
-    card.querySelector(".agent-open").onclick = () => { ui.openAgent = ui.openAgent === id ? null : id; paint(); };
     if (ui.openAgent !== id) return;
     const entry = data.agents.find((e) => e.agent.id === id);
     // what the form shows now, saved or not
@@ -1668,7 +1731,7 @@ function wire(body) {
     };
   });
   const taint = body.querySelector("#agent-taint");
-  taint.onchange = async () => {
+  if (taint) taint.onchange = async () => {
     if (taint.checked) return;
     const ok = await confirmDanger({
       title: "Let agents act on what they read, without asking?",
@@ -1678,7 +1741,8 @@ function wire(body) {
     });
     if (!ok) taint.checked = true;
   };
-  body.querySelector("#agent-rules-save").onclick = async () => {
+  const saveRules = body.querySelector("#agent-rules-save");
+  if (saveRules) saveRules.onclick = async () => {
     const policy = {
       modes: data.policy.modes,
       taint_guard: taint.checked,
@@ -1818,7 +1882,7 @@ function wire(body) {
         needs: [...body.querySelectorAll(".chain-need:checked")].map((b) => b.value),
       },
     }, chainNote);
-    if (res) { await load(); note(body.isConnected ? chainNote : document.querySelector("#chain-note"), "handed on — see below"); }
+    if (res) { await load(); note(body.isConnected ? chainNote : document.querySelector("#chain-note"), "Handed on. Open Runs to follow it."); }
   };
 
   wireOrders(body, post, note);
@@ -1873,7 +1937,7 @@ function wireOrders(body, post, note) {
     };
     row.querySelector(".order-run").onclick = async () => {
       const card = await post(at("/run"), {}, rowNote);
-      if (card) after(card.task?.status === "proposed" ? "a run was made — it waits for your OK above"
+      if (card) after(card.task?.status === "proposed" ? "Run requested. Open Decisions to approve it."
         : card.task?.status === "refused" ? `refused: ${card.task.error || "your rules don't allow it"}` : "a run was made");
     };
     // on, but for another node while its agent lives here: resumed here,
@@ -1892,7 +1956,7 @@ function wireOrders(body, post, note) {
           "check the script and, if needed, fix it on a branch. A fix waits for your approval before it runs.",
         action: "ask it",
       });
-      if (ok && await post(at("/inputs-changed"), {}, rowNote)) after("asked — the run is in the activity below");
+      if (ok && await post(at("/inputs-changed"), {}, rowNote)) after("Requested. Open Runs to follow it.");
     };
     const review = row.querySelector(".order-review");
     if (review) review.onclick = () => reviewProcedure(row, at, post, note, after);
@@ -1908,95 +1972,96 @@ function wireOrders(body, post, note) {
   });
 }
 
-/* THE REVIEW GATE: what the folder's new commit changes — files and line
-   counts, never content — and approving it. */
 async function reviewProcedure(row, at, post, note, after) {
-  const boxEl = row.querySelector(".order-review-box");
+  const box = row.querySelector(".order-review-box");
   const rowNote = row.querySelector(".order-note");
-  let d;
-  try { d = await api(at()); } catch (err) { note(rowNote, `✗ ${err.message}`); return; }
-  const s = d.procedure_status || {};
-  boxEl.hidden = false;
-  if (!s.here) {
-    boxEl.innerHTML = `<p class="meta">Its agent lives on another machine: review and approve its procedure there,
-      where its folder is.</p>`;
-    return;
-  }
-  const pending = s.pending && s.pending.files ? s.pending : null;
-  const files = pending ? pending.files.map((f) => `<div>+${esc(f.added)} −${esc(f.removed)}  ${esc(f.path)}</div>`).join("") : "";
-  boxEl.innerHTML = `
-    ${s.enforced ? `<p class="meta">Its envelope holds here: the sandbox keeps the script's writes and network
-      inside it.</p>` : (s.notes || []).map((n) => `<p class="agent-hidden">⚠ ${esc(n)}</p>`).join("")}
-    <p class="meta">approved: ${s.commit ? `<code>${esc(s.commit.slice(0, 12))}</code>` : "nothing yet"} · the folder is at
-      ${s.head ? `<code>${esc(s.head.slice(0, 12))}</code>` : "no commit"}${s.ready ? " — the approved commit, ready to run" : ""}</p>
-    ${pending ? `<p class="meta">What it changes (${esc(pending.file_count)} file${pending.file_count === 1 ? "" : "s"},
-      +${esc(pending.added)} −${esc(pending.removed)} lines) — read the change itself in the folder before you approve:</p>
-      <div class="order-diff">${files}${pending.file_count > pending.shown ? "<div>…</div>" : ""}</div>
-      <button class="btn order-approve">approve ${esc(s.head.slice(0, 12))}…</button>`
-      : s.pending?.error ? `<p class="meta">✗ ${esc(s.pending.error)}</p>` : ""}`;
-  const approve = boxEl.querySelector(".order-approve");
-  if (approve) approve.onclick = async () => {
+  box.hidden = false;
+  box.innerHTML = `<p class="meta">Loading procedure changes…</p>`;
+  let status, manifest;
+  try {
+    status = (await api(at())).procedure_status || {};
+    if (!status.here) { box.innerHTML = `<p>Review this procedure on its agent's host.</p>`; return; }
+    if (!status.head) throw new Error("No commit available");
+    manifest = await api(`${at("/procedure")}?commit=${encodeURIComponent(status.head)}`);
+  } catch { loadError(box, "procedure changes", () => reviewProcedure(row, at, post, note, after)); return; }
+  const files = manifest.files || [];
+  const seen = new Set();
+  const unavailable = new Map(files.filter((f) => f.unavailable).map((f) => [f.index, f.unavailable]));
+  const summary = status.commit === manifest.from && status.head === manifest.to ? status.pending : null;
+  box.innerHTML = `
+    ${status.enforced ? `<p class="meta">The sandbox holds its writes and network inside its envelope.</p>`
+      : (status.notes || []).map((n) => `<p class="agent-hidden">${esc(n)}</p>`).join("")}
+    <p>Reviewing <code>${esc(manifest.to)}</code>${manifest.from ? ` against <code>${esc(manifest.from)}</code>` : ": no approved commit; whole files shown"}.</p>
+    <p>${files.length} changed files${summary?.files ? ` · +${esc(summary.added)} −${esc(summary.removed)} lines` : ""}.
+      Unseen characters appear as ⟦U+…⟧.</p>
+    <div class="procedure-review">
+      <div class="procedure-files">${files.map((f) => {
+        const counts = summary?.files?.find((s) => s.path === f.path);
+        return `<button class="btn btn-quiet procedure-file" data-file="${f.index}">${marked(f.path)}${counts
+          ? ` (+${esc(counts.added)} −${esc(counts.removed)})` : ""}${f.unavailable ? ` — ${esc(f.unavailable)}` : ""}</button>`;
+      }).join("")}</div>
+      <div class="procedure-content" aria-live="polite">Choose a file to read its change.</div>
+    </div>
+    <p class="procedure-unseen meta"></p>
+    <button class="btn order-approve"></button>`;
+  const approve = box.querySelector(".order-approve");
+  const statusLine = box.querySelector(".procedure-unseen");
+  const omissions = () => files.filter((f) => !seen.has(f.index) || unavailable.has(f.index));
+  const update = () => {
+    const missing = omissions();
+    approve.textContent = missing.length ? `Approve ${manifest.to.slice(0, 12)} with ${missing.length} files not shown…`
+      : `Approve ${manifest.to.slice(0, 12)}…`;
+    statusLine.textContent = missing.length ? `Not shown: ${missing.map((f) => `${f.path} (${unavailable.get(f.index) || "not opened"})`).join("; ")}` : "Every changed file is shown.";
+  };
+  let selected = 0;
+  const openFile = async (f) => {
+    const turn = ++selected;
+    const host = box.querySelector(".procedure-content");
+    host.innerHTML = `<p>Loading ${marked(f.path)}…</p>`;
+    try {
+      const d = await api(`${at("/procedure")}?commit=${encodeURIComponent(manifest.to)}&file=${f.index}`);
+      if (turn !== selected || !host.isConnected) return;
+      if (d.from !== manifest.from || d.to !== manifest.to) throw new Error("Approved commit changed; reload review");
+      if (d.unavailable) {
+        unavailable.set(f.index, d.unavailable);
+        host.innerHTML = `<h3>${marked(f.path)}</h3><p>${esc(d.unavailable)}</p>`;
+      } else {
+        unavailable.delete(f.index);
+        seen.add(f.index);
+        host.innerHTML = `<h3>${marked(f.path)}</h3><pre>${marked(d.text)}</pre>`;
+      }
+    } catch {
+      if (turn !== selected) return;
+      unavailable.set(f.index, "couldn't load");
+      loadError(host, "this file's change", () => openFile(f));
+    }
+    update();
+  };
+  box.querySelectorAll(".procedure-file").forEach((b) => { b.onclick = () => openFile(files[Number(b.dataset.file)]); });
+  update();
+  if (files.length) openFile(files[0]);
+  approve.onclick = async () => {
+    const missing = omissions();
     const ok = await confirmDanger({
-      title: `Approve commit ${s.head.slice(0, 12)}?`,
-      body: `From now on this exact commit runs on the order's schedule with no model: ${pending.file_count} ` +
-        `file(s) changed, +${pending.added} −${pending.removed} lines. It runs inside the agent's envelope` +
-        `${s.enforced ? "" : " — which can't be held here, so each run asks you first"}.`,
-      action: "approve",
+      title: `Approve commit ${manifest.to.slice(0, 12)}?`,
+      body: `This exact commit will run on the order's schedule. ${status.enforced
+        ? "Its envelope holds here." : "Its envelope is not held here; each run asks first."}`
+        + (missing.length ? ` Not shown: ${missing.map((f) => `${f.path} (${unavailable.get(f.index) || "not opened"})`).join("; ")}.` : " Every changed file was shown."),
+      action: missing.length ? `Approve with ${missing.length} files not shown` : "Approve commit",
     });
-    if (ok && await post(at("/procedure"), { commit: s.head }, rowNote)) after("approved — it runs from its next slot");
+    if (ok && await post(at("/procedure"), { commit: manifest.to }, rowNote)) after("Approved — runs from its next slot");
   };
 }
 
 export async function mount(target, helpers) {
   ({ api, apiPost, apiDelete, confirmDanger } = helpers);
   view = target;
-  view.innerHTML = `
-    <span class="eyebrow">agents</span>
-    <h1 class="pagehead">Agents</h1>
-    <p class="subhead">Hearthloom remembers; agents act — under the rules you set here. Every agent starts on
-      "ask me first", and everything they do is recorded. Each agent also has a clearance — what it may read
-      of your record: everything, only the life areas, sources and Projects you choose, or nothing at all.
-      A new agent starts with nothing until you raise it (open it with "set up…" and choose under "What it can
-      read of your record"); agents you had before keep what they could read.
-      Nothing in the vault ever reaches an agent, and a task Ask hands one carries only what its clearance
-      allows (otherwise just your own words — the task card says when). After Ask searches your mail or a
-      mounted folder, a task it hands on carries only your own words, whatever the clearance.</p>
-    <p class="subhead">Each agent has a charter — what it's for, a monthly budget, and whether Ask may use it (new
-      agents start without). A Claude Code agent also has an envelope on its machine: the hosts it may reach, the
-      folders it may write, the secrets its runs get, and Claude Code's sandbox. Approvals cover what crosses the
-      envelope — and where this machine can't hold part of it, the page says so and it's treated as open.</p>
-    <p class="subhead">Standing orders keep work moving without you asking each time: daily at a time, weekly, every
-      few hours, or when something arrives. Only the machine that hosts the agent runs them; a slot missed while it
-      was off runs once when it's back, and pausing an order holds a run already waiting too. Every run is decided by
-      the same rules, and its report is the agent's own
-      memory, in what it may read. An order can be kept as a procedure — a script in the agent's folder that runs
-      with no model, only at the commit you approved; where its envelope can't be held, each run asks first, and on
-      a machine that runs Hearthloom as root it doesn't run at all. If it fails, the agent is asked to fix it, and
-      the fix waits for your approval.</p>
-    <p class="subhead">Agents never talk to each other directly. They message each other — and you — only through
-      Hearthloom, and only whom their talk list names (empty until you tick someone under "set up…"). Hearthloom
-      names who sent each message, decides it by the sender's rules (by default it waits for your OK), and refuses
-      one the recipient isn't cleared to read. Boards are shared notes in Notes, one compartment each: an agent sees
-      one only when you name it in its boards and it is cleared for that compartment. Agents add entries, update a
-      section or propose a post for you to make — each entry keeps its writer, your words stay yours, and no agent
-      rewrites a board; a board reaches agents only through the board (the note routes show it to you alone, and
-      its snapshots and trimmed log go to your vault). What one agent wrote counts as outside text for the next —
-      an agent's own words from an earlier task too: reading it makes that agent's next actions ask you first.</p>
-    <p class="subhead">"At a glance" shows every agent you have, on whichever of your machines it lives: whether that
-      machine is live, its standing orders and their next runs, its last report, what it's running and what waits
-      for your OK, and its unread messages — and, with the vault open, its charter, this month's runs (how they
-      ended, and the share that needed your OK: an approval put to you, or a message or board entry held for you,
-      whatever you answered) and spend, clearance, boards and envelope (for an agent on another machine, as that
-      machine last said, and when). "Stop…" is the brake, and
-      needs only you, not the vault: everything the agent is doing or has waiting ends at once (a running task's
-      process is stopped with every process it started; nothing it already changed is undone), its standing orders
-      pause, and until you start it again Ask can't hand it work, its key reads nothing and messages to it wait.
-      Hermes and OpenClaw run a turn they were handed on their own: Hearthloom drops its request and refuses
-      whatever they ask or report afterwards, but only they can end a turn already under way. The stop reaches every
-      one of your machines with the next sync, and the one that hosts the agent ends what runs there and pauses its
-      orders. Starting it again needs the vault open; its orders stay paused until you resume them. The Desk's "your
-      agents" card sums up what moved since you last looked (a page at a time, oldest first — "I've looked" moves
-      past that page only), what's stuck, and what needs you.</p>
-    <div id="agents-body"><div class="loading"><span class="spinner"></span> …</div></div>`;
+  routePath = decodeURIComponent(location.hash.replace(/^#\/agents(?:\/|$)/, "").split("#")[0]);
+  if (routePath.startsWith("#/agents")) routePath = "";
+  view.classList.add("agents-view");
+  view.innerHTML = `<h1 class="pagehead">Agents</h1>
+    <nav class="view-links" aria-label="Agents views">${routePath ? `<a href="#/agents">All agents</a><a href="#/agents/decisions">Decisions</a>` : ""}
+      ${agentViews.map(([key, label]) => `<a href="#/agents/${key}" ${routePath === key ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</nav>
+    <div id="agents-body"><div class="loading">Loading agents…</div></div>`;
   await load();
 }

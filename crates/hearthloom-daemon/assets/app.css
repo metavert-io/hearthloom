@@ -490,13 +490,6 @@ a.card { display: block; text-decoration: none; }
 .an-chart svg { width: 100%; height: auto; }
 
 /* ————— the Desk ————— */
-.desk-grid {
-  display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(280px, 2fr);
-  gap: var(--s6);
-  align-items: start;
-}
-@media (max-width: 900px) { .desk-grid { grid-template-columns: 1fr; } }
 .task-card { margin-bottom: var(--s3); }
 .task-row { display: flex; gap: var(--s3); align-items: center; }
 .task-main { flex: 1; min-width: 0; }
@@ -2134,7 +2127,6 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .digest-group { margin-top: var(--s2); }
 .digest-item { padding: 2px 0; }
 .order-attention { border-left: 3px solid var(--accent); padding: var(--s2) var(--s3); margin: var(--s2) 0; background: var(--bg-raise); border-radius: 4px; }
-.order-diff { font: 400 var(--step--1)/1.4 var(--font-mono); margin: var(--s1) 0; }
 .agent-approval { border-left: 3px solid var(--accent); padding: var(--s2) var(--s3); margin: var(--s2) 0; background: var(--bg-raise); border-radius: 4px; }
 .agent-why { font-style: italic; }
 /* the Agents page's test: a harness that reports what it found, one finding a line */
@@ -2229,3 +2221,80 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
   .browse-controls #bq { flex-basis: 100%; }
   table.browse { display: block; overflow-x: auto; }
 }
+
+/* These working views reflow independently of the visualization canvases. */
+.desk-view, .agents-view { --ink-faint: var(--ink-mute); font-size: 16px; overflow-wrap: anywhere; }
+.desk-view .pagehead, .agents-view .pagehead { font-size: 32px; margin: 0 0 16px; }
+.desk-view .meta, .agents-view .meta { font-size: 14px; }
+.desk-view section { margin: 20px 0; }
+.desk-view .section-title, .agents-view .section-title { font-size: 18px; margin: 16px 0 8px; }
+.view-links { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-bottom: 16px; }
+.view-links a { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; color: var(--ink); }
+.view-links a[aria-current] { font-weight: 700; text-decoration-thickness: 2px; }
+.summary-list { list-style: none; margin: 0; padding: 0; }
+.summary-list li { border-bottom: 1px solid var(--line); padding: 4px 0; }
+.summary-list a, .summary-list button { display: inline-flex; align-items: center; min-width: 44px; min-height: 36px; color: var(--ink); text-align: left; }
+.section-link { display: inline-flex; align-items: center; min-height: 36px; font: 400 14px var(--font-body); margin-left: 8px; }
+.roster-card { padding: 12px 16px; margin: 12px 0; }
+.roster-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.roster-heading h2 { font-size: 20px; margin: 0; }
+.roster-card p { margin: 4px 0; }
+.roster-heading .btn { flex-shrink: 0; }
+.quick-capture .searchbar { margin-bottom: 0; }
+.capture-fields { display: flex; flex-wrap: wrap; gap: 12px; padding-top: 12px; }
+.capture-fields label { display: flex; flex-direction: column; gap: 4px; flex: 1 1 140px; }
+.capture-fields input, .capture-fields select { width: 100%; min-height: 44px; font: inherit; }
+.capture-fields[hidden], .capture-fields [hidden], [data-agent-tab][hidden],
+.desk-panel[hidden], .order-review-box[hidden], .task-detail[hidden] { display: none; }
+#capture-status:empty { display: none; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.desk-view :is(input, select, textarea), .agents-view :is(input, select, textarea) { max-width: 100%; min-width: 0; font-size: 16px; }
+.desk-view :is(.desk-main, .card, .searchbar, .task-row),
+.agents-view :is(.card, .searchbar, .task-row, .agent-field) { min-width: 0; max-width: 100%; }
+.desk-view .searchbar, .agents-view .searchbar { flex-wrap: wrap; }
+.desk-view :is(pre, code), .agents-view :is(pre, code) { white-space: pre-wrap; overflow-wrap: anywhere; }
+.agents-view .agent-matrix { grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
+.agents-view .agent-catalog { grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
+.agents-view .agent-mrow { flex-wrap: wrap; }
+.agents-view .spend-scroll { overflow: visible; }
+.agents-view .agent-activity { table-layout: fixed; }
+.agents-view .agent-activity td { white-space: pre-wrap; overflow-wrap: anywhere; }
+.procedure-review { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); gap: 16px; }
+.procedure-files { max-height: 60vh; overflow-y: auto; }
+.procedure-file { display: block; width: 100%; white-space: normal; text-align: left; margin-bottom: 4px; overflow-wrap: anywhere; }
+.procedure-content { min-width: 0; }
+.procedure-content pre { max-height: 65vh; overflow: auto; font-size: 14px; }
+.procedure-content mark.unseen { background: #d9a441; color: #000; }
+.load-error { color: var(--ink); }
+.load-error .btn { min-height: 44px; min-width: 44px; }
+#notif-panel { max-width: calc(100vw - 32px); overflow-wrap: anywhere; }
+.note-overlay :is(input, textarea, select), .person-overlay :is(input, textarea, select) { min-width: 0; max-width: 100%; }
+.note-overlay .searchbar { flex-wrap: wrap; }
+.note-overlay pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 700px) {
+  .desk-view, .agents-view { width: calc(100% - 32px); padding-top: 16px; }
+  .desk-view .pagehead, .agents-view .pagehead { font-size: 28px; }
+  .desk-view :is(button, select, input:not([type="checkbox"]), summary),
+  .agents-view :is(button, select, input:not([type="checkbox"]), summary),
+  .note-overlay :is(button, select), #confirm-overlay button, #notif-panel button { min-height: 44px; }
+  .desk-view :is(.task-done-btn, .task-open-btn, .task-edit-btn),
+  .agents-view button, .note-overlay button, #notif-panel button { min-width: 44px; }
+  .summary-list a, .summary-list button, .section-link { min-height: 44px; }
+  .desk-view .searchbar input, .agents-view .searchbar input { min-width: 0 !important; }
+  .desk-view .task-row { flex-wrap: wrap; }
+  .quick-capture .searchbar input { flex: 1 1 100%; }
+  .agents-view .agent-field { width: 100%; }
+  .agents-view .agent-activity, .agents-view .agent-activity tbody,
+  .agents-view .agent-activity tr, .agents-view .agent-activity td { display: block; width: 100%; }
+  .agents-view .agent-activity thead { display: none; }
+  .agents-view .agent-activity tr { padding: 12px 0; border-bottom: 1px solid var(--line); }
+  .agents-view .agent-activity td { border: 0; text-align: left; }
+  .procedure-review { grid-template-columns: minmax(0, 1fr); }
+  .procedure-files { max-height: 30vh; }
+  .note-overlay :is(.note-editor, .person-card) { width: calc(100% - 16px); min-width: 0; padding: 16px; }
+}
+
+.note-overlay, .confirm-overlay, #notif-panel { --ink-faint: var(--ink-mute); overflow-wrap: anywhere; }
+.roster-heading h2 a { display: inline-flex; align-items: center; min-width: 44px; min-height: 44px; }
+
+.agents-view .task-row h2 { font-size: 20px; margin: 0; }

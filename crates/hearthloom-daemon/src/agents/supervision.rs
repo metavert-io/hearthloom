@@ -1197,7 +1197,7 @@ pub fn digest(state: &AppState) -> Result<Value> {
             "writer": entry.writer_name,
             "target": entry.target,
             "id": entry.id,
-            "link": "#/agents",
+            "link": format!("#/notes/{}", board.id),
         }));
     }
     let held = state.store.messages_held(LISTED)?;

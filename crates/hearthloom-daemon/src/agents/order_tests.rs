@@ -370,7 +370,7 @@ async fn test_only_the_owner_with_the_vault_open_changes_orders() {
     let id = &order.id;
     let new = json!({"agent": "Hand", "name": "weekly-summary", "objective": "x",
                      "schedule": {"kind": "hours", "every": 6}});
-    let changes = [
+    let mut changes = vec![
         ("POST", "/v1/orders".to_string(), new.clone()),
         (
             "POST",
@@ -388,6 +388,11 @@ async fn test_only_the_owner_with_the_vault_open_changes_orders() {
         ("POST", format!("/v1/orders/{id}/inputs-changed"), json!({})),
         ("DELETE", format!("/v1/orders/{id}"), json!({})),
     ];
+    changes.push((
+        "GET",
+        format!("/v1/orders/{id}/procedure?commit={}", "a".repeat(40)),
+        json!({}),
+    ));
     let reads = ["/v1/orders".to_string(), format!("/v1/orders/{id}")];
     for (who, key) in &refused {
         for (method, uri, body) in &changes {
@@ -4270,4 +4275,94 @@ async fn test_a_procedure_is_never_decided_from_a_row_a_move_left_behind() {
     let run = orders::run_now(&b, &resumed).unwrap();
     assert_eq!(run.classes, ["files"]);
     envelope::pretend_sandbox_for_test(None);
+}
+
+#[test]
+fn test_procedure_review_shows_exact_commits_and_unavailable_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().join("work");
+    let old = repo(&work, "echo old");
+    script(&work, "run.sh", "echo new\u{200b}");
+    std::fs::write(work.join("binary"), b"a\0b").unwrap();
+    std::fs::write(work.join("large"), vec![b'x'; 200_001]).unwrap();
+    std::fs::write(work.join("removed"), "gone\n").unwrap();
+    std::fs::write(work.join("hidden\u{200b}"), "visible\n").unwrap();
+    let new = commit_all(&work, "new");
+    script(&work, "run.sh", "echo uncommitted");
+    let manifest = procedure::review(&work, Some(&old), &new, None).unwrap();
+    let files = manifest["files"].as_array().unwrap();
+    let index = |name| files.iter().position(|f| f["path"] == name).unwrap();
+    assert!(files.iter().any(|f| f["path"] == "hidden⟦U+200B⟧"));
+    let diff = procedure::review(&work, Some(&old), &new, Some(index("run.sh"))).unwrap();
+    let text = diff["text"].as_str().unwrap();
+    assert!(text.contains("-echo old"));
+    assert!(text.contains("+echo new⟦U+200B⟧"));
+    assert!(!text.contains("uncommitted"));
+    assert!(
+        procedure::review(&work, Some(&old), &new, Some(index("binary"))).unwrap()["unavailable"]
+            .as_str()
+            .unwrap()
+            .contains("Binary")
+    );
+    assert!(files[index("large")]["unavailable"]
+        .as_str()
+        .unwrap()
+        .contains("limit"));
+    let first = procedure::review(&work, None, &old, None).unwrap();
+    let i = first["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|f| f["path"] == "run.sh")
+        .unwrap();
+    assert_eq!(
+        procedure::review(&work, None, &old, Some(i)).unwrap()["text"],
+        "#!/bin/sh\necho old\n"
+    );
+    std::fs::remove_file(work.join("removed")).unwrap();
+    let deleted = commit_all(&work, "delete");
+    let manifest = procedure::review(&work, Some(&new), &deleted, None).unwrap();
+    let i = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|f| f["path"] == "removed")
+        .unwrap();
+    assert!(
+        procedure::review(&work, Some(&new), &deleted, Some(i)).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains("-gone")
+    );
+    assert!(procedure::review(&work, None, "HEAD", None).is_err());
+    git(&work, &["replace", &new, &old]);
+    assert_eq!(
+        procedure::review(&work, Some(&old), &new, Some(index("run.sh"))).unwrap(),
+        diff
+    );
+    git(&work, &["replace", "-d", &new]);
+    // Git trees can contain names the host filesystem or sandbox rejects.
+    use std::io::Write as _;
+    let blob = git(&work, &["rev-parse", &format!("{old}:run.sh")]);
+    let mut tree = Vec::new();
+    for suffix in [0xff, 0xfe] {
+        tree.extend_from_slice(format!("100755 blob {blob}\ta").as_bytes());
+        tree.extend_from_slice(&[suffix, 0]);
+    }
+    let mut command = std::process::Command::new("git")
+        .args(["mktree", "-z"])
+        .current_dir(&work)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    command.stdin.take().unwrap().write_all(&tree).unwrap();
+    let output = command.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let tree = String::from_utf8(output.stdout).unwrap();
+    let invalid = git(&work, &["commit-tree", tree.trim()]);
+    assert!(procedure::review(&work, None, &invalid, None)
+        .unwrap_err()
+        .to_string()
+        .contains("decoded distinctly"));
 }

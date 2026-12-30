@@ -1077,6 +1077,14 @@ nodes to upgrade") rather than run without its preset.
 
 ### Agents: standing orders and procedures
 
+The dashboard reviews procedures through `GET /v1/orders/{id}/procedure`
+(owner + vault, as for approval), naming an exact commit and optionally a
+changed-file index. It reads committed blobs and per-file diffs with the
+existing git confinement and deadlines. First approval shows whole files.
+Content and filenames reveal unseen characters; unavailable or unopened
+files are named before approval. Stored action inputs marked clipped are
+decline-only in both the page and the store's decision operation.
+
 A **standing order** (v78; core `store/orders.rs`, daemon
 `agents/orders.rs`) is work an agent does without the user asking each
 time: an agent, the user's objective and what to report (their own
@@ -1350,6 +1358,8 @@ it. A task's acceptance checks (a file its run must leave, questions for
 the owner) are frozen when it is made — copied from its order for each
 run — and answered after the run: the files by the node that ran it, the
 questions by the owner (store `checks.rs`, daemon `agents/checks.rs`).
+The checks list includes all finished tasks still awaiting an owner answer,
+not just the recent-results window, with the same viewer privacy filter.
 Answers merge across nodes; a failed check notifies and escalates an
 order like a failed run.
 
@@ -1548,7 +1558,7 @@ a move ─▶ the bundle carries the stop with its stamp ─▶ installed stoppe
   that host last said (and the node list itself, `GET /v1/nodes`, only
   with the viewer's vault open). A few reads serve every agent; per agent
   only index searches.
-- **The digest** (`GET /v1/agents/digest`, the Desk's "your agents"):
+- **The digest** (`GET /v1/agents/digest`, the Desk's "All updates"):
   counts of every item, then items — what moved since the viewer last
   looked (finished runs with their reports, settled threads — a thread
   settled more than once at its latest settlement, with its summary as it
@@ -1705,8 +1715,19 @@ and `/brain`, with the `friend` scope.
 ## 11. Surfaces
 
 - **Dashboard**: a single-page app embedded in the binary and served at
-  `/`, with no build step and no CDN. Home is the Desk (tasks, goals,
-  notes). Other views: Notes, Memories (the workbench with the Dial
+  `/`, with no build step and no CDN. Desk is bounded: quick capture,
+  three owner decisions with an exact remainder, five tasks, three projects,
+  two updates and three note links. `#/desk/tasks` keeps the full task
+  workflow; named sibling routes keep projects, goals, updates, mail,
+  shared work and ember widgets. Undated tasks remain open but are excluded
+  from `open_tasks_today` and stats `tasks_due`; #today assigns a date.
+  Agents opens with one supervision roster and decisions. The full decisions
+  view pages action approvals and held messages through the existing owner-only
+  list APIs (`offset`), links every waiting board, and includes every pending
+  owner check. Approval privacy filtering precedes pagination and counting. Agent routes have
+  Work, Results, Access & rules and Setup, with separate routes for schedules,
+  messages, runs, recipes/tools, connected apps, global rules and adding an
+  agent. `supervision.js` shares summary rendering; `dialogs.js` manages focus. Other views: Notes, Memories (the workbench with the Dial
   timeline), Relationships, Day, Search, Tend, Privacy, Integrations,
   Settings, Ask, and a Visualize group (Loom, Orrery, Constellation and
   Galaxy, Atlas, Pulse, Biography, Ribbons). New asset files must be

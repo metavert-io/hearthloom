@@ -15,8 +15,8 @@
 //!   name), into a per-run folder and runs the script from there. An edit
 //!   in the working folder — by an agent or anyone — changes nothing that
 //!   runs; a new commit runs only once the owner approves it, after seeing
-//!   what it changes (`diff_summary`: files and line counts, never
-//!   content).
+//!   what it changes (`review`: content one file at a time;
+//!   `diff_summary`: files and line counts for text clients).
 //! - ITS ENVELOPE (`plan`): the process starts from an empty environment
 //!   plus `child_env::inherited()` and exactly the run secrets the agent's
 //!   envelope names, in its per-run folder (`HEARTHLOOM_WORKDIR` names the
@@ -385,6 +385,123 @@ pub fn diff_summary(cwd: &Path, from: Option<&str>, to: &str) -> Result<Value> {
         "from": from, "to": to, "files": files, "file_count": count,
         "added": added, "removed": removed, "shown": count.min(200),
     }))
+}
+
+const REVIEW_FILE_BYTES: u64 = 200_000;
+const REVIEW_DIFF_BYTES: usize = 1_000_000;
+
+/// Review immutable objects, one file per request. Blob sizes are checked
+/// before diffing so a large file cannot consume an unbounded diff buffer.
+pub fn review(cwd: &Path, from: Option<&str>, to: &str, file: Option<usize>) -> Result<Value> {
+    if !is_commit_id(to) || from.is_some_and(|s| !is_commit_id(s)) {
+        return Err(anyhow!("review needs the exact commit id"));
+    }
+    let to = resolve(cwd, to)?;
+    let old = match from {
+        Some(commit) => tree(cwd, None, &resolve(cwd, commit)?)?,
+        None => Vec::new(),
+    };
+    let new = tree(cwd, None, &to)?;
+    let before: std::collections::BTreeMap<_, _> = old.iter().map(|e| (&e.path, e)).collect();
+    let after: std::collections::BTreeMap<_, _> = new.iter().map(|e| (&e.path, e)).collect();
+    if before.len() != old.len() || after.len() != new.len() {
+        return Err(anyhow!(
+            "filenames cannot be decoded distinctly; the change cannot be reviewed"
+        ));
+    }
+    let paths: std::collections::BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
+    let changed: Vec<_> = paths
+        .into_iter()
+        .filter(|path| match (before.get(path), after.get(path)) {
+            (Some(a), Some(b)) => a.sha != b.sha || a.mode != b.mode,
+            _ => true,
+        })
+        .collect();
+    let unavailable = |path: &String| -> Option<&str> {
+        if path.contains('\u{fffd}') {
+            return Some("Filename cannot be decoded as UTF-8");
+        }
+        for e in [before.get(path), after.get(path)].into_iter().flatten() {
+            if e.mode == "160000" {
+                return Some("Submodule content is not shown");
+            }
+            if e.size > REVIEW_FILE_BYTES {
+                return Some("File exceeds the 200,000 byte review limit");
+            }
+        }
+        None
+    };
+    let files: Vec<_> = changed
+        .iter()
+        .enumerate()
+        .map(|(i, path)| {
+            json!({
+                "index": i, "path": hearthloom_core::unseen::reveal(path),
+                "unavailable": unavailable(path),
+            })
+        })
+        .collect();
+    let mut out = json!({"from": from, "to": to, "files": files});
+    let Some(index) = file else {
+        return Ok(out);
+    };
+    let path = changed
+        .get(index)
+        .ok_or_else(|| anyhow!("no such changed file"))?;
+    out["file"] = json!(index);
+    if let Some(why) = unavailable(path) {
+        out["unavailable"] = json!(why);
+        return Ok(out);
+    }
+    let content = (|| -> Result<String> {
+        let mut whole = None;
+        for e in [before.get(path), after.get(path)].into_iter().flatten() {
+            let blob = git_ok(cwd, &["cat-file", "blob", &e.sha])?;
+            if blob.len() as u64 > REVIEW_FILE_BYTES {
+                return Err(anyhow!("File exceeds the review limit"));
+            }
+            if blob.contains(&0) {
+                return Err(anyhow!("Binary file: content is not shown"));
+            }
+            let text = String::from_utf8(blob).map_err(|_| anyhow!("File is not UTF-8 text"))?;
+            if from.is_none() {
+                whole = Some(text);
+            }
+        }
+        if let Some(text) = whole {
+            return Ok(text);
+        }
+        let literal = format!(":(literal){path}");
+        let bytes = git_ok(
+            cwd,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--no-color",
+                "--text",
+                "--unified=3",
+                from.unwrap(),
+                &to,
+                "--",
+                &literal,
+            ],
+        )?;
+        if bytes.len() > REVIEW_DIFF_BYTES {
+            return Err(anyhow!("Diff exceeds the 1,000,000 byte review limit"));
+        }
+        String::from_utf8(bytes).map_err(|_| anyhow!("Diff is not UTF-8 text"))
+    })();
+    match content {
+        Ok(text) => {
+            out["text"] = json!(hearthloom_core::unseen::reveal(&text));
+        }
+        Err(error) => {
+            out["unavailable"] = json!(hearthloom_core::unseen::reveal(&error.to_string()));
+        }
+    }
+    Ok(out)
 }
 
 /* ————— the approved commit, read from git ————— */
