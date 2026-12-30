@@ -6,7 +6,15 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
-## Unreleased
+## 0.5.103 — 2026-12-30
+
+Connected apps: ChatGPT, claude.ai and other MCP clients sign in to a
+node with OAuth and read what their clearance allows, with a `fetch`
+tool, read-only annotations and an `ask` tool that runs a restricted Ask.
+Also the published registry protocol and publishing tools in the CLI,
+pinned registry keys, removals and retired publisher keys, Codex (OpenAI)
+as an agent, and a serde_json security update. A node's database moves
+from schema v83 to v84 when it first starts.
 
 ### Added
 - **MCP for every client: `fetch`, annotations, instructions, structured
