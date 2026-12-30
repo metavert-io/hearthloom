@@ -128,6 +128,11 @@ pin release tags, never a branch.
   that sets only that; a node can now add a public gallery without moving
   its updates or sign-in relays. The CLI's `--registry` takes `public` too.
 
+### Security
+- serde_json updated (1.0.157), clearing RUSTSEC-2026-0649, RUSTSEC-2026-0650
+  and RUSTSEC-2026-0659 (among them a stack overflow when parsing untrusted
+  JSON).
+
 ## 0.5.102 — 2026-11-30
 
 Agent recipes and checks, embers that bring recipes and skills, tool
