@@ -3122,6 +3122,26 @@ the design log 2026-07-14.
   key owner + vault open (they set a clearance), revoke owner only. The
   secret is in the create/key answer ONCE and nowhere else; grants are
   checked before the agent is written, and a failure part way undoes it.
+  HOW IT SIGNS IN: `sign_in` (oauth | key) and `redirect_uri` live in the
+  agent's config, which the store keeps only because they are in core
+  `agents.rs::CONFIG_KEYS` (`clean_config` drops any other key silently —
+  a new connection setting goes there too, or the default decides).
+  `sign_in_for` decides before anything is written: ChatGPT OAuth only
+  (refused where OAuth is off — it can't send a key), Claude OAuth where
+  it is on, else the key; the others the key unless asked; `other` with
+  OAuth needs its one https `redirect_uri`. An OAuth connection is NEVER
+  shown its key's secret (`shown`: the key's id only) — its client's
+  secret, once. Replacing the key RE-POINTS its live clients to the new
+  key and revokes their tokens in one transaction
+  (`Store::oauth_clients_repoint`) — never revoke and remake them, which
+  would have the owner paste a new secret into the app; `new_client`
+  revokes them and makes one; revoking the connection revokes its
+  clients. A connection that reads `none` has no key, so no client. Its
+  key may carry Ask (`grants.ask`, the daily cap); those asks run
+  restricted (Ask invariant (h)). Tests: the OAuth base is thread-local
+  (`oauth::set_test_base`), carried into `scoped::spawn_blocking` under
+  `cfg(test)`; test code that reaches `public_base` on another thread
+  enters it (`oauth::enter_test_base`).
 - **AREA-LIMITED KEYS (`grants.areas`), GENERALISED TO COMPARTMENTS
   (v74, `store/compartments.rs`).** The limit is part of the per-THREAD
   read scope (`ReadScope` = vault viewer + compartment filter) that

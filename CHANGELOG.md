@@ -25,9 +25,22 @@ pin release tags, never a branch.
   `hearthloom connections add`). Hearthloom never runs it or hands it
   work: it calls in with its own key, which reaches only `/mcp`, reads
   what you chose (everything except health is the suggestion for a
-  general assistant; never the vault), and proposes memories for your
-  review only if you allow it. The key is shown once; stopping or
-  revoking the app cuts it off at once.
+  general assistant; never the vault), proposes memories for your
+  review only if you allow it, and uses Ask (restricted, below) only if
+  you allow that too. The key is shown once; stopping or revoking the app
+  cuts it off at once.
+- **Connected apps can sign in with OAuth (ChatGPT, claude.ai).** On a
+  node whose `HEARTHLOOM_DASHBOARD_URL` is an https address, an app can
+  sign in instead of holding a key: each connection gets its own
+  pre-registered OAuth client (an ID and a secret, the secret shown once),
+  you approve each sign-in on your node's consent page in your signed-in
+  browser, and the app's tokens stand for the connection's key — its
+  limits, its stop switch, `/mcp` only. ChatGPT always signs in this way;
+  Claude does wherever OAuth is on; Claude Code, Codex and other clients
+  use the key unless you ask (`--sign-in oauth`). Replacing a connection's
+  key keeps its client (the app signs in once more, nothing to paste),
+  and `--new-client` makes a new secret. The README has the steps for
+  ChatGPT. Schema v84.
 - **Ask for limited keys.** A key limited to some areas or compartments,
   or bound to an agent, may now hold the Ask grant. Its questions run in a
   restricted Ask: search, recall, traverse and memory reads only, under

@@ -16,6 +16,7 @@ Five memory tools (add detail levels, not tools):
 | `recall` | reconstruct a day/span/entity with citations | no |
 | `traverse` | capped bi-temporal graph walk (`as_of` time travel) | no |
 | `propose_memory` | *suggest* a memory | into **quarantine**, never the graph |
+| `ask` | Hearthloom's Ask: a question in, a cited answer and a `thread` out — only for a key holding the Ask grant (and the owner), on a node with an AI provider | no |
 
 Every tool carries MCP annotations: `readOnlyHint` is true on the four
 readers and false on every tool that writes (`propose_memory`, and
@@ -84,6 +85,69 @@ admin user exists, everything authenticates.
 Every write that does land (from any actor) carries identity —
 `human:… | agent:… | adapter:…` plus session id — into the append-only
 `mutations` log with an idempotency key. Provenance is not optional.
+
+## Connected apps and how they sign in
+
+A chat app or coding agent you connect (ChatGPT, Claude, Claude Code,
+Codex, any MCP client: ☰ → Agents → Connected apps, or `hearthloom
+connections add`) is an agent of harness `connection` that Hearthloom
+never runs: no tasks are handed to it, no standing order names it, Ask
+never delegates to it, and it can't be moved to another node. It keeps
+what every agent has — a clearance (what it reads), a charter, a stop
+switch — and one key bound to it that reaches only `/mcp` (not even
+`/health`). The key reads memory, may propose memories only if the owner
+allowed it, and may carry the Ask grant with a daily cap; it has no
+tasks, notes or capture.
+
+**Two ways in.**
+
+- **The key**, as a bearer token. Claude Code, Codex and other local
+  clients use it by default, kept in an environment variable
+  (`HEARTHLOOM_KEY`), never in a shared file. The secret is shown once,
+  when the connection or a new key is made.
+- **OAuth 2.1**, for apps that can't hold a key (ChatGPT) or would rather
+  sign in (claude.ai by default; Claude Code and Codex with `--sign-in
+  oauth`). It is on only when `HEARTHLOOM_DASHBOARD_URL` is an `https://`
+  address, and the node needs a login, since the owner approves each
+  sign-in in their signed-in browser. Each connection gets its own
+  pre-registered confidential client (no dynamic registration). Its kind
+  fixes where a sign-in may return: ChatGPT's two callback addresses,
+  Claude's, a loopback address on any port for a local client, or for `other` the one exact
+  https address the owner gave. Authorization code with PKCE S256; codes
+  are single-use and live 10 minutes; access tokens live an hour, refresh
+  tokens 30 days and rotate (an old one coming back ends the whole
+  family). Discovery: `/.well-known/oauth-protected-resource/mcp` and
+  `/.well-known/oauth-authorization-server`; a 401 on `/mcp` names the
+  first in `WWW-Authenticate`.
+
+An OAuth connection is never shown its key: the owner gets the client ID
+and secret instead (the secret once). The consent page names the app, the
+connection, what it may read and where the sign-in returns. A token
+stands for the connection's key, so every limit of the key holds: its
+clearance, its grants, its stop switch, `/mcp` only. Replacing the key
+moves the connection's clients to the new one and ends their tokens (the
+app signs in once more, nothing to paste); "new client secret" (`--new-client`)
+revokes the old client and makes another; revoking the connection
+revokes its key and its clients and stops it.
+
+**What reaches the app.** Only what its clearance admits, read through
+the same guards as every agent key, and never the vault. Its `ask`
+questions run Ask's restricted mode: search, recall, traverse and
+memory reads only, under the key's limits, with a fixed prompt that holds
+nothing from the record, every result and citation checked again, no
+hand-offs, within about 45 seconds and five rounds. What the app reads
+leaves the node for the app's provider.
+
+**Per app** (the connection's page and `hearthloom connections show`
+print these with the real URL and client ID):
+
+| app | how | where |
+|---|---|---|
+| ChatGPT | OAuth only | chatgpt.com (web): Plugins → + → Add custom MCP server; URL, OAuth, client ID + secret |
+| Claude (claude.ai) | OAuth where it's on, else the key | Settings → Connectors → Add custom connector; Advanced settings: OAuth Client ID + Secret |
+| Claude Code | the key, or OAuth | `claude mcp add --transport http hearthloom <url> --header "Authorization: Bearer $HEARTHLOOM_KEY"`, or `--client-id <id> --client-secret --callback-port 8080` then `/mcp` |
+| Codex | the key, or OAuth | `~/.codex/config.toml`: `[mcp_servers.hearthloom] url = …` with `bearer_token_env_var = "HEARTHLOOM_KEY"`, or an `[mcp_servers.hearthloom.oauth]` client_id/client_secret table, then `codex mcp login hearthloom` |
+| other | the key, or OAuth with `--redirect-uri https://…` | any streamable-HTTP MCP client |
 
 ## Compartments and agent clearance
 
