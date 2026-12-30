@@ -8,6 +8,10 @@ pin release tags, never a branch.
 
 ## Unreleased
 
+## 0.5.104 — 2026-12-30
+
+Ask over MCP answers in time on a large record. No schema change (v84).
+
 ### Fixed
 - **Ask over MCP no longer times out on a large record.** Three causes:
   the main search read the whole stored text of every match to rank it
