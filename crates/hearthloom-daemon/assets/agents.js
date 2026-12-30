@@ -8,7 +8,7 @@
 //   the vault open, even just to look.
 // Everything here talks to /v1/agents*; the server enforces both layers.
 
-import { decisions, decisionLine, ownerChecks, preview, loadError } from "/assets/supervision.js";
+import { decisions, decisionLine, ownerChecks, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { connectionsSection, wireConnections } from "/assets/connections.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
@@ -303,13 +303,20 @@ function rosterCard(a) {
     || (data.digest?.needs_you || []).some((i) => i.agent === a.name || i.from === a.name || i.writer === a.name);
   const blocker = a.approvals_total ? `Waiting on you: ${a.approvals_total} approval${a.approvals_total === 1 ? "" : "s"}`
     : waitsForOwner ? "Waiting on your decision" : blocked.length ? preview(blocked[0].waiting) : blockedOrder ? preview(blockedOrder.why || blockedOrder.state) : data.errors.includes("decisions") || data.errors.includes("checks") ? "Couldn't load owner decisions" : "";
-  return `<article class="card roster-card" data-roster="${esc(a.id)}">
+  const needsOwner = a.approvals_total || waitsForOwner;
+  const state = a.stopped ? ["tag-bad", "Stopped"] : running.length ? ["tag-ok", "Running"] : a.queued_total ? ["", "Queued"] : ["", a.connected_app ? "Connected" : "Idle"];
+  return `<article class="card roster-card${needsOwner && !a.stopped ? " needs-you" : ""}" data-roster="${esc(a.id)}">
     <div class="roster-heading"><h2><a href="${link}">${esc(a.name)}</a></h2>
-      ${a.stopped ? `<span>Stopped</span>` : `<button class="btn btn-quiet roster-stop">Stop…</button>`}</div>
-    <p>${esc(a.charter ? preview(a.charter.role || orders.map((o) => o.name).join("; ") || "No role set", 100) : "Role: unlock the vault to see setup")}</p>
-    <p>${esc(doing)}${blocker ? ` · <b>${esc(blocker)}</b>` : ""}</p>
-    <p>Last result: ${a.last_report ? `<a href="${esc(a.last_report.link)}">${esc(preview(a.last_report.title, 85))}</a>` : "No report yet"}</p>
-    <p class="meta">${a.connected_app ? "" : "Next: "}${a.connected_app ? "Never run by Hearthloom" : next ? esc(localTime(next)) : orders.length && orders.every((o) => !o.enabled) ? "Schedules paused" : "No timed run"} · ${esc(a.host?.node || "Unknown host")} · ${LIVE[!!a.host?.live]}</p>
+      ${a.stopped ? "" : `<button class="btn btn-quiet roster-stop">Stop…</button>`}</div>
+    <p class="roster-state"><span class="zone-tag ${state[0]}">${state[1]}</span>${
+      blocker ? `<span class="zone-tag ${needsOwner ? "tag-now" : ""}">${esc(blocker)}</span>` : ""}</p>
+    <dl class="roster-facts">
+      <dt>Role</dt><dd>${esc(a.charter ? preview(a.charter.role || orders.map((o) => o.name).join("; ") || "No role set", 100) : "Unlock the vault to see setup")}</dd>
+      ${doing === state[1] ? "" : `<dt>Now</dt><dd>${esc(doing)}</dd>`}
+      <dt>Last result</dt><dd>${a.last_report ? `<a href="${esc(a.last_report.link)}">${esc(preview(a.last_report.title, 85))}</a>` : "No report yet"}</dd>
+      <dt>Next</dt><dd>${a.connected_app ? "Never run by Hearthloom" : next ? esc(localTime(next)) : orders.length && orders.every((o) => !o.enabled) ? "Schedules paused" : "No timed run"}</dd>
+      <dt>Host</dt><dd>${esc(a.host?.node || "Unknown host")} · ${LIVE[!!a.host?.live]}</dd>
+    </dl>
     ${a.stopped?.reach ? `<p>${esc(a.stopped.reach)}</p>` : ""}
     ${a.host?.knows_stop === false ? `<p>Host needs an update to enforce Stop.</p>` : ""}
     <p class="meta roster-note" hidden></p>
@@ -384,9 +391,10 @@ function paint() {
   let content = "";
   if (!part) {
     content = `${failed("decisions") || failed("checks") ? `<div data-load-error="decisions"></div>`
-      : decisions(d.digest, d.checks)}
+      : `<section class="zone zone-decide">${decisions(d.digest, d.checks)}</section>`}
+      <section class="zone zone-agents">${zoneHead("agents", "Your agents", { count: (d.roster?.agents || []).length })}
       ${failed("roster") ? `<div data-load-error="roster"></div>`
-        : (d.roster?.agents || []).map(rosterCard).join("") || `<p>No agents yet. Choose Add agent.</p>`}`;
+        : `<div class="roster-grid">${(d.roster?.agents || []).map(rosterCard).join("")}</div>` + (d.roster?.agents?.length ? "" : `<p>No agents yet. Choose Add agent.</p>`)}</section>`;
   } else if (part === "decisions") {
     const boardItems = (d.digest?.needs_you || []).filter((i) => ["held_entry", "proposal"].includes(i.kind));
     content = `<h2 class="section-title">Needs your decision</h2>
@@ -2084,7 +2092,8 @@ export async function mount(target, helpers) {
   view.classList.add("agents-view");
   view.innerHTML = `<h1 class="pagehead">Agents</h1>
     <nav class="view-links" aria-label="Agents views">${routePath ? `<a href="#/agents">All agents</a><a href="#/agents/decisions">Decisions</a>` : ""}
-      ${agentViews.map(([key, label]) => `<a href="#/agents/${key}" ${routePath === key ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</nav>
+      ${[["Activity", 0, 3], ["Setup", 3, 7]].map(([name, from, to]) => `<span class="link-group" role="group" aria-label="${name}"><span class="link-label" aria-hidden="true">${name}</span>${
+        agentViews.slice(from, to).map(([key, label]) => `<a href="#/agents/${key}" ${routePath === key ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</span>`).join("")}</nav>
     <div id="agents-body"><div class="loading">Loading agents…</div></div>`;
   await load();
 }

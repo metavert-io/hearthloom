@@ -6,7 +6,7 @@
 //
 // Lazy-loaded like atlas/pulse; helpers passed in from app.js.
 
-import { decisions, changed, preview, loadError } from "/assets/supervision.js";
+import { decisions, changed, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { buildNoteEditor, attachMentionTypeahead, MENTION_RE } from "/assets/notes.js";
 import { handOver, openLinks } from "/assets/ember-shell.js";
 
@@ -1620,6 +1620,10 @@ function dueText(at) {
 
 async function mountHome(container) {
   container.innerHTML = `<h1 class="pagehead">Desk</h1>
+    <div class="zones">
+    <div class="zone-col">
+    <section id="home-decisions" class="zone zone-decide"><p>Loading decisions…</p></section>
+    <section class="zone zone-tasks">${zoneHead("tasks", "Next actions", { href: "#/desk/tasks", link: "All tasks" })}
     <form id="quick-capture" class="quick-capture">
       <label for="capture-text" class="sr-only">Add a task</label>
       <div class="searchbar"><input id="capture-text" placeholder="Add a task…" required autocomplete="off">
@@ -1636,14 +1640,15 @@ async function mountHome(container) {
         <div id="capture-load"></div>
       </div><p id="capture-status" class="meta" role="status"></p>
     </form>
-    <section id="home-decisions"><p>Loading decisions…</p></section>
-    <section><h2 class="section-title">Next actions <a class="section-link" href="#/desk/tasks">All tasks</a></h2>
       <div id="home-tasks"></div></section>
-    <section><h2 class="section-title">Projects <a class="section-link" href="#/desk/projects">All projects</a></h2>
+    </div>
+    <div class="zone-col">
+    <section id="home-updates" class="zone zone-agents"><p>Loading updates…</p></section>
+    <section class="zone zone-projects">${zoneHead("projects", "Projects", { href: "#/desk/projects", link: "All projects" })}
       <div id="home-projects"></div><a class="section-link" href="#/desk/goals">Goals</a></section>
-    <section id="home-updates"><p>Loading updates…</p></section>
-    <section><h2 class="section-title">Recent notes <a class="section-link" href="#/notes">All notes</a></h2>
+    <section class="zone zone-notes">${zoneHead("notes", "Recent notes", { href: "#/notes", link: "All notes" })}
       <div id="home-notes"></div></section>
+    </div></div>
     <nav class="view-links" aria-label="More Desk views"><a href="#/desk/mail">Mail waiting for you</a>
       <a href="#/desk/shared">Shared work</a><a href="#/desk/embers">Ember widgets</a></nav>`;
   const get = (id) => container.querySelector(`#${id}`);
@@ -1659,7 +1664,7 @@ async function mountHome(container) {
       host.innerHTML = `<ul class="summary-list">${(d.tasks || []).slice(0, 5).map((t) => `<li class="home-task">
         ${t.kind === "plain" ? `<button class="task-done-btn" data-done="${esc(t.id)}" aria-label="Complete: ${esc(preview(t.description, 80))}">✓</button>` : ""}
         <a href="#/desk/tasks/${encodeURIComponent(t.id)}">${esc(preview(t.description, 110))}</a>
-        ${t.remind_at ? `<span class="meta">${esc(dueText(t.remind_at))}</span>` : ""}</li>`).join("")}</ul>`
+        ${t.remind_at ? `<span class="zone-tag${/^overdue|today$/.test(dueText(t.remind_at)) ? " tag-now" : ""}">${esc(dueText(t.remind_at))}</span>` : ""}</li>`).join("")}</ul>`
         + (d.tasks?.length ? "" : `<p class="meta">No open tasks.</p>`);
       host.querySelectorAll("[data-done]").forEach((b) => { b.onclick = async () => {
         b.disabled = true;

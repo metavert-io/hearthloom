@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../crates/hearthloom-daemon/assets");
 const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
-const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, ownerChecks, decisionLine, preview, loadError};`)();
+const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, ownerChecks, decisionLine, preview, loadError, zoneHead};`)();
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
 const context = { ...summaries, connectionsSection: () => "", wireConnections() {},
@@ -78,14 +78,14 @@ const digest = {counts: {needs_you: 110, moved: 300}, needs_you: Array.from({len
   moved: Array.from({length: 30}, () => ({agent: "Agent", request: "A result", status: "done", link: "#/agents"}))};
 const decisions = summaries.decisions(digest, checks);
 assert.equal((decisions.match(/<li>/g) || []).length, 3);
-assert.match(decisions, /108 more/);
+assert.match(decisions, /zone-count">111</);
 assert.doesNotMatch(decisions, /data-yes/);
 assert.match(decisions, /&lt;unsafe&gt;/);
 const updates = summaries.changed(digest);
 assert.equal((updates.match(/<li>/g) || []).length, 2);
-assert.match(updates, /298 more/);
+assert.match(updates, /zone-count">300</);
 assert.doesNotMatch(updates, /seen/);
-console.log("Summary bounds, exact remainder, routes, escaping and decline-only approvals passed.");
+console.log("Summary bounds, exact totals, routes, escaping and decline-only approvals passed.");
 
 const elements = new Map();
 const element = (key) => {

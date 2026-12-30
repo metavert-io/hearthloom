@@ -2,7 +2,7 @@
 // one vendored library, loaded only on the constellation view).
 
 import { containDialog } from "/assets/dialogs.js";
-import { loadError } from "/assets/supervision.js";
+import { loadError, zoneHead } from "/assets/supervision.js";
 import { handOver, openLinks, openExternal } from "/assets/ember-shell.js";
 import {
   NEW_BOARD, agentChecker, planBoardChoice, planClean, planSteps, planText, postPlan,
@@ -2737,29 +2737,48 @@ async function renderTend() {
     <h1 class="pagehead">Tend the fire</h1>
     <p class="subhead">Everything the brain wants a human yes/no on. This is the only
       gardening Hearthloom will ever ask of you.</p>
-    <div id="tend-trips"></div>
-    <div id="tend-reviews"></div>
-    <div id="tend-quarantine"></div>
-    <div id="tend-lint"></div>
-    <div id="tend-selfmodel"></div>
-    <div id="tend-opportunities"></div>
-    <div id="tend-intents"></div>`;
+    <h2 class="tend-group">Questions for you</h2>
+    <div class="tend-zones">
+    <section id="tend-trips" class="zone zone-decide" hidden></section>
+    <section id="tend-reviews" class="zone zone-people"></section>
+    <section id="tend-quarantine" class="zone zone-notes"></section>
+    <section id="tend-lint" class="zone zone-tasks"></section>
+    <section id="tend-opportunities" class="zone zone-projects"></section>
+    </div>
+    <h2 class="tend-group">What you've told Hearthloom</h2>
+    <div class="zones zones-even">
+    <section id="tend-selfmodel" class="zone zone-people"></section>
+    <section id="tend-intents" class="zone zone-watch"></section>
+    </div>`;
+  view.classList.add("tend-view");
+  const zonesEl = view.querySelector(".tend-zones");
+  // An empty question folds to one quiet line below the ones that need an answer.
+  const settle = (el, waiting) => el.classList.toggle("is-clear", !waiting);
+  // The last answer in a zone redraws the page, so no count outlives its cards.
+  const answered = (card) => {
+    const zone = card.closest(".zone");
+    card.remove();
+    if (zone && !zone.querySelector(":scope > .tend-card")) renderTend();
+  };
 
   const [reviews, quarantine, intents, selfmodel, opportunities, lint] = await Promise.all([
     api("/v1/reviews"), api("/v1/quarantine"), api("/v1/intents"),
     api("/v1/selfmodel"), api("/v1/opportunities"),
     api("/v1/lint").catch(() => ({ findings: [] })),
   ]);
+  if (!zonesEl.isConnected) return; // left, or redrawn, while it loaded
 
   // "Were you in the car?" — a car's drive the evidence couldn't settle
   // (v60). Yes/no only; the car's settings decide who drove.
   const tripsEl = document.getElementById("tend-trips");
   const paintTrips = async () => {
     const res = await api("/v1/trips/questions").catch(() => ({ pending: [] }));
+    if (!tripsEl.isConnected) return;
     const qs = res.pending || [];
+    tripsEl.hidden = !qs.length;
     if (!qs.length) { tripsEl.innerHTML = ""; return; }
     tripsEl.innerHTML = `
-      <div class="section-title">were you in the car? <span class="statchip">${qs.length}</span></div>
+      ${zoneHead("decide", "Were you in the car?", { count: qs.length })}
       ${qs.map((q) => `
         <div class="card tend-card" data-trip="${esc(q.key)}">
           <p>${esc(q.summary)}</p>
@@ -2776,7 +2795,7 @@ async function renderTend() {
         try {
           await apiPost(`/v1/trips/questions/${encodeURIComponent(card.dataset.trip)}`, { answer: btn.dataset.ans });
           card.remove();
-          if (!tripsEl.querySelector("[data-trip]")) tripsEl.innerHTML = "";
+          if (!tripsEl.querySelector("[data-trip]")) { tripsEl.innerHTML = ""; tripsEl.hidden = true; }
         } catch (e) {
           card.querySelectorAll("button").forEach((b) => { b.disabled = false; });
           card.insertAdjacentHTML("beforeend", `<p class="meta">${esc(e.message)}</p>`);
@@ -2829,15 +2848,15 @@ async function renderTend() {
   const paintReviews = () => {
     const filtered = allPending.filter(matchesQuery);
     const pending = filtered.slice(0, 12);
-    reviewsEl.innerHTML = `
-    <div class="section-title">same or different? <span class="statchip">${allPending.length}</span>
+    settle(reviewsEl, allPending.length);
+    reviewsEl.innerHTML = `${zoneHead("people", "Same or different?", { count: allPending.length })}
       ${allPending.length ? `<button class="btn btn-quiet" id="tend-retriage"
         title="auto-clear pairs that just share a first name (conflicting surnames)"
-        style="float:right">tidy the queue</button>` : ""}</div>
+        >tidy the queue</button>` : ""}
     ${allPending.length ? `<div class="searchbar" style="margin-bottom:var(--s2)">
       <input id="tend-q" placeholder="search the whole queue — names, emails…"
         value="${esc(tendQuery)}"></div>` : ""}
-    ${allPending.length ? "" : `<p class="meta" style="color:var(--ink-faint)">no identity questions.</p>`}
+    ${allPending.length ? "" : `<p class="meta">No identity questions.</p>`}
     ${tendQuery && !filtered.length ? `<p class="meta" style="color:var(--ink-faint)">nothing in the queue matches "${esc(tendQuery)}".</p>` : ""}
     ${filtered.length > pending.length
       ? `<p class="meta" style="color:var(--ink-faint)">showing ${pending.length} of ${filtered.length} — the rest surface as you answer.</p>` : ""}
@@ -2881,7 +2900,8 @@ async function renderTend() {
           await apiPost(`/v1/reviews/${card.dataset.review}`,
             { actor: "human:dashboard", resolution: button.dataset.act });
           if (parked && button.dataset.act === "reopen") renderTend();
-          else card.remove();
+          else if (parked) card.remove();
+          else answered(card);
           refreshChips();
         };
       });
@@ -2922,10 +2942,9 @@ async function renderTend() {
     const t = (c && typeof c === "object") ? (c.title || c.text || "") : String(c ?? "");
     return String(t).replace(/\s+/g, " ").slice(0, 90);
   };
-  quarantineEl.innerHTML = `
-    <div class="section-title" style="margin-top:var(--s6)">proposed memories
-      <span class="statchip">${proposals.length}</span></div>
-    ${proposals.length ? "" : `<p class="meta" style="color:var(--ink-faint)">agents have proposed nothing.</p>`}
+  settle(quarantineEl, proposals.length);
+  quarantineEl.innerHTML = `${zoneHead("notes", "Proposed memories", { count: proposals.length })}
+    ${proposals.length ? "" : `<p class="meta">Agents have proposed nothing.</p>`}
     ${proposals.map((p) => `
       <div class="card tend-card" data-proposal="${esc(p.id)}">
         <span class="kind">${esc(p.kind)} · from ${esc(p.actor)} · ${esc(proposalLanding(p))}</span>
@@ -2951,7 +2970,7 @@ async function renderTend() {
         button.disabled = true;
         await apiPost(`/v1/quarantine/${card.dataset.proposal}`,
           { actor: "human:dashboard", resolution: button.dataset.act });
-        card.remove();
+        answered(card);
         refreshChips();
       };
     });
@@ -2966,10 +2985,9 @@ async function renderTend() {
     orphan: "orphans",
     gap: "coverage gap",
   };
-  lintEl.innerHTML = `
-    <div class="section-title" style="margin-top:var(--s6)">the record lint
-      ${findings.length ? `<span class="statchip">${findings.length}</span>` : ""}</div>
-    ${findings.length ? "" : `<p class="meta" style="color:var(--ink-faint)">nothing flagged — the sweep runs weekly (☰ → Settings).</p>`}
+  settle(lintEl, findings.length);
+  lintEl.innerHTML = `${zoneHead("tasks", "The record lint", { count: findings.length })}
+    ${findings.length ? "" : `<p class="meta">Nothing flagged — the sweep runs weekly (☰ → Settings).</p>`}
     ${findings.map((f) => `
       <div class="card tend-card" data-lint="${esc(f.id)}">
         <span class="kind">${esc(LINT_LABEL[f.kind] || f.kind)} · ${esc(f.created_at.slice(0, 10))}</span>
@@ -2986,7 +3004,7 @@ async function renderTend() {
         button.disabled = true;
         await apiPost(`/v1/lint/${card.dataset.lint}/resolve`,
           { actor: "human:dashboard", resolution: button.dataset.act });
-        card.remove();
+        answered(card);
         refreshChips();
       };
     });
@@ -2997,9 +3015,10 @@ async function renderTend() {
   const props = selfmodel.propositions || [];
   const proposed = props.filter((p) => p.status === "proposed");
   const confirmed = props.filter((p) => p.status === "confirmed");
+  // A guess about you is a question; it joins the others until it's answered.
+  if (proposed.length) zonesEl.append(selfmodelEl);
   selfmodelEl.innerHTML = `
-    <div class="section-title" style="margin-top:var(--s6)">who you are
-      ${proposed.length ? `<span class="statchip">${proposed.length} proposed</span>` : ""}</div>
+    ${zoneHead("people", "Who you are", { count: proposed.length ? `${proposed.length} proposed` : 0 })}
     ${proposed.map((p) => `
       <div class="card tend-card" data-prop="${esc(p.id)}">
         <span class="kind">${esc(p.sphere)} · ${esc(p.kind)} · ${p.origin === "inferred"
@@ -3035,7 +3054,7 @@ async function renderTend() {
         const edited = card.querySelector(".prop-text")?.textContent.trim();
         if (button.dataset.act === "confirm" && edited) body.text = edited;
         await apiPost(`/v1/selfmodel/${card.dataset.prop}/resolve`, body);
-        card.remove();
+        answered(card);
         refreshChips();
       };
     });
@@ -3055,10 +3074,9 @@ async function renderTend() {
   /* — opportunities: seeking × new episodes — */
   const oppsEl = document.getElementById("tend-opportunities");
   const opps = opportunities.opportunities || [];
-  oppsEl.innerHTML = `
-    <div class="section-title" style="margin-top:var(--s6)">opportunities
-      ${opps.length ? `<span class="statchip">${opps.length}</span>` : ""}</div>
-    ${opps.length ? "" : `<p class="meta" style="color:var(--ink-faint)">nothing matches what you're seeking — declare a “seeking” above to start the watch.</p>`}
+  settle(oppsEl, opps.length);
+  oppsEl.innerHTML = `${zoneHead("projects", "Opportunities", { count: opps.length })}
+    ${opps.length ? "" : `<p class="meta">Nothing matches what you're seeking. Declare a “seeking” under Who you are to start the watch.</p>`}
     ${opps.map((o) => `
       <div class="card tend-card" data-opp="${esc(o.id)}">
         <span class="kind">seeking: ${esc(o.seeking_text)}</span>
@@ -3076,7 +3094,7 @@ async function renderTend() {
         button.disabled = true;
         await apiPost(`/v1/opportunities/${card.dataset.opp}/resolve`,
           { actor: "human:dashboard", action: button.dataset.act });
-        card.remove();
+        answered(card);
         refreshChips();
       };
     });
@@ -3085,14 +3103,14 @@ async function renderTend() {
   const intentsEl = document.getElementById("tend-intents");
   const paintIntents = (list) => {
     intentsEl.innerHTML = `
-      <div class="section-title" style="margin-top:var(--s6)">standing watches</div>
+      ${zoneHead("watch", "Standing watches", { count: list.length })}
       <div class="searchbar">
         <input id="intent-name" placeholder="name (e.g. fusion-news)" style="flex:0.6">
         <input id="intent-query" placeholder="watch for… (FTS query)">
         <button class="btn" id="intent-add">watch</button>
       </div>
       ${list.map((intent) => `
-        <div class="card tend-card">
+        <div class="card tend-card watch-row">
           <div class="tend-pair"><b>${esc(intent.name)}</b>
             <span class="mono meta">${esc(intent.query)}</span>
             ${intent.unseen_matches ? `<span class="statchip" style="color:var(--accent)">${intent.unseen_matches} new</span>` : ""}

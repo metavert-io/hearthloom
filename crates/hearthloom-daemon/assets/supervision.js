@@ -32,26 +32,60 @@ export function decisionLine(i) {
   return `${i.from} → ${i.to}: allow a message`;
 }
 
+// One mark per idea, the same on Desk, Agents and Tend.
+const MARKS = {
+  decide: `<circle cx="12" cy="12" r="9"/><path d="M12 7v6M12 16.5v.01"/>`,
+  tasks: `<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 12.5l2.7 2.7L16 9.5"/>`,
+  agents: `<rect x="4.5" y="8" width="15" height="11" rx="3"/><path d="M12 8V4.5M9 13v1M15 13v1"/>`,
+  projects: `<path d="M3.5 7a2 2 0 0 1 2-2h4l2 2.5h7a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>`,
+  notes: `<path d="M6 3.5h8.5L19 8v12.5H6zM14 3.5V8.5h5M9 13h7M9 16.5h5"/>`,
+  people: `<circle cx="9" cy="9" r="3.5"/><path d="M3 19.5c.4-3.500 2.700-5.500 6-5.500s5.600 2 6 5.500M16 6a3.200 3.200 0 0 1 0 6.200M18 14.800c1.800.8 2.800 2.500 3 4.700"/>`,
+  watch: `<path d="M2.500 12S6 5.500 12 5.500 21.500 12 21.500 12 18 18.500 12 18.500 2.500 12 2.500 12z"/><circle cx="12" cy="12" r="2.700"/>`,
+};
+
+// The heading of a zone: mark, name, how many, and the way to the rest.
+export function zoneHead(kind, title, { count = 0, href = "", link = "" } = {}) {
+  return `<header class="zone-head"><h2 class="section-title"><svg class="zone-mark" viewBox="0 0 24 24" aria-hidden="true">${
+    MARKS[kind]}</svg>${esc(title)}${count ? ` <span class="zone-count">${esc(count)}</span>` : ""}</h2>${
+    href ? `<a class="section-link" href="${esc(href)}">${esc(link)}</a>` : ""}</header>`;
+}
+
+// The same facts as decisionLine, in parts, so like lines up with like.
+function decisionParts(i) {
+  if (i.kind === "approval") return [i.agent, i.what, i.summary];
+  if (i.kind === "check") return [i.agent, "check a result", i.summary];
+  if (i.kind === "held_entry") return [i.writer, "board entry", `Allow an entry on ${i.board}`];
+  if (i.kind === "proposal") return [i.writer, "proposed post", `Answer a proposed post on ${i.board}`];
+  return [i.from, "message", `Allow a message to ${i.to}`];
+}
+
 export function decisions(digest, checks, limit = 3) {
   const items = decisionItems(digest, checks);
   const total = Number(digest.counts?.needs_you || 0) + ownerChecks(checks).length;
   const shown = items.slice(0, limit);
-  if (!total) return `<p class="meta">Nothing is waiting for you.</p>`;
-  return `<h2 class="section-title">Needs your decision</h2>
-    <ul class="summary-list">${shown.map((i) => `<li><a href="${esc(i.kind === "held_entry" || i.kind === "proposal"
-      ? i.link : "#/agents/decisions")}">${esc(preview(decisionLine(i), 120))}</a></li>`).join("")}</ul>
-    <a class="section-link" href="#/agents/decisions">${total > shown.length
-      ? `${total - shown.length} more · ` : ""}All decisions</a>`;
+  if (!total) return `<p class="zone-clear">Nothing is waiting for you.</p>`;
+  return `${zoneHead("decide", "Needs your decision", { count: total, href: "#/agents/decisions", link: "All decisions" })}
+    <ul class="summary-list">${shown.map((i) => {
+      const [who, what, text] = decisionParts(i);
+      return `<li><a class="decision-row" href="${esc(i.kind === "held_entry" || i.kind === "proposal"
+        ? i.link : "#/agents/decisions")}"><b>${esc(preview(who, 40))}</b><span class="decision-text">${esc(preview(text, 120))}</span>
+        <span class="zone-tag">${esc(preview(what, 40))}</span></a></li>`;
+    }).join("")}</ul>`;
 }
 
 export function changed(digest, limit = 2) {
   const items = (digest.moved || []).slice(0, limit);
-  return `<h2 class="section-title">Since you last looked</h2>
-    <ul class="summary-list">${items.map((i) => `<li><a href="${esc(i.link?.startsWith("#/agents")
-      ? "#/agents/runs" : i.link || "#/agents/runs")}">${esc(preview(i.kind === "thread"
-        ? `Thread settled: ${i.summary?.title || (i.between || []).join(" and ")}`
-        : `${i.agent} ${i.status === "failed" ? "couldn't finish" : "finished"}: ${i.report?.title || i.request}`, 120))}</a></li>`).join("")}</ul>
-    ${items.length ? "" : `<p class="meta">No new results.</p>`}
-    <a class="section-link" href="#/desk/updates">All updates${digest.counts?.moved > items.length
-      ? ` · ${digest.counts.moved - items.length} more` : ""}</a>`;
+  const row = (i) => i.kind === "thread"
+    ? ["Thread settled", "", i.summary?.title || (i.between || []).join(" and ")]
+    : [i.agent, i.status === "failed" ? "couldn't finish" : "finished", i.report?.title || i.request];
+  return `${zoneHead("agents", "Since you last looked", { count: Math.max(Number(digest.counts?.moved || 0), items.length),
+      href: "#/desk/updates", link: "All updates" })}
+    <ul class="summary-list">${items.map((i) => {
+      const [who, state, text] = row(i);
+      return `<li><a class="update-row" href="${esc(i.link?.startsWith("#/agents")
+        ? "#/agents/runs" : i.link || "#/agents/runs")}"><span class="meta">${esc(preview(who, 40))}${
+        state ? ` <span class="${i.status === "failed" ? "state-bad" : "state-ok"}">${state}</span>` : ""}</span>
+        <span>${esc(preview(text, 120))}</span></a></li>`;
+    }).join("")}</ul>
+    ${items.length ? "" : `<p class="meta">No new results.</p>`}`;
 }
