@@ -697,6 +697,16 @@ content the user did not write.
 The design deliberately stops at one level of sub-calls; the reasoning
 is in the design log 2026-10-05.
 
+**Restricted Ask.** A key limited by compartments, or bound to an agent
+(a connected app), may hold the Ask grant; its asks run restricted. The
+mode is decided from the access the middleware resolved for the request.
+Only `search`, `recall`, `traverse` and `read_episode` run, all through
+the store's filtered readers. The system prompt is fixed text holding
+nothing of the record. Every result and every citation is checked again
+under the request's access, and the ask never hands work on. Its asker is
+the server's name for the key (`agent:<id>`), and it continues only its
+own conversations.
+
 **Ask as coordinator** (`daemon/agents/coordinator.rs`). Three read
 handles let Ask find the owner's agents, see what they are doing and read
 the boards they work on — few handles with arguments, never one per
@@ -810,7 +820,7 @@ Three rules sit above the lock state:
   filter rides in the same thread-local read scope as the viewer;
   episode reads apply all three kinds (`Store::episode_guard`), rows that
   carry only a life area (entities, notes, tasks, edges) apply the areas
-  alone, and raw SQL and Ask are refused under it.
+  alone, and raw SQL is refused under it; Ask runs restricted (below).
 - **OAuth for MCP clients** (v84, daemon `oauth.rs`, core
   `store/oauth.rs`): a node with a public https address runs a small
   OAuth 2.1 authorization server so apps that can't hold a key (ChatGPT)

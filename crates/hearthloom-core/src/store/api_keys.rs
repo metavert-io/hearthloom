@@ -128,8 +128,12 @@ impl KeyGrants {
 
     /// Is this key's reach into the record narrowed by compartments (its
     /// areas, its compartments, or the clearance of the agent it belongs
-    /// to)? Such a key never runs Ask: Ask's tools read through raw SQL
-    /// and a thread pool the filter doesn't cover.
+    /// to)? Such a key's Ask runs RESTRICTED (daemon `rlm.rs`, `AskReach`):
+    /// only the handles that read through the store's filtered readers, a
+    /// fixed prompt with nothing of the record in it, every result checked
+    /// again under the request's access — never raw SQL, `map`, a mount or a
+    /// friend. The daemon decides that from the access the middleware
+    /// resolved for the request, never from these grants alone.
     pub fn limited(&self) -> bool {
         self.areas.is_some() || self.compartments.is_some() || self.agent.is_some()
     }
@@ -142,8 +146,10 @@ impl KeyGrants {
     }
 
     /// Refuse a grant set that can't be honoured: an unknown or empty
-    /// area list, or an area limit combined with Ask (Ask's tools read
-    /// through raw SQL and a thread pool the area filter doesn't cover).
+    /// area list, an own-device key with nothing to write, a malformed
+    /// agent id, or two limits on one key. Ask may go with a limit (the
+    /// areas, the compartments, an agent's clearance): such a key's Ask
+    /// runs restricted to what it may read (`limited`).
     pub fn validate(&self) -> Result<()> {
         if self.own_device && !self.capture && !self.tasks.can_write() && !self.notes.can_write() {
             return Err(anyhow!(
@@ -155,11 +161,6 @@ impl KeyGrants {
             if !super::clearance::agent_id_shaped(agent) {
                 return Err(anyhow!("{agent:?} isn't an agent id"));
             }
-        }
-        if self.ask && self.limited() {
-            return Err(anyhow!(
-                "an area-limited key can't use Ask — drop the area limit or the Ask grant"
-            ));
         }
         // one limit per key: an agent's key reads under the agent's
         // clearance, which is where its compartments are set
@@ -264,14 +265,18 @@ impl KeyGrants {
         }
         if path == "/mcp" {
             // Tool-level checks (and the vault rule for its read tools)
-            // live in mcp.rs — the endpoint itself needs any data grant.
+            // live in mcp.rs — the endpoint itself needs any data grant,
+            // or Ask (its `ask` tool).
             let any = self.tasks != Access::None
                 || self.notes != Access::None
-                || self.memory != Access::None;
+                || self.memory != Access::None
+                || self.ask;
             return allow(any, false);
         }
         if path == "/v1/query" || path == "/v1/query/stream" {
-            return if self.ask && !self.limited() {
+            // a limited key's ask runs restricted (`limited`): the daemon
+            // routes it there from the request's resolved access
+            return if self.ask {
                 GrantVerdict::Allowed {
                     reads: true,
                     is_ask: true,
@@ -966,15 +971,37 @@ mod tests {
             };
             assert!(g.validate().is_err());
         }
-        // Ask and an area limit don't combine — at mint, at request, and
-        // (for a row written some other way) at the route table.
+        // Ask goes with a limit: its ask runs restricted (daemon rlm.rs) —
+        // at mint, at request and at the route table alike
         let ask = KeyGrants {
             ask: true,
             areas: areas(&["work"]),
             ..Default::default()
         };
-        assert!(ask.validate().is_err());
-        assert_eq!(ask.permits("POST", "/v1/query"), GrantVerdict::Denied);
+        assert!(ask.validate().is_ok());
+        assert_eq!(
+            ask.permits("POST", "/v1/query"),
+            GrantVerdict::Allowed {
+                reads: true,
+                is_ask: true
+            }
+        );
+        for limited in [
+            KeyGrants {
+                ask: true,
+                compartments: areas(&["source:substack"]),
+                ..Default::default()
+            },
+            KeyGrants {
+                ask: true,
+                memory: Access::Read,
+                agent: Some("ag_hand".into()),
+                ..Default::default()
+            },
+        ] {
+            assert!(limited.validate().is_ok(), "{limited:?}");
+            assert!(limited.limited());
+        }
         // a key bound to an agent takes its limit from the agent's
         // clearance, never a second one of its own
         for limit in [
@@ -1004,8 +1031,8 @@ mod tests {
         let actor = Actor::new("human:test");
         assert!(store
             .create_api_key_scoped(&actor, "a", &[], None, Some(&ask))
-            .is_err());
-        assert!(store.key_request_create("a", &ask, None).is_err());
+            .is_ok());
+        assert!(store.key_request_create("a", &ask, None).is_ok());
         // The limit survives the round trip through the grants column.
         let (_, secret) = store
             .create_api_key_scoped(&actor, "work-agent", &[], None, Some(&ok))

@@ -1422,6 +1422,37 @@ the design log 2026-07-14.
   them (`agentChecker`). Ask
   never writes on a board or messages an agent; the plan's progress is the
   agents' own entries.
+  (h) A RESTRICTED ASK (`rlm.rs::AskReach::Restricted`) for every request
+  that reads under a compartment filter or by an agent's key — decided
+  from the `KeyAccess` the middleware resolved
+  (`clearance::reads_restricted`, `http::run_ask`), never from the
+  request; a `Full` ask under a filter is refused (`run_query_with`). It
+  keeps ONLY `RESTRICTED_HANDLES` (search, recall, traverse,
+  read_episode — each reading through `episode_guard`/`scope_guard`/
+  `scope_hider` only, in the request's read scope via
+  `scoped::spawn_blocking`; search without its live-notes leg,
+  read_episode without the provenance line); any other handle is refused
+  before it runs and recorded as a `refused` step, never as a read. Its
+  system prompt is the fixed `RESTRICTED_SYSTEM_PROMPT` — nothing of the
+  record (no BRAIN.md, inventory, virtual, network or agents section).
+  Every result is checked again under the access
+  (`clearance::refused_reads`, MCP's backstop, per item: what fails is
+  dropped and logged) and so is every citation (`readable_citations`). It
+  never delegates. The asker is the server's: `agent:<id>` for an agent's
+  key, `agent:key:<name>` otherwise (`asker_of`); it continues only a
+  conversation EVERY turn of which it asked (`ask_thread_askers`, past
+  the vault guard), and an earlier turn that read what it may no longer
+  read replays without its answer (`turn_still_readable`). An agent's key
+  that read outside text through Ask taints its running tasks
+  (`agents::taint_from_ask`). A new handle joins `RESTRICTED_HANDLES` only
+  after every store read it makes is shown to go through the guards. MCP's
+  `ask` tool (`mcp_ask.rs`, `{question, thread?}` → `{answer, citations:
+  [{id, title}], thread}`) goes through the same `http::run_ask`, held to
+  `rlm::AskLimits::mcp` (`MCP_ASK_SECONDS`, `MCP_ASK_ROUNDS`: clients drop
+  a tool call after about a minute); listed only for a key whose grants
+  include Ask, or the owner, on a node with an AI provider, and refused as
+  unknown to anyone it isn't listed for (a node with no provider says so).
+  Its daily cap is counted there (`/mcp` skips the middleware's).
 - **AN ASK CONVERSATION IS PRIVATE AS A WHOLE (Jon 2026-10-06).** One
   turn asked with the vault open seals every turn of its thread:
   `ask_start` stamps `sensitive` across the thread, and EVERY ask_log
@@ -3108,9 +3139,9 @@ the design log 2026-07-14.
   test) — the enforcement points stay. Work a request hands to another
   thread keeps the filter only through
   `crate::scoped::{spawn_blocking, spawn}`, and reads must go through
-  the guards, never a hand-written `!= 'private'`. That is why Ask is
-  refused to these keys (`KeyGrants::validate`/`limited`) and `read_query`
-  errors under a filter. Before adding a GET to the scoped-key table,
+  the guards, never a hand-written `!= 'private'`. That is why such a
+  key's Ask runs RESTRICTED (Ask invariant (h)) and `read_query` errors
+  under a filter. Before adding a GET to the scoped-key table,
   check both; see `test_area_filter_limits_read_surfaces` and
   `test_compartments_filter_by_area_source_and_project_across_threads`.
 - **`custom` endpoint + per-tier routes are NODE-LOCAL** (`llm.custom.

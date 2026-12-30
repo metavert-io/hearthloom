@@ -276,6 +276,13 @@ pub fn not_the_owners_request() -> bool {
     boards_hidden()
 }
 
+/// Is a compartment filter (an area-limited key's areas, a key's
+/// compartments, an agent's clearance) narrowing reads on this thread? Ask
+/// runs restricted under one (daemon `rlm.rs`), whatever else it was told.
+pub fn reads_under_compartments() -> bool {
+    compartments::current_compartments().is_some()
+}
+
 /// Restores the previous viewer when dropped.
 pub struct ViewerGuard {
     previous: Option<String>,

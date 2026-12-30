@@ -8,6 +8,8 @@
 mod agents;
 pub mod apm;
 mod archives_place;
+#[cfg(test)]
+mod ask_restricted_tests;
 mod budget;
 mod bus;
 mod child_env;
@@ -38,6 +40,7 @@ mod mailboxes;
 mod mbox_index;
 mod mbox_text;
 mod mcp;
+mod mcp_ask;
 mod mdvault;
 mod monitor;
 mod network_keys;

@@ -2192,6 +2192,35 @@ pub fn taint_from_record_read(state: &AppState, key_id: &str, tool: &str, result
     }
 }
 
+/// An agent's key asking Hearthloom (a restricted ask, `http::run_ask`):
+/// when the ask read words the owner didn't write (`why`, Ask's own taint
+/// rule), its answer carries them to the agent, so the agent's running
+/// tasks are tainted as by an MCP read (`taint_from_record_read`), with
+/// the ask's taint labels.
+pub fn taint_from_ask(
+    state: &AppState,
+    agent_id: &str,
+    why: &str,
+    labels: &[hearthloom_core::store::ContentLabel],
+) {
+    let tasks = state
+        .store
+        .running_agent_tasks(agent_id)
+        .unwrap_or_default();
+    for task in tasks {
+        if labels.is_empty() {
+            let label = hearthloom_core::store::ContentLabel::unlabeled(why, true);
+            let _ = state.store.taint_agent_task(&task, why, Some(&label));
+        }
+        for label in labels {
+            let _ = state.store.taint_agent_task(&task, why, Some(label));
+        }
+        let _ = state
+            .store
+            .add_agent_task_input(&task, why, "mcp__hearthloom__ask");
+    }
+}
+
 /// Note what an agent's key wrote on the tasks its agent is running (a
 /// proposal, a committed note or task), so provenance can name the task.
 pub fn record_agent_output(state: &AppState, key_id: &str, kind: &str, written: &str) {

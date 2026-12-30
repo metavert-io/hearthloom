@@ -318,6 +318,77 @@ pub fn check_read(
     })
 }
 
+/// Does a request with this access read RESTRICTED (Ask, `rlm::AskReach`):
+/// by an agent's key (whatever its clearance), or under a compartment
+/// filter? A refused access is restricted too (it reads nothing).
+pub fn reads_restricted(access: &KeyAccess) -> bool {
+    access.agent.is_some() || !matches!(access.reads, KeyReads::Unlimited)
+}
+
+/// ASK'S BACKSTOP for a restricted ask (`rlm.rs`, the twin of MCP's
+/// `check_read`): of the memories (`episodes`) and graph entities
+/// (`entities`) a handle read, those the flow check refuses under the
+/// access the middleware resolved for this request — an agent's key under
+/// its clearance as the key reads it, any other limited key under its own
+/// compartments. The handle drops them before the model sees anything; a
+/// refusal here means a read path lacks its guard, so it is logged. Fails
+/// closed: an id with no label read back is refused, and labels that can't
+/// be read at all refuse the whole read (`Err`).
+pub fn refused_reads(
+    state: &AppState,
+    access: &KeyAccess,
+    episodes: &[String],
+    entities: &[String],
+) -> std::result::Result<std::collections::BTreeSet<String>, String> {
+    if let KeyReads::Refused(why) = &access.reads {
+        return Err(why.clone());
+    }
+    let mut refused = std::collections::BTreeSet::new();
+    if episodes.is_empty() && entities.is_empty() {
+        return Ok(refused);
+    }
+    let unchecked = |_| "what this read returned couldn't be checked".to_string();
+    let mut labels = state.store.episode_labels(episodes).map_err(unchecked)?;
+    labels.extend(state.store.entity_labels(entities).map_err(unchecked)?);
+    // who the flow check reads for: the agent, or a key that is no agent's
+    let reader = access.agent.as_deref().unwrap_or("key");
+    let resolved = resolved_for_key(reader, &access.reads);
+    let mut labelled = std::collections::BTreeSet::new();
+    for label in &labels {
+        let Some(id) = &label.id else { continue };
+        labelled.insert(id.clone());
+        if let Err(why) = flow_check(std::slice::from_ref(label), &resolved, Channel::Read) {
+            tracing::warn!("{reader}: an ask read what its access refuses ({why})");
+            refused.insert(id.clone());
+        }
+    }
+    for id in episodes.iter().chain(entities) {
+        if !labelled.contains(id) {
+            refused.insert(id.clone());
+        }
+    }
+    Ok(refused)
+}
+
+/// May an earlier turn of a restricted asker's conversation be replayed to
+/// it now? Only when every memory and entity that turn read is one this
+/// request may still read (a clearance narrowed since, a memory moved into
+/// the vault): its answer can quote them. What carries no id (graph names,
+/// a raw query an unrestricted turn ran) is judged by the read paths that
+/// showed it. Fails closed.
+pub fn turn_still_readable(state: &AppState, access: &KeyAccess, transcript: &Value) -> bool {
+    let labels = transcript_reads(state, transcript, true);
+    let (mut episodes, mut entities) = (Vec::new(), Vec::new());
+    for label in &labels {
+        match (label.kind.as_str(), &label.id) {
+            ("entity", Some(id)) => entities.push(id.clone()),
+            (_, Some(id)) if id.starts_with("ep_") => episodes.push(id.clone()),
+            _ => {}
+        }
+    }
+    refused_reads(state, access, &episodes, &entities).is_ok_and(|refused| refused.is_empty())
+}
+
 /* ————— briefs ————— */
 
 /// What an ask read and said, for the brief check: the owner's own words
