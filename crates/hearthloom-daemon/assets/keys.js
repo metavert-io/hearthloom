@@ -149,7 +149,7 @@ export async function mount(view, helpers) {
         <div style="display:flex;flex-wrap:wrap;gap:var(--s4);margin:var(--s3) 0" title="what it may read; private is never included">
           <span class="meta">reads from</span>
           ${AREAS.map((a) => `<label class="meta"><input type="checkbox" class="sk-area" value="${a}" checked> ${a}</label>`).join("")}
-          <span class="meta" id="sk-area-note" hidden>Ask isn't available to an area-limited key</span>
+          <span class="meta" id="sk-area-note" hidden>its Ask reads only these areas, with search, recall, traverse and memory reads</span>
         </div>
         <button class="btn" id="sk-create">mint scoped key</button>
       </div>
@@ -208,11 +208,9 @@ export async function mount(view, helpers) {
     const pickedAreas = () => [...view.querySelectorAll(".sk-area:checked")].map((c) => c.value);
     const syncAreas = () => {
       const limited = pickedAreas().length < AREAS.length;
-      const ask = view.querySelector("#sk-ask");
-      if (limited) ask.checked = false;
-      ask.disabled = limited;
-      view.querySelector("#sk-area-note").hidden = !limited;
+      view.querySelector("#sk-area-note").hidden = !(limited && view.querySelector("#sk-ask").checked);
     };
+    view.querySelector("#sk-ask").addEventListener("change", syncAreas);
     view.querySelectorAll(".sk-area").forEach((c) => { c.onchange = syncAreas; });
     view.querySelector("#sk-create").onclick = async () => {
       const name = view.querySelector("#sk-name").value.trim();

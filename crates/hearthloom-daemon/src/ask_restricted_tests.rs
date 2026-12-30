@@ -1,0 +1,538 @@
+//! Ask for a key limited by compartments or bound to an agent: RESTRICTED
+//! MODE (rlm.rs `AskReach::Restricted`), end to end through the router —
+//! what the model is shown, which handles run, whose conversation it may
+//! carry on — and the owner's and an unlimited key's Ask, unchanged.
+
+use std::sync::{Arc, Mutex};
+
+use axum::http::StatusCode;
+use hearthloom_core::ingest::{EpisodeDraft, IngestBatch};
+use hearthloom_core::provider::{Completion, LlmProvider, Stop, Tier, Usage};
+use hearthloom_core::store::{Access, Actor, AgentIn, Clearance, KeyGrants, ReadScope};
+use hearthloom_core::time::{EventTime, TimeUncertainty};
+use hearthloom_core::{Home, Store};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+use crate::agents::clearance::{KeyAccess, KeyReads};
+use crate::rlm::{AskLimits, AskReach, RESTRICTED_SYSTEM_PROMPT};
+use crate::AppState;
+
+/// A provider that answers from a script and keeps every (system, prompt)
+/// it was sent.
+#[derive(Default)]
+struct Script {
+    replies: Mutex<std::collections::VecDeque<String>>,
+    seen: Mutex<Vec<(String, String)>>,
+}
+
+impl Script {
+    fn queue(&self, replies: &[Value]) {
+        let mut queued = self.replies.lock().unwrap();
+        queued.clear();
+        queued.extend(replies.iter().map(|r| r.to_string()));
+    }
+    fn seen_since(&self, from: usize) -> Vec<(String, String)> {
+        self.seen.lock().unwrap()[from..].to_vec()
+    }
+    fn seen_len(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for Script {
+    fn name(&self) -> &str {
+        "scripted"
+    }
+    fn available(&self) -> bool {
+        true
+    }
+    async fn complete(
+        &self,
+        _tier: Tier,
+        system: &str,
+        prompt: &str,
+        _max: u32,
+    ) -> anyhow::Result<Completion> {
+        self.seen
+            .lock()
+            .unwrap()
+            .push((system.to_string(), prompt.to_string()));
+        let text = self
+            .replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| json!({"answer": "done", "citations": []}).to_string());
+        Ok(Completion {
+            text,
+            model: "scripted-1".into(),
+            usage: Some(Usage {
+                input_tokens: 10,
+                output_tokens: 5,
+                ..Default::default()
+            }),
+            stop: Stop::End,
+        })
+    }
+    fn model_for(&self, _tier: Tier) -> &str {
+        "scripted-1"
+    }
+    async fn validate_model(&self, _model: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Invented words, one memory per life area (and one in the vault), all
+/// about the same thing so one search finds them all.
+const WORK_TEXT: &str = "quayside ledger: the berth contract renews in march";
+const PERSONAL_TEXT: &str = "quayside ledger: my sister borrowed the kayak";
+const VAULT_TEXT: &str = "quayside ledger: the clinic results came back";
+const BRAIN_MARK: &str = "LANTERN-OWL self-model line";
+
+fn draft(source_ref: &str, body: &str, scope: &str) -> EpisodeDraft {
+    EpisodeDraft {
+        source: "fieldnotes".into(),
+        source_ref: source_ref.into(),
+        kind: "note".into(),
+        title: format!("quayside {source_ref}"),
+        body: body.into(),
+        event_time: EventTime::parse_rfc3339("2026-11-02T10:00:00Z", TimeUncertainty::Exact)
+            .unwrap(),
+        trust: "self".into(),
+        scope: Some(scope.into()),
+        entities: vec![],
+        edges: vec![],
+    }
+}
+
+struct World {
+    state: AppState,
+    script: Arc<Script>,
+    work: String,
+    personal: String,
+    vaulted: String,
+    _tmp: tempfile::TempDir,
+}
+
+fn world() -> World {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = Home::at(tmp.path());
+    home.init().unwrap();
+    let store = Store::open(&home.db_path()).unwrap();
+    store
+        .apply_batch(
+            &home,
+            &IngestBatch {
+                actor: "adapter:test".into(),
+                session_id: None,
+                episodes: vec![
+                    draft("w1", WORK_TEXT, "work"),
+                    draft("p1", PERSONAL_TEXT, "personal"),
+                    draft("v1", VAULT_TEXT, "private"),
+                ],
+            },
+        )
+        .unwrap();
+    std::fs::write(
+        home.brain_index_path(),
+        format!("# BRAIN\n\n## Self-model\n{BRAIN_MARK}\n"),
+    )
+    .unwrap();
+    let script = Arc::new(Script::default());
+    let state = AppState {
+        store: Arc::new(store),
+        home,
+        embedder: None,
+        llm: Some(script.clone()),
+        auth_locked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        bus: Default::default(),
+        killswitch: Default::default(),
+        running: Default::default(),
+    };
+    let id = |r: &str| hearthloom_core::ids::episode_id("fieldnotes", r);
+    World {
+        state,
+        script,
+        work: id("w1"),
+        personal: id("p1"),
+        vaulted: id("v1"),
+        _tmp: tmp,
+    }
+}
+
+fn owner() -> Actor {
+    Actor::new("human:dashboard")
+}
+
+/// An agent cleared for `area:work` only, and its key (Ask granted).
+fn work_agent(state: &AppState) -> (String, String) {
+    let agent = state
+        .store
+        .save_agent(
+            &owner(),
+            None,
+            &AgentIn {
+                name: "Quill".into(),
+                harness: "claude_code".into(),
+                config: json!({}),
+                enabled: Some(true),
+            },
+        )
+        .unwrap();
+    let clearance =
+        Clearance::check(&json!({"memory": "compartments", "compartments": ["area:work"]}))
+            .unwrap();
+    crate::agents::clearance::set_clearance(state, &agent.id, &clearance, &owner()).unwrap();
+    let grants = KeyGrants {
+        memory: Access::Read,
+        ask: true,
+        agent: Some(agent.id.clone()),
+        ..Default::default()
+    };
+    grants
+        .validate()
+        .expect("Ask goes with an agent binding now");
+    let (row, secret) = state
+        .store
+        .create_api_key_scoped(&owner(), "agent:Quill", &[], None, Some(&grants))
+        .unwrap();
+    state
+        .store
+        .set_agent_credentials(&agent.id, Some(&row.id), None)
+        .unwrap();
+    (agent.id, secret)
+}
+
+fn key(state: &AppState, name: &str, grants: KeyGrants) -> String {
+    grants.validate().unwrap();
+    state
+        .store
+        .create_api_key_scoped(&owner(), name, &[], None, Some(&grants))
+        .unwrap()
+        .1
+}
+
+async fn ask(state: &AppState, secret: &str, body: Value) -> (StatusCode, Value) {
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/query")
+        .header("authorization", format!("Bearer {secret}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(body.to_string()))
+        .unwrap();
+    let res = crate::http::router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&bytes)})),
+    )
+}
+
+/// What a restricted ask tries, round by round: every handle it has, the
+/// memories outside its compartments and in the vault by id, and every
+/// handle it doesn't have.
+fn probing_script(w: &World) -> Vec<Value> {
+    vec![
+        json!({"calls": [
+            {"tool": "search", "args": {"query": "quayside ledger"}},
+            {"tool": "read_episode", "args": {"id": w.personal}},
+            {"tool": "read_episode", "args": {"id": w.vaulted}},
+            {"tool": "recall", "args": {"date": "2026-11-02"}},
+        ]}),
+        json!({"calls": [
+            {"tool": "sql", "args": {"query": "SELECT title FROM episodes WHERE superseded_by IS NULL"}},
+            {"tool": "map", "args": {"sql": "SELECT id, title FROM episodes WHERE superseded_by IS NULL", "instruction": "x"}},
+            {"tool": "vfetch", "args": {"source": "papers", "path": "a.txt"}},
+            {"tool": "llm_usage", "args": {}},
+        ]}),
+        json!({"calls": [
+            {"tool": "agents", "args": {}},
+            {"tool": "recipes", "args": {}},
+            {"tool": "nsearch", "args": {"friend": "ann", "query": "x"}},
+            {"tool": "traverse", "args": {"start": "quayside"}},
+        ]}),
+        json!({"answer": "The berth contract renews in March.", "citations": [w.work, w.personal]}),
+    ]
+}
+
+/// RESTRICTED MODE SHOWS THE MODEL ONLY WHAT THE KEY MAY READ: a fixed
+/// prompt with no BRAIN.md and no inventory, the pre-search and every
+/// handle under the key's compartments, nothing from the vault, and no
+/// handle that reads outside the filter offered or run — for an agent's key
+/// and for an area-limited key alike. Its asker is the one the server names.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_restricted_ask_shows_the_model_only_what_the_key_may_read() {
+    let w = world();
+    let (agent_id, agent_key) = work_agent(&w.state);
+    let area_key = key(
+        &w.state,
+        "work-reader",
+        KeyGrants {
+            memory: Access::Read,
+            ask: true,
+            areas: Some(vec!["work".into()]),
+            ..Default::default()
+        },
+    );
+    for (secret, asker) in [
+        (agent_key, format!("agent:{agent_id}")),
+        (area_key, "agent:key:work-reader".to_string()),
+    ] {
+        w.script.queue(&probing_script(&w));
+        let from = w.script.seen_len();
+        let (status, body) = ask(
+            &w.state,
+            &secret,
+            json!({"question": "what does the quayside ledger say?", "actor": "human:dashboard"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["restricted"], true, "{body}");
+        let seen = w.script.seen_since(from);
+        assert!(!seen.is_empty());
+        for (system, prompt) in &seen {
+            assert_eq!(
+                system, RESTRICTED_SYSTEM_PROMPT,
+                "a fixed, byte-stable prompt"
+            );
+            assert!(!system.contains(BRAIN_MARK) && !system.contains("Episode inventory"));
+            assert!(!prompt.contains("kayak"), "another compartment: {prompt}");
+            assert!(!prompt.contains("clinic"), "the vault: {prompt}");
+            assert!(!prompt.contains(BRAIN_MARK));
+        }
+        let last = &seen.last().unwrap().1;
+        assert!(
+            last.contains("berth contract"),
+            "its own compartment: {last}"
+        );
+        assert!(
+            last.contains("[pre-search]"),
+            "the pre-search ran, filtered"
+        );
+        // the handles it doesn't have were refused and never ran
+        let steps = body["transcript"].as_array().unwrap();
+        let ran: Vec<&str> = steps
+            .iter()
+            .filter(|s| s["kind"] == "tool" || s["kind"] == "seed")
+            .filter_map(|s| s["tool"].as_str())
+            .collect();
+        for tool in ran.iter() {
+            assert!(
+                crate::rlm::RESTRICTED_HANDLES.contains(tool),
+                "{tool} ran in restricted mode"
+            );
+        }
+        let refused: Vec<&str> = steps
+            .iter()
+            .filter(|s| s["kind"] == "refused")
+            .filter_map(|s| s["tool"].as_str())
+            .collect();
+        for tool in [
+            "sql",
+            "map",
+            "vfetch",
+            "llm_usage",
+            "agents",
+            "recipes",
+            "nsearch",
+        ] {
+            assert!(refused.contains(&tool), "{tool} not refused: {refused:?}");
+        }
+        assert!(last.contains("that tool isn't available to this asker"));
+        // a memory it can't read never counts as evidence
+        let citations: Vec<&str> = body["citations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(citations, [w.work.as_str()], "{body}");
+        let ask_id = body["ask_id"].as_str().unwrap();
+        assert_eq!(
+            w.state.store.ask_asked_by(ask_id).unwrap().as_deref(),
+            Some(asker.as_str()),
+            "named by the server, never the claimed actor"
+        );
+        assert!(body["task"].is_null());
+    }
+}
+
+/// A restricted asker carries on only a conversation it asked every turn
+/// of: not the owner's, not another key's — its own, yes.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_thread_is_carried_on_only_by_its_own_asker() {
+    let w = world();
+    let (_, agent_key) = work_agent(&w.state);
+    let other = key(
+        &w.state,
+        "other-reader",
+        KeyGrants {
+            memory: Access::Read,
+            ask: true,
+            areas: Some(vec!["work".into()]),
+            ..Default::default()
+        },
+    );
+    let (_, admin) = w
+        .state
+        .store
+        .create_api_key(&owner(), "cli", &["admin".into()], None)
+        .unwrap();
+    let answer = json!({"answer": "Noted.", "citations": []});
+    // the owner's conversation (the full Ask: BRAIN.md is in its prompt)
+    w.script.queue(std::slice::from_ref(&answer));
+    let from = w.script.seen_len();
+    let (status, owners) = ask(
+        &w.state,
+        &admin,
+        json!({"question": "tell me about the kayak"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{owners}");
+    assert_eq!(owners["restricted"], false);
+    assert!(w.script.seen_since(from)[0].0.contains(BRAIN_MARK));
+    let owners_id = owners["ask_id"].as_str().unwrap().to_string();
+    let (status, refused) = ask(
+        &w.state,
+        &agent_key,
+        json!({"question": "and what else?", "thread": [owners_id]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    // its own conversation it may carry on; another key may not
+    w.script.queue(std::slice::from_ref(&answer));
+    let (status, first) = ask(
+        &w.state,
+        &agent_key,
+        json!({"question": "what renews in march?"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let first_id = first["ask_id"].as_str().unwrap().to_string();
+    w.script.queue(std::slice::from_ref(&answer));
+    let (status, second) = ask(
+        &w.state,
+        &agent_key,
+        json!({"question": "and when exactly?", "thread": [first_id.clone()]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["thread"], first_id.as_str());
+    let (status, theirs) = ask(
+        &w.state,
+        &other,
+        json!({"question": "and who signed it?", "thread": [first_id]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{theirs}");
+}
+
+/// An unlimited key with the Ask grant keeps the owner's handle set and
+/// prompt (no regression): its `sql` runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_unlimited_ask_key_keeps_every_handle() {
+    let w = world();
+    let helper = key(
+        &w.state,
+        "helper",
+        KeyGrants {
+            ask: true,
+            ..Default::default()
+        },
+    );
+    w.script.queue(&[
+        json!({"tool": "sql", "args": {"query": "SELECT COUNT(*) FROM episodes WHERE superseded_by IS NULL"}}),
+        json!({"answer": "Some.", "citations": []}),
+    ]);
+    let from = w.script.seen_len();
+    let (status, body) = ask(&w.state, &helper, json!({"question": "how many?"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["restricted"], false);
+    let seen = w.script.seen_since(from);
+    assert!(seen[0].0.contains("Episode inventory") && seen[0].0.contains("- sql {query}"));
+    let step = body["transcript"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["tool"] == "sql")
+        .unwrap()
+        .clone();
+    assert_eq!(step["kind"], "tool");
+    assert_eq!(step["failed"], false, "{step}");
+}
+
+/// The full Ask never runs under a compartment filter, whatever its caller
+/// passed: it fails closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_the_full_ask_refuses_to_run_under_a_compartment_filter() {
+    let w = world();
+    let filter = w
+        .state
+        .store
+        .compartment_filter(&["area:work".into()])
+        .unwrap();
+    let scope = ReadScope::with_compartments("key:x", Some(filter));
+    let state = w.state.clone();
+    let result = crate::scoped::Scoped::new(scope, async move {
+        crate::rlm::run_query_with(
+            &state,
+            "ask_x",
+            "what does the ledger say?",
+            &Actor::new("agent:key:x"),
+            &[],
+            None,
+            &AskReach::Full,
+            AskLimits::default(),
+        )
+        .await
+    })
+    .await;
+    assert!(result.is_err());
+}
+
+/// THE BACKSTOP: what a read path's guard let through but the access
+/// refuses is dropped — an agent's key, or any limited key.
+#[test]
+fn test_the_backstop_refuses_what_the_access_does_not_admit() {
+    let w = world();
+    let filter = w
+        .state
+        .store
+        .compartment_filter(&["area:work".into()])
+        .unwrap();
+    for agent in [None, Some("ag_quill".to_string())] {
+        let access = KeyAccess {
+            agent,
+            reads: KeyReads::Within(filter.clone()),
+        };
+        let refused = crate::agents::clearance::refused_reads(
+            &w.state,
+            &access,
+            &[w.work.clone(), w.personal.clone(), w.vaulted.clone()],
+            &[],
+        )
+        .unwrap();
+        assert!(!refused.contains(&w.work));
+        assert!(refused.contains(&w.personal) && refused.contains(&w.vaulted));
+    }
+    let refused = KeyAccess {
+        agent: None,
+        reads: KeyReads::Refused("no".into()),
+    };
+    assert!(crate::agents::clearance::refused_reads(
+        &w.state,
+        &refused,
+        std::slice::from_ref(&w.work),
+        &[]
+    )
+    .is_err());
+}

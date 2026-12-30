@@ -14760,6 +14760,7 @@ async fn ask_reads_when_needed(
 async fn deep_query(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<crate::agents::clearance::KeyAccess>>,
     Json(body): Json<QueryBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.question.trim().is_empty() {
@@ -14769,79 +14770,117 @@ async fn deep_query(
         // not an ask that failed: this node can't think (no trace row)
         return Err(bad_request(crate::agents::ask_elsewhere(&state).0));
     }
-    // who asked is the server's to say: a key that isn't the owner's (a
-    // scoped key with the Ask grant) is recorded under its own name, so
-    // its question never passes for the owner's words
-    let actor = write_actor(&auth, body.actor);
-    let thread = thread_context(&state, &body.thread);
+    let answer = run_ask(
+        &state,
+        &auth,
+        access.as_ref().map(|a| &a.0),
+        &body.question,
+        &body.thread,
+        body.actor,
+        crate::rlm::AskLimits::default(),
+    )
+    .await
+    .map_err(|err| match err {
+        AskError::Refused(why) => ApiError(StatusCode::FORBIDDEN, why),
+        AskError::Failed(err) => err.into(),
+    })?;
+    Ok(Json(answer))
+}
+
+/// Why an ask didn't answer: refused before it began (the thread isn't the
+/// asker's), or it failed (recorded in its trace).
+pub(crate) enum AskError {
+    Refused(String),
+    Failed(anyhow::Error),
+}
+
+/// Who asks, as the server names it: an agent's key is its agent
+/// (`agent:<id>`, the coordination writer's name); any other key that
+/// isn't the owner's is itself (`write_actor`: `agent:key:<name>`); the
+/// owner is what the request says (a `human:` name).
+fn asker_of(
+    auth: &AuthInfo,
+    access: Option<&crate::agents::clearance::KeyAccess>,
+    claimed: String,
+) -> Actor {
+    match access.and_then(|a| a.agent.as_deref()) {
+        Some(agent) => Actor::new(format!("agent:{agent}")),
+        None => write_actor(auth, claimed),
+    }
+}
+
+/// ONE ASK FOR A REQUEST, however it came (`POST /v1/query`, the MCP `ask`
+/// tool): the asker named by the server, its reach decided from the
+/// access the middleware resolved (`rlm::AskReach::for_access` — a key
+/// limited by compartments or bound to an agent asks RESTRICTED), traced
+/// in `ask_log` start to finish, its taint and taint labels recorded, a
+/// hand-off proposed only for the owner's ask. A restricted asker carries
+/// on only a conversation every turn of which it asked itself
+/// (`ask_thread_askers`), and an earlier turn of it that read what this
+/// request may no longer read is replayed without its answer.
+pub(crate) async fn run_ask(
+    state: &AppState,
+    auth: &AuthInfo,
+    access: Option<&crate::agents::clearance::KeyAccess>,
+    question: &str,
+    thread_ids: &[String],
+    claimed_actor: String,
+    limits: crate::rlm::AskLimits,
+) -> Result<Value, AskError> {
+    // the middleware resolves it for every scoped key; resolved here only
+    // for one that got past it without
+    let resolved = match (access, auth.0.as_ref()) {
+        (Some(access), _) => Some(access.clone()),
+        (None, Some(claims)) if claims.grants.is_some() => {
+            Some(crate::agents::clearance::key_access(state, claims))
+        }
+        _ => None,
+    };
+    let reach = crate::rlm::AskReach::for_access(resolved.as_ref());
+    let actor = asker_of(auth, resolved.as_ref(), claimed_actor);
+    if reach.restricted() {
+        for id in thread_ids {
+            let askers = state
+                .store
+                .ask_thread_askers(id)
+                .map_err(AskError::Failed)?;
+            if askers.is_empty() || askers.iter().any(|a| a.as_deref() != Some(&actor.actor)) {
+                return Err(AskError::Refused(
+                    "this key can carry on only a conversation it started itself — leave \
+                     `thread` out to start a new one"
+                        .into(),
+                ));
+            }
+        }
+    }
+    let mut thread = thread_context(state, thread_ids);
+    if let crate::rlm::AskReach::Restricted(access) = &reach {
+        for (turn, transcript) in thread.turns.iter_mut().zip(&thread.transcripts) {
+            if !crate::agents::clearance::turn_still_readable(state, access, transcript) {
+                turn.answer =
+                    Some("(not shown: it drew on memories this asker may no longer read)".into());
+            }
+        }
+    }
     let ask_id = state
         .store
-        .ask_start(&actor, &body.question, thread.root.as_deref())?;
+        .ask_start(&actor, question, thread.root.as_deref())
+        .map_err(AskError::Failed)?;
     let started = std::time::Instant::now();
-    let outcome =
-        crate::rlm::run_query(&state, &ask_id, &body.question, &actor, &thread.turns, None).await;
+    let outcome = crate::rlm::run_query_with(
+        state,
+        &ask_id,
+        question,
+        &actor,
+        &thread.turns,
+        None,
+        &reach,
+        limits,
+    )
+    .await;
     let elapsed = started.elapsed().as_millis() as i64;
-    match outcome {
-        Ok(outcome) => {
-            crate::rlm::record_query(&state, &actor, &body.question, outcome.rounds);
-            let reads = ask_reads_when_needed(
-                &state,
-                &ask_id,
-                &body.question,
-                &actor.actor,
-                &thread,
-                &json!(outcome.transcript),
-                outcome.tainted.as_deref(),
-                outcome.delegate.is_some(),
-            )
-            .await;
-            if let Some(reason) = &outcome.tainted {
-                let _ = state.store.ask_set_tainted(&ask_id, reason);
-                if let Some(reads) = &reads {
-                    let _ = state
-                        .store
-                        .ask_set_taint_labels(&ask_id, &reads.taint_labels);
-                }
-            }
-            let _ = state.store.ask_finish(
-                &ask_id,
-                Some(&outcome.answer),
-                None,
-                &json!(outcome.citations),
-                &json!(outcome.transcript),
-                outcome.rounds,
-                elapsed,
-            );
-            let task = match (outcome.delegate.as_ref(), reads.as_ref()) {
-                (Some(d), Some(reads)) => Some(propose_from_ask(
-                    &state,
-                    &ask_id,
-                    &body.question,
-                    &actor.actor,
-                    d,
-                    outcome.tainted.as_deref(),
-                    reads,
-                )),
-                _ => None,
-            };
-            let (task, task_error) = match task {
-                Some(Ok(card)) => (Some(card), None),
-                Some(Err(err)) => (None, Some(format!("{err:#}"))),
-                None => (None, None),
-            };
-            Ok(Json(json!({
-                "ask_id": ask_id,
-                "question": body.question,
-                "answer": outcome.answer,
-                "citations": outcome.citations,
-                "dropped_citations": outcome.dropped_citations,
-                "rounds": outcome.rounds,
-                "incomplete": outcome.incomplete,
-                "transcript": outcome.transcript,
-                "task": task,
-                "task_error": task_error,
-            })))
-        }
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
         Err(err) => {
             let _ = state.store.ask_finish(
                 &ask_id,
@@ -14852,9 +14891,78 @@ async fn deep_query(
                 0,
                 elapsed,
             );
-            Err(err.into())
+            return Err(AskError::Failed(err));
+        }
+    };
+    crate::rlm::record_query(state, &actor, question, outcome.rounds);
+    let reads = ask_reads_when_needed(
+        state,
+        &ask_id,
+        question,
+        &actor.actor,
+        &thread,
+        &json!(outcome.transcript),
+        outcome.tainted.as_deref(),
+        outcome.delegate.is_some(),
+    )
+    .await;
+    if let Some(reason) = &outcome.tainted {
+        let _ = state.store.ask_set_tainted(&ask_id, reason);
+        if let Some(reads) = &reads {
+            let _ = state
+                .store
+                .ask_set_taint_labels(&ask_id, &reads.taint_labels);
+        }
+        // what an agent's key read through Ask reaches the agent as an
+        // MCP read does: its running tasks are tainted by it
+        if let Some(agent) = resolved.as_ref().and_then(|a| a.agent.as_deref()) {
+            let labels = reads
+                .as_ref()
+                .map(|r| r.taint_labels.as_slice())
+                .unwrap_or(&[]);
+            crate::agents::taint_from_ask(state, agent, reason, labels);
         }
     }
+    let _ = state.store.ask_finish(
+        &ask_id,
+        Some(&outcome.answer),
+        None,
+        &json!(outcome.citations),
+        &json!(outcome.transcript),
+        outcome.rounds,
+        elapsed,
+    );
+    let task = match (outcome.delegate.as_ref(), reads.as_ref()) {
+        (Some(d), Some(reads)) => Some(propose_from_ask(
+            state,
+            &ask_id,
+            question,
+            &actor.actor,
+            d,
+            outcome.tainted.as_deref(),
+            reads,
+        )),
+        _ => None,
+    };
+    let (task, task_error) = match task {
+        Some(Ok(card)) => (Some(card), None),
+        Some(Err(err)) => (None, Some(format!("{err:#}"))),
+        None => (None, None),
+    };
+    Ok(json!({
+        "ask_id": ask_id,
+        "thread": thread.root.clone().unwrap_or_else(|| ask_id.clone()),
+        "question": question,
+        "answer": outcome.answer,
+        "citations": outcome.citations,
+        "dropped_citations": outcome.dropped_citations,
+        "rounds": outcome.rounds,
+        "incomplete": outcome.incomplete,
+        "restricted": reach.restricted(),
+        "transcript": outcome.transcript,
+        "task": task,
+        "task_error": task_error,
+    }))
 }
 
 #[derive(Deserialize)]

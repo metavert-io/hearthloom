@@ -28,6 +28,12 @@ pin release tags, never a branch.
   general assistant; never the vault), and proposes memories for your
   review only if you allow it. The key is shown once; stopping or
   revoking the app cuts it off at once.
+- **Ask for limited keys.** A key limited to some areas or compartments,
+  or bound to an agent, may now hold the Ask grant. Its questions run in a
+  restricted Ask: search, recall, traverse and memory reads only, under
+  the key's own limit, with a prompt that holds nothing from the record,
+  every result and citation checked again, and no hand-offs. It can carry
+  on only conversations it started.
 - **`check: file <path> any-age`.** A file check normally passes only for a
   file written since the task was made, so a file an earlier run left
   doesn't count. `any-age` lets a file already there count too, for work

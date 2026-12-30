@@ -8,6 +8,8 @@
 mod agents;
 pub mod apm;
 mod archives_place;
+#[cfg(test)]
+mod ask_restricted_tests;
 mod budget;
 mod bus;
 mod child_env;

@@ -406,6 +406,29 @@ impl Store {
             .flatten())
     }
 
+    /// Who asked each turn of the conversation `id` belongs to (itself
+    /// included), as the server named them (`asked_by`; None for a turn
+    /// recorded before v74). Reads past the vault guard on purpose: a turn
+    /// sealed from this reader still counts when it decides whether the
+    /// conversation is the reader's own. Empty for an unknown id.
+    pub fn ask_thread_askers(&self, id: &str) -> Result<Vec<Option<String>>> {
+        let conn = self.lock();
+        let root: Option<String> = conn
+            .query_row(
+                "SELECT COALESCE(thread, id) FROM ask_log WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(root) = root else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = conn.prepare("SELECT asked_by FROM ask_log WHERE id = ?1 OR thread = ?1")?;
+        let rows = stmt.query_map([&root], |row| row.get::<_, Option<String>>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(Into::into)
+    }
+
     pub fn ask_get(&self, id: &str) -> Result<Option<AskRecord>> {
         // Locked, a sensitive ask reads as not-found (its transcript can
         // quote private episodes).
