@@ -114,16 +114,17 @@ impl Store {
             return Ok(true);
         }
         let missing: i64 = {
-            let conn = self.lock();
-            conn.query_row(
-                "SELECT EXISTS(
+            self.bounded_read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(
                     SELECT 1 FROM chunks c /* all-episodes: index upkeep; vector_search filters retired chunks */
                     WHERE c.embedding IS NOT NULL
                       AND length(c.embedding) = ?1
                       AND c.rowid NOT IN (SELECT rowid FROM vec_chunks))",
-                [(VEC_DIM * 4) as i64],
-                |r| r.get(0),
-            )?
+                    [(VEC_DIM * 4) as i64],
+                    |r| r.get(0),
+                )?)
+            })?
         };
         let ready = missing == 0;
         if ready {
@@ -148,9 +149,9 @@ impl Store {
     fn vector_search_ann(&self, query: &[f32], limit: usize) -> Result<Vec<VectorHit>> {
         let k = (limit.max(1) * 8).min(1024);
         let guard = self.episode_guard("e");
-        let conn = self.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT c.episode_id, c.text, knn.distance
+        let rows: Vec<(String, String, f64)> = self.bounded_read(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT c.episode_id, c.text, knn.distance
              FROM (SELECT rowid, distance FROM vec_chunks
                    WHERE embedding MATCH ?1 AND k = ?2
                    ORDER BY distance) knn
@@ -158,14 +159,14 @@ impl Store {
              JOIN episodes e ON e.id = c.episode_id
              WHERE e.superseded_by IS NULL{guard}
              ORDER BY knn.distance"
-        ))?;
-        let rows: Vec<(String, String, f64)> = stmt
-            .query_map(rusqlite::params![floats_to_bytes(query), k as i64], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect::<std::result::Result<_, _>>()?;
-        drop(stmt);
-        drop(conn);
+            ))?;
+            let rows = stmt
+                .query_map(rusqlite::params![floats_to_bytes(query), k as i64], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })?;
 
         let mut seen = std::collections::HashSet::new();
         let mut hits = Vec::new();
@@ -188,17 +189,17 @@ impl Store {
     /// as the fallback and for off-dimension vectors).
     fn vector_search_brute(&self, query: &[f32], limit: usize) -> Result<Vec<VectorHit>> {
         let guard = self.episode_guard("e");
-        let conn = self.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT c.episode_id, c.text, c.embedding FROM chunks c
+        let rows: Vec<(String, String, Vec<u8>)> = self.bounded_read(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT c.episode_id, c.text, c.embedding FROM chunks c
              JOIN episodes e ON e.id = c.episode_id
              WHERE c.embedding IS NOT NULL AND e.superseded_by IS NULL{guard}"
-        ))?;
-        let rows: Vec<(String, String, Vec<u8>)> = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-            .collect::<std::result::Result<_, _>>()?;
-        drop(stmt);
-        drop(conn);
+            ))?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok(rows)
+        })?;
 
         let mut best: std::collections::HashMap<String, (f32, String)> =
             std::collections::HashMap::new();

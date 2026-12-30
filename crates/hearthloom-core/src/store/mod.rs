@@ -106,7 +106,10 @@ pub use coordination::{
     NewBoardEntry, NewMessage, BOARD_KIND, BOARD_PAGE, ENTRY_CHARS, MESSAGE_CHARS,
     MESSAGE_KEEP_DAYS, OWNER_WRITER,
 };
-pub use deadline::{enter_query_deadline, interrupted_by_deadline, QueryDeadline, DEADLINE_PASSED};
+pub use deadline::{
+    enter_query_deadline, interrupted_by_deadline, unless_out_of_time, QueryDeadline,
+    DEADLINE_PASSED,
+};
 pub use device_state::DeviceStateIn;
 pub use episodes::{printable_name, source_lines, EpisodeRow, PendingExtraction, SourceShare};
 pub use export_all::{is_internal_table, TableClass, TABLE_CLASSES};

@@ -65,6 +65,17 @@ pub fn interrupted_by_deadline(err: &anyhow::Error) -> bool {
     })
 }
 
+/// The result of a FURTHER leg of a read that already `found` something:
+/// one its deadline stopped adds nothing, and what was found stands. With
+/// nothing found, the caller hears that time ran out; any other error is
+/// one either way.
+pub fn unless_out_of_time<T: Default>(found: bool, leg: Result<T>) -> Result<T> {
+    match leg {
+        Err(err) if found && interrupted_by_deadline(&err) => Ok(T::default()),
+        other => other,
+    }
+}
+
 /// Run `work` (statements that can run long) under this thread's deadline,
 /// if it has one: past it, the statement running stops with SQLite's
 /// interrupt, and work not yet begun doesn't begin. The handler is gone
@@ -89,6 +100,16 @@ pub(crate) fn bounded<T>(
             result
         }
         Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+impl crate::store::Store {
+    /// A READ that can run long, under this thread's deadline: `work` gets
+    /// the store's connection and must only read, since any of its
+    /// statements can be stopped (`bounded`).
+    pub(crate) fn bounded_read<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let mut conn = self.lock();
+        bounded(&mut conn, |conn| work(conn))
     }
 }
 
@@ -135,6 +156,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n, 200000);
+    }
+
+    /// A leg stopped by its deadline keeps what was found before it, and
+    /// only that: with nothing found, or on any other error, it fails.
+    #[test]
+    fn test_a_leg_out_of_time_keeps_what_was_found() {
+        let late = || -> Result<Vec<i64>> { Err(anyhow::anyhow!(DEADLINE_PASSED)) };
+        assert!(unless_out_of_time(true, late()).unwrap().is_empty());
+        assert!(unless_out_of_time(false, late()).is_err());
+        assert!(unless_out_of_time::<Vec<i64>>(true, Err(anyhow::anyhow!("no table"))).is_err());
+        assert_eq!(unless_out_of_time(true, Ok(vec![1])).unwrap(), vec![1]);
+    }
+
+    /// Every read a lookup or an MCP memory tool makes that can run long
+    /// keeps the deadline.
+    #[test]
+    fn test_the_long_reads_keep_the_deadline() {
+        let store = Store::open_in_memory().unwrap();
+        type Read = fn(&Store) -> Result<()>;
+        let reads: [(&str, Read); 6] = [
+            ("search", |s| s.search("harbor", 5).map(drop)),
+            ("vectors", |s| s.vector_search(&[0.5, 0.5], 5).map(drop)),
+            ("index", |s| s.vec_index_ready().map(drop)),
+            ("day", |s| s.recall_day("2026-04-02").map(drop)),
+            ("span", |s| {
+                s.recall_span("2026-04-02", "2026-04-03", 5).map(drop)
+            }),
+            ("notes", |s| s.search_notes_any("harbor", 5).map(drop)),
+        ];
+        for (name, read) in reads {
+            let _late = enter_query_deadline(Instant::now() - Duration::from_secs(1));
+            let err = read(&store).expect_err(name);
+            assert!(interrupted_by_deadline(&err), "{name}: {err:#}");
+        }
     }
 
     /// Past its deadline, bounded work doesn't start; with none it runs

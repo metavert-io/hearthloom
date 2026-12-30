@@ -3965,7 +3965,10 @@ the design log 2026-07-08 post-mortem)
   a time limit sets a query deadline on its own thread
   (`store::enter_query_deadline`: Ask lookups in `rlm::run_tool_bounded`,
   the MCP memory reads in `mcp::call_tool`), and statements that can run
-  long go through `deadline::bounded` (the search, the guarded raw SQL).
+  long go through `deadline::bounded` (the guarded raw SQL) or
+  `Store::bounded_read` (search, vectors, recall, traverse, the notes
+  search: reads only). A further leg that runs out of time keeps what was
+  already found (`unless_out_of_time`).
   Wrap only the long read, never a cleanup statement or a transaction's
   rollback: cut off, it would leave its state on the shared connection.
   Never hold the guard across an `.await`: it is the thread's.

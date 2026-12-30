@@ -42,7 +42,9 @@ impl Store {
             fts.truncate(limit);
             return Ok(fts);
         };
-        let vector = self.vector_search(qv, limit.max(20))?;
+        // out of time for the vector leg: what the text search found stands
+        let vector =
+            super::unless_out_of_time(!fts.is_empty(), self.vector_search(qv, limit.max(20)))?;
 
         let mut fused: Vec<(String, f64)> = Vec::new();
         let mut bump = |episode_id: &str, rank: usize, weight: f64| {
@@ -108,7 +110,12 @@ impl Store {
         let mut results = self.run_match(&sanitized, limit)?;
         if results.len() < limit {
             if let Some(or_query) = or_fallback_query(query) {
-                for hit in self.run_match(&or_query, limit)? {
+                // the broad match ran out of time: the strict hits stand
+                let broad = super::unless_out_of_time(
+                    !results.is_empty(),
+                    self.run_match(&or_query, limit),
+                )?;
+                for hit in broad {
                     if results.len() >= limit {
                         break;
                     }

@@ -42,7 +42,7 @@ impl Store {
             return Err(anyhow!("date must be YYYY-MM-DD, got {date:?}"));
         }
         let guard = self.episode_guard("");
-        let conn = self.lock();
+        self.bounded_read(|conn| {
         let mut stmt = conn.prepare(&format!(
             "SELECT {EPISODE_COLUMNS} FROM episodes
              WHERE event_time IS NOT NULL AND superseded_by IS NULL{guard}
@@ -69,8 +69,8 @@ impl Store {
             let mut entities = Vec::new();
             for (id, role) in rows {
                 // Merged identities display as their surviving entity.
-                let winner = resolve_merged(&conn, &id)?;
-                let Some(row) = entity_row(&conn, &winner)? else {
+                let winner = resolve_merged(conn, &id)?;
+                let Some(row) = entity_row(conn, &winner)? else {
                     continue;
                 };
                 if hidden(&row.scope) {
@@ -99,13 +99,13 @@ impl Store {
                 })?
                 .collect::<std::result::Result<_, _>>()?;
             for (src, relation, dst, t_valid) in rows {
-                let src = resolve_merged(&conn, &src)?;
-                let dst = resolve_merged(&conn, &dst)?;
+                let src = resolve_merged(conn, &src)?;
+                let dst = resolve_merged(conn, &dst)?;
                 if !entity_ids.contains(&src) && !entity_ids.contains(&dst) {
                     continue;
                 }
                 let (Some(src_row), Some(dst_row)) =
-                    (entity_row(&conn, &src)?, entity_row(&conn, &dst)?)
+                    (entity_row(conn, &src)?, entity_row(conn, &dst)?)
                 else {
                     continue;
                 };
@@ -129,24 +129,27 @@ impl Store {
             episodes: day_episodes,
             valid_edges,
         })
+        })
     }
 
     /// Episodes whose local event date falls in [from, to] (YYYY-MM-DD,
     /// inclusive), oldest first.
     pub fn recall_span(&self, from: &str, to: &str, limit: usize) -> Result<Vec<EpisodeRow>> {
         let guard = self.episode_guard("");
-        let conn = self.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {EPISODE_COLUMNS} FROM episodes
+        self.bounded_read(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {EPISODE_COLUMNS} FROM episodes
              WHERE event_time IS NOT NULL AND superseded_by IS NULL{guard}
                AND date(datetime(event_time,
                      printf('%+d minutes', COALESCE(tz_offset_minutes, 0))))
                    BETWEEN ?1 AND ?2
              ORDER BY event_time LIMIT ?3"
-        ))?;
-        let rows = stmt.query_map(rusqlite::params![from, to, limit as i64], episode_from_row)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+            ))?;
+            let rows =
+                stmt.query_map(rusqlite::params![from, to, limit as i64], episode_from_row)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
     }
 
     /// Episodes citing an entity, newest first.
@@ -159,29 +162,30 @@ impl Store {
             return Err(anyhow!("unknown entity: {name}"));
         }
         let guard = self.episode_guard("ep");
-        let conn = self.lock();
-        // Episodes citing any member of the merge group count.
-        let group = merge_group(&conn, &entity.id)?;
-        let marks = vec!["?"; group.len()].join(",");
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {} FROM episodes ep
+        self.bounded_read(|conn| {
+            // Episodes citing any member of the merge group count.
+            let group = merge_group(conn, &entity.id)?;
+            let marks = vec!["?"; group.len()].join(",");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {} FROM episodes ep
              JOIN episode_entities ee ON ee.episode_id = ep.id
              WHERE ee.entity_id IN ({marks}) AND ep.superseded_by IS NULL{guard}
              GROUP BY ep.id
              ORDER BY COALESCE(ep.event_time, ep.ingest_time) DESC LIMIT ?",
-            EPISODE_COLUMNS
-                .split(", ")
-                .map(|c| format!("ep.{c}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))?;
-        let params: Vec<String> = group
-            .into_iter()
-            .chain(std::iter::once((limit as i64).to_string()))
-            .collect();
-        let rows = stmt.query_map(rusqlite::params_from_iter(params), episode_from_row)?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(Into::into)
+                EPISODE_COLUMNS
+                    .split(", ")
+                    .map(|c| format!("ep.{c}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))?;
+            let params: Vec<String> = group
+                .into_iter()
+                .chain(std::iter::once((limit as i64).to_string()))
+                .collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params), episode_from_row)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        })
     }
 }
 
