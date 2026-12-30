@@ -567,6 +567,36 @@ function wireLifecycle(root, episode, id, after) {
     }
   });
 }
+/* ————— one memory (#/episode/<id>): where a memory link opens — the
+   links MCP's search and fetch give a connected app, notes, the about
+   page. Its card opens at once; the day it happened is a link away. ————— */
+async function renderEpisode(id) {
+  setNav("browse");
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) {
+    view.innerHTML = `<div class="empty">That link doesn't name a memory.</div>`;
+    return;
+  }
+  view.innerHTML = `
+    <h1 class="pagehead">A memory</h1>
+    <div class="card expandable" data-episode="${esc(id)}"><div class="meta">opening…</div></div>`;
+  const card = view.querySelector(".card[data-episode]");
+  let episode;
+  try {
+    episode = await api(`/v1/episode/${encodeURIComponent(id)}`);
+  } catch (err) {
+    card.innerHTML = `<div class="meta">${esc(err.message)}</div>`;
+    return;
+  }
+  bodyCache.set(id, episode);
+  const day = String(episode.event_time || "").slice(0, 10);
+  card.innerHTML = `
+    <span class="kind">${esc(episode.source)}/${esc(episode.kind)}</span>
+    <div class="title">${esc(episode.title || id)}</div>
+    ${/^\d{4}-\d{2}-\d{2}$/.test(day) ? `<div class="meta"><a href="#/day/${day}">${esc(day)} — the whole day</a></div>` : ""}`;
+  bindCards(view);
+  toggleEpisode(card, id);
+}
+
 function bindCards(root) {
   root.querySelectorAll(".card[data-episode]").forEach((card) => {
     card.addEventListener("click", (event) => {
@@ -1087,6 +1117,7 @@ async function route() {
     if (page === "browse") return renderBrowse(arg || "episodes");
     if (page === "privacy") return renderPrivacy();
     if (page === "entity") return renderEntity(arg);
+    if (page === "episode") return renderEpisode(arg);
     if (page === "constellation") return renderConstellation(arg);
     if (page === "atlas") return renderAtlas();
     if (page === "biography") return renderBiography();

@@ -337,6 +337,68 @@ needs an API key, and a node without a login answers keyless calls only
 at its dashboard address: `127.0.0.1` or `localhost`, or the address you
 set in `HEARTHLOOM_DASHBOARD_URL` (see Configuration).
 
+### Connecting ChatGPT, Claude and other AI apps
+
+Hearthloom can be the memory behind the chat apps and coding agents you
+already use. Each app you connect becomes one of your agents, one
+Hearthloom never runs or hands work to: the app calls in over MCP, reads
+what you chose, and nothing more. ☰ → Agents → Connected apps → "connect
+an app…" (or `hearthloom connections add`) sets one up; the page then
+shows the exact steps for that app.
+
+**What a connected app may do.** It reads your record through the MCP
+tools (`search`, `fetch`, `recall`, `traverse`), limited to what you
+pick: everything except health (the suggestion for a general assistant),
+everything but the vault, chosen life areas, sources and Projects, or
+nothing yet. The vault never reaches it. If you allow it, it may
+propose memories (each waits for your yes on Tend; an accepted one is
+filed as the app's words, never yours), and it may use Ask (`ask`: a
+question in, a cited answer out), within the same limits and a daily cap
+you set. It can't run tasks, change the Desk, or reach any other part of
+your node. Stop it on its card and it is cut off at once; revoking it
+ends its key and its sign-ins for good. Everything it reads leaves your
+node for that app's servers, under that company's terms: choose its reach
+with that in mind.
+
+**ChatGPT.** ChatGPT signs in with OAuth (it can't send a key), so your
+node must be reachable from the internet at an https address: set
+`HEARTHLOOM_DASHBOARD_URL` to it (a hosted node has one; a node on your
+Mac needs your own https proxy or tunnel in front of it), and have a
+login on the node (you approve each sign-in in your signed-in browser).
+Then:
+
+1. In Hearthloom, connect an app → ChatGPT, choose what it may read,
+   and whether it may propose memories and use Ask. Or:
+   `hearthloom connections add ChatGPT --client chatgpt --ask`.
+2. Hearthloom shows the MCP server URL (`https://<your node>/mcp`), the
+   connection's OAuth client ID, and its client secret. The secret is
+   shown once.
+3. In ChatGPT, on the web: Plugins → + → Add custom MCP server. Paste the
+   URL, choose OAuth, enter the client ID and secret, and create it.
+   ChatGPT's sign-in return addresses are already registered, so there is
+   nothing else to set.
+4. Your node's sign-in page opens. Sign in if asked, read what ChatGPT
+   may read, and press Allow.
+5. In a chat, pick Hearthloom with @ or from the + menu. Reading doesn't
+   ask you each time (the tools are marked read-only); ChatGPT asks
+   before anything that writes, such as proposing a memory.
+
+ChatGPT's sign-in lasts an hour and renews itself for up to 30 days of
+use. Replacing the connection's key on its card keeps the same client
+(ChatGPT signs in once more; there's nothing to paste), and "new client
+secret…" makes a new one if the secret is lost.
+
+**Claude.** On claude.ai (web, desktop and phone): Settings → Connectors
+→ Add custom connector, the same `/mcp` URL, and under Advanced settings
+the client ID and secret Hearthloom shows. Where the node has no public
+https address, the connection uses a key instead (pasted as the API key).
+**Claude Code and Codex** run on your machine and use the key, kept in an
+environment variable (`HEARTHLOOM_KEY`); the page prints the
+`claude mcp add` line or the `~/.codex/config.toml` block. Add
+`--sign-in oauth` to use OAuth instead. **Any other MCP client** gets a
+key, or OAuth with the one https address its sign-ins return to
+(`--client other --sign-in oauth --redirect-uri https://…`).
+
 ### Agents — Ask can act for you
 
 Ask answers questions; ask it to *do* something ("email Ada the summary",
@@ -655,7 +717,10 @@ own can't be written to by an agent, silently phoned home, or shut off.
   a public https address (`HEARTHLOOM_DASHBOARD_URL`; opening it needs
   your sign-in). Proposed memories land in a quarantine queue, never
   directly in the graph; messages and board entries are coordination, not
-  the record.
+  the record. A key that holds the Ask grant (and the owner) also sees
+  `ask`, on a node with an AI provider. Apps reach it with a key, or, on a
+  node with a public https address, by signing in with OAuth (see
+  "Connecting ChatGPT, Claude and other AI apps").
 - **Agent access card** (Integrations): active keys + scopes, friend-key
   reads, pending agent proposals — what touched your record, in one place.
 - **HTTP API** under `/v1/…` (search, recall, entity, traverse, events,
@@ -790,6 +855,8 @@ Operations:
 
 ```bash
 hearthloom key mint agent-x --scopes read      # PATs (secret prints once)
+hearthloom connections add ChatGPT --client chatgpt --ask   # connect an app (OAuth client or key, printed once)
+hearthloom connections list                    # what each app reads, Ask, last used; also: show, key, revoke
 hearthloom vault unlock --minutes 15           # then: hearthloom export
 hearthloom sync --now                          # force a peer cycle
 hearthloom notify "backup finished"            # ring the dashboard bell
@@ -865,7 +932,7 @@ adding one line never loses another.
 |---|---|
 | `HEARTHLOOM_LLM`, `ANTHROPIC_API_KEY` | The model provider for idle-time passes and Ask (`none` by default). Per-tier models: `HEARTHLOOM_MODEL_LOW` / `_MEDIUM` / `HEARTHLOOM_MODEL` (high); blank uses the provider's defaults. |
 | `HEARTHLOOM_HOST`, `HEARTHLOOM_PORT` | Where the daemon listens (`127.0.0.1:43278`). |
-| `HEARTHLOOM_DASHBOARD_URL` | The address you open the dashboard at (`http://127.0.0.1:43278` by default; `scripts/install.sh` asks). A node without a login answers keyless calls only there and on loopback, so set it when you reach the dashboard by another name (a LAN host, say) — and set a password if that name is reachable from other machines. |
+| `HEARTHLOOM_DASHBOARD_URL` | The address you open the dashboard at (`http://127.0.0.1:43278` by default; `scripts/install.sh` asks). A node without a login answers keyless calls only there and on loopback, so set it when you reach the dashboard by another name (a LAN host, say) — and set a password if that name is reachable from other machines. An `https://` address also turns on the node's OAuth sign-in for connected apps (ChatGPT needs it) and puts dashboard links in MCP results. |
 | `HEARTHLOOM_EMBER_REGISTRY` | Where the ember gallery, search and installs come from: `public` (the public ember registry) or a registry's URL. None by default. |
 | `HEARTHLOOM_UPDATE_CHANNEL_URL` | Where the host checks for its own updates. None by default. |
 | `HEARTHLOOM_RELAY_URL` | Where the shared Google sign-in client and the ember sign-in relays live. None by default. |

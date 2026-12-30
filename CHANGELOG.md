@@ -25,18 +25,39 @@ pin release tags, never a branch.
   `hearthloom connections add`). Hearthloom never runs it or hands it
   work: it calls in with its own key, which reaches only `/mcp`, reads
   what you chose (everything except health is the suggestion for a
-  general assistant; never the vault), and proposes memories for your
-  review only if you allow it. The key is shown once; stopping or
-  revoking the app cuts it off at once.
+  general assistant; never the vault), proposes memories for your
+  review only if you allow it, and uses Ask (restricted, below) only if
+  you allow that too. The key is shown once; stopping or revoking the app
+  cuts it off at once.
+- **Connected apps can sign in with OAuth (ChatGPT, claude.ai).** On a
+  node whose `HEARTHLOOM_DASHBOARD_URL` is an https address, an app can
+  sign in instead of holding a key: each connection gets its own
+  pre-registered OAuth client (an ID and a secret, the secret shown once),
+  you approve each sign-in on your node's consent page in your signed-in
+  browser, and the app's tokens stand for the connection's key — its
+  limits, its stop switch, `/mcp` only. ChatGPT always signs in this way;
+  Claude does wherever OAuth is on; Claude Code, Codex and other clients
+  use the key unless you ask (`--sign-in oauth`). Replacing a connection's
+  key keeps its client (the app signs in once more, nothing to paste),
+  and `--new-client` makes a new secret. Someone without the app's secret
+  or your sign-in can't use up the app's or your sign-in attempts: only
+  requests that authenticate count against a client, and your own browser
+  is never told to wait. The README has the steps for ChatGPT. Schema v84.
 - **Ask for limited keys.** A key limited to some areas or compartments,
   or bound to an agent, may now hold the Ask grant. Its questions run in a
   restricted Ask: search, recall, traverse and memory reads only, under
   the key's own limit, with a prompt that holds nothing from the record,
   every result and citation checked again, and no hand-offs. It can carry
-  on only conversations it started.
+  on only conversations it started (a key's by its own id, so two keys of
+  one name never share one). When its limits narrow, an earlier answer
+  that drew on what it may no longer read is left out of the
+  conversation, and so is every answer after it.
 - **An `ask` tool over MCP**, for keys with the Ask grant and the owner, on
   a node with an AI provider: a question in, a cited answer and a thread to
   follow up out, within about 45 seconds (MCP clients drop slower calls).
+  While it waits for the model it doesn't hold up the node's other
+  requests, and a model call cut off at the time limit still shows in the
+  usage ledger (as cancelled).
 - **`check: file <path> any-age`.** A file check normally passes only for a
   file written since the task was made, so a file an earlier run left
   doesn't count. `any-age` lets a file already there count too, for work
@@ -138,6 +159,15 @@ pin release tags, never a branch.
 ### Fixed
 - `hearthloom ember pack --out name.zip` (a file name with no folder)
   failed with "No such file or directory".
+- The standing-order form on ☰ → Agents showed every schedule and trigger
+  field at once; it now shows only those the chosen schedule and trigger
+  use.
+- A link to a memory (`#/episode/<id>`, as in MCP search and fetch
+  results, notes and the About page) opened the Desk; it now opens that
+  memory.
+- A connected app was offered as the agent for a recipe or a fetch-then-act
+  chain, and counted as an agent on a task card that found none to take
+  it; Hearthloom never runs one, so it is left out of all three.
 
 ### Changed
 - **Search filters on the node.** The gallery and `ember search` filter a

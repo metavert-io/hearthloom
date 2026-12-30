@@ -290,6 +290,10 @@ async fn exchange(
 }
 
 fn mcp(token: Option<&str>) -> Request<Body> {
+    mcp_rpc(token, "tools/list", json!({}))
+}
+
+fn mcp_rpc(token: Option<&str>, method: &str, params: Value) -> Request<Body> {
     let mut request = Request::builder()
         .method("POST")
         .uri("/mcp")
@@ -300,7 +304,7 @@ fn mcp(token: Option<&str>) -> Request<Body> {
     }
     request
         .body(Body::from(
-            json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).to_string(),
+            json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).to_string(),
         ))
         .unwrap()
 }
@@ -1071,39 +1075,470 @@ async fn test_the_core_documents_win_over_the_ember_route() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+/// WHAT COUNTS, AND AGAINST WHOM (`within_limit`): an authenticated
+/// client against itself; a request that fails to authenticate against
+/// its address — which, past its limit, is told to wait, while the real
+/// client from that same address still goes on; the consent page only
+/// for requests without the owner's sign-in.
 #[tokio::test]
 async fn test_the_token_and_authorize_endpoints_are_rate_limited() {
     let (state, _tmp, session) = node();
     count_limits_here();
     let (_, key_id, _) = connection(&state);
     let (id, secret) = client(&state, &key_id, "chatgpt", None);
+    let refresh = [("grant_type", "refresh_token"), ("refresh_token", "hlor_x")];
     let mut statuses = Vec::new();
     for _ in 0..(PER_CLIENT + 1) {
-        let response = send(
-            &state,
-            token_post(
-                &[("grant_type", "refresh_token"), ("refresh_token", "hlor_x")],
-                Some((&id, &secret)),
-            ),
-        )
-        .await;
+        let response = send(&state, token_post(&refresh, Some((&id, &secret)))).await;
         statuses.push(response.status());
     }
     assert!(statuses[..PER_CLIENT as usize]
         .iter()
         .all(|s| *s == StatusCode::BAD_REQUEST));
     assert_eq!(statuses.last(), Some(&StatusCode::TOO_MANY_REQUESTS));
+    // someone without its secret never uses up a client's turn
+    let (other, other_secret) = client(&state, &key_id, "chatgpt", None);
     let mut last = StatusCode::OK;
-    for _ in 0..(PER_CLIENT + 1) {
-        last = send(
-            &state,
-            get(
-                &format!("/oauth/authorize?{}", authorize_query(&id, CHATGPT, &[])),
-                Some(&session),
-            ),
-        )
-        .await
-        .status();
+    for _ in 0..(PER_ADDRESS + 1) {
+        last = send(&state, token_post(&refresh, Some((&other, "hlcs_not_it"))))
+            .await
+            .status();
     }
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    let real = send(&state, token_post(&refresh, Some((&other, &other_secret)))).await;
+    assert_eq!(
+        real.status(),
+        StatusCode::BAD_REQUEST,
+        "authenticated: it goes on"
+    );
+    // the owner's own browser never waits at the consent page
+    let consent = format!("/oauth/authorize?{}", authorize_query(&id, CHATGPT, &[]));
+    for _ in 0..(PER_ADDRESS + 1) {
+        let page = send(&state, get(&consent, Some(&session))).await;
+        assert_eq!(page.status(), StatusCode::OK);
+    }
+    let mut last = StatusCode::OK;
+    for _ in 0..(PER_ADDRESS + 1) {
+        last = send(&state, get(&consent, None)).await.status();
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// Behind a proxy on this machine the address that proxy added last to
+/// X-Forwarded-For is the caller's; a caller that reached the socket
+/// itself is its own address, whatever it says.
+#[test]
+fn test_behind_a_local_proxy_the_forwarded_address_counts() {
+    let at = |socket: &str| {
+        let mut extensions = axum::http::Extensions::new();
+        extensions.insert(axum::extract::ConnectInfo(
+            socket.parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        extensions
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-forwarded-for",
+        "203.0.113.9, 198.51.100.7".parse().unwrap(),
+    );
+    assert_eq!(
+        remote_address(&headers, &at("127.0.0.1:5000")),
+        "198.51.100.7"
+    );
+    assert_eq!(remote_address(&headers, &at("[::1]:5000")), "198.51.100.7");
+    assert_eq!(
+        remote_address(&headers, &at("198.51.100.20:5000")),
+        "198.51.100.20"
+    );
+    assert_eq!(
+        remote_address(&HeaderMap::new(), &at("127.0.0.1:5000")),
+        "127.0.0.1"
+    );
+    headers.insert("x-forwarded-for", "not an address".parse().unwrap());
+    assert_eq!(remote_address(&headers, &at("127.0.0.1:5000")), "127.0.0.1");
+}
+
+/// A CODE REDEEMED TWICE AT ONCE GIVES NOTHING: a redemption that arrives
+/// while the first is still being exchanged is refused and noted, and the
+/// exchange under way then revokes what it issued instead of handing it
+/// over (RFC 6749 §4.1.2).
+#[tokio::test]
+async fn test_a_code_used_twice_at_once_gives_nothing() {
+    let (state, _tmp, session) = node();
+    let (_, key_id, _) = connection(&state);
+    let (id, secret) = client(&state, &key_id, "chatgpt", None);
+    let code = approve(&state, &session, &id, CHATGPT, &[]).await;
+    let key = digest_hex(&code);
+    // the first exchange under way (what it marks before it issues)
+    codes().lock().unwrap().get_mut(&key).unwrap().used = Some(String::new());
+    let replay = exchange(&state, (&id, &secret), &code, CHATGPT, VERIFIER).await;
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    assert!(codes().lock().unwrap()[&key].replayed);
+    // that exchange, run now with the comeback noted, hands nothing over
+    codes().lock().unwrap().get_mut(&key).unwrap().used = None;
+    let first = exchange(&state, (&id, &secret), &code, CHATGPT, VERIFIER).await;
+    assert_eq!(first.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(first).await["error"], "invalid_grant");
+    // and an ordinary code still exchanges
+    let code = approve(&state, &session, &id, CHATGPT, &[]).await;
+    let fine = exchange(&state, (&id, &secret), &code, CHATGPT, VERIFIER).await;
+    assert_eq!(fine.status(), StatusCode::OK);
+}
+
+/// The owner's admin key with the vault open for it: (its secret).
+fn owner_key_vault_open(state: &AppState) -> String {
+    let (row, secret) = state
+        .store
+        .create_api_key(&owner(), "cli", &["admin".into()], None)
+        .unwrap();
+    let _me = hearthloom_core::store::enter_viewer(&format!("key:{}", row.id));
+    state.store.vault_unlock(5);
+    secret
+}
+
+async fn owner_post(state: &AppState, secret: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    let response = send(
+        state,
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("authorization", format!("Bearer {secret}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    let status = response.status();
+    (status, body_json(response).await)
+}
+
+/// CONNECTING CHATGPT, END TO END: the connection's answer carries its
+/// OAuth client (the secret once) and never the key; ChatGPT signs in
+/// through the consent page and reaches /mcp; replacing the key keeps the
+/// client and ends its tokens (one more sign-in, nothing to paste); a new
+/// client replaces the old one on request; revoking the connection ends
+/// it all.
+#[tokio::test]
+async fn test_a_chatgpt_connection_signs_in_end_to_end() {
+    let (state, _tmp, session) = node();
+    let admin = owner_key_vault_open(&state);
+    let (status, made) = owner_post(
+        &state,
+        &admin,
+        "/v1/agents/connections",
+        json!({"name": "ChatGPT", "client": "chatgpt", "reach": "everything_but_health",
+               "may_propose": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let agent = made["connection"]["id"].as_str().unwrap().to_string();
+    assert_eq!(made["connection"]["sign_in"], "oauth");
+    assert!(made["key"]["id"].is_string());
+    assert!(
+        made["key"].get("secret").is_none(),
+        "an OAuth app never gets the key"
+    );
+    let client_id = made["oauth"]["client_id"].as_str().unwrap().to_string();
+    let secret = made["oauth"]["client_secret"].as_str().unwrap().to_string();
+    assert_eq!(made["oauth"]["kind"], "chatgpt");
+    assert_eq!(made["oauth"]["authorization_server"], BASE);
+    assert_eq!(made["mcp_url"], format!("{BASE}/mcp"));
+    assert_eq!(made["setup"]["auth"], "oauth");
+    let steps = made["setup"]["steps"].to_string();
+    assert!(
+        steps.contains(&client_id) && steps.contains("Add custom MCP server"),
+        "{steps}"
+    );
+    assert!(!steps.contains("coming in this release"));
+
+    // ChatGPT signs in and reaches /mcp
+    let code = approve(&state, &session, &client_id, CHATGPT, &[]).await;
+    let response = exchange(&state, (&client_id, &secret), &code, CHATGPT, VERIFIER).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let tokens = body_json(response).await;
+    let access = tokens["access_token"].as_str().unwrap().to_string();
+    let refresh = tokens["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        send(&state, mcp(Some(&access))).await.status(),
+        StatusCode::OK
+    );
+
+    // the list shows the client, never a secret
+    let listed = send(
+        &state,
+        Request::builder()
+            .uri(format!("/v1/agents/connections/{agent}"))
+            .header("authorization", format!("Bearer {admin}"))
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    let shown = body_json(listed).await;
+    assert_eq!(shown["oauth_clients"][0]["client_id"], client_id, "{shown}");
+    assert!(!shown.to_string().contains(&secret));
+    assert!(shown["setup"]["steps"].to_string().contains(&client_id));
+
+    // a new key: the same client, its tokens ended, one more sign-in
+    let (status, replaced) = owner_post(
+        &state,
+        &admin,
+        &format!("/v1/agents/connections/{agent}/key"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced["oauth"]["client_id"], client_id);
+    assert!(replaced["oauth"]["client_secret"].is_null());
+    assert!(replaced["key"].get("secret").is_none());
+    assert_eq!(
+        send(&state, mcp(Some(&access))).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let refreshed = send(
+        &state,
+        token_post(
+            &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+            Some((&client_id, &secret)),
+        ),
+    )
+    .await;
+    assert_eq!(refreshed.status(), StatusCode::BAD_REQUEST);
+    let code = approve(&state, &session, &client_id, CHATGPT, &[]).await;
+    let response = exchange(&state, (&client_id, &secret), &code, CHATGPT, VERIFIER).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let access = body_json(response).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        send(&state, mcp(Some(&access))).await.status(),
+        StatusCode::OK
+    );
+
+    // a new client on request: the old one stops at once
+    let (status, rotated) = owner_post(
+        &state,
+        &admin,
+        &format!("/v1/agents/connections/{agent}/key"),
+        json!({"new_client": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rotated}");
+    let new_id = rotated["oauth"]["client_id"].as_str().unwrap().to_string();
+    let new_secret = rotated["oauth"]["client_secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(new_id, client_id);
+    assert!(state.store.oauth_client_live(&client_id).unwrap().is_none());
+    assert_eq!(
+        send(&state, mcp(Some(&access))).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let code = approve(&state, &session, &new_id, CHATGPT, &[]).await;
+    let response = exchange(&state, (&new_id, &new_secret), &code, CHATGPT, VERIFIER).await;
+    let access = body_json(response).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        send(&state, mcp(Some(&access))).await.status(),
+        StatusCode::OK
+    );
+
+    // revoking the connection revokes its client and ends its tokens
+    let (status, out) = owner_post(
+        &state,
+        &admin,
+        &format!("/v1/agents/connections/{agent}/revoke"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["oauth_clients_revoked"], 1);
+    assert!(state.store.oauth_client_live(&new_id).unwrap().is_none());
+    assert_eq!(
+        send(&state, mcp(Some(&access))).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+/// Who signs in how when OAuth is on: Claude with OAuth by default (or the
+/// key, when asked), Claude Code and Codex with the key unless asked,
+/// another client only with its one registered address.
+#[tokio::test]
+async fn test_each_app_signs_in_its_own_way() {
+    let (state, _tmp, _) = node();
+    let admin = owner_key_vault_open(&state);
+    let connect = |name: &str, extra: Value| {
+        let mut body = json!({"name": name, "reach": "all"});
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        body
+    };
+    let (_, claude) = owner_post(
+        &state,
+        &admin,
+        "/v1/agents/connections",
+        connect("Claude", json!({"client": "claude"})),
+    )
+    .await;
+    assert_eq!(claude["oauth"]["kind"], "claude", "{claude}");
+    assert!(
+        claude["setup"]["steps"]
+            .to_string()
+            .contains("Advanced settings"),
+        "{}",
+        claude["setup"]
+    );
+    let (_, keyed) = owner_post(
+        &state,
+        &admin,
+        "/v1/agents/connections",
+        connect(
+            "Claude (key)",
+            json!({"client": "claude", "sign_in": "key"}),
+        ),
+    )
+    .await;
+    assert!(
+        keyed["key"]["secret"].is_string() && keyed["oauth"].is_null(),
+        "{keyed}"
+    );
+    let (_, code) = owner_post(
+        &state,
+        &admin,
+        "/v1/agents/connections",
+        connect("Code", json!({"client": "claude_code"})),
+    )
+    .await;
+    assert!(
+        code["key"]["secret"].is_string() && code["oauth"].is_null(),
+        "{code}"
+    );
+    let (_, local) = owner_post(
+        &state,
+        &admin,
+        "/v1/agents/connections",
+        connect("Codex", json!({"client": "codex", "sign_in": "oauth"})),
+    )
+    .await;
+    assert_eq!(local["oauth"]["kind"], "local", "{local}");
+    assert!(local["setup"]["snippet"]
+        .as_str()
+        .unwrap()
+        .contains("[mcp_servers.hearthloom.oauth]"));
+    let (status, refused) = owner_post(
+        &state,
+        &admin,
+        "/v1/agents/connections",
+        connect("Other", json!({"client": "other", "sign_in": "oauth"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    let (status, _) = owner_post(
+        &state,
+        &admin,
+        "/v1/agents/connections",
+        connect(
+            "Other",
+            json!({"client": "other", "sign_in": "oauth",
+                                 "redirect_uri": "http://app.example/cb"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, other) = owner_post(
+        &state,
+        &admin,
+        "/v1/agents/connections",
+        connect(
+            "Other",
+            json!({"client": "other", "sign_in": "oauth",
+                                 "redirect_uri": "https://app.example/cb"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{other}");
+    assert_eq!(other["oauth"]["redirect_uri"], "https://app.example/cb");
+    // a connection that reads nothing yet has no key and no client
+    let (_, none) = owner_post(
+        &state,
+        &admin,
+        "/v1/agents/connections",
+        json!({"name": "Later", "client": "chatgpt", "reach": "none"}),
+    )
+    .await;
+    assert!(none["key"].is_null() && none["oauth"].is_null(), "{none}");
+    assert_eq!(state.store.oauth_clients().unwrap().len(), 3);
+}
+
+/// ASK OVER OAUTH: a ChatGPT connection with Ask on signs in through the
+/// consent page, sees `ask` beside the memory tools, and its question is
+/// answered RESTRICTED (the fixed system prompt, nothing of the record
+/// but what its reach admits) — the token stands for the connection's
+/// key, so it asks as that key would.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_chatgpt_connection_with_ask_asks_restricted() {
+    let (mut state, _tmp, session) = node();
+    let script = std::sync::Arc::new(crate::ask_restricted_tests::Script::default());
+    state.llm = Some(script.clone());
+    let admin = owner_key_vault_open(&state);
+    let (status, made) = owner_post(
+        &state,
+        &admin,
+        "/v1/agents/connections",
+        json!({"name": "ChatGPT", "client": "chatgpt", "reach": "all",
+               "ask": true, "asks_per_day": 5}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["connection"]["ask"], true);
+    let client_id = made["oauth"]["client_id"].as_str().unwrap().to_string();
+    let secret = made["oauth"]["client_secret"].as_str().unwrap().to_string();
+    let code = approve(&state, &session, &client_id, CHATGPT, &[]).await;
+    let response = exchange(&state, (&client_id, &secret), &code, CHATGPT, VERIFIER).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let access = body_json(response).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let listed = body_json(send(&state, mcp(Some(&access))).await).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"ask") && names.contains(&"search"),
+        "{listed}"
+    );
+
+    script.queue(&[json!({"answer": "Nothing on that yet.", "citations": []})]);
+    let from = script.seen_len();
+    let reply = body_json(
+        send(
+            &state,
+            mcp_rpc(
+                Some(&access),
+                "tools/call",
+                json!({"name": "ask", "arguments": {"question": "what renews in march?"}}),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert!(reply["result"]["structuredContent"]["answer"]
+        .as_str()
+        .unwrap()
+        .starts_with("Nothing on that yet."));
+    let seen = script.seen_since(from);
+    assert!(!seen.is_empty());
+    assert!(seen
+        .iter()
+        .all(|(system, _)| system == crate::rlm::RESTRICTED_SYSTEM_PROMPT));
 }

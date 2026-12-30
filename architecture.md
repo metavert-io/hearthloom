@@ -831,7 +831,12 @@ Three rules sit above the lock state:
   (authorization code + PKCE S256). The tokens it issues are hashed,
   node-local, stand for that key — its clearance, its stop switch — and
   reach only `/mcp`; refresh tokens rotate, and revoking the key or the
-  client ends them at once.
+  client ends them at once. A connection keeps how it signs in
+  (`sign_in`: oauth | key) in its agent's config: ChatGPT always signs in,
+  Claude does wherever OAuth is on, local clients use the key unless
+  asked. Making an OAuth connection makes its client at once (the owner
+  gets the client's secret, never the key's), and replacing its key moves
+  the clients to the new key rather than making new ones.
 
 ### Agents: clearance, labels and the flow check
 

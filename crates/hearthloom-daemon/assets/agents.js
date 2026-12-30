@@ -442,7 +442,9 @@ function draftView(d) {
 
 function recipeForm(r) {
   const input = ui.recipeInput[r.id] || {};
-  const agents = [...(data.agents || []).map((e) => e.agent), ...(data.elsewhere || [])].filter((a) => a.enabled);
+  // a connected app takes no runs: Hearthloom never runs it
+  const agents = [...(data.agents || []).map((e) => e.agent), ...(data.elsewhere || [])]
+    .filter((a) => a.enabled && !harnessOf(a.harness).connected_app);
   const draft = ui.recipeDraft?.recipe?.id === r.id ? ui.recipeDraft : null;
   return `<div class="recipe-form">
     ${(r.fields || []).map((f) => `<label class="meta agent-field" style="display:block">${esc(f.label)}${f.optional ? " (optional)" : ""}
@@ -913,7 +915,8 @@ function envelopeSection(entry) {
    and asks for your OK before it runs. */
 function chainCard() {
   const fetchers = (data.agents || []).filter((e) => harnessOf(e.agent.harness).envelope && e.agent.enabled);
-  const actors = [...(data.agents || []).map((e) => e.agent), ...(data.elsewhere || [])].filter((a) => a.enabled);
+  const actors = [...(data.agents || []).map((e) => e.agent), ...(data.elsewhere || [])]
+    .filter((a) => a.enabled && !harnessOf(a.harness).connected_app);
   if (!fetchers.length) {
     return `<div class="card"><p class="meta">A Claude Code agent on this machine can fetch for another agent: the
       fetch runs with no secrets and no key to your record, and the second agent is told what it found as data, not

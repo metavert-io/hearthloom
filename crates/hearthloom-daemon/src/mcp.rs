@@ -57,6 +57,7 @@ pub async fn handle(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<crate::http::AuthInfo>,
     access: Option<axum::Extension<crate::agents::clearance::KeyAccess>>,
+    permit: Option<axum::Extension<crate::http::StorePermit>>,
     Json(request): Json<Value>,
 ) -> Response {
     let id = request.get("id").cloned();
@@ -88,8 +89,12 @@ pub async fn handle(
             "tools": tools_listed(&state, &auth, access.as_ref().map(|a| &a.0)),
             "ttlMs": LIST_TTL_MS,
         })),
-        // `ask` runs Ask, which is async (mcp_ask.rs)
+        // `ask` runs Ask, which is async (mcp_ask.rs) and waits on the
+        // model, not the store: it gives the store gate's permit back
         "tools/call" if request["params"]["name"].as_str() == Some(crate::mcp_ask::NAME) => {
+            if let Some(permit) = &permit {
+                permit.0.release();
+            }
             crate::mcp_ask::call(
                 &state,
                 &auth,
@@ -225,17 +230,12 @@ fn annotate(tool: &mut Value) {
 /// reached only on loopback or plain http — a link there would open
 /// nowhere for a chat app.
 fn public_base() -> Option<String> {
-    public_base_from(std::env::var("HEARTHLOOM_DASHBOARD_URL").ok().as_deref())
+    crate::oauth::public_base()
 }
 
+#[cfg(test)]
 fn public_base_from(raw: Option<&str>) -> Option<String> {
-    let raw = raw?.trim();
-    let rest = raw
-        .get(..8)
-        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
-        .map(|_| &raw[8..])?;
-    let base = format!("https://{}", rest.trim_end_matches('/'));
-    (base.len() > "https://".len() && !rest.contains(char::is_whitespace)).then_some(base)
+    crate::oauth::base_of(raw?)
 }
 
 /// Where a memory opens on the node's dashboard (the owner's sign-in is

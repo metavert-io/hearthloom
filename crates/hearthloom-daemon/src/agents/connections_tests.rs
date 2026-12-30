@@ -515,10 +515,9 @@ async fn test_list_and_show_never_return_the_key() {
 }
 
 /// ASK FOR A CONNECTION: the key carries `ask` and its daily cap, and is
-/// still /mcp only. Needs Ask's restricted mode (another change), which
-/// lifts `KeyGrants::validate`'s refusal of Ask on an agent's key.
+/// still /mcp only (its asks run restricted — `ask_restricted_tests.rs`;
+/// over OAuth, `oauth_tests.rs`).
 #[tokio::test]
-#[ignore = "needs conn/02 (Ask for limited keys)"]
 async fn test_a_connection_with_ask_on() {
     let (state, _tmp) = state();
     let app = crate::http::router(state.clone());
@@ -528,7 +527,7 @@ async fn test_a_connection_with_ask_on() {
         &app,
         "POST",
         "/v1/agents/connections",
-        json!({"name": "chat-helper", "client": "chatgpt", "reach": "all",
+        json!({"name": "chat-helper", "client": "claude_code", "reach": "all",
                "ask": true, "asks_per_day": 20, "may_propose": false}),
         &admin,
     )
@@ -545,7 +544,7 @@ async fn test_a_connection_with_ask_on() {
     assert_eq!(grants.asks_per_day, Some(20));
     assert!(!grants.memory.can_write());
     assert_eq!(body["connection"]["ask"], true);
-    assert_eq!(body["setup"]["auth"], "oauth");
+    assert_eq!(body["setup"]["auth"], "bearer");
     let secret = body["key"]["secret"].as_str().unwrap();
     assert_eq!(
         call(&app, "POST", "/v1/query", json!({"question": "hi"}), secret)
@@ -556,29 +555,119 @@ async fn test_a_connection_with_ask_on() {
     );
 }
 
-/// Until Ask's restricted mode lands, asking for Ask on a connection is
-/// refused with the store's reason, and nothing is left behind.
+/// CHATGPT NEEDS OAUTH: on a node with no public https address it is
+/// refused before anything is written (it couldn't reach the node, and it
+/// can't send a key), and asking for a key for it is refused everywhere.
 #[tokio::test]
-async fn test_ask_refused_today_leaves_nothing_behind() {
+async fn test_chatgpt_needs_oauth_and_leaves_nothing_behind() {
     let (state, _tmp) = state();
+    crate::oauth::set_test_base(None);
     let app = crate::http::router(state.clone());
     let (id, admin) = admin(&state);
     unlock(&state, &id);
-    let (status, body) = call(
+    for body in [
+        json!({"name": "chat", "client": "chatgpt", "reach": "all"}),
+        json!({"name": "chat", "client": "chatgpt", "reach": "all", "sign_in": "key"}),
+        json!({"name": "chat", "client": "claude", "reach": "all", "sign_in": "oauth"}),
+        json!({"name": "chat", "client": "claude_code", "reach": "all", "sign_in": "magic"}),
+        json!({"name": "chat", "client": "claude_code", "reach": "all",
+               "redirect_uri": "https://app.example/cb"}),
+    ] {
+        let (status, answer) =
+            call(&app, "POST", "/v1/agents/connections", body.clone(), &admin).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} → {answer}");
+    }
+    let (_, answer) = call(
         &app,
         "POST",
         "/v1/agents/connections",
-        json!({"name": "chat-helper", "client": "chatgpt", "reach": "all", "ask": true}),
+        json!({"name": "chat", "client": "chatgpt", "reach": "all"}),
         &admin,
     )
     .await;
-    if status == StatusCode::OK {
-        return; // Ask for limited keys has landed: the ignored test covers it
-    }
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert!(
-        body["error"].as_str().unwrap().contains("can't be made"),
-        "{body}"
+        answer["error"].as_str().unwrap().contains("public https"),
+        "{answer}"
     );
     assert!(state.store.agents().unwrap().is_empty());
+    assert!(state.store.oauth_clients().unwrap().is_empty());
+    // Claude with no OAuth here: the key, as before
+    let (status, made) = call(
+        &app,
+        "POST",
+        "/v1/agents/connections",
+        connect_body("helper", "all"),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["connection"]["sign_in"], "key");
+    assert!(made["key"]["secret"].is_string());
+    assert!(made["oauth"].is_null());
+}
+
+/// A CONNECTED APP IS NO ONE'S PICK: a recipe never goes to it — not by
+/// the recipe's preference, the owner's pick or as the only agent there
+/// is —, a chain refuses it as either agent, and a task card that finds
+/// only connected apps doesn't send the owner to switch on "Ask may use"
+/// for one.
+#[tokio::test]
+async fn test_a_connected_app_takes_no_recipe_chain_or_task_card_hint() {
+    let (state, tmp) = state();
+    let app = connection_agent(&state, "Desk hand");
+    let task = state
+        .store
+        .create_agent_task(
+            &owner(),
+            None,
+            None,
+            "draft the newsletter",
+            "draft the newsletter",
+            &["read".into()],
+            None,
+            false,
+        )
+        .unwrap();
+    let card = task_card(&state, &task).unwrap();
+    assert!(card["guidance"]["ask_may_use"].is_null(), "{card}");
+
+    let made = recipes::create(
+        &state,
+        "Open tasks",
+        "---recipe\nsummary: Lists open tasks.\nneeds: read\nagent: Desk hand\n---\nList the open tasks.",
+        false,
+    )
+    .unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+    let none = recipes::RunIn::default();
+    assert!(
+        recipes::draft(&state, &id, &none).is_err(),
+        "the only agent there is"
+    );
+    let picked = recipes::RunIn {
+        agent: Some(app.id.clone()),
+        ..recipes::RunIn::default()
+    };
+    assert!(
+        recipes::draft(&state, &id, &picked).is_err(),
+        "the owner's pick"
+    );
+    let runner = super::order_tests::new_agent(
+        &state,
+        "Runner",
+        json!({"workdir": tmp.path().display().to_string()}),
+    );
+    let d = recipes::draft(&state, &id, &none).unwrap();
+    assert_eq!(d["agent"]["id"], runner.id.as_str(), "{d}");
+
+    let err = chain::propose(
+        &state,
+        &runner.id,
+        "fetch the changelog",
+        &app.id,
+        "summarise it",
+        &["read".into()],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("connected app"), "{err}");
 }

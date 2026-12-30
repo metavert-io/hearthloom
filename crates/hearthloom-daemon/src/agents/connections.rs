@@ -18,14 +18,32 @@
 //! - may carry Ask (`grants.ask` + `asks_per_day`) — the one permission is
 //!   still what it may read: Ask for such a key works within its clearance.
 //!
-//! The key's secret is shown to the owner ONCE, in the answer that makes
-//! it; only its id is kept, on the agent (`agents.key_id`). Only the owner
+//! HOW IT SIGNS IN (`sign_in`, kept in the agent's config): with that key
+//! (`key` — Claude Code, Codex, any client that sends a header), or with
+//! OAuth (`oauth` — ChatGPT always, since it can't send a key; Claude on the
+//! web by default), when the node has a public https address. An OAuth
+//! connection gets a pre-registered client (oauth.rs) that stands for its
+//! key, made in the same call: the app holds the client's id and secret,
+//! never the key, and each sign-in needs the owner's yes on the consent
+//! page. Replacing the key moves the client onto the new one and ends every
+//! token it held (`Store::oauth_clients_repoint` — the app signs in again,
+//! nothing to paste) unless the owner asks for a new client; revoking the
+//! connection revokes its clients.
+//!
+//! The key's secret (or the client's, for OAuth) is shown to the owner
+//! ONCE, in the answer that makes it; only its id is kept, on the agent
+//! (`agents.key_id`). Only the owner
 //! with the vault open makes a connection or replaces its key (it sets a
 //! clearance); the owner alone revokes one (a brake never waits on the
 //! vault). These routes are off the ember read list and in no key table.
 
+use std::collections::HashSet;
+
 use anyhow::{anyhow, Result};
-use hearthloom_core::store::{Access, Actor, AgentIn, AgentRow, ApiKeyRow, Clearance, KeyGrants};
+use hearthloom_core::store::{
+    redirect_registrable, Access, Actor, AgentIn, AgentRow, ApiKeyRow, Clearance, KeyGrants,
+    OAuthClientRow,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -50,6 +68,14 @@ pub const BUT_HEALTH: &[&str] = &["area:family", "area:personal", "area:work"];
 /// The environment variable the setup steps keep the key in.
 pub const KEY_ENV: &str = "HEARTHLOOM_KEY";
 
+/// How a connection signs in: OAuth, or its own key.
+pub const SIGN_INS: &[&str] = &["oauth", "key"];
+
+/// Why OAuth isn't offered here.
+const OAUTH_OFF: &str = "signing in with OAuth needs this node's public https address \
+                         (HEARTHLOOM_DASHBOARD_URL with https) — connect the app to your \
+                         cloud node";
+
 /// What the owner asks for when connecting an app.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConnectIn {
@@ -66,6 +92,14 @@ pub struct ConnectIn {
     pub asks_per_day: Option<u32>,
     #[serde(default)]
     pub may_propose: bool,
+    /// `oauth` or `key`; left out, ChatGPT and (where OAuth is on) Claude
+    /// sign in with OAuth, every other app with the key.
+    #[serde(default)]
+    pub sign_in: Option<String>,
+    /// Another MCP client signing in with OAuth: the one exact https
+    /// address its sign-ins return to.
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
 }
 
 /// What a replaced key carries (each left out keeps what the old key had).
@@ -77,6 +111,72 @@ pub struct KeyIn {
     pub asks_per_day: Option<u32>,
     #[serde(default)]
     pub may_propose: Option<bool>,
+    /// An OAuth connection: a new client (id and secret, shown once) in
+    /// place of the old one, which is revoked — for when the client's
+    /// secret got out. Left out, the client stays and the app signs in again.
+    #[serde(default)]
+    pub new_client: bool,
+}
+
+fn oauth_on() -> bool {
+    crate::oauth::public_base().is_some()
+}
+
+/// How a connection for `client` signs in, from what the owner asked
+/// (`asked`): checked before anything is written.
+pub fn sign_in_for(client: &str, asked: Option<&str>) -> Result<&'static str> {
+    let asked = asked.map(str::trim).filter(|a| !a.is_empty());
+    match (client, asked) {
+        ("chatgpt", Some("key")) => {
+            Err(anyhow!("ChatGPT can't send a key: it signs in with OAuth"))
+        }
+        (_, Some("key")) => Ok("key"),
+        ("chatgpt", None) | (_, Some("oauth")) => {
+            if oauth_on() {
+                Ok("oauth")
+            } else if client == "chatgpt" {
+                Err(anyhow!("ChatGPT signs in with OAuth, and {OAUTH_OFF}"))
+            } else {
+                Err(anyhow!("{}", capitalized(OAUTH_OFF)))
+            }
+        }
+        ("claude", None) => Ok(if oauth_on() { "oauth" } else { "key" }),
+        (_, None) => Ok("key"),
+        (_, Some(other)) => Err(anyhow!(
+            "sign_in must be one of {} (not {other:?})",
+            SIGN_INS.join(", ")
+        )),
+    }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    chars
+        .next()
+        .map(|c| c.to_uppercase().chain(chars).collect())
+        .unwrap_or_default()
+}
+
+/// How a connection signs in, as kept on its agent (one made before sign-in
+/// was kept: OAuth for ChatGPT, else the key).
+pub fn sign_in_of(agent: &AgentRow) -> &'static str {
+    match agent.config["sign_in"].as_str() {
+        Some("oauth") => "oauth",
+        Some(_) => "key",
+        None if agent.config["client"].as_str() == Some("chatgpt") => "oauth",
+        None => "key",
+    }
+}
+
+/// The OAuth client kind an app's client is made as — which fixes where its
+/// sign-ins may return to (core `redirect_allowed`).
+fn oauth_kind(client: &str) -> &'static str {
+    match client {
+        "chatgpt" => "chatgpt",
+        "claude" => "claude",
+        "claude_code" | "codex" => "local",
+        _ => "other",
+    }
 }
 
 fn client_label(client: &str) -> Option<&'static str> {
@@ -158,13 +258,11 @@ pub fn grants_for(
     }
 }
 
-/// The node's public https base (`HEARTHLOOM_DASHBOARD_URL` when it is
-/// https), with no trailing slash — what a hosted app can reach.
+/// The node's public https base (`https://host[:port]`, from
+/// `HEARTHLOOM_DASHBOARD_URL`), what a hosted app can reach — the same one
+/// the OAuth server and MCP's links use.
 pub fn public_base() -> Option<String> {
-    let raw = std::env::var("HEARTHLOOM_DASHBOARD_URL").ok()?;
-    let url = reqwest::Url::parse(raw.trim()).ok()?;
-    (url.scheme() == "https" && url.host_str().is_some())
-        .then(|| url.origin().ascii_serialization())
+    crate::oauth::public_base()
 }
 
 /// This machine's own dashboard address (loopback).
@@ -183,9 +281,32 @@ pub fn mcp_url() -> (String, bool) {
     }
 }
 
+/// An OAuth client as the owner is shown it: its id, its secret only in
+/// the answer that made it, and where the app signs in.
+fn oauth_shown(client: &OAuthClientRow, secret: Option<&str>) -> Value {
+    let base = public_base();
+    json!({
+        "client_id": client.client_id,
+        "client_secret": secret,
+        "kind": client.kind,
+        "redirect_uri": client.redirect_uri,
+        "authorization_server": base,
+        "mcp_url": base.as_deref().map(|b| format!("{b}/mcp")),
+        "created_at": client.created_at,
+        "last_used_at": client.last_used_at,
+    })
+}
+
 /// How to connect each kind of app, as data (the page and the CLI show
-/// it). `key` is the secret when it is being shown (once), else None.
-pub fn setup_hints(client: &str, url: &str, public: bool) -> Value {
+/// it). `oauth` is the connection's OAuth client (`oauth_shown`) when it
+/// signs in with OAuth; its secret is there only when it was just made.
+pub fn setup_hints(
+    client: &str,
+    url: &str,
+    public: bool,
+    sign_in: &str,
+    oauth: Option<&Value>,
+) -> Value {
     let env_line = format!("export {KEY_ENV}=<the key above>");
     let unreachable = (!public).then(|| {
         "This address works only on this machine. An app that runs in the cloud (ChatGPT, \
@@ -193,17 +314,57 @@ pub fn setup_hints(client: &str, url: &str, public: bool) -> Value {
          (HEARTHLOOM_DASHBOARD_URL)."
             .to_string()
     });
-    let (auth, steps, snippet): (&str, Vec<String>, Option<String>) = match client {
-        "chatgpt" => (
+    let client_id = oauth
+        .and_then(|o| o["client_id"].as_str())
+        .unwrap_or("<its client ID>")
+        .to_string();
+    let secret_line = if oauth.is_some_and(|o| o["client_secret"].is_string()) {
+        "the client secret above (shown once)".to_string()
+    } else {
+        "the client secret you were shown when the client was made (lost it? replace the key \
+         with --new-client for a new one)"
+            .to_string()
+    };
+    let consent = "Hearthloom's sign-in page opens: sign in as yourself if asked, read what \
+                   the app may read, and press Allow.";
+    let (auth, steps, snippet): (&str, Vec<String>, Option<String>) = match (client, sign_in) {
+        ("chatgpt", _) => (
             "oauth",
             vec![
-                "ChatGPT can't send an API key: it signs in with OAuth.".into(),
-                "OAuth sign-in: coming in this release.".into(),
-                format!("In ChatGPT: Settings → Apps & Connectors → Create, and give it the URL {url}."),
+                "ChatGPT signs in with OAuth (it can't send a key). Add it on chatgpt.com, in a \
+                 browser: Plugins → + → Add custom MCP server."
+                    .into(),
+                format!("MCP server URL: {url}"),
+                format!(
+                    "Authentication: OAuth, with this connection's own OAuth client — client ID \
+                     {client_id}, and {secret_line}. Hearthloom already accepts ChatGPT's \
+                     sign-in return addresses: nothing to register."
+                ),
+                format!("Create it. {consent}"),
+                "In a chat, choose it with @ or from the + menu. By default ChatGPT asks you \
+                 before each tool that writes (proposing a memory, a message, a board entry); \
+                 reading doesn't ask."
+                    .into(),
             ],
             None,
         ),
-        "claude" => (
+        ("claude", "oauth") => (
+            "oauth",
+            vec![
+                "In Claude (claude.ai, in a browser): Settings → Connectors → Add custom \
+                 connector."
+                    .into(),
+                format!("Server URL: {url}"),
+                format!(
+                    "Open Advanced settings: OAuth Client ID {client_id}, OAuth Client Secret \
+                     {secret_line}."
+                ),
+                format!("Add it, then Connect. {consent}"),
+                "It then works in Claude on the web, the desktop app and your phone.".into(),
+            ],
+            None,
+        ),
+        ("claude", _) => (
             "bearer",
             vec![
                 "In Claude: Settings → Connectors → Add custom connector.".into(),
@@ -213,7 +374,22 @@ pub fn setup_hints(client: &str, url: &str, public: bool) -> Value {
             ],
             None,
         ),
-        "claude_code" => (
+        ("claude_code", "oauth") => (
+            "oauth",
+            vec![
+                "Add the server with its OAuth client (local or user scope — never --scope \
+                 project). Claude Code asks for the client secret: give it "
+                    .to_string()
+                    + &secret_line
+                    + ".",
+                format!("Then run /mcp in Claude Code and sign in: {consent}"),
+            ],
+            Some(format!(
+                "claude mcp add --transport http hearthloom {url} --client-id {client_id} \
+                 --client-secret --callback-port 8080"
+            )),
+        ),
+        ("claude_code", _) => (
             "bearer",
             vec![
                 format!("Keep the key in your shell's environment, never in a shared file: {env_line}"),
@@ -225,7 +401,21 @@ pub fn setup_hints(client: &str, url: &str, public: bool) -> Value {
                 "claude mcp add --transport http hearthloom {url} --header \"Authorization: Bearer ${KEY_ENV}\""
             )),
         ),
-        "codex" => (
+        ("codex", "oauth") => (
+            "oauth",
+            vec![
+                format!(
+                    "Add this to ~/.codex/config.toml with {secret_line} in place of <secret> — \
+                     the file then holds that secret, so on a shared machine use the key instead."
+                ),
+                format!("Then run: codex mcp login hearthloom — {consent}"),
+            ],
+            Some(format!(
+                "[mcp_servers.hearthloom]\nurl = \"{url}\"\n\n[mcp_servers.hearthloom.oauth]\n\
+                 client_id = \"{client_id}\"\nclient_secret = \"<secret>\""
+            )),
+        ),
+        ("codex", _) => (
             "bearer",
             vec![
                 format!("Keep the key in your shell's environment: {env_line}"),
@@ -236,6 +426,31 @@ pub fn setup_hints(client: &str, url: &str, public: bool) -> Value {
                 "[mcp_servers.hearthloom]\nurl = \"{url}\"\nbearer_token_env_var = \"{KEY_ENV}\""
             )),
         ),
+        (_, "oauth") => {
+            let server = oauth
+                .and_then(|o| o["authorization_server"].as_str())
+                .unwrap_or("<this node>")
+                .to_string();
+            let back = oauth
+                .and_then(|o| o["redirect_uri"].as_str())
+                .unwrap_or("<the address you registered>")
+                .to_string();
+            (
+                "oauth",
+                vec![
+                    format!("MCP server URL (streamable HTTP): {url}"),
+                    format!(
+                        "OAuth 2.1 authorization server: {server} (metadata at \
+                         {server}/.well-known/oauth-authorization-server) — authorization \
+                         code with PKCE S256; the client authenticates with client_secret_basic \
+                         or client_secret_post."
+                    ),
+                    format!("Client ID {client_id}, and {secret_line}."),
+                    format!("Sign-ins return only to {back}. {consent}"),
+                ],
+                None,
+            )
+        }
         _ => (
             "bearer",
             vec![
@@ -251,7 +466,7 @@ pub fn setup_hints(client: &str, url: &str, public: bool) -> Value {
         "client": client,
         "label": client_label(client).unwrap_or("Another MCP client"),
         "auth": auth,
-        "env_var": KEY_ENV,
+        "env_var": (auth == "bearer").then_some(KEY_ENV),
         "steps": steps,
         "snippet": snippet,
         "public": public,
@@ -339,7 +554,36 @@ pub fn view(state: &AppState, agent: &AgentRow) -> Result<Value> {
         "last_used_at": key.as_ref().and_then(|k| k.last_used_at.clone()),
         "stopped": state.store.agent_stopped(&agent.id),
         "revoked": !live_key,
+        "sign_in": sign_in_of(agent),
+        "oauth_clients": oauth_clients_of(state, agent)?
+            .iter()
+            .filter(|c| c.revoked_at.is_none())
+            .map(|c| oauth_shown(c, None))
+            .collect::<Vec<_>>(),
     }))
+}
+
+/// Every OAuth client made for one of this connection's keys, revoked or
+/// not, newest first.
+fn oauth_clients_of(state: &AppState, agent: &AgentRow) -> Result<Vec<OAuthClientRow>> {
+    let keys: HashSet<String> = keys_of(state, agent)?.into_iter().map(|k| k.id).collect();
+    Ok(state
+        .store
+        .oauth_clients()?
+        .into_iter()
+        .filter(|c| keys.contains(&c.key_id))
+        .collect())
+}
+
+/// One connection for the owner, with how to connect it (no secret).
+pub fn show(state: &AppState, agent: &AgentRow) -> Result<Value> {
+    let mut out = view(state, agent)?;
+    let (url, public) = mcp_url();
+    let client = agent.config["client"].as_str().unwrap_or("other");
+    let oauth = out["oauth_clients"].get(0).cloned();
+    out["mcp_url"] = json!(url);
+    out["setup"] = setup_hints(client, &url, public, sign_in_of(agent), oauth.as_ref());
+    Ok(out)
 }
 
 /// Every connection, for the owner.
@@ -353,6 +597,7 @@ pub fn list(state: &AppState) -> Result<Value> {
         "connections": rows,
         "mcp_url": url,
         "public": public,
+        "oauth": oauth_on(),
         "clients": CLIENTS.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>(),
         "reaches": REACHES,
     }))
@@ -392,15 +637,41 @@ fn mint(
     Ok((row.id, secret))
 }
 
-/// What the owner is shown once a key is made: the key (once), the MCP
-/// address and how to connect the app.
-fn shown(state: &AppState, agent: &AgentRow, key: Option<(String, String)>) -> Result<Value> {
+/// Make the OAuth client a connection signs in with, for its key `key_id`.
+/// Returns it and its secret (the only time the secret is available).
+fn make_client(
+    state: &AppState,
+    agent: &AgentRow,
+    key_id: &str,
+    actor: &Actor,
+) -> Result<(OAuthClientRow, String)> {
+    let client = agent.config["client"].as_str().unwrap_or("other");
+    state.store.oauth_client_create(
+        actor,
+        key_id,
+        oauth_kind(client),
+        agent.config["redirect_uri"].as_str(),
+        Some(&agent.name),
+    )
+}
+
+/// What the owner is shown once a key is made: the key (once) — or, for a
+/// connection that signs in with OAuth, its client (the secret once, when
+/// the client is new) and never the key, which the app doesn't need —
+/// the MCP address and how to connect the app.
+fn shown(
+    state: &AppState,
+    agent: &AgentRow,
+    key: Option<(String, String)>,
+    oauth: Option<(OAuthClientRow, Option<String>)>,
+) -> Result<Value> {
     let agent = state
         .store
         .agent(&agent.id)?
         .unwrap_or_else(|| agent.clone());
     let (url, public) = mcp_url();
     let client = agent.config["client"].as_str().unwrap_or("other");
+    let sign_in = sign_in_of(&agent);
     let note = key.is_none().then(|| {
         format!(
             "{} reads none of your record, so it has no key yet: raise what it can read \
@@ -409,13 +680,19 @@ fn shown(state: &AppState, agent: &AgentRow, key: Option<(String, String)>) -> R
             agent.name, agent.name, agent.name
         )
     });
+    let oauth = oauth.map(|(row, secret)| oauth_shown(&row, secret.as_deref()));
     Ok(json!({
         "connection": view(state, &agent)?,
-        "key": key.map(|(id, secret)| json!({"id": id, "secret": secret})),
+        "key": key.map(|(id, secret)| if sign_in == "oauth" {
+            json!({"id": id})
+        } else {
+            json!({"id": id, "secret": secret})
+        }),
+        "oauth": oauth,
         "shown_once": true,
         "mcp_url": url,
         "public": public,
-        "setup": setup_hints(client, &url, public),
+        "setup": setup_hints(client, &url, public, sign_in, oauth.as_ref()),
         "note": note,
     }))
 }
@@ -423,6 +700,11 @@ fn shown(state: &AppState, agent: &AgentRow, key: Option<(String, String)>) -> R
 /// Undo a connection made part way (its creation failed after the agent
 /// row was written): nothing of it is left behind.
 fn undo(state: &AppState, agent: &AgentRow, actor: &Actor) {
+    if let Ok(clients) = oauth_clients_of(state, agent) {
+        for client in clients {
+            let _ = state.store.oauth_client_revoke(actor, &client.client_id);
+        }
+    }
     if let Ok(Some(held)) = state.store.agent(&agent.id) {
         if let Some(key) = &held.key_id {
             let _ = state.store.revoke_api_key(actor, key);
@@ -469,6 +751,32 @@ pub fn create(state: &AppState, input: &ConnectIn, actor: &Actor) -> Result<Valu
             "an agent named {name:?} already exists — choose another name"
         ));
     }
+    let sign_in = sign_in_for(&input.client, input.sign_in.as_deref())?;
+    let redirect = input
+        .redirect_uri
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    match (input.client == "other" && sign_in == "oauth", redirect) {
+        (true, None) => {
+            return Err(anyhow!(
+                "another MCP client signing in with OAuth needs the one exact https address its \
+                 sign-ins return to (redirect_uri)"
+            ))
+        }
+        (true, Some(uri)) if !redirect_registrable(uri) => {
+            return Err(anyhow!(
+                "redirect_uri must be one exact https address with no fragment"
+            ))
+        }
+        (false, Some(_)) => {
+            return Err(anyhow!(
+                "redirect_uri is only for another MCP client signing in with OAuth (the other \
+                 apps' return addresses are fixed)"
+            ))
+        }
+        _ => {}
+    }
     let clearance = reach_clearance(&input.reach, &input.compartments)?;
     let charter = match input
         .role
@@ -494,11 +802,17 @@ pub fn create(state: &AppState, input: &ConnectIn, actor: &Actor) -> Result<Valu
         &AgentIn {
             name,
             harness: "connection".into(),
-            config: json!({"client": input.client}),
+            config: match redirect {
+                Some(uri) => {
+                    json!({"client": input.client, "sign_in": sign_in, "redirect_uri": uri})
+                }
+                None => json!({"client": input.client, "sign_in": sign_in}),
+            },
             enabled: Some(true),
         },
     )?;
-    let made = (|| -> Result<Option<(String, String)>> {
+    type Made = Option<((String, String), Option<(OAuthClientRow, Option<String>)>)>;
+    let made = (|| -> Result<Made> {
         state.store.publish_agent_here(
             &agent,
             &super::node_id(state),
@@ -514,12 +828,23 @@ pub fn create(state: &AppState, input: &ConnectIn, actor: &Actor) -> Result<Valu
             return Ok(None);
         }
         let grants = grants_for(&agent.id, input.may_propose, input.ask, input.asks_per_day);
-        Ok(Some(mint(state, &agent, &grants, actor)?))
+        let key = mint(state, &agent, &grants, actor)?;
+        let oauth = if sign_in == "oauth" {
+            let (row, secret) = make_client(state, &agent, &key.0, actor)?;
+            Some((row, Some(secret)))
+        } else {
+            None
+        };
+        Ok(Some((key, oauth)))
     })();
     match made {
-        Ok(key) => {
+        Ok(made) => {
             crate::bus::touch(state, "operational.changed");
-            shown(state, &agent, key)
+            let (key, oauth) = match made {
+                Some((key, oauth)) => (Some(key), oauth),
+                None => (None, None),
+            };
+            shown(state, &agent, key, oauth)
         }
         Err(err) => {
             undo(state, &agent, actor);
@@ -555,9 +880,47 @@ pub fn replace_key(
     grants
         .validate()
         .map_err(|e| anyhow!("its key can't be made: {e:#}"))?;
+    let oauth = sign_in_of(agent) == "oauth";
+    if oauth && !oauth_on() {
+        return Err(anyhow!(
+            "{} signs in with OAuth, and {OAUTH_OFF}",
+            agent.name
+        ));
+    }
     let key = mint(state, agent, &grants, actor)?;
+    let client = if oauth {
+        let older: Vec<String> = keys_of(state, agent)?
+            .into_iter()
+            .map(|k| k.id)
+            .filter(|id| *id != key.0)
+            .collect();
+        if input.new_client {
+            for old in oauth_clients_of(state, agent)? {
+                if old.revoked_at.is_none() && old.key_id != key.0 {
+                    state.store.oauth_client_revoke(actor, &old.client_id)?;
+                }
+            }
+        }
+        let moved = if input.new_client {
+            Vec::new()
+        } else {
+            state.store.oauth_clients_repoint(actor, &older, &key.0)?
+        };
+        match moved.first() {
+            Some(id) => state
+                .store
+                .oauth_client(id)?
+                .map(|row| (row, None::<String>)),
+            None => {
+                let (row, secret) = make_client(state, agent, &key.0, actor)?;
+                Some((row, Some(secret)))
+            }
+        }
+    } else {
+        None
+    };
     crate::bus::touch(state, "operational.changed");
-    shown(state, agent, Some(key))
+    shown(state, agent, Some(key), client)
 }
 
 /// REVOKE A CONNECTION (the caller checked the owner; never the vault — a
@@ -565,6 +928,14 @@ pub fn replace_key(
 /// agent stopped, so it loses access at once. The agent row and its
 /// history stay.
 pub fn revoke(state: &AppState, agent: &AgentRow, actor: &Actor) -> Result<Value> {
+    let mut clients_revoked = 0;
+    for client in oauth_clients_of(state, agent)? {
+        if client.revoked_at.is_none()
+            && state.store.oauth_client_revoke(actor, &client.client_id)?
+        {
+            clients_revoked += 1;
+        }
+    }
     let mut revoked = 0;
     for key in keys_of(state, agent)? {
         if key.revoked_at.is_none() {
@@ -579,6 +950,7 @@ pub fn revoke(state: &AppState, agent: &AgentRow, actor: &Actor) -> Result<Value
     Ok(json!({
         "connection": view(state, agent)?,
         "keys_revoked": revoked,
+        "oauth_clients_revoked": clients_revoked,
         "stopped": true,
     }))
 }

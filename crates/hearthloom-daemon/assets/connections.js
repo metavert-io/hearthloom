@@ -2,8 +2,11 @@
 // (ChatGPT, Claude, Claude Code, Codex, any MCP client) connected to
 // Hearthloom as agents it never runs. Each calls in with its own key, which
 // reaches only Hearthloom's MCP endpoint and reads what its clearance allows
-// — never the vault. Connecting one (or replacing its key) needs the vault
-// open; revoking needs only you. The key is shown once, here.
+// — never the vault. ChatGPT (and Claude on the web, by default) signs in
+// with OAuth instead: it gets an OAuth client (an id and a secret) that
+// stands for that key, and each sign-in asks for your yes. Connecting one
+// (or replacing its key) needs the vault open; revoking needs only you. A
+// key or a client secret is shown once, here.
 //
 // Talks to /v1/agents/connections*; the server enforces all of it.
 
@@ -20,11 +23,13 @@ export const REACH = {
 };
 
 const CLIENT_HINT = {
-  chatgpt: "ChatGPT signs in with OAuth (it can't send a key).",
-  claude: "Claude on the web, the desktop app and your phone: paste the URL and the key.",
+  chatgpt: "ChatGPT signs in with OAuth (it can't send a key): you paste a client ID and secret into ChatGPT, "
+    + "then press Allow on Hearthloom's sign-in page.",
+  claude: "Claude on the web, the desktop app and your phone: OAuth like ChatGPT where this node has a public "
+    + "https address, or the URL and a key.",
   claude_code: "Claude Code: one command, with the key read from an environment variable.",
   codex: "Codex: a few lines in ~/.codex/config.toml, the key read from an environment variable.",
-  other: "Any MCP client that can send an Authorization header.",
+  other: "Any MCP client that can send an Authorization header — or sign in with OAuth, given its return address.",
 };
 
 const state = { open: false, made: null };
@@ -38,18 +43,23 @@ function reachText(c) {
 
 function row(c) {
   const status = c.revoked ? "revoked" : c.stopped ? "stopped" : "on";
+  const oauth = c.sign_in === "oauth";
+  const client = (c.oauth_clients || [])[0];
   return `
   <div class="card" data-connection="${esc(c.id)}">
     <div class="task-row" style="align-items:baseline; flex-wrap:wrap">
       <b>${esc(c.name)}</b><span class="meta">${esc(c.client_label)}</span>
       <span class="task-tag plain-tag">${esc(status)}</span>
       <span class="meta">reads ${esc(reachText(c))} · Ask ${c.ask ? "on" : "off"}${c.ask && c.asks_per_day ? ` (${esc(c.asks_per_day)} a day)` : ""}
-        · ${c.may_propose ? "may propose memories" : "reads only"} · last used ${esc(when(c.last_used_at))}</span>
+        · ${c.may_propose ? "may propose memories" : "reads only"}
+        · signs in with ${oauth ? `OAuth${client ? ` (client ${esc(client.client_id)})` : ""}` : "its key"}
+        · last used ${esc(when(c.last_used_at))}</span>
       ${c.revoked ? "" : `<button class="btn btn-quiet conn-revoke">revoke…</button>`}
       <button class="btn btn-quiet conn-key">${c.revoked ? "give it a new key" : "replace its key"}</button>
+      ${oauth && !c.revoked ? `<button class="btn btn-quiet conn-new-client">new client secret…</button>` : ""}
     </div>
     ${c.role ? `<p class="meta">${esc(c.role)}</p>` : ""}
-    <p class="meta">To change what it can read: <code>hearthloom agents clearance ${esc(c.name)} --memory all</code>
+    <p class="meta">To change what it can read: <code>hearthloom agents clearance ${esc(c.id)} --memory all</code>
       (or <code>--compartments area:work,…</code>). Stop or start it from its card above.</p>
     <p class="meta conn-note" hidden></p>
   </div>`;
@@ -72,13 +82,20 @@ function form(list, choices) {
   return `
   <div class="card conn-form">
     <b>Connect an app</b>
-    <p class="meta">It becomes one of your agents that Hearthloom never runs: it calls in with its own key, reads what you
-      choose here, and anything it offers waits for your yes. Nothing in the vault ever reaches it.</p>
+    <p class="meta">It becomes one of your agents that Hearthloom never runs: it calls in with its own key or sign-in, reads
+      what you choose here, and anything it offers waits for your yes. Nothing in the vault ever reaches it.</p>
     <div class="searchbar" style="flex-wrap:wrap; align-items:end">
       <label class="meta agent-field">app <select id="conn-client">${clients}</select></label>
       <label class="meta agent-field">name <input id="conn-name" maxlength="60" placeholder="e.g. ChatGPT"></label>
       <label class="meta agent-field">its role (optional) <input id="conn-role" maxlength="160" placeholder="e.g. my marketing lead"></label>
+      <label class="meta agent-field" id="conn-signin-box" hidden>signs in with <select id="conn-signin">
+        <option value="">the usual way</option><option value="oauth">OAuth</option><option value="key">its key</option></select></label>
+      <label class="meta agent-field" id="conn-redirect-box" hidden>its sign-in return address (https)
+        <input id="conn-redirect" maxlength="512" placeholder="https://app.example/oauth/callback"></label>
     </div>
+    ${list.oauth ? "" : `<p class="meta">This node has no public https address, so apps that sign in with OAuth
+      (ChatGPT, Claude on the web) can't sign in here: give it one (HEARTHLOOM_DASHBOARD_URL, https), or connect
+      them to a node that has one.</p>`}
     <p class="meta" id="conn-client-hint">${esc(CLIENT_HINT.chatgpt)}</p>
     <div class="meta" style="margin-top:var(--s2)"><b>What it can read of your record</b></div>
     ${reach("everything_but_health")}${reach("compartments")}
@@ -100,6 +117,7 @@ function form(list, choices) {
 function made(m) {
   const setup = m.setup || {};
   const secret = m.key?.secret;
+  const oauth = m.oauth;
   const steps = (setup.steps || []).map((s) => `<li>${esc(s)}</li>`).join("");
   return `
   <div class="card conn-made" style="border-color:var(--accent)">
@@ -114,7 +132,17 @@ function made(m) {
     <div class="searchbar" style="flex-wrap:wrap">
       <input class="conn-copyable" id="conn-secret" value="${esc(secret)}" readonly style="min-width:28em">
       <button class="btn conn-copy" data-copy="conn-secret">copy</button>
-    </div>` : `<p class="meta">${esc(m.note || "")}</p>`}
+    </div>` : oauth ? `
+    <p class="meta"><b>Its OAuth client</b> — the app signs in with these; it never sees a key.
+      ${oauth.client_secret ? "Copy the secret now: it will not be shown again." : "The secret is the one you were shown when the client was made; the app signs in again with it."}</p>
+    <div class="searchbar" style="flex-wrap:wrap">
+      <label class="meta agent-field">client ID <input class="conn-copyable" id="conn-client-id" value="${esc(oauth.client_id)}" readonly style="min-width:20em"></label>
+      <button class="btn btn-quiet conn-copy" data-copy="conn-client-id">copy</button>
+    </div>
+    ${oauth.client_secret ? `<div class="searchbar" style="flex-wrap:wrap">
+      <label class="meta agent-field">client secret <input class="conn-copyable" id="conn-client-secret" value="${esc(oauth.client_secret)}" readonly style="min-width:28em"></label>
+      <button class="btn conn-copy" data-copy="conn-client-secret">copy</button>
+    </div>` : ""}` : `<p class="meta">${esc(m.note || "")}</p>`}
     <div class="meta" style="margin-top:var(--s2)"><b>How to connect ${esc(setup.label)}</b></div>
     <ol class="meta">${steps}</ol>
     ${setup.snippet ? `<div class="searchbar" style="flex-wrap:wrap">
@@ -157,10 +185,20 @@ export function wireConnections(body, { apiPost, confirmDanger, reload, list }) 
   });
   const client = body.querySelector("#conn-client");
   const name = body.querySelector("#conn-name");
+  const signIn = body.querySelector("#conn-signin");
+  const signInShown = () => {
+    if (!client) return;
+    // ChatGPT has one way in (OAuth); the others may choose
+    body.querySelector("#conn-signin-box").hidden = client.value === "chatgpt";
+    body.querySelector("#conn-redirect-box").hidden = !(client.value === "other" && signIn.value === "oauth");
+  };
   if (client) client.onchange = () => {
     body.querySelector("#conn-client-hint").textContent = CLIENT_HINT[client.value] || "";
     if (!name.dataset.typed) name.placeholder = `e.g. ${client.selectedOptions[0]?.textContent.split(" (")[0] || "My app"}`;
+    signInShown();
   };
+  if (signIn) signIn.onchange = signInShown;
+  signInShown();
   if (name) name.oninput = () => { name.dataset.typed = "1"; };
   body.querySelectorAll(".conn-reach").forEach((radio) => {
     radio.onchange = () => {
@@ -189,6 +227,9 @@ export function wireConnections(body, { apiPost, confirmDanger, reload, list }) 
       ask: body.querySelector("#conn-ask").checked,
       asks_per_day: asks > 0 ? asks : null,
       may_propose: body.querySelector("#conn-propose").checked,
+      sign_in: clientId === "chatgpt" ? null : (signIn.value || null),
+      redirect_uri: clientId === "other" && signIn.value === "oauth"
+        ? (body.querySelector("#conn-redirect").value.trim() || null) : null,
     };
     create.disabled = true;
     try {
@@ -219,20 +260,30 @@ export function wireConnections(body, { apiPost, confirmDanger, reload, list }) 
       } catch (err) { note(cardNote, `✗ ${err.message}`); return; }
       reload(true);
     };
-    const key = card.querySelector(".conn-key");
-    if (key) key.onclick = async () => {
-      if (!c.revoked) {
-        const ok = await confirmDanger({
-          title: `Replace ${c.name}'s key?`,
-          body: "Its current key stops working at once; paste the new one into the app.",
-          action: "replace it",
-        });
+    const renew = async (body, confirm) => {
+      if (confirm) {
+        const ok = await confirmDanger(confirm);
         if (!ok) return;
       }
       try {
-        state.made = await apiPost(`/v1/agents/connections/${encodeURIComponent(id)}/key`, {});
+        state.made = await apiPost(`/v1/agents/connections/${encodeURIComponent(id)}/key`, body);
       } catch (err) { note(cardNote, `✗ ${err.message}`); return; }
       reload(true);
     };
+    const key = card.querySelector(".conn-key");
+    if (key) key.onclick = () => renew({}, c.revoked ? null : {
+      title: `Replace ${c.name}'s key?`,
+      body: c.sign_in === "oauth"
+        ? "Its sign-in ends at once: the app asks you to sign in again (press Allow), with the same client ID and secret."
+        : "Its current key stops working at once; paste the new one into the app.",
+      action: "replace it",
+    });
+    const fresh = card.querySelector(".conn-new-client");
+    if (fresh) fresh.onclick = () => renew({ new_client: true }, {
+      title: `A new OAuth client for ${c.name}?`,
+      body: "Its client ID and secret stop working at once. You'll paste the new ones into the app and sign in again "
+        + "— for when the secret got out.",
+      action: "make a new one",
+    });
   });
 }

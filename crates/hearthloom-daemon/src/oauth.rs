@@ -79,6 +79,31 @@ pub(crate) fn set_test_base(base: Option<&str>) {
     TEST_BASE.with(|b| *b.borrow_mut() = Some(base.map(String::from)));
 }
 
+/// The test base this thread holds (None = none set: the environment's).
+#[cfg(test)]
+pub(crate) fn test_base_held() -> Option<Option<String>> {
+    TEST_BASE.with(|b| b.borrow().clone())
+}
+
+/// Hold a test base on this thread until the guard drops, then put back
+/// what it held — `scoped::spawn_blocking` carries the caller's onto a
+/// pool thread that other tests reuse.
+#[cfg(test)]
+pub(crate) fn enter_test_base(held: Option<Option<String>>) -> TestBaseGuard {
+    TestBaseGuard(TEST_BASE.with(|b| std::mem::replace(&mut *b.borrow_mut(), held)))
+}
+
+#[cfg(test)]
+pub(crate) struct TestBaseGuard(Option<Option<String>>);
+
+#[cfg(test)]
+impl Drop for TestBaseGuard {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        TEST_BASE.with(|b| *b.borrow_mut() = before);
+    }
+}
+
 /// The node's public https origin (`https://host[:port]`, no path), from
 /// `HEARTHLOOM_DASHBOARD_URL`. None = OAuth is off.
 pub(crate) fn public_base() -> Option<String> {
@@ -89,7 +114,9 @@ pub(crate) fn public_base() -> Option<String> {
     base_of(&std::env::var("HEARTHLOOM_DASHBOARD_URL").ok()?)
 }
 
-fn base_of(url: &str) -> Option<String> {
+/// `https://host[:port]` of an https address with a host and no user
+/// name or password; None for anything else.
+pub(crate) fn base_of(url: &str) -> Option<String> {
     let url = reqwest::Url::parse(url.trim()).ok()?;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return None;
@@ -193,6 +220,18 @@ pub async fn authorization_server() -> Response {
 
 /* ————— rate limits (in memory, per client and per address) ————— */
 
+/// WHAT COUNTS, AND AGAINST WHOM: nothing a caller can do without a
+/// client's secret or the owner's sign-in ever uses up that client's or
+/// the owner's turn. A token or revoke request counts against its client
+/// only once it authenticated as that client (`PER_CLIENT`); one that
+/// fails to counts against its address, and an address past
+/// `PER_ADDRESS` failures is told to wait — but a request from it that
+/// authenticates still goes on, since an address can be shared (a proxy,
+/// a NAT) with the real client. The consent page counts only requests
+/// without the owner's sign-in, per address. (Codes, client secrets and
+/// tokens are long random strings: the limits brake load and noise, they
+/// are not what keeps them unguessable.)
+///
 /// One more request under `key`; false once `max` were made in the
 /// current `window`. A restart forgets the counts (a brake, not a ledger).
 fn within_limit(key: &str, max: u32, window: Duration) -> bool {
@@ -220,8 +259,14 @@ const PER_ADDRESS: u32 = 60;
 const PER_CLIENT: u32 = 30;
 const MINUTE: Duration = Duration::from_secs(60);
 
-/// Where a request came from: the socket's address, or on Fly (where the
-/// socket is the edge proxy's) the address the proxy says it served.
+/// Where a request came from: on Fly (where the socket is the edge
+/// proxy's) the address the proxy says it served; behind a proxy on this
+/// machine — the socket a loopback address: `tailscale serve`, a tunnel,
+/// a reverse proxy — the address that proxy added last to
+/// X-Forwarded-For, so its callers don't all share one address; else the
+/// socket's. A local proxy that passes a caller's own X-Forwarded-For on
+/// unchanged lets the caller pick the address here: it chooses only what
+/// its failures count against (`within_limit`).
 fn remote_address(headers: &HeaderMap, extensions: &axum::http::Extensions) -> String {
     if std::env::var("FLY_APP_NAME").is_ok_and(|v| !v.is_empty()) {
         if let Some(ip) = headers
@@ -232,9 +277,30 @@ fn remote_address(headers: &HeaderMap, extensions: &axum::http::Extensions) -> S
             return ip.to_string();
         }
     }
-    extensions
+    let socket = extensions
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-        .map_or_else(|| "unknown".to_string(), |c| c.0.ip().to_string())
+        .map(|c| c.0.ip());
+    if socket.is_some_and(|ip| ip.is_loopback()) {
+        if let Some(ip) = forwarded_last(headers) {
+            return ip.to_string();
+        }
+    }
+    socket.map_or_else(|| "unknown".to_string(), |ip| ip.to_string())
+}
+
+/// The last address in X-Forwarded-For (the one the nearest proxy added),
+/// if it reads as one.
+fn forwarded_last(headers: &HeaderMap) -> Option<std::net::IpAddr> {
+    let last = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .rfind(|v| !v.is_empty())?;
+    last.parse::<std::net::IpAddr>()
+        .ok()
+        .or_else(|| last.parse::<std::net::SocketAddr>().ok().map(|a| a.ip()))
 }
 
 /* ————— authorization codes (in memory) ————— */
@@ -248,8 +314,11 @@ struct PendingCode {
     resource: Option<String>,
     made: Instant,
     /// Set once exchanged: the family it started, revoked if the code
-    /// comes back (RFC 6749 §4.1.2).
+    /// comes back (RFC 6749 §4.1.2); empty while the exchange is under way.
     used: Option<String>,
+    /// The code came back while its exchange was under way: that exchange
+    /// revokes what it issued instead of handing it over.
+    replayed: bool,
 }
 
 fn codes() -> &'static Mutex<HashMap<String, PendingCode>> {
@@ -746,8 +815,12 @@ pub async fn authorize_get(State(state): State<AppState>, req: axum::extract::Re
     let Some(base) = public_base() else {
         return not_found();
     };
+    // the owner's own browser is never told to wait; anyone else's
+    // requests count against their address (`within_limit`)
+    let session = session_of(&state, req.headers());
     let address = remote_address(req.headers(), req.extensions());
-    if !within_limit(&format!("authorize:addr:{address}"), PER_ADDRESS, MINUTE) {
+    if session.is_none() && !within_limit(&format!("authorize:addr:{address}"), PER_ADDRESS, MINUTE)
+    {
         return page(
             StatusCode::TOO_MANY_REQUESTS,
             "Too many sign-ins",
@@ -760,21 +833,11 @@ pub async fn authorize_get(State(state): State<AppState>, req: axum::extract::Re
         Ok(p) => p,
         Err(why) => return refusal_response(Refusal::Page(StatusCode::BAD_REQUEST, why), &base),
     };
-    if let Some(client) = p.get("client_id") {
-        if !within_limit(&format!("authorize:client:{client}"), PER_CLIENT, MINUTE) {
-            return page(
-                StatusCode::TOO_MANY_REQUESTS,
-                "Too many sign-ins",
-                "<p>Wait a minute, then try again.</p>",
-                None,
-            );
-        }
-    }
     let request = match check_request(&state, &base, &p) {
         Ok(r) => r,
         Err(refusal) => return refusal_response(refusal, &base),
     };
-    match session_of(&state, req.headers()) {
+    match session {
         Some(session) => consent_page(&state, &request, &session),
         None => sign_in_first(&state, &raw),
     }
@@ -868,6 +931,7 @@ pub async fn authorize_post(
                         resource: request.resource.clone(),
                         made: Instant::now(),
                         used: None,
+                        replayed: false,
                     },
                 );
             }
@@ -1025,25 +1089,29 @@ pub async fn token(State(state): State<AppState>, req: axum::extract::Request) -
             "too many requests — wait a minute",
         )
     };
-    if !within_limit(&format!("token:addr:{address}"), PER_ADDRESS, MINUTE) {
-        return slow();
-    }
-    let (client_id, secret) = match client_credentials(&headers, &p) {
-        Ok(pair) => pair,
-        Err(response) => return *response,
-    };
-    if !within_limit(&format!("token:client:{client_id}"), PER_CLIENT, MINUTE) {
-        return slow();
-    }
-    let client = match state.store.oauth_client_verify(&client_id, &secret) {
-        Ok(Some(client)) => client,
-        Ok(None) => {
-            return token_error(
+    // authenticated first: only the client counts against itself, and a
+    // failure only against its address (`within_limit`)
+    let failed = || {
+        if within_limit(&format!("token:failed:{address}"), PER_ADDRESS, MINUTE) {
+            token_error(
                 StatusCode::UNAUTHORIZED,
                 "invalid_client",
                 "the client couldn't be authenticated",
             )
+        } else {
+            slow()
         }
+    };
+    let (client_id, secret) = match client_credentials(&headers, &p) {
+        Ok(pair) => pair,
+        Err(response) => {
+            let _ = within_limit(&format!("token:failed:{address}"), PER_ADDRESS, MINUTE);
+            return *response;
+        }
+    };
+    let client = match state.store.oauth_client_verify(&client_id, &secret) {
+        Ok(Some(client)) => client,
+        Ok(None) => return failed(),
         Err(_) => {
             return token_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1052,6 +1120,13 @@ pub async fn token(State(state): State<AppState>, req: axum::extract::Request) -
             )
         }
     };
+    if !within_limit(
+        &format!("token:client:{}", client.client_id),
+        PER_CLIENT,
+        MINUTE,
+    ) {
+        return slow();
+    }
     let resource = p.get("resource").cloned();
     if let Some(r) = &resource {
         if !resource_ok(&base, r) {
@@ -1086,6 +1161,12 @@ pub async fn token(State(state): State<AppState>, req: axum::extract::Request) -
                     }
                     Some(c) => {
                         if let Some(family) = c.used.clone() {
+                            if family.is_empty() {
+                                // its exchange is still under way: that one
+                                // hands nothing over (`spend`)
+                                c.replayed = true;
+                                return bad_grant("this code was already used");
+                            }
                             // used before: whatever it gave goes too
                             drop(all);
                             let _ = state.store.oauth_revoke_family(&family);
@@ -1113,16 +1194,18 @@ pub async fn token(State(state): State<AppState>, req: axum::extract::Request) -
             else {
                 return bad_grant("the code is unknown or has expired");
             };
-            let spend = |family: Option<&str>| {
+            // the code spent: by the family it started (Some), or for nothing
+            // (None). True when it came back while being exchanged.
+            let spend = |family: Option<&str>| -> bool {
                 let mut all = codes().lock().unwrap();
                 match family {
-                    Some(f) => {
-                        if let Some(c) = all.get_mut(&key) {
-                            c.used = Some(f.to_string());
-                        }
-                    }
+                    Some(f) => all.get_mut(&key).is_some_and(|c| {
+                        c.used = Some(f.to_string());
+                        c.replayed
+                    }),
                     None => {
                         all.remove(&key);
+                        false
                     }
                 }
             };
@@ -1149,7 +1232,11 @@ pub async fn token(State(state): State<AppState>, req: axum::extract::Request) -
             };
             match state.store.oauth_issue(&grant, None) {
                 Ok(issued) => {
-                    spend(Some(&issued.family));
+                    if spend(Some(&issued.family)) {
+                        // used twice at once: what it gave goes, to both
+                        let _ = state.store.oauth_revoke_family(&issued.family);
+                        return bad_grant("this code was already used");
+                    }
                     tokens_response(&issued)
                 }
                 Err(_) => {
@@ -1205,27 +1292,44 @@ pub async fn revoke(State(state): State<AppState>, req: axum::extract::Request) 
         Ok(parts) => parts,
         Err(response) => return *response,
     };
-    if !within_limit(&format!("token:addr:{address}"), PER_ADDRESS, MINUTE) {
-        return token_error(
+    // as at the token endpoint: a failure counts against its address, an
+    // authenticated request against its client (`within_limit`)
+    let slow = || {
+        token_error(
             StatusCode::TOO_MANY_REQUESTS,
             "invalid_request",
             "too many requests — wait a minute",
-        );
-    }
-    let (client_id, secret) = match client_credentials(&headers, &p) {
-        Ok(pair) => pair,
-        Err(response) => return *response,
+        )
     };
-    let client = match state.store.oauth_client_verify(&client_id, &secret) {
-        Ok(Some(client)) => client,
-        _ => {
-            return token_error(
+    let failed = || {
+        if within_limit(&format!("token:failed:{address}"), PER_ADDRESS, MINUTE) {
+            token_error(
                 StatusCode::UNAUTHORIZED,
                 "invalid_client",
                 "the client couldn't be authenticated",
             )
+        } else {
+            slow()
         }
     };
+    let (client_id, secret) = match client_credentials(&headers, &p) {
+        Ok(pair) => pair,
+        Err(response) => {
+            let _ = within_limit(&format!("token:failed:{address}"), PER_ADDRESS, MINUTE);
+            return *response;
+        }
+    };
+    let client = match state.store.oauth_client_verify(&client_id, &secret) {
+        Ok(Some(client)) => client,
+        _ => return failed(),
+    };
+    if !within_limit(
+        &format!("token:client:{}", client.client_id),
+        PER_CLIENT,
+        MINUTE,
+    ) {
+        return slow();
+    }
     let Some(token) = p.get("token") else {
         return token_error(
             StatusCode::BAD_REQUEST,

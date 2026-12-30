@@ -601,7 +601,10 @@ enum ConnectionsCmd {
     List,
     /// One connected app, and how to set it up.
     Show { agent: String },
-    /// Connect an app: makes its agent and its key (printed once).
+    /// Connect an app: makes its agent and its key (printed once) — or,
+    /// for an app that signs in with OAuth (ChatGPT; Claude by default on a
+    /// node with a public https address), its OAuth client (the secret
+    /// printed once).
     Add {
         name: String,
         /// chatgpt | claude | claude_code | codex | other
@@ -627,8 +630,17 @@ enum ConnectionsCmd {
         /// Let it propose memories (each waits for your yes on Tend).
         #[arg(long)]
         may_propose: bool,
+        /// How it signs in: oauth | key (left out: ChatGPT and, where OAuth
+        /// is on, Claude use OAuth; the others the key).
+        #[arg(long)]
+        sign_in: Option<String>,
+        /// `--client other --sign-in oauth`: the one exact https address
+        /// its sign-ins return to.
+        #[arg(long)]
+        redirect_uri: Option<String>,
     },
-    /// Replace its key (printed once; the old one stops at once).
+    /// Replace its key (printed once; the old one stops at once). An OAuth
+    /// connection keeps its client and signs in again.
     Key {
         agent: String,
         #[arg(long)]
@@ -637,6 +649,10 @@ enum ConnectionsCmd {
         asks_per_day: Option<u32>,
         #[arg(long)]
         may_propose: Option<bool>,
+        /// An OAuth connection: a new client ID and secret (printed once)
+        /// in place of the old ones — for when the secret got out.
+        #[arg(long)]
+        new_client: bool,
     },
     /// Revoke it: its key taken away and the agent stopped (its history
     /// stays).
@@ -2598,6 +2614,8 @@ async fn main() -> Result<()> {
                     ask,
                     asks_per_day,
                     may_propose,
+                    sign_in,
+                    redirect_uri,
                 } => {
                     let compartments = compartments
                         .as_deref()
@@ -2617,6 +2635,8 @@ async fn main() -> Result<()> {
                         ask,
                         asks_per_day,
                         may_propose,
+                        sign_in,
+                        redirect_uri,
                     })
                 }
                 ConnectionsCmd::Key {
@@ -2624,11 +2644,13 @@ async fn main() -> Result<()> {
                     ask,
                     asks_per_day,
                     may_propose,
+                    new_client,
                 } => connections::Op::Key {
                     agent,
                     ask,
                     asks_per_day,
                     may_propose,
+                    new_client,
                 },
                 ConnectionsCmd::Revoke { agent, yes } => connections::Op::Revoke { agent, yes },
             };

@@ -129,6 +129,13 @@ pub fn propose(
         ));
     }
     for agent in [&fetcher, &actor_agent] {
+        // a connected app takes no task: it only calls in with its own key
+        if super::is_connected_app(agent) {
+            return Err(anyhow!(
+                "{} is a connected app — Hearthloom never runs it, so it can't take part in a chain",
+                agent.name
+            ));
+        }
         // a stopped agent takes nothing (v80, supervision.rs)
         if state.store.agent_stopped(&agent.id) {
             return Err(anyhow!(

@@ -2153,6 +2153,7 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .board-entry[data-status="held"], .board-entry.waiting { background: var(--bg-raise); border-radius: 4px; }
 .agent-panel { margin-top: var(--s3); padding-top: var(--s3); border-top: 1px solid var(--line); }
 .agent-field { display: flex; flex-direction: column; gap: 4px; }
+.agent-field[hidden] { display: none; }
 .agent-matrix { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--s2) var(--s4); margin: var(--s3) 0; }
 .agent-mrow { display: flex; align-items: center; justify-content: space-between; gap: var(--s2); }
 .agent-catalog { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: var(--s3); margin-top: var(--s3); }

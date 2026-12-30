@@ -444,8 +444,12 @@ const CONFIG_KEYS: &[&str] = &[
     "node_path",
     "adapter_dir",
     "codex_home",
-    // a connected app: which client it is (daemon agents/connections.rs)
+    // a connected app: which client it is, how it signs in (oauth | key)
+    // and, for another client signing in with OAuth, its one return
+    // address (daemon agents/connections.rs)
     "client",
+    "sign_in",
+    "redirect_uri",
     "timeout_secs",
     "areas",
 ];
