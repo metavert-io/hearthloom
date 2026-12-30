@@ -10396,7 +10396,7 @@ async fn llm_spend_view(
         // drag the rate down every morning.
         let done_days = (today - month_start).num_days();
         let projected = (done_days > 0)
-            .then(|| (month_cost - today_cost) / done_days as f64 * days_in_month as f64);
+            .then_some((month_cost - today_cost) / done_days as f64 * days_in_month as f64);
 
         // Per-question cost: fold the (ask, model) rows into one per ask.
         struct AskSpend {

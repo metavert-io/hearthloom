@@ -693,7 +693,7 @@ fn resolve_in_commit(
         at.pop();
         let mut next: std::collections::VecDeque<String> =
             target.split('/').map(String::from).collect();
-        next.extend(rest.drain(..));
+        next.append(&mut rest);
         rest = next;
     }
     Some(at)

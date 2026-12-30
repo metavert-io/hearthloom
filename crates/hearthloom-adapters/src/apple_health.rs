@@ -202,7 +202,7 @@ fn convert_unit(value: f64, from: &str, to: &str) -> Option<f64> {
     let (dimension_from, scale_from, offset_from) = unit_def(from)?;
     let (dimension_to, scale_to, offset_to) = unit_def(to)?;
     (dimension_from == dimension_to)
-        .then(|| (value * scale_from + offset_from - offset_to) / scale_to)
+        .then_some((value * scale_from + offset_from - offset_to) / scale_to)
 }
 
 /// The unit a metric always aggregates in, for the metrics whose readers
