@@ -174,6 +174,15 @@ pub const TABLE_CLASSES: &[(&str, TableClass)] = &[
         "key_requests",
         TableClass::Excluded("pending access requests + one-shot issued secrets — never export"),
     ),
+    // v84: the node's OAuth server — node-local credentials, as api_keys
+    (
+        "oauth_clients",
+        TableClass::Excluded("OAuth client secret hashes — secrets never export"),
+    ),
+    (
+        "oauth_tokens",
+        TableClass::Excluded("OAuth access/refresh token hashes — secrets never export"),
+    ),
     (
         "chunk_embeddings",
         TableClass::Excluded("rebuildable vectors; hundreds of MB of floats"),

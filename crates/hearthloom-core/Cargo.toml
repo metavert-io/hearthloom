@@ -17,6 +17,9 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
+# the OAuth server's secrets and tokens (store/oauth.rs); already in the
+# dependency graph through uuid
+getrandom = "0.4"
 argon2 = { workspace = true }
 chacha20poly1305 = { workspace = true }
 x25519-dalek = { workspace = true }

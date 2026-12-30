@@ -43,6 +43,7 @@ mod monitor;
 mod network_keys;
 mod network_out;
 mod notion;
+mod oauth;
 mod peerkey;
 pub mod plugins;
 mod provenance;

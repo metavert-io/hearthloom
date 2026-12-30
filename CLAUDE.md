@@ -110,7 +110,16 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v83**: v83 `ember_contributions` (what an installed ember
+  **currently v84**: v84 the node's OAuth server for MCP clients
+  (`oauth_clients` — a pre-registered confidential client per connection:
+  its secret's SHA-256, its kind chatgpt|claude|local|other, which fixes
+  its redirect addresses (core `oauth.rs::redirect_allowed`, exact
+  strings; an `other` client's one https address in `redirect_uri`), and
+  the agent-bound API key its tokens stand for; `oauth_tokens` — access
+  (1 h) and refresh (30 days, rotated; an old one coming back revokes its
+  `family_id`) tokens by hash; node-local like api_keys/sessions:
+  Excluded from export, Never for raw SQL, on no sync leg — see THE OAUTH
+  SERVER), v83 `ember_contributions` (what an installed ember
   brings — recipes, skills — with each item's text, digest, the key its
   release was signed with, and the digest the owner adopted it at;
   node-local like `plugins` — see WHAT AN EMBER BRINGS), v82 agent recipes and acceptance checks
@@ -2965,6 +2974,37 @@ the design log 2026-07-14.
   (`is_sign_in`) and `auth_login` admits only that token from another
   site (`foreign_sign_in_refused`; a foreign password would be login
   CSRF). 0.5.71–0.5.74 refused it, and a hosted node has no other way in.
+- **THE OAUTH SERVER (v84, daemon `oauth.rs`, core `store/oauth.rs`).**
+  On only when `HEARTHLOOM_DASHBOARD_URL` is https (`oauth::public_base`;
+  every route 404s otherwise and access tokens aren't accepted). Its
+  documents (`/.well-known/oauth-protected-resource[/mcp]`,
+  `/.well-known/oauth-authorization-server`) are core routes registered
+  before the embers' catch-all, and `plugins::valid_publish_path` refuses
+  `/.well-known/oauth-*` and `openid-*` (any case) — an ember there could
+  name another authorization server. Pre-registered clients only (no DCR,
+  no CIMD), made by the owner with the vault open for an AGENT-BOUND key
+  (`/v1/oauth/clients`, in no key table, off the ember read list). A bad
+  client or redirect address is an error PAGE, never a redirect; PKCE S256
+  only; codes single-use, 10 min, in memory; `iss` on every authorization
+  response. An access token (`hloa_…`) is looked up in `auth_middleware`
+  on EVERY request (never cached: token live, client live, key live) and
+  yields its key's claims — then every ceiling applies as for the key, and
+  `key_access` refuses a stopped agent — but reaches ONLY `/mcp`. A 401 on
+  `/mcp` carries `WWW-Authenticate: Bearer resource_metadata=…` while it is
+  on. `/oauth/token` + `/oauth/revoke` are pre-auth (client secret, Basic
+  or post, compared on hashes in constant time); `/oauth/authorize` is
+  pre-auth and checks the owner's session ITSELF; its GET is the one
+  keyless path THE BROWSER RULE lets a foreign site reach, to RENDER only
+  (`oauth::is_consent_view`) — the decision is a same-origin POST
+  (Sec-Fetch-Site same-origin, or this node's Origin) with a token MACed
+  over the session and every request parameter (`consent_token`). The
+  page runs no script, can't be framed and names the client kind, the
+  connection, its reach and the redirect host. A signed-out browser on a
+  self-hosted node goes to `/?next=/oauth/authorize?…` and `app.js
+  oauthReturn` brings it back after the password sign-in (only that path
+  is followed); a hosted node's sign-in lands on `/`, so its page says
+  sign in in this browser, then Continue; a node with no login refuses
+  consent.
 - **FRIEND GROUPS (v54): A UNION OF GRANTS, NEVER A CROSS-PRODUCT.**
   Every friend-surface read starts from `Store::access(friend)`
   (store/groups.rs → `FriendAccess`): the direct grant plus one grant per

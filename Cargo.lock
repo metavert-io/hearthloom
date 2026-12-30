@@ -1446,6 +1446,7 @@ dependencies = [
  "async-trait",
  "chacha20poly1305",
  "chrono",
+ "getrandom 0.4.3",
  "parking_lot",
  "reqwest 0.12.28",
  "rusqlite",

@@ -41,6 +41,7 @@ mod movements;
 mod network;
 mod notes;
 mod notifications;
+mod oauth;
 mod observations;
 mod opportunities;
 mod orders;
@@ -130,6 +131,10 @@ pub use notes::{
     RECIPE_KIND,
 };
 pub use notifications::{validate_link, NotificationRow};
+pub use oauth::{
+    base64url, random_secret, redirect_allowed, redirect_registrable, IssuedTokens, OAuthClientRow,
+    OAuthGrant, RefreshOutcome, ACCESS_TOKEN_SECS, OAUTH_CLIENT_KINDS, REFRESH_TOKEN_DAYS,
+};
 pub use observations::{ObservationIn, StoredObservation};
 pub use opportunities::OpportunityRow;
 pub use orders::{
@@ -387,7 +392,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 83;
+const SCHEMA_VERSION: i64 = 84;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3152,6 +3157,49 @@ impl Store {
                      updated_at TEXT NOT NULL,
                      PRIMARY KEY (ember, kind, item)
                  );",
+            )?;
+        }
+        if version < 84 {
+            // v84: the node's OAuth authorization server for MCP clients
+            // (store/oauth.rs, daemon oauth.rs). `oauth_clients` — one
+            // pre-registered client per connection: its secret's hash, its
+            // kind (chatgpt | claude | local | other — which fixes its
+            // redirect addresses; `redirect_uri` is an `other` client's
+            // one), the agent-bound API key it issues for; `oauth_tokens` —
+            // access and refresh tokens by hash, with the family a refresh
+            // chain shares (reuse of a replaced refresh token revokes it).
+            // NODE-LOCAL, as api_keys and sessions: credentials never sync
+            // (no leg lists them) and never export (TABLE_CLASSES), and raw
+            // SQL never reads them (RAW_SQL_CLASSES).
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS oauth_clients (
+                     client_id TEXT PRIMARY KEY,
+                     secret_hash TEXT NOT NULL,
+                     kind TEXT NOT NULL,
+                     redirect_uri TEXT,
+                     key_id TEXT NOT NULL,
+                     name TEXT NOT NULL,
+                     created_at TEXT NOT NULL,
+                     created_by TEXT NOT NULL,
+                     revoked_at TEXT,
+                     last_used_at TEXT
+                 );
+                 CREATE TABLE IF NOT EXISTS oauth_tokens (
+                     token_hash TEXT PRIMARY KEY,
+                     kind TEXT NOT NULL,
+                     client_id TEXT NOT NULL,
+                     key_id TEXT NOT NULL,
+                     family_id TEXT NOT NULL,
+                     scope TEXT NOT NULL,
+                     resource TEXT,
+                     expires_at TEXT NOT NULL,
+                     created_at TEXT NOT NULL,
+                     revoked_at TEXT,
+                     replaced_by TEXT
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_family ON oauth_tokens(family_id);
+                 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client ON oauth_tokens(client_id);
+                 CREATE INDEX IF NOT EXISTS idx_oauth_tokens_expires ON oauth_tokens(expires_at);",
             )?;
         }
         if version < SCHEMA_VERSION {
