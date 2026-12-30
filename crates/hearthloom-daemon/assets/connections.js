@@ -59,7 +59,7 @@ function row(c) {
       ${oauth && !c.revoked ? `<button class="btn btn-quiet conn-new-client">new client secret…</button>` : ""}
     </div>
     ${c.role ? `<p class="meta">${esc(c.role)}</p>` : ""}
-    <p class="meta">To change what it can read: <code>hearthloom agents clearance ${esc(c.name)} --memory all</code>
+    <p class="meta">To change what it can read: <code>hearthloom agents clearance ${esc(c.id)} --memory all</code>
       (or <code>--compartments area:work,…</code>). Stop or start it from its card above.</p>
     <p class="meta conn-note" hidden></p>
   </div>`;
@@ -82,8 +82,8 @@ function form(list, choices) {
   return `
   <div class="card conn-form">
     <b>Connect an app</b>
-    <p class="meta">It becomes one of your agents that Hearthloom never runs: it calls in with its own key, reads what you
-      choose here, and anything it offers waits for your yes. Nothing in the vault ever reaches it.</p>
+    <p class="meta">It becomes one of your agents that Hearthloom never runs: it calls in with its own key or sign-in, reads
+      what you choose here, and anything it offers waits for your yes. Nothing in the vault ever reaches it.</p>
     <div class="searchbar" style="flex-wrap:wrap; align-items:end">
       <label class="meta agent-field">app <select id="conn-client">${clients}</select></label>
       <label class="meta agent-field">name <input id="conn-name" maxlength="60" placeholder="e.g. ChatGPT"></label>
@@ -94,7 +94,8 @@ function form(list, choices) {
         <input id="conn-redirect" maxlength="512" placeholder="https://app.example/oauth/callback"></label>
     </div>
     ${list.oauth ? "" : `<p class="meta">This node has no public https address, so apps that sign in with OAuth
-      (ChatGPT, Claude on the web) can't connect here — connect them to your cloud node.</p>`}
+      (ChatGPT, Claude on the web) can't sign in here: give it one (HEARTHLOOM_DASHBOARD_URL, https), or connect
+      them to a node that has one.</p>`}
     <p class="meta" id="conn-client-hint">${esc(CLIENT_HINT.chatgpt)}</p>
     <div class="meta" style="margin-top:var(--s2)"><b>What it can read of your record</b></div>
     ${reach("everything_but_health")}${reach("compartments")}

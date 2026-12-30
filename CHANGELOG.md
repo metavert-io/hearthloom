@@ -151,6 +151,9 @@ pin release tags, never a branch.
 ### Fixed
 - `hearthloom ember pack --out name.zip` (a file name with no folder)
   failed with "No such file or directory".
+- The standing-order form on ☰ → Agents showed every schedule and trigger
+  field at once; it now shows only those the chosen schedule and trigger
+  use.
 
 ### Changed
 - **Search filters on the node.** The gallery and `ember search` filter a
