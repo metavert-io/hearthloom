@@ -225,17 +225,12 @@ fn annotate(tool: &mut Value) {
 /// reached only on loopback or plain http — a link there would open
 /// nowhere for a chat app.
 fn public_base() -> Option<String> {
-    public_base_from(std::env::var("HEARTHLOOM_DASHBOARD_URL").ok().as_deref())
+    crate::oauth::public_base()
 }
 
+#[cfg(test)]
 fn public_base_from(raw: Option<&str>) -> Option<String> {
-    let raw = raw?.trim();
-    let rest = raw
-        .get(..8)
-        .filter(|scheme| scheme.eq_ignore_ascii_case("https://"))
-        .map(|_| &raw[8..])?;
-    let base = format!("https://{}", rest.trim_end_matches('/'));
-    (base.len() > "https://".len() && !rest.contains(char::is_whitespace)).then_some(base)
+    crate::oauth::base_of(raw?)
 }
 
 /// Where a memory opens on the node's dashboard (the owner's sign-in is

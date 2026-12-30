@@ -21,8 +21,12 @@ where
     R: Send + 'static,
 {
     let scope = capture_read_scope();
+    #[cfg(test)]
+    let base = crate::oauth::test_base_held();
     tokio::task::spawn_blocking(move || {
         let _scope = scope.enter();
+        #[cfg(test)]
+        let _base = crate::oauth::enter_test_base(base);
         f()
     })
 }

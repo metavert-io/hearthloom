@@ -79,6 +79,31 @@ pub(crate) fn set_test_base(base: Option<&str>) {
     TEST_BASE.with(|b| *b.borrow_mut() = Some(base.map(String::from)));
 }
 
+/// The test base this thread holds (None = none set: the environment's).
+#[cfg(test)]
+pub(crate) fn test_base_held() -> Option<Option<String>> {
+    TEST_BASE.with(|b| b.borrow().clone())
+}
+
+/// Hold a test base on this thread until the guard drops, then put back
+/// what it held — `scoped::spawn_blocking` carries the caller's onto a
+/// pool thread that other tests reuse.
+#[cfg(test)]
+pub(crate) fn enter_test_base(held: Option<Option<String>>) -> TestBaseGuard {
+    TestBaseGuard(TEST_BASE.with(|b| std::mem::replace(&mut *b.borrow_mut(), held)))
+}
+
+#[cfg(test)]
+pub(crate) struct TestBaseGuard(Option<Option<String>>);
+
+#[cfg(test)]
+impl Drop for TestBaseGuard {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        TEST_BASE.with(|b| *b.borrow_mut() = before);
+    }
+}
+
 /// The node's public https origin (`https://host[:port]`, no path), from
 /// `HEARTHLOOM_DASHBOARD_URL`. None = OAuth is off.
 pub(crate) fn public_base() -> Option<String> {
@@ -89,7 +114,9 @@ pub(crate) fn public_base() -> Option<String> {
     base_of(&std::env::var("HEARTHLOOM_DASHBOARD_URL").ok()?)
 }
 
-fn base_of(url: &str) -> Option<String> {
+/// `https://host[:port]` of an https address with a host and no user
+/// name or password; None for anything else.
+pub(crate) fn base_of(url: &str) -> Option<String> {
     let url = reqwest::Url::parse(url.trim()).ok()?;
     if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return None;

@@ -16082,12 +16082,7 @@ async fn connections_show(
     require_owner(&auth, "see your connected apps")?;
     let out = crate::scoped::spawn_blocking(move || -> anyhow::Result<Value> {
         let found = crate::agents::connections::find(&state, &agent)?;
-        let mut view = crate::agents::connections::view(&state, &found)?;
-        let (url, public) = crate::agents::connections::mcp_url();
-        let client = view["client"].as_str().unwrap_or("other").to_string();
-        view["mcp_url"] = json!(url);
-        view["setup"] = crate::agents::connections::setup_hints(&client, &url, public);
-        Ok(view)
+        crate::agents::connections::show(&state, &found)
     })
     .await
     .map_err(anyhow::Error::from)?

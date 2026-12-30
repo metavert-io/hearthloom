@@ -385,6 +385,65 @@ impl Store {
         Ok(true)
     }
 
+    /// A connection's key was replaced: every live client that stood for
+    /// one of its keys (`from`) now stands for `to`, and every token those
+    /// clients held is revoked in the same transaction — the app signs in
+    /// again (the owner's yes on the consent page) before it reads under
+    /// the new key's grants. The client id and secret stay as they were,
+    /// so nothing has to be pasted into the app again. Returns the clients
+    /// moved.
+    pub fn oauth_clients_repoint(
+        &self,
+        actor: &Actor,
+        from: &[String],
+        to: &str,
+    ) -> Result<Vec<String>> {
+        if from.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = self.api_key(to)?.ok_or_else(|| anyhow!("no key {to:?}"))?;
+        if key.revoked_at.is_some() || !key.grants.as_ref().is_some_and(|g| g.agent.is_some()) {
+            return Err(anyhow!(
+                "an OAuth client moves only to a live key bound to an agent"
+            ));
+        }
+        let now = now_utc();
+        let conn = self.lock();
+        let tx = conn.unchecked_transaction()?;
+        let mut moved = Vec::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT client_id FROM oauth_clients
+                 WHERE key_id = ?1 AND key_id != ?2 AND revoked_at IS NULL",
+            )?;
+            for old in from {
+                let ids = stmt.query_map(rusqlite::params![old, to], |r| r.get::<_, String>(0))?;
+                for id in ids {
+                    moved.push(id?);
+                }
+            }
+        }
+        for client_id in &moved {
+            tx.execute(
+                "UPDATE oauth_clients SET key_id = ?2 WHERE client_id = ?1",
+                rusqlite::params![client_id, to],
+            )?;
+            tx.execute(
+                "UPDATE oauth_tokens SET revoked_at = ?2 WHERE client_id = ?1 AND revoked_at IS NULL",
+                rusqlite::params![client_id, now],
+            )?;
+            record_mutation(
+                &tx,
+                actor,
+                "oauth_client_repointed",
+                &format!("oauth_client_repointed:{client_id}:{to}"),
+                &serde_json::json!({"client_id": client_id, "key_id": to}),
+            )?;
+        }
+        tx.commit()?;
+        Ok(moved)
+    }
+
     /// Authenticate a client by its secret (constant-time on the hashes).
     /// None = unknown, wrong secret, revoked, or its key isn't live.
     pub fn oauth_client_verify(
@@ -957,6 +1016,68 @@ mod tests {
             .oauth_access_claims(&tokens.refresh_token)
             .unwrap()
             .is_none());
+    }
+
+    /// A replaced key: the client keeps its id and secret, stands for the
+    /// new key, and every token it held is dead — the app signs in again.
+    #[test]
+    fn test_a_replaced_key_moves_its_clients_and_ends_their_tokens() {
+        let (_tmp, store) = store();
+        let old = agent_key(&store);
+        let (client, secret) = store
+            .oauth_client_create(&owner(), &old, "chatgpt", None, None)
+            .unwrap();
+        let grant = OAuthGrant {
+            client_id: client.client_id.clone(),
+            key_id: old.clone(),
+            scope: "mcp offline_access".into(),
+            resource: None,
+        };
+        let tokens = store.oauth_issue(&grant, None).unwrap();
+        let new = agent_key(&store);
+        store.revoke_api_key(&owner(), &old).unwrap();
+        let moved = store
+            .oauth_clients_repoint(&owner(), std::slice::from_ref(&old), &new)
+            .unwrap();
+        assert_eq!(moved, vec![client.client_id.clone()]);
+        let now = store.oauth_client_live(&client.client_id).unwrap().unwrap();
+        assert_eq!(now.key_id, new);
+        assert!(store
+            .oauth_client_verify(&client.client_id, &secret)
+            .unwrap()
+            .is_some());
+        assert!(store
+            .oauth_access_claims(&tokens.access_token)
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            store
+                .oauth_refresh(&client.client_id, &tokens.refresh_token, None)
+                .unwrap(),
+            RefreshOutcome::Reused | RefreshOutcome::Invalid
+        ));
+        // nothing to move, and never onto a key no agent holds
+        assert!(store
+            .oauth_clients_repoint(&owner(), &[], &new)
+            .unwrap()
+            .is_empty());
+        let plain = store
+            .create_api_key_scoped(&owner(), "plain", &["read".into()], None, None)
+            .unwrap()
+            .0
+            .id;
+        assert!(store
+            .oauth_clients_repoint(&owner(), std::slice::from_ref(&new), &plain)
+            .is_err());
+        // a revoked client stays where it was
+        store
+            .oauth_client_revoke(&owner(), &client.client_id)
+            .unwrap();
+        let third = agent_key(&store);
+        assert!(store
+            .oauth_clients_repoint(&owner(), &[new], &third)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

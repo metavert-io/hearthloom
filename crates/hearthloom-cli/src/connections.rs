@@ -2,10 +2,12 @@
 //! (ChatGPT, Claude, Claude Code, Codex, any MCP client) connected to
 //! Hearthloom as agents it never runs — through the HTTP API
 //! (`/v1/agents/connections`). Each has one key that reaches only `/mcp`
-//! and reads what its clearance allows; the vault never reaches it.
-//! Adding one, or replacing its key, needs the owner and the vault
-//! unlocked; revoking needs only the owner. The key is printed ONCE, on
-//! `add` and `key`. What it may read, and its role, change later through
+//! and reads what its clearance allows; the vault never reaches it. An app
+//! that signs in with OAuth (ChatGPT; Claude by default where the node has
+//! a public https address) gets an OAuth client standing for that key
+//! instead, and never the key. Adding one, or replacing its key, needs the
+//! owner and the vault unlocked; revoking needs only the owner. A key or a
+//! client secret is printed ONCE, on `add` and `key`. What it may read, and its role, change later through
 //! `hearthloom agents clearance` / `agents charter`.
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
@@ -21,6 +23,7 @@ pub enum Op {
         ask: Option<bool>,
         asks_per_day: Option<u32>,
         may_propose: Option<bool>,
+        new_client: bool,
     },
     Revoke {
         agent: String,
@@ -37,6 +40,8 @@ pub struct AddSpec {
     pub ask: bool,
     pub asks_per_day: Option<u32>,
     pub may_propose: bool,
+    pub sign_in: Option<String>,
+    pub redirect_uri: Option<String>,
 }
 
 fn s<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -80,8 +85,17 @@ fn line(c: &Value) -> String {
     } else {
         "on"
     };
+    let sign_in = if s(c, "sign_in") == "oauth" {
+        match c["oauth_clients"][0]["client_id"].as_str() {
+            Some(id) => format!("OAuth (client {id})"),
+            None => "OAuth".to_string(),
+        }
+    } else {
+        "its key".to_string()
+    };
     format!(
-        "{}  {} ({}) — {state}\n  reads: {}\n  Ask: {}{} · proposes memories: {} · last used: {}",
+        "{}  {} ({}) — {state}\n  reads: {}\n  signs in with: {sign_in}\n  Ask: {}{} · proposes \
+         memories: {} · last used: {}",
         s(c, "id"),
         s(c, "name"),
         s(c, "client_label"),
@@ -131,6 +145,21 @@ fn print_made(made: &Value) {
                 "Keep it in an environment variable or the app's secret store, never in a \
                  shared file."
             );
+        }
+        None if made["oauth"].is_object() => {
+            let oauth = &made["oauth"];
+            println!("\nIts OAuth client (the app signs in with it; it never sees a key):");
+            println!("\n  client ID:     {}", s(oauth, "client_id"));
+            match oauth["client_secret"].as_str() {
+                Some(secret) => println!(
+                    "  client secret: {secret}\n\n(the secret is shown ONCE — Hearthloom keeps \
+                     only a hash)"
+                ),
+                None => println!(
+                    "\nThe client secret is the one you were shown when it was made; the app signs \
+                     in again with it (`connections key <name> --new-client` for a new one)."
+                ),
+            }
         }
         None => {
             if let Some(note) = made["note"].as_str() {
@@ -184,7 +213,8 @@ pub async fn run(client: &Client, op: Op, as_json: bool) -> Result<()> {
                         "name": spec.name, "client": spec.client, "role": spec.role,
                         "reach": spec.reach, "compartments": spec.compartments,
                         "ask": spec.ask, "asks_per_day": spec.asks_per_day,
-                        "may_propose": spec.may_propose,
+                        "may_propose": spec.may_propose, "sign_in": spec.sign_in,
+                        "redirect_uri": spec.redirect_uri,
                     }),
                 )
                 .await?;
@@ -199,17 +229,25 @@ pub async fn run(client: &Client, op: Op, as_json: bool) -> Result<()> {
             ask,
             asks_per_day,
             may_propose,
+            new_client,
         } => {
             let made = client
                 .post(
                     &format!("/v1/agents/connections/{}/key", segment(&agent)),
-                    &json!({"ask": ask, "asks_per_day": asks_per_day, "may_propose": may_propose}),
+                    &json!({"ask": ask, "asks_per_day": asks_per_day, "may_propose": may_propose,
+                            "new_client": new_client}),
                 )
                 .await?;
             if as_json {
                 println!("{made}");
             } else {
-                println!("A new key; the old one no longer works.\n");
+                if made["oauth"].is_object() {
+                    println!(
+                        "A new key; its sign-in ended, so the app asks you to sign in again.\n"
+                    );
+                } else {
+                    println!("A new key; the old one no longer works.\n");
+                }
                 print_made(&made);
             }
         }
@@ -230,15 +268,14 @@ pub async fn run(client: &Client, op: Op, as_json: bool) -> Result<()> {
             if as_json {
                 println!("{out}");
             } else {
+                let plural = |n: u64| if n == 1 { "" } else { "s" };
+                let keys = out["keys_revoked"].as_u64().unwrap_or(0);
+                let clients = out["oauth_clients_revoked"].as_u64().unwrap_or(0);
                 println!(
-                    "revoked {} ({} key{} revoked; stopped)",
+                    "revoked {} ({keys} key{} and {clients} OAuth client{} revoked; stopped)",
                     s(&out["connection"], "name"),
-                    out["keys_revoked"].as_u64().unwrap_or(0),
-                    if out["keys_revoked"].as_u64() == Some(1) {
-                        ""
-                    } else {
-                        "s"
-                    }
+                    plural(keys),
+                    plural(clients),
                 );
             }
         }

@@ -528,7 +528,7 @@ async fn test_a_connection_with_ask_on() {
         &app,
         "POST",
         "/v1/agents/connections",
-        json!({"name": "chat-helper", "client": "chatgpt", "reach": "all",
+        json!({"name": "chat-helper", "client": "claude_code", "reach": "all",
                "ask": true, "asks_per_day": 20, "may_propose": false}),
         &admin,
     )
@@ -545,7 +545,7 @@ async fn test_a_connection_with_ask_on() {
     assert_eq!(grants.asks_per_day, Some(20));
     assert!(!grants.memory.can_write());
     assert_eq!(body["connection"]["ask"], true);
-    assert_eq!(body["setup"]["auth"], "oauth");
+    assert_eq!(body["setup"]["auth"], "bearer");
     let secret = body["key"]["secret"].as_str().unwrap();
     assert_eq!(
         call(&app, "POST", "/v1/query", json!({"question": "hi"}), secret)
@@ -568,7 +568,7 @@ async fn test_ask_refused_today_leaves_nothing_behind() {
         &app,
         "POST",
         "/v1/agents/connections",
-        json!({"name": "chat-helper", "client": "chatgpt", "reach": "all", "ask": true}),
+        json!({"name": "chat-helper", "client": "claude_code", "reach": "all", "ask": true}),
         &admin,
     )
     .await;
@@ -581,4 +581,55 @@ async fn test_ask_refused_today_leaves_nothing_behind() {
         "{body}"
     );
     assert!(state.store.agents().unwrap().is_empty());
+}
+
+/// CHATGPT NEEDS OAUTH: on a node with no public https address it is
+/// refused before anything is written (it couldn't reach the node, and it
+/// can't send a key), and asking for a key for it is refused everywhere.
+#[tokio::test]
+async fn test_chatgpt_needs_oauth_and_leaves_nothing_behind() {
+    let (state, _tmp) = state();
+    crate::oauth::set_test_base(None);
+    let app = crate::http::router(state.clone());
+    let (id, admin) = admin(&state);
+    unlock(&state, &id);
+    for body in [
+        json!({"name": "chat", "client": "chatgpt", "reach": "all"}),
+        json!({"name": "chat", "client": "chatgpt", "reach": "all", "sign_in": "key"}),
+        json!({"name": "chat", "client": "claude", "reach": "all", "sign_in": "oauth"}),
+        json!({"name": "chat", "client": "claude_code", "reach": "all", "sign_in": "magic"}),
+        json!({"name": "chat", "client": "claude_code", "reach": "all",
+               "redirect_uri": "https://app.example/cb"}),
+    ] {
+        let (status, answer) =
+            call(&app, "POST", "/v1/agents/connections", body.clone(), &admin).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body} → {answer}");
+    }
+    let (_, answer) = call(
+        &app,
+        "POST",
+        "/v1/agents/connections",
+        json!({"name": "chat", "client": "chatgpt", "reach": "all"}),
+        &admin,
+    )
+    .await;
+    assert!(
+        answer["error"].as_str().unwrap().contains("public https"),
+        "{answer}"
+    );
+    assert!(state.store.agents().unwrap().is_empty());
+    assert!(state.store.oauth_clients().unwrap().is_empty());
+    // Claude with no OAuth here: the key, as before
+    let (status, made) = call(
+        &app,
+        "POST",
+        "/v1/agents/connections",
+        connect_body("helper", "all"),
+        &admin,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    assert_eq!(made["connection"]["sign_in"], "key");
+    assert!(made["key"]["secret"].is_string());
+    assert!(made["oauth"].is_null());
 }
