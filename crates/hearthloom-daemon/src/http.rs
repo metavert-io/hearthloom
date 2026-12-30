@@ -737,9 +737,11 @@ async fn cors_bearer(
 /// count; the excess queue HERE, asynchronously, off the workers.
 /// Streaming routes are exempt (they hold a slot for their lifetime
 /// but await channels, never the store): the bus SSE stream and the
-/// RLM query stream.
+/// RLM query stream. A request that turns out to be one of those —
+/// MCP's `ask` tool (seen only once its body is read) — gives its permit
+/// back (`StorePermit::release`).
 async fn store_gate(
-    req: axum::extract::Request,
+    mut req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
@@ -756,8 +758,29 @@ async fn store_gate(
         return next.run(req).await;
     }
     // Ignore the (impossible) closed-semaphore error rather than 500.
-    let _permit = GATE.acquire().await;
+    let permit = StorePermit(std::sync::Arc::new(std::sync::Mutex::new(
+        GATE.acquire().await.ok(),
+    )));
+    req.extensions_mut().insert(permit.clone());
     next.run(req).await
+}
+
+/// The store gate's permit a request holds (`store_gate`), in its
+/// extensions. A handler that will wait long on something other than the
+/// store — MCP's `ask`, up to `rlm::MCP_ASK_SECONDS` on the model — gives
+/// it back first, as the streaming routes never take one: two such waits
+/// would otherwise hold both permits and every other request behind them.
+#[derive(Clone)]
+pub struct StorePermit(
+    std::sync::Arc<std::sync::Mutex<Option<tokio::sync::SemaphorePermit<'static>>>>,
+);
+
+impl StorePermit {
+    pub fn release(&self) {
+        if let Ok(mut held) = self.0.lock() {
+            held.take();
+        }
+    }
 }
 
 /// Verified bearer claims for this request, if a key was presented.
@@ -14805,8 +14828,48 @@ fn asker_of(
 ) -> Actor {
     match access.and_then(|a| a.agent.as_deref()) {
         Some(agent) => Actor::new(format!("agent:{agent}")),
-        None => write_actor(auth, claimed),
+        None => {
+            let actor = write_actor(auth, claimed);
+            // two keys can carry one name: another key's asks are its own
+            // BY ITS ID, so one never carries on the other's conversation
+            // (`ask_thread_askers`)
+            match &auth.0 {
+                Some(claims) if actor.actor == claims.agent_actor() => {
+                    Actor::new(format!("{}#{}", actor.actor, claims.id))
+                }
+                _ => actor,
+            }
+        }
     }
+}
+
+/// The turns of a restricted asker's conversation whose answers may be
+/// replayed to it now: those before the first turn that read what this
+/// request may no longer read (`clearance::turn_still_readable`). Every
+/// turn after that one is withheld with it — its answer could draw on the
+/// withheld answer, which was replayed into it — judged over the whole
+/// conversation as recorded, in order, so a request that names only the
+/// later turns, or names them out of order, replays nothing more. Fails
+/// closed: a conversation that can't be read replays no answer.
+fn replayable_turns(
+    state: &AppState,
+    access: &crate::agents::clearance::KeyAccess,
+    root: Option<&str>,
+) -> std::collections::HashSet<String> {
+    let mut replayable = std::collections::HashSet::new();
+    let Some(root) = root else {
+        return replayable;
+    };
+    let Ok(turns) = state.store.ask_thread(root) else {
+        return replayable;
+    };
+    for turn in turns {
+        if !crate::agents::clearance::turn_still_readable(state, access, &turn.transcript) {
+            break;
+        }
+        replayable.insert(turn.id);
+    }
+    replayable
 }
 
 /// ONE ASK FOR A REQUEST, however it came (`POST /v1/query`, the MCP `ask`
@@ -14855,8 +14918,9 @@ pub(crate) async fn run_ask(
     }
     let mut thread = thread_context(state, thread_ids);
     if let crate::rlm::AskReach::Restricted(access) = &reach {
-        for (turn, transcript) in thread.turns.iter_mut().zip(&thread.transcripts) {
-            if !crate::agents::clearance::turn_still_readable(state, access, transcript) {
+        let replayable = replayable_turns(state, access, thread.root.as_deref());
+        for (turn, id) in thread.turns.iter_mut().zip(&thread.ids) {
+            if !replayable.contains(id) {
                 turn.answer =
                     Some("(not shown: it drew on memories this asker may no longer read)".into());
             }

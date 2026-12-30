@@ -283,9 +283,11 @@ async fn test_a_restricted_ask_shows_the_model_only_what_the_key_may_read() {
             ..Default::default()
         },
     );
+    // another key's asks are its own by its id (`http::asker_of`)
+    let area_key_id = w.state.store.verify_api_key(&area_key).unwrap().unwrap().id;
     for (secret, asker) in [
         (agent_key, format!("agent:{agent_id}")),
-        (area_key, "agent:key:work-reader".to_string()),
+        (area_key, format!("agent:key:work-reader#{area_key_id}")),
     ] {
         w.script.queue(&probing_script(&w));
         let from = w.script.seen_len();
@@ -535,6 +537,174 @@ fn test_the_backstop_refuses_what_the_access_does_not_admit() {
         &[]
     )
     .is_err());
+}
+
+/// A REPLAY CHECKS WHAT EACH LOOKUP RECORDED IT RETURNED, BY ID: a turn
+/// is replayed only when every memory and entity its lookups returned is
+/// still readable — an id the record doesn't hold (any more) included —
+/// and a lookup that ran without recording what it returned (graph names
+/// an unrestricted turn showed, a step this build didn't write) can't be
+/// checked. A lookup that failed returned nothing.
+#[test]
+fn test_a_replay_checks_what_each_lookup_returned_by_id() {
+    let w = world();
+    let filter = w
+        .state
+        .store
+        .compartment_filter(&["area:work".into()])
+        .unwrap();
+    let access = KeyAccess {
+        agent: Some("ag_quill".into()),
+        reads: KeyReads::Within(filter),
+    };
+    let step = |shown: Value| json!({"kind": "tool", "tool": "search", "failed": false, "result_full": "", "shown": shown});
+    let readable = |transcript: Value| {
+        crate::agents::clearance::turn_still_readable(&w.state, &access, &transcript)
+    };
+    assert!(readable(json!([])), "a turn that read nothing");
+    assert!(readable(json!([step(
+        json!({"episodes": [w.work], "entities": []})
+    )])));
+    assert!(!readable(json!([step(
+        json!({"episodes": [w.personal], "entities": []})
+    )])));
+    assert!(!readable(json!([step(
+        json!({"episodes": [w.vaulted], "entities": []})
+    )])));
+    assert!(
+        !readable(json!([step(
+            json!({"episodes": ["ep_never_held"], "entities": []})
+        )])),
+        "an id the record doesn't hold"
+    );
+    assert!(
+        !readable(json!([step(
+            json!({"episodes": [], "entities": ["en_never_held"]})
+        )])),
+        "an entity the record doesn't hold"
+    );
+    // a lookup that recorded nothing — graph names, an unrestricted turn
+    assert!(!readable(json!([
+        {"kind": "tool", "tool": "traverse", "failed": false, "result_full": "1 hops\nA —knows→ B"}
+    ])));
+    assert!(!readable(json!([
+        {"kind": "seed", "tool": "search", "result_full": format!("{} | x", w.work)}
+    ])));
+    // a failed lookup returned nothing; a refused one never ran
+    assert!(readable(json!([
+        {"kind": "tool", "tool": "read_episode", "failed": true, "result_full": "TOOL ERROR: no"},
+        {"kind": "refused", "tool": "sql"},
+    ])));
+}
+
+/// A TURN DRAWS ON THE ANSWERS BEFORE IT: once a clearance narrows past
+/// what an earlier turn read, that turn's answer is withheld from the
+/// conversation — and so is every later one, which read nothing itself
+/// but could repeat it — while the turns before it still replay.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_narrowed_clearance_withholds_every_answer_from_that_turn_on() {
+    let w = world();
+    let (agent_id, agent_key) = work_agent(&w.state);
+    // turn one reads nothing: its answer replays whatever comes after
+    w.script
+        .queue(&[json!({"answer": "ANSWER-ZERO nothing yet", "citations": []})]);
+    let (status, zero) = ask(&w.state, &agent_key, json!({"question": "hello?"})).await;
+    assert_eq!(status, StatusCode::OK, "{zero}");
+    let thread = zero["ask_id"].as_str().unwrap().to_string();
+    // turn two reads the work memory
+    w.script.queue(&[
+        json!({"calls": [{"tool": "read_episode", "args": {"id": w.work}}]}),
+        json!({"answer": "ANSWER-ONE the berth renews in march", "citations": [w.work]}),
+    ]);
+    let (status, one) = ask(
+        &w.state,
+        &agent_key,
+        json!({"question": "and?", "thread": [thread.clone()]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{one}");
+    // turn three answers from turn two's answer alone
+    w.script
+        .queue(&[json!({"answer": "ANSWER-TWO in march, as I said", "citations": []})]);
+    let (status, two) = ask(
+        &w.state,
+        &agent_key,
+        json!({"question": "when?", "thread": [thread.clone()]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{two}");
+    // the owner narrows the agent to its personal area
+    let personal =
+        Clearance::check(&json!({"memory": "compartments", "compartments": ["area:personal"]}))
+            .unwrap();
+    crate::agents::clearance::set_clearance(&w.state, &agent_id, &personal, &owner()).unwrap();
+    // whatever turns the request names, and in whatever order
+    let turns = w.state.store.ask_thread(&thread).unwrap();
+    let mut ids: Vec<String> = turns.iter().map(|t| t.id.clone()).collect();
+    ids.reverse();
+    for named in [ids.clone(), ids[..2].to_vec()] {
+        w.script
+            .queue(&[json!({"answer": "done", "citations": []})]);
+        let from = w.script.seen_len();
+        let (status, next) = ask(
+            &w.state,
+            &agent_key,
+            json!({"question": "go on?", "thread": named}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{next}");
+        let prompt = &w.script.seen_since(from)[0].1;
+        assert!(!prompt.contains("ANSWER-ONE"), "{prompt}");
+        assert!(!prompt.contains("ANSWER-TWO"), "{prompt}");
+        assert!(prompt.contains("not shown"), "{prompt}");
+    }
+    let from = w.script.seen_len();
+    w.script
+        .queue(&[json!({"answer": "done", "citations": []})]);
+    let (status, _) = ask(
+        &w.state,
+        &agent_key,
+        json!({"question": "go on?", "thread": [thread]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(w.script.seen_since(from)[0].1.contains("ANSWER-ZERO"));
+}
+
+/// TWO KEYS CAN SHARE A NAME, NEVER A CONVERSATION: a key's asks are its
+/// own by its id.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_key_of_the_same_name_carries_on_nothing() {
+    let w = world();
+    let grants = || KeyGrants {
+        memory: Access::Read,
+        ask: true,
+        areas: Some(vec!["work".into()]),
+        ..Default::default()
+    };
+    let first = key(&w.state, "twin", grants());
+    let second = key(&w.state, "twin", grants());
+    w.script
+        .queue(&[json!({"answer": "Noted.", "citations": []})]);
+    let (status, asked) = ask(&w.state, &first, json!({"question": "hello?"})).await;
+    assert_eq!(status, StatusCode::OK, "{asked}");
+    let thread = asked["ask_id"].as_str().unwrap().to_string();
+    let (status, theirs) = ask(
+        &w.state,
+        &second,
+        json!({"question": "and?", "thread": [thread.clone()]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{theirs}");
+    w.script
+        .queue(&[json!({"answer": "Noted.", "citations": []})]);
+    let (status, own) = ask(
+        &w.state,
+        &first,
+        json!({"question": "and?", "thread": [thread]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{own}");
 }
 
 /* ————— the MCP `ask` tool ————— */

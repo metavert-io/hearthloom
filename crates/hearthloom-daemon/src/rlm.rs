@@ -58,15 +58,17 @@ async fn run_tool_bounded(
     args: &Value,
     reach: &AskReach,
     limit: std::time::Duration,
-) -> Result<String> {
+) -> Result<(String, Option<Shown>)> {
     let (state, tool, args, reach) = (state.clone(), tool.to_string(), args.clone(), reach.clone());
     let name = tool.clone();
     let started = std::time::Instant::now();
     // on the blocking pool IN THE REQUEST'S READ SCOPE (`scoped`): the
     // vault viewer and any compartment filter go with the call
     let job = crate::scoped::spawn_blocking(move || match &reach {
-        AskReach::Full => run_tool(&state, &tool, &args),
-        AskReach::Restricted(access) => run_restricted(&state, access, &tool, &args),
+        AskReach::Full => run_tool(&state, &tool, &args).map(|text| (text, None)),
+        AskReach::Restricted(access) => {
+            run_restricted(&state, access, &tool, &args).map(|(text, shown)| (text, Some(shown)))
+        }
     });
     let limit = limit.min(TOOL_TIMEOUT);
     let outcome = match tokio::time::timeout(limit, job).await {
@@ -135,6 +137,25 @@ impl AskReach {
 /// `vquery`), the friend handles, `sharing`, `llm_usage`, the roster and
 /// `recipes` — reads outside the filter and is neither offered nor run.
 pub(crate) const RESTRICTED_HANDLES: &[&str] = &["search", "recall", "traverse", "read_episode"];
+
+/// What one lookup of a restricted ask returned, once its backstop had
+/// run: the memories and graph entities its result holds (at least what
+/// the model was shown — the preview can cut a result, never add to it).
+/// Kept on the lookup's transcript step (`shown`), so a later turn's
+/// replay checks exactly these (`clearance::turn_still_readable`) —
+/// never ids read back from the result's text, which names graph
+/// entities without their ids and loses what a clipped trace cut.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Shown {
+    pub episodes: Vec<String>,
+    pub entities: Vec<String>,
+}
+
+impl Shown {
+    fn json(&self) -> Value {
+        json!({"episodes": self.episodes, "entities": self.entities})
+    }
+}
 
 /// How long and how many rounds one ask may take.
 #[derive(Debug, Clone, Copy)]
@@ -623,7 +644,7 @@ fn run_restricted(
     access: &crate::agents::clearance::KeyAccess,
     tool: &str,
     args: &Value,
-) -> Result<String> {
+) -> Result<(String, Shown)> {
     if !RESTRICTED_HANDLES.contains(&tool) {
         return Err(anyhow!(RESTRICTED_REFUSAL));
     }
@@ -643,13 +664,19 @@ fn run_restricted(
             let ids: Vec<String> = hits.iter().map(|h| h.episode_id.clone()).collect();
             let out = refused(&ids, &[])?;
             hits.retain(|h| !out.contains(&h.episode_id));
-            Ok(preview(if hits.is_empty() {
+            let shown = Shown {
+                episodes: hits.iter().map(|h| h.episode_id.clone()).collect(),
+                entities: Vec::new(),
+            };
+            let text = if hits.is_empty() {
                 "no hits".into()
             } else {
                 hits.iter().map(search_line).collect::<Vec<_>>().join("\n")
-            }))
+            };
+            Ok((preview(text), shown))
         }
         "recall" => {
+            let mut shown = Shown::default();
             let value = if let Some(date) = str_arg("date") {
                 let mut day = state.store.recall_day(date)?;
                 let episodes: Vec<String> =
@@ -663,6 +690,12 @@ fn run_restricted(
                 day.episodes.retain(|e| !out.contains(&e.episode.id));
                 day.valid_edges
                     .retain(|e| !out.contains(&e.src.id) && !out.contains(&e.dst.id));
+                shown.episodes = day.episodes.iter().map(|e| e.episode.id.clone()).collect();
+                shown.entities = day
+                    .valid_edges
+                    .iter()
+                    .flat_map(|e| [e.src.id.clone(), e.dst.id.clone()])
+                    .collect();
                 crate::views::day_view(&day, "summary")
             } else {
                 let mut episodes = if let (Some(from), Some(to)) = (str_arg("from"), str_arg("to"))
@@ -676,9 +709,10 @@ fn run_restricted(
                 let ids: Vec<String> = episodes.iter().map(|e| e.id.clone()).collect();
                 let out = refused(&ids, &[])?;
                 episodes.retain(|e| !out.contains(&e.id));
+                shown.episodes = episodes.iter().map(|e| e.id.clone()).collect();
                 crate::views::episode_list(&episodes, "summary")
             };
-            Ok(preview(value.to_string()))
+            Ok((preview(value.to_string()), shown))
         }
         "traverse" => {
             let start = str_arg("start").ok_or_else(|| anyhow!("traverse needs args.start"))?;
@@ -695,8 +729,15 @@ fn run_restricted(
                 .collect();
             let out = refused(&[], &ids)?;
             hops.retain(|h| !out.contains(&h.from.id) && !out.contains(&h.to.id));
-            let shown = &hops[..hops.len().min(60)];
-            Ok(preview(traverse_text(state, hops.len(), shown)))
+            let listed = &hops[..hops.len().min(60)];
+            let shown = Shown {
+                episodes: Vec::new(),
+                entities: listed
+                    .iter()
+                    .flat_map(|h| [h.from.id.clone(), h.to.id.clone()])
+                    .collect(),
+            };
+            Ok((preview(traverse_text(state, hops.len(), listed)), shown))
         }
         "read_episode" => {
             let id = str_arg("id").ok_or_else(|| anyhow!("read_episode needs args.id"))?;
@@ -706,7 +747,11 @@ fn run_restricted(
                 return Err(missing());
             }
             let body = state.store.episode_body(id)?.unwrap_or_default();
-            Ok(preview(format!(
+            let shown = Shown {
+                episodes: vec![episode.id.clone()],
+                entities: Vec::new(),
+            };
+            let text = format!(
                 "{} | {} | {}/{} | scope {}\n{}",
                 episode.id,
                 episode.event_time.as_deref().unwrap_or("?"),
@@ -714,7 +759,8 @@ fn run_restricted(
                 episode.kind,
                 episode.scope,
                 body
-            )))
+            );
+            Ok((preview(text), shown))
         }
         _ => Err(anyhow!(RESTRICTED_REFUSAL)),
     }
@@ -2276,12 +2322,13 @@ pub async fn run_query_with(
         let seed_args = json!({"query": question, "limit": 8});
         // in the request's read scope, so under its filter too — and, for a
         // restricted ask, checked again like every one of its lookups
-        if let Ok(result) = run_tool_bounded(state, "search", &seed_args, reach, tool_limit()).await
+        if let Ok((result, shown)) =
+            run_tool_bounded(state, "search", &seed_args, reach, tool_limit()).await
         {
             if result != "no hits" {
                 let result = hearthloom_core::secrets::redact_secrets(&result);
                 flow.note(state, "search", &seed_args, &result);
-                let step = json!({
+                let mut step = json!({
                     "kind": "seed",
                     "round": 0,
                     "tool": "search",
@@ -2291,6 +2338,9 @@ pub async fn run_query_with(
                     "result_full": result,
                     "tool_ms": started.elapsed().as_millis() as u64,
                 });
+                if let Some(shown) = &shown {
+                    step["shown"] = shown.json();
+                }
                 emit(json!({"type": "round", "step": step}));
                 conversation.push_str(&format!(
                     "\n[pre-search] hybrid search on the question as asked:\n<tool_result>\n{}\n</tool_result>\n",
@@ -2510,11 +2560,16 @@ pub async fn run_query_with(
                     within(remaining(), run_map(state, llm, ask_id, &args))
                         .await
                         .unwrap_or_else(|| Err(anyhow!("map ran out of time")))
+                        .map(|text| (text, None))
                 }
             } else {
                 run_tool_bounded(state, &tool, &args, reach, tool_limit()).await
             };
             let ran = outcome.is_ok();
+            let (outcome, shown) = match outcome {
+                Ok((text, shown)) => (Ok(text), shown),
+                Err(err) => (Err(err), None),
+            };
             // Exfil guard: credential-shaped tokens (sk-ant-/hl_/hs_) never
             // reach the model — a tricked RLM must not be able to quote the
             // daemon's own secrets back out.
@@ -2565,6 +2620,10 @@ pub async fn run_query_with(
                 ("failed", json!(!ran)),
             ] {
                 step[k] = v;
+            }
+            // what a restricted lookup returned, by id, for a later replay
+            if let Some(shown) = &shown {
+                step["shown"] = shown.json();
             }
             emit(json!({"type": "round", "step": step}));
             transcript.push(step);
@@ -3235,7 +3294,7 @@ mod tests {
                 &hearthloom_core::store::Clearance::nothing(),
             )
             .unwrap();
-        let (_, asker) = state
+        let (helper, asker) = state
             .store
             .create_api_key_scoped(
                 &owner,
@@ -3288,8 +3347,9 @@ mod tests {
         let first_id = first["ask_id"].as_str().unwrap().to_string();
         let recorded = state.store.ask_get(&first_id).unwrap().unwrap();
         assert_eq!(
-            recorded.actor, "agent:key:helper",
-            "never the claimed actor"
+            recorded.actor,
+            format!("agent:key:helper#{}", helper.id),
+            "never the claimed actor; another key's by its id"
         );
 
         // the owner carries the conversation on and hands it over

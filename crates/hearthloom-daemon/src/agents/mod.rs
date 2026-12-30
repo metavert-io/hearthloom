@@ -1444,10 +1444,15 @@ pub fn task_card(state: &AppState, task: &AgentTaskRow) -> Result<Value> {
         }
     }
     if task.agent_id.is_none() {
-        card["guidance"] = guidance(&task.classes, !agents.is_empty());
+        // a connected app takes no task: it isn't one of the agents meant here
+        let runnable: Vec<_> = agents
+            .iter()
+            .filter(|(a, _)| !is_connected_app(a))
+            .collect();
+        card["guidance"] = guidance(&task.classes, !runnable.is_empty());
         // agents there are, but Ask may use none of them
-        let enabled = agents.iter().filter(|(a, _)| a.enabled).count();
-        let usable = agents
+        let enabled = runnable.iter().filter(|(a, _)| a.enabled).count();
+        let usable = runnable
             .iter()
             .filter(|(a, _)| a.enabled && state.store.ask_may_use(&a.id))
             .count();

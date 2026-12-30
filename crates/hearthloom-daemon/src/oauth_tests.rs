@@ -1075,41 +1075,114 @@ async fn test_the_core_documents_win_over_the_ember_route() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
+/// WHAT COUNTS, AND AGAINST WHOM (`within_limit`): an authenticated
+/// client against itself; a request that fails to authenticate against
+/// its address — which, past its limit, is told to wait, while the real
+/// client from that same address still goes on; the consent page only
+/// for requests without the owner's sign-in.
 #[tokio::test]
 async fn test_the_token_and_authorize_endpoints_are_rate_limited() {
     let (state, _tmp, session) = node();
     count_limits_here();
     let (_, key_id, _) = connection(&state);
     let (id, secret) = client(&state, &key_id, "chatgpt", None);
+    let refresh = [("grant_type", "refresh_token"), ("refresh_token", "hlor_x")];
     let mut statuses = Vec::new();
     for _ in 0..(PER_CLIENT + 1) {
-        let response = send(
-            &state,
-            token_post(
-                &[("grant_type", "refresh_token"), ("refresh_token", "hlor_x")],
-                Some((&id, &secret)),
-            ),
-        )
-        .await;
+        let response = send(&state, token_post(&refresh, Some((&id, &secret)))).await;
         statuses.push(response.status());
     }
     assert!(statuses[..PER_CLIENT as usize]
         .iter()
         .all(|s| *s == StatusCode::BAD_REQUEST));
     assert_eq!(statuses.last(), Some(&StatusCode::TOO_MANY_REQUESTS));
+    // someone without its secret never uses up a client's turn
+    let (other, other_secret) = client(&state, &key_id, "chatgpt", None);
     let mut last = StatusCode::OK;
-    for _ in 0..(PER_CLIENT + 1) {
-        last = send(
-            &state,
-            get(
-                &format!("/oauth/authorize?{}", authorize_query(&id, CHATGPT, &[])),
-                Some(&session),
-            ),
-        )
-        .await
-        .status();
+    for _ in 0..(PER_ADDRESS + 1) {
+        last = send(&state, token_post(&refresh, Some((&other, "hlcs_not_it"))))
+            .await
+            .status();
     }
     assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    let real = send(&state, token_post(&refresh, Some((&other, &other_secret)))).await;
+    assert_eq!(
+        real.status(),
+        StatusCode::BAD_REQUEST,
+        "authenticated: it goes on"
+    );
+    // the owner's own browser never waits at the consent page
+    let consent = format!("/oauth/authorize?{}", authorize_query(&id, CHATGPT, &[]));
+    for _ in 0..(PER_ADDRESS + 1) {
+        let page = send(&state, get(&consent, Some(&session))).await;
+        assert_eq!(page.status(), StatusCode::OK);
+    }
+    let mut last = StatusCode::OK;
+    for _ in 0..(PER_ADDRESS + 1) {
+        last = send(&state, get(&consent, None)).await.status();
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+}
+
+/// Behind a proxy on this machine the address that proxy added last to
+/// X-Forwarded-For is the caller's; a caller that reached the socket
+/// itself is its own address, whatever it says.
+#[test]
+fn test_behind_a_local_proxy_the_forwarded_address_counts() {
+    let at = |socket: &str| {
+        let mut extensions = axum::http::Extensions::new();
+        extensions.insert(axum::extract::ConnectInfo(
+            socket.parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        extensions
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "x-forwarded-for",
+        "203.0.113.9, 198.51.100.7".parse().unwrap(),
+    );
+    assert_eq!(
+        remote_address(&headers, &at("127.0.0.1:5000")),
+        "198.51.100.7"
+    );
+    assert_eq!(remote_address(&headers, &at("[::1]:5000")), "198.51.100.7");
+    assert_eq!(
+        remote_address(&headers, &at("198.51.100.20:5000")),
+        "198.51.100.20"
+    );
+    assert_eq!(
+        remote_address(&HeaderMap::new(), &at("127.0.0.1:5000")),
+        "127.0.0.1"
+    );
+    headers.insert("x-forwarded-for", "not an address".parse().unwrap());
+    assert_eq!(remote_address(&headers, &at("127.0.0.1:5000")), "127.0.0.1");
+}
+
+/// A CODE REDEEMED TWICE AT ONCE GIVES NOTHING: a redemption that arrives
+/// while the first is still being exchanged is refused and noted, and the
+/// exchange under way then revokes what it issued instead of handing it
+/// over (RFC 6749 §4.1.2).
+#[tokio::test]
+async fn test_a_code_used_twice_at_once_gives_nothing() {
+    let (state, _tmp, session) = node();
+    let (_, key_id, _) = connection(&state);
+    let (id, secret) = client(&state, &key_id, "chatgpt", None);
+    let code = approve(&state, &session, &id, CHATGPT, &[]).await;
+    let key = digest_hex(&code);
+    // the first exchange under way (what it marks before it issues)
+    codes().lock().unwrap().get_mut(&key).unwrap().used = Some(String::new());
+    let replay = exchange(&state, (&id, &secret), &code, CHATGPT, VERIFIER).await;
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+    assert!(codes().lock().unwrap()[&key].replayed);
+    // that exchange, run now with the comeback noted, hands nothing over
+    codes().lock().unwrap().get_mut(&key).unwrap().used = None;
+    let first = exchange(&state, (&id, &secret), &code, CHATGPT, VERIFIER).await;
+    assert_eq!(first.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(first).await["error"], "invalid_grant");
+    // and an ordinary code still exchanges
+    let code = approve(&state, &session, &id, CHATGPT, &[]).await;
+    let fine = exchange(&state, (&id, &secret), &code, CHATGPT, VERIFIER).await;
+    assert_eq!(fine.status(), StatusCode::OK);
 }
 
 /// The owner's admin key with the vault open for it: (its secret).

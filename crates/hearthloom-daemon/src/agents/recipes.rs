@@ -214,12 +214,13 @@ pub fn list(state: &AppState) -> Result<Vec<Value>> {
 /// The agent a recipe goes to: the owner's pick, else the recipe's
 /// preference, else the first agent whose harness suits every kind of
 /// action it asks for (one that brings every action back for a decision
-/// first), else the first one. Only agents switched on and not stopped.
+/// first), else the first one. Only agents switched on and not stopped,
+/// and never a connected app (Hearthloom never runs one).
 fn choose(state: &AppState, recipe: &Recipe, wanted: Option<&str>) -> Result<(AgentRow, String)> {
     let usable: Vec<AgentRow> = super::all_agents(state)
         .into_iter()
         .map(|(a, _)| a)
-        .filter(|a| a.enabled && !state.store.agent_stopped(&a.id))
+        .filter(|a| a.enabled && !super::is_connected_app(a) && !state.store.agent_stopped(&a.id))
         .collect();
     // an agent's id first; a name only when one agent has it — two agents
     // can share a name, and a name can read like another agent's id

@@ -39,17 +39,25 @@ pin release tags, never a branch.
   Claude does wherever OAuth is on; Claude Code, Codex and other clients
   use the key unless you ask (`--sign-in oauth`). Replacing a connection's
   key keeps its client (the app signs in once more, nothing to paste),
-  and `--new-client` makes a new secret. The README has the steps for
-  ChatGPT. Schema v84.
+  and `--new-client` makes a new secret. Someone without the app's secret
+  or your sign-in can't use up the app's or your sign-in attempts: only
+  requests that authenticate count against a client, and your own browser
+  is never told to wait. The README has the steps for ChatGPT. Schema v84.
 - **Ask for limited keys.** A key limited to some areas or compartments,
   or bound to an agent, may now hold the Ask grant. Its questions run in a
   restricted Ask: search, recall, traverse and memory reads only, under
   the key's own limit, with a prompt that holds nothing from the record,
   every result and citation checked again, and no hand-offs. It can carry
-  on only conversations it started.
+  on only conversations it started (a key's by its own id, so two keys of
+  one name never share one). When its limits narrow, an earlier answer
+  that drew on what it may no longer read is left out of the
+  conversation, and so is every answer after it.
 - **An `ask` tool over MCP**, for keys with the Ask grant and the owner, on
   a node with an AI provider: a question in, a cited answer and a thread to
   follow up out, within about 45 seconds (MCP clients drop slower calls).
+  While it waits for the model it doesn't hold up the node's other
+  requests, and a model call cut off at the time limit still shows in the
+  usage ledger (as cancelled).
 - **`check: file <path> any-age`.** A file check normally passes only for a
   file written since the task was made, so a file an earlier run left
   doesn't count. `any-age` lets a file already there count too, for work
@@ -154,6 +162,12 @@ pin release tags, never a branch.
 - The standing-order form on ☰ → Agents showed every schedule and trigger
   field at once; it now shows only those the chosen schedule and trigger
   use.
+- A link to a memory (`#/episode/<id>`, as in MCP search and fetch
+  results, notes and the About page) opened the Desk; it now opens that
+  memory.
+- A connected app was offered as the agent for a recipe or a fetch-then-act
+  chain, and counted as an agent on a task card that found none to take
+  it; Hearthloom never runs one, so it is left out of all three.
 
 ### Changed
 - **Search filters on the node.** The gallery and `ember search` filter a

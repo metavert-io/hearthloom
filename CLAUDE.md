@@ -1439,10 +1439,18 @@ the design log 2026-07-14.
   (`clearance::refused_reads`, MCP's backstop, per item: what fails is
   dropped and logged) and so is every citation (`readable_citations`). It
   never delegates. The asker is the server's: `agent:<id>` for an agent's
-  key, `agent:key:<name>` otherwise (`asker_of`); it continues only a
+  key, `agent:key:<name>#<key id>` otherwise (`asker_of` — BY ITS ID: two
+  keys can share a name); it continues only a
   conversation EVERY turn of which it asked (`ask_thread_askers`, past
   the vault guard), and an earlier turn that read what it may no longer
-  read replays without its answer (`turn_still_readable`). An agent's key
+  read replays without its answer (`turn_still_readable`) — AND SO DOES
+  EVERY TURN AFTER IT, which could repeat it (`http::replayable_turns`,
+  over the whole conversation as recorded, never the turns the request
+  names). What a turn read is what each of its lookups RECORDED it
+  returned, by id (`rlm::Shown`, the step's `shown`: graph entities too,
+  and what a clipped trace cut) — never ids read back from the text; a
+  lookup that ran without them can't be checked and withholds the turn,
+  and an id the record no longer holds is refused. An agent's key
   that read outside text through Ask taints its running tasks
   (`agents::taint_from_ask`). A new handle joins `RESTRICTED_HANDLES` only
   after every store read it makes is shown to go through the guards. MCP's
@@ -3035,7 +3043,17 @@ the design log 2026-07-14.
   oauthReturn` brings it back after the password sign-in (only that path
   is followed); a hosted node's sign-in lands on `/`, so its page says
   sign in in this browser, then Continue; a node with no login refuses
-  consent.
+  consent. NOTHING DONE WITHOUT A CLIENT'S SECRET OR THE OWNER'S SIGN-IN
+  USES UP THEIR TURN (`within_limit`): token and revoke requests
+  authenticate FIRST and count against their client only then
+  (`PER_CLIENT`); a failure counts against its address, which past
+  `PER_ADDRESS` is told to wait — a request from it that authenticates
+  still goes on (an address can be shared); the consent page counts only
+  requests without the owner's session. Behind a proxy on this machine
+  (a loopback socket) the address is the last X-Forwarded-For entry
+  (`remote_address`), on Fly `fly-client-ip`. A code redeemed while its
+  exchange is under way is refused and marks it `replayed`, and that
+  exchange revokes what it issued instead of handing it over.
 - **FRIEND GROUPS (v54): A UNION OF GRANTS, NEVER A CROSS-PRODUCT.**
   Every friend-surface read starts from `Store::access(friend)`
   (store/groups.rs → `FriendAccess`): the direct grant plus one grant per

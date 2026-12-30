@@ -57,6 +57,7 @@ pub async fn handle(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<crate::http::AuthInfo>,
     access: Option<axum::Extension<crate::agents::clearance::KeyAccess>>,
+    permit: Option<axum::Extension<crate::http::StorePermit>>,
     Json(request): Json<Value>,
 ) -> Response {
     let id = request.get("id").cloned();
@@ -88,8 +89,12 @@ pub async fn handle(
             "tools": tools_listed(&state, &auth, access.as_ref().map(|a| &a.0)),
             "ttlMs": LIST_TTL_MS,
         })),
-        // `ask` runs Ask, which is async (mcp_ask.rs)
+        // `ask` runs Ask, which is async (mcp_ask.rs) and waits on the
+        // model, not the store: it gives the store gate's permit back
         "tools/call" if request["params"]["name"].as_str() == Some(crate::mcp_ask::NAME) => {
+            if let Some(permit) = &permit {
+                permit.0.release();
+            }
             crate::mcp_ask::call(
                 &state,
                 &auth,

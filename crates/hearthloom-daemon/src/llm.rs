@@ -65,6 +65,17 @@ pub async fn call_streaming(
     let prompt = hearthloom_core::unseen::for_model(prompt);
     let (system, prompt) = (system.as_ref(), prompt.as_ref());
     let started = Instant::now();
+    // a call dropped before it answers (an ask's deadline passed) still
+    // lands its row, as a failure: the provider may bill what it read
+    let mut unanswered = Unanswered {
+        store,
+        llm,
+        purpose,
+        ref_id,
+        tier,
+        started,
+        armed: true,
+    };
     let result = match on_text {
         Some(on_text) => {
             llm.complete_streaming(tier, system, prompt, max_tokens, on_text)
@@ -72,6 +83,7 @@ pub async fn call_streaming(
         }
         None => llm.complete(tier, system, prompt, max_tokens).await,
     };
+    unanswered.armed = false;
     let ms = started.elapsed().as_millis() as u64;
     let node = crate::monitor::node_kind();
     match result {
@@ -116,6 +128,40 @@ pub async fn call_streaming(
                 tracing::warn!("llm_usage record failed ({purpose}): {rec_err:#}");
             }
             Err(err)
+        }
+    }
+}
+
+/// The ledger row of a call whose future was dropped before the provider
+/// answered (`call_streaming`): status `cancelled`, no usage known —
+/// counted with the failures, so the ledger shows the call was made.
+struct Unanswered<'a> {
+    store: &'a Store,
+    llm: &'a dyn LlmProvider,
+    purpose: &'a str,
+    ref_id: Option<&'a str>,
+    tier: Tier,
+    started: Instant,
+    armed: bool,
+}
+
+impl Drop for Unanswered<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Err(err) = self.store.record_llm_usage(
+            crate::monitor::node_kind(),
+            self.purpose,
+            self.ref_id,
+            self.llm.provider_for(self.tier),
+            self.llm.model_for(self.tier),
+            self.tier.as_str(),
+            &Usage::default(),
+            self.started.elapsed().as_millis() as u64,
+            "cancelled",
+        ) {
+            tracing::warn!("llm_usage record failed ({}): {err:#}", self.purpose);
         }
     }
 }
@@ -207,6 +253,59 @@ mod tests {
         assert_eq!(rows[0]["model"], "mock-1");
         assert_eq!(rows[1]["status"], "error");
         assert_eq!(rows[1]["model"], "mock-1"); // model_for fills it in
+        store.vault_lock();
+    }
+
+    /// A provider that never answers.
+    struct SilentLlm;
+
+    #[async_trait]
+    impl LlmProvider for SilentLlm {
+        fn name(&self) -> &str {
+            "silent"
+        }
+        fn available(&self) -> bool {
+            true
+        }
+        async fn complete(
+            &self,
+            _tier: Tier,
+            _system: &str,
+            _prompt: &str,
+            _max: u32,
+        ) -> anyhow::Result<Completion> {
+            std::future::pending().await
+        }
+        fn model_for(&self, _tier: Tier) -> &str {
+            "silent-1"
+        }
+        async fn validate_model(&self, _model: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A call dropped before the provider answers (an ask's deadline)
+    /// still lands its ledger row, as cancelled.
+    #[tokio::test]
+    async fn test_a_dropped_call_lands_a_cancelled_row() {
+        let store = Store::open_in_memory().unwrap();
+        let call = call(
+            &store,
+            &SilentLlm,
+            "ask",
+            Some("ask_cut"),
+            Tier::High,
+            "s",
+            "p",
+            100,
+        );
+        let cut = tokio::time::timeout(std::time::Duration::from_millis(20), call).await;
+        assert!(cut.is_err(), "the call never answers");
+        store.vault_unlock(5);
+        let rows = store.llm_usage_for_ref("ask_cut").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["status"], "cancelled");
+        assert_eq!(rows[0]["model"], "silent-1");
         store.vault_lock();
     }
 }

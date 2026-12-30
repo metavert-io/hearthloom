@@ -605,3 +605,69 @@ async fn test_chatgpt_needs_oauth_and_leaves_nothing_behind() {
     assert!(made["key"]["secret"].is_string());
     assert!(made["oauth"].is_null());
 }
+
+/// A CONNECTED APP IS NO ONE'S PICK: a recipe never goes to it — not by
+/// the recipe's preference, the owner's pick or as the only agent there
+/// is —, a chain refuses it as either agent, and a task card that finds
+/// only connected apps doesn't send the owner to switch on "Ask may use"
+/// for one.
+#[tokio::test]
+async fn test_a_connected_app_takes_no_recipe_chain_or_task_card_hint() {
+    let (state, tmp) = state();
+    let app = connection_agent(&state, "Desk hand");
+    let task = state
+        .store
+        .create_agent_task(
+            &owner(),
+            None,
+            None,
+            "draft the newsletter",
+            "draft the newsletter",
+            &["read".into()],
+            None,
+            false,
+        )
+        .unwrap();
+    let card = task_card(&state, &task).unwrap();
+    assert!(card["guidance"]["ask_may_use"].is_null(), "{card}");
+
+    let made = recipes::create(
+        &state,
+        "Open tasks",
+        "---recipe\nsummary: Lists open tasks.\nneeds: read\nagent: Desk hand\n---\nList the open tasks.",
+        false,
+    )
+    .unwrap();
+    let id = made["id"].as_str().unwrap().to_string();
+    let none = recipes::RunIn::default();
+    assert!(
+        recipes::draft(&state, &id, &none).is_err(),
+        "the only agent there is"
+    );
+    let picked = recipes::RunIn {
+        agent: Some(app.id.clone()),
+        ..recipes::RunIn::default()
+    };
+    assert!(
+        recipes::draft(&state, &id, &picked).is_err(),
+        "the owner's pick"
+    );
+    let runner = super::order_tests::new_agent(
+        &state,
+        "Runner",
+        json!({"workdir": tmp.path().display().to_string()}),
+    );
+    let d = recipes::draft(&state, &id, &none).unwrap();
+    assert_eq!(d["agent"]["id"], runner.id.as_str(), "{d}");
+
+    let err = chain::propose(
+        &state,
+        &runner.id,
+        "fetch the changelog",
+        &app.id,
+        "summarise it",
+        &["read".into()],
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("connected app"), "{err}");
+}

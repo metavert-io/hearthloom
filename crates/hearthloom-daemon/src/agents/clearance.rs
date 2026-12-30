@@ -373,19 +373,45 @@ pub fn refused_reads(
 /// May an earlier turn of a restricted asker's conversation be replayed to
 /// it now? Only when every memory and entity that turn read is one this
 /// request may still read (a clearance narrowed since, a memory moved into
-/// the vault): its answer can quote them. What carries no id (graph names,
-/// a raw query an unrestricted turn ran) is judged by the read paths that
-/// showed it. Fails closed.
+/// the vault): its answer can quote them. What a turn read is what each of
+/// its lookups recorded it returned, by id (`rlm::Shown`, the step's
+/// `shown`) — graph names included, and whatever a clipped trace cut —
+/// never ids read back from the result's text. A lookup that ran and
+/// recorded no ids (an unrestricted turn, a step this build didn't write)
+/// can't be checked, and an id the record no longer holds is refused
+/// (`refused_reads`). Fails closed. A turn also drew on the answers
+/// before it: the caller withholds every turn after one this refuses
+/// (`http::run_ask`).
 pub fn turn_still_readable(state: &AppState, access: &KeyAccess, transcript: &Value) -> bool {
-    let labels = transcript_reads(state, transcript, true);
     let (mut episodes, mut entities) = (Vec::new(), Vec::new());
-    for label in &labels {
-        match (label.kind.as_str(), &label.id) {
-            ("entity", Some(id)) => entities.push(id.clone()),
-            (_, Some(id)) if id.starts_with("ep_") => episodes.push(id.clone()),
-            _ => {}
+    for step in transcript.as_array().into_iter().flatten() {
+        if !matches!(step["kind"].as_str(), Some("tool" | "seed")) {
+            continue;
+        }
+        // a lookup that failed returned nothing (a restricted ask runs no
+        // lookup in place, whose error could quote its source)
+        if step["failed"] == true {
+            continue;
+        }
+        let shown = &step["shown"];
+        let (Some(read), Some(named)) =
+            (shown["episodes"].as_array(), shown["entities"].as_array())
+        else {
+            return false;
+        };
+        for (ids, into) in [(read, &mut episodes), (named, &mut entities)] {
+            for id in ids {
+                let Some(id) = id.as_str() else {
+                    return false;
+                };
+                into.push(id.to_string());
+            }
         }
     }
+    episodes.sort();
+    episodes.dedup();
+    entities.sort();
+    entities.dedup();
     refused_reads(state, access, &episodes, &entities).is_ok_and(|refused| refused.is_empty())
 }
 
