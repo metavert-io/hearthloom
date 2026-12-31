@@ -9,15 +9,6 @@ pin release tags, never a branch.
 ## Unreleased
 
 ### Added
-- **Agents can make tasks**, for themselves, for each other, or to propose to
-  you (MCP `tasks`, mode `add`). They stay in Agents' own, each saying who made
-  it, for whom and how it stands; you can take, stop or dismiss any. An
-  agent marks its own done, and what they finish is one line per agent under
-  "Since you last looked". Work for another agent follows that agent's rules
-  and waits for your OK by default; asked by a connected app, always. An
-  agent may have 10 open, make 20 a day, and go 2 deep. From the shell: `hearthloom
-  task list --agents-own`, `show`, `take-back`, `done` and `dismiss`. Schema
-  v86: `agent_todos`.
 - **Ask knows where a job stands.** It looks up when agent work was asked for,
   approved, started and ended, or what it waits for, and tells a known cause
   from a likely one. Live state beats an old note, and "I can't see that" is
@@ -50,6 +41,19 @@ pin release tags, never a branch.
 - What an agent sees beside its memories can be set, and an agent moved, only
   where that computer's Hearthloom is new enough to keep it.
 - A proposal made into a to-do keeps what "done" means, and its words as they were.
+
+## 0.5.106 — 2026-12-31
+
+### Added
+- **Agents can make tasks**, for themselves, for each other, or to propose to
+  you (MCP `tasks`, mode `add`). They stay in Agents' own, each saying who made
+  it, for whom and how it stands; you can take, stop or dismiss any. An
+  agent marks its own done, and what they finish is one line per agent under
+  "Since you last looked". Work for another agent follows that agent's rules
+  and waits for your OK by default; asked by a connected app, always. An
+  agent may have 10 open, make 20 a day, and go 2 deep. From the shell: `hearthloom
+  task list --agents-own`, `show`, `take-back`, `done` and `dismiss`. Schema
+  v86: `agent_todos`.
 
 ### Fixed
 - Cancelling an agent task also settles the approval that was waiting for it,
