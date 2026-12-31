@@ -5688,10 +5688,10 @@ async fn resolve_quarantine(
     // Fetch the entry before resolving so acceptance can promote it.
     let entry = state
         .store
-        .quarantine_pending(1000)?
-        .into_iter()
-        .find(|entry| entry.id == id);
+        .quarantine_entry(&id)?
+        .filter(|entry| entry.status == "pending");
     if accept && entry.as_ref().is_some_and(|e| e.kind == "assignment") {
+        // the store refuses it too; here it is the caller's mistake
         return Err(bad_request(
             "this asks for work to be done, so there is no memory to save: make it a to-do \
              (and give it to an agent), or reject it",
@@ -15419,12 +15419,18 @@ struct ClearanceBody {
     /// the agent's id, or its exact name
     id: String,
     clearance: Value,
+    /// What it sees beside its memories, changed with it (as
+    /// `/v1/agents/sees` takes it).
+    #[serde(default)]
+    sees: Option<Value>,
 }
 
 /// Change an agent's clearance. ONLY THE OWNER WITH THE VAULT OPEN:
 /// never an agent's key, an ember, a friend or a peer (they don't pass
 /// `require_owner`; peers sync the result, they never ask for it). `none`
-/// takes its key away at once.
+/// takes its key away at once, unless another kind of data stays on for it
+/// — so a change of both comes in one request (`sees`), and its key is
+/// judged by both.
 async fn agents_clearance_set(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
@@ -15448,19 +15454,51 @@ async fn agents_clearance_set(
         .ok_or_else(|| bad_request("no such agent (give its id, or a name only one agent has)"))?;
     let clearance = hearthloom_core::store::Clearance::check(&body.clearance)
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    let stored = crate::agents::clearance::set_clearance(
-        &state,
-        &agent.id,
-        &clearance,
-        &Actor::new("human:dashboard"),
-    )
-    .map_err(|e| bad_request(format!("{e:#}")))?;
+    let owner = Actor::new("human:dashboard");
+    let sees = body.sees.as_ref().map(|s| checked_sees(&state, &agent, s));
+    let sees = sees.transpose()?;
+    let set_sees = || match &sees {
+        Some(sees) => crate::agents::looks::set_sees(&state, &agent.id, sees, &owner).map(|_| ()),
+        None => Ok(()),
+    };
+    // what it gains or keeps is stored first: between the two it is never
+    // cleared for nothing, which would end its key
+    let keeps_memory = clearance.memory != hearthloom_core::store::MemoryLevel::None;
+    let failed = |e: anyhow::Error| bad_request(format!("{e:#}"));
+    if !keeps_memory {
+        set_sees().map_err(failed)?;
+    }
+    let stored = crate::agents::clearance::set_clearance(&state, &agent.id, &clearance, &owner)
+        .map_err(failed)?;
+    if keeps_memory {
+        set_sees().map_err(failed)?;
+    }
     Ok(Json(json!({
         "agent": {"id": agent.id, "name": agent.name},
         "stored": stored,
         "clearance": clearance_json(&state, &agent.id),
         "has_key": crate::agents::secret(&agent.id, "KEY").is_some(),
     })))
+}
+
+/// The owner's change to what an agent sees beside its memories, checked —
+/// refused while its host is too old to keep it (`agents::SEES_ROLE`): what
+/// they close would stay open there.
+fn checked_sees(
+    state: &AppState,
+    agent: &hearthloom_core::store::AgentRow,
+    raw: &Value,
+) -> Result<hearthloom_core::store::Sees, ApiError> {
+    let changes =
+        hearthloom_core::store::Sees::check(raw).map_err(|e| bad_request(format!("{e:#}")))?;
+    if !crate::agents::host_announces(state, &agent.id, crate::agents::SEES_ROLE) {
+        return Err(bad_request(format!(
+            "{} lives on a node whose Hearthloom is too old to keep this — update it, let the \
+             nodes sync, then set it",
+            agent.name
+        )));
+    }
+    Ok(changes)
 }
 
 /// An agent by its id, or by a name only one agent has (here or on
@@ -15526,8 +15564,7 @@ async fn agents_sees_set(
     require_owner(&auth, "change what your agents can see")?;
     agents_vault_open(&state)?;
     let agent = agent_by_id_or_name(&state, &body.id)?;
-    let changes = hearthloom_core::store::Sees::check(&body.sees)
-        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let changes = checked_sees(&state, &agent, &body.sees)?;
     crate::agents::looks::set_sees(&state, &agent.id, &changes, &Actor::new("human:dashboard"))
         .map_err(|e| bad_request(format!("{e:#}")))?;
     Ok(Json(json!({

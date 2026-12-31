@@ -105,6 +105,27 @@ pub async fn handle(
             )
             .await
         }
+        // what is read beside the memories can come from a mount or a mail
+        // server that hangs: off the runtime, and only for so long
+        "tools/call" if is_live(&request["params"]) => {
+            let args = &request["params"]["arguments"];
+            let in_place = args["in"] == "origin"
+                || args["id"]
+                    .as_str()
+                    .is_some_and(|id| id.trim().starts_with("or:"));
+            // it waits on the source, not the store: no permit held meanwhile
+            if let Some(permit) = permit.as_ref().filter(|_| in_place) {
+                permit.0.release();
+            }
+            let (state, auth) = (state.clone(), auth.clone());
+            let access = access.as_ref().map(|a| a.0.clone());
+            let params = request["params"].clone();
+            crate::agents::looks::aside(crate::agents::looks::LOOK_TIME, move || {
+                call_tool(&state, &auth, access.as_ref(), &params)
+            })
+            .await
+            .unwrap_or_else(|| Ok(crate::mcp_ask::error_result(LOOK_TIMED_OUT)))
+        }
         "tools/call" => call_tool(
             &state,
             &auth,
@@ -122,6 +143,22 @@ pub async fn handle(
         }),
     };
     Json(body).into_response()
+}
+
+/// What a caller is told when a live lookup took too long.
+const LOOK_TIMED_OUT: &str = "This took too long, so it was stopped: a source isn't answering. \
+     Nothing was found or ruled out.";
+
+/// Does this `tools/call` look beside the memories (agents/looks.rs)?
+fn is_live(params: &Value) -> bool {
+    let args = &params["arguments"];
+    match params["name"].as_str() {
+        Some("search") => args["in"].as_str().is_some_and(|k| k != "memories"),
+        Some("fetch") => args["id"]
+            .as_str()
+            .is_some_and(|id| crate::agents::looks::by_id(id.trim()).is_some()),
+        _ => false,
+    }
 }
 
 /// The access a request's key reads under: what the middleware resolved,
@@ -238,7 +275,7 @@ fn live_look(
     ) -> Result<crate::agents::looks::Found, crate::agents::looks::Refused>,
     read: &mut Vec<ContentLabel>,
 ) -> anyhow::Result<crate::agents::looks::Found> {
-    use crate::agents::looks::{note_refused, off_words, Refused};
+    use crate::agents::looks::{note_refused, off_words, Refused, UNREAD};
     let Some((access, agent)) = access.and_then(|a| Some((a, a.agent.as_deref()?))) else {
         anyhow::bail!("this key reads memories only");
     };
@@ -250,6 +287,11 @@ fn live_look(
         Err(Refused::Off(kind)) => {
             note_refused(state, agent, &[kind]);
             Err(anyhow::anyhow!(off_words(state, access, &[kind])))
+        }
+        // the attempt itself taints: what the source answered is never said
+        Err(Refused::Unread(label)) => {
+            read.push(label);
+            Err(anyhow::anyhow!(UNREAD))
         }
         Err(Refused::Failed(err)) => Err(err),
     }
@@ -593,13 +635,7 @@ fn call_tool(
     // (an empty answer would read as "nothing happened")
     let resolved = access_of(state, auth, access);
     let mut looked: Vec<ContentLabel> = Vec::new();
-    let live = match name {
-        "search" => args["in"].as_str().is_some_and(|k| k != "memories"),
-        "fetch" => args["id"]
-            .as_str()
-            .is_some_and(|id| crate::agents::looks::by_id(id.trim()).is_some()),
-        _ => false,
-    };
+    let live = is_live(params);
     if let (true, false, Some(access)) = (MEMORY_READS.contains(&name), live, &resolved) {
         if let Some(agent) = access
             .agent
@@ -688,7 +724,7 @@ fn call_tool(
         }
         (outcome, _, _) => outcome,
     };
-    if let (Ok(_), Some(agent)) = (&outcome, resolved.as_ref().and_then(|a| a.agent.as_deref())) {
+    if let Some(agent) = resolved.as_ref().and_then(|a| a.agent.as_deref()) {
         crate::agents::taint_from_look(state, agent, name, &looked);
     }
     // An agent's key reading words the owner didn't write taints the
@@ -821,7 +857,7 @@ fn search_live(
         })
         .collect();
     Ok(json!({"query": query, "detail": "summary", "in": kind,
-              "note": found.note.trim(), "results": results}))
+              "note": found.says(results.len()), "results": results}))
 }
 
 /// `fetch` of an id `search {in}` gave: the thing as it is now.
@@ -841,7 +877,13 @@ fn fetch_live(
         read,
     )
     // one that isn't there and one it may not see read alike
-    .map_err(|err| if off { err } else { not_found(args) })?;
+    .map_err(|err| {
+        if off || look.kind == "origin" {
+            err
+        } else {
+            not_found(args)
+        }
+    })?;
     let item = found.items.first().ok_or_else(|| not_found(args))?;
     Ok(json!({
         "id": item.id,

@@ -47,6 +47,9 @@ pin release tags, never a branch.
   something that is off, it says so and where to turn it on, and the card
   shows what was asked for.
 - Accepting a proposed memory says "Saves a memory. Nothing will run."
+- What an agent sees beside its memories can be set, and an agent moved, only
+  where that computer's Hearthloom is new enough to keep it.
+- A proposal made into a to-do keeps what "done" means, and its other `#`s.
 
 ## 0.5.105 — 2026-12-31
 

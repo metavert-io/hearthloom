@@ -459,8 +459,8 @@ pub fn turn_still_readable(state: &AppState, access: &KeyAccess, transcript: &Va
         if !matches!(step["kind"].as_str(), Some("tool" | "seed")) {
             continue;
         }
-        // a lookup that failed returned nothing (a restricted ask runs no
-        // lookup in place, whose error could quote its source)
+        // a lookup that failed returned nothing (a source read in place says
+        // only `looks::UNREAD` to a restricted ask, never its own error)
         if step["failed"] == true {
             continue;
         }
@@ -874,6 +874,15 @@ pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> V
             // read in place through a virtual-source handle — archived
             // mail, the `gmail` source, HearthFS and other mounts, here or
             // on another node: never in a brief, whatever the clearance
+            // (`origin` gets here only when it failed: its item's id names
+            // the source)
+            "origin" => other.push(ContentLabel::read_in_place(
+                step["args"]["source"]
+                    .as_str()
+                    .or_else(|| step["args"]["id"].as_str()?.split(':').nth(1))
+                    .unwrap_or("?"),
+                locked,
+            )),
             "vsearch" | "vfetch" | "vquery" => other.push(ContentLabel::read_in_place(
                 step["args"]["source"].as_str().unwrap_or("?"),
                 locked,

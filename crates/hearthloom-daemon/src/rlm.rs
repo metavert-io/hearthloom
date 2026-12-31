@@ -729,6 +729,12 @@ pub(crate) fn restricted_prompt(access: &crate::agents::clearance::KeyAccess) ->
             off.join(", ")
         ));
     }
+    if !access.live.on("memories") {
+        out.push_str(
+            " The tools for the memories (search, recall, traverse, read_episode) are off too: \
+             don't call them.",
+        );
+    }
     out
 }
 
@@ -950,12 +956,13 @@ fn run_look(
     tool: &str,
     args: &Value,
 ) -> Result<(String, Shown)> {
-    use crate::agents::looks::{look, off_words, shown_json, Refused};
+    use crate::agents::looks::{look, off_words, shown_json, Refused, UNREAD};
     let found = look(state, access, tool, args).map_err(|refused| match refused {
         Refused::Off(kind) => anyhow!(off_words(state, access, &[kind])),
+        Refused::Unread(_) => anyhow!(UNREAD),
         Refused::Failed(err) => err,
     })?;
-    let mut lines = vec![found.note.trim().to_string()];
+    let mut lines = vec![found.says(found.items.len())];
     if found.items.is_empty() {
         lines.push("nothing found".into());
     }
@@ -1966,7 +1973,7 @@ impl Flow {
             return;
         }
         match tool {
-            "vsearch" | "vfetch" | "vquery" => {
+            tool if reads_in_place(tool) => {
                 self.untrusted = Some("a mounted (virtual) source".into());
             }
             "map" => self.untrusted = Some("a bulk read of records".into()),
@@ -2128,12 +2135,12 @@ pub(crate) fn is_friend_tool(tool: &str) -> bool {
 
 /// Is this a handle that reads a virtual source in place (archived mail,
 /// the `gmail` source, a mount, a numeric sidecar, here or on another
-/// node)? A call of one that FAILED still counts as a read: its error is
+/// node; `origin` is a restricted ask's)? A call of one that FAILED still counts as a read: its error is
 /// shown to the model and can quote the source — a sidecar's view naming
 /// a table that isn't there, another node's error — so it taints the ask
 /// and labels what the ask read (agents::clearance) like one that ran.
 pub(crate) fn reads_in_place(tool: &str) -> bool {
-    matches!(tool, "vsearch" | "vfetch" | "vquery")
+    matches!(tool, "vsearch" | "vfetch" | "vquery" | "origin")
 }
 
 /// Did `run_tool` mark a traverse result as naming only the user's own
@@ -3055,8 +3062,9 @@ fn not_for(
     };
     let decided = HANDLE_KINDS.iter().find(|(handle, _)| *handle == tool);
     match decided.map(|(_, decided)| *decided) {
-        Some(Ok("memories")) => None,
-        // a key that is no agent's has no switches to turn on
+        // a key that is no agent's has no switches to turn on: it reads its
+        // memories, and nothing beside
+        Some(Ok("memories")) if access.agent.is_none() => None,
         Some(Ok(kind)) if access.agent.is_some() => (!access.live.on(kind)).then(|| {
             (
                 crate::agents::looks::off_words(state, access, &[kind]),

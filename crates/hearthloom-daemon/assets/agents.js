@@ -10,7 +10,7 @@
 
 import { decisions, decisionLine, ownerChecks, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { connectionsSection, wireConnections } from "/assets/connections.js";
-import { seesSection, wireSees } from "/assets/sees.js";
+import { anySees, seesSection, wireSees } from "/assets/sees.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -1305,7 +1305,7 @@ function clearanceSection(entry) {
       </div>
       ${level("none")}
       ${c.says ? `<p class="meta">Now it ${esc(c.says)}${c.set ? "." : " (nothing chosen yet — where every new agent starts)."}</p>` : ""}
-      ${seesSection(c.sees, entry.agent.id, "agent")}
+      ${seesSection(c.sees, entry.agent.id, "agent", true, entry.agent.name)}
       ${c.memory === "none" ? `<details class="meta agent-starts-none"><summary>How to raise it</summary>${esc(STARTS_WITH_NONE)}</details>` : ""}
       <div class="searchbar" style="flex-wrap:wrap">
         <button class="btn btn-quiet agent-clearance-save">save what it can read</button>
@@ -1644,7 +1644,7 @@ function wire(body) {
         card.querySelector(".agent-comps").hidden = radio.value !== "compartments" || !radio.checked;
       };
     });
-    wireSees(card, { api, apiPost, changed: () => load() });
+    wireSees(card, { api, apiPost, confirmDanger, changed: () => load() });
     card.querySelector(".agent-clearance-save").onclick = async () => {
       const memory = card.querySelector(".agent-memory:checked")?.value || "none";
       const known = new Set([...card.querySelectorAll(".agent-comp")].map((b) => b.value));
@@ -1655,7 +1655,7 @@ function wire(body) {
         note(status, "tick at least one area, source or project — or choose \"nothing\"");
         return;
       }
-      if (memory === "none" && entry.has_key) {
+      if (memory === "none" && entry.has_key && !anySees(card, true)) {
         const ok = await confirmDanger({
           title: `Take ${entry.agent.name}'s key away?`,
           body: "It will read none of your record: its key is revoked now, and tasks Ask hands it carry only " +

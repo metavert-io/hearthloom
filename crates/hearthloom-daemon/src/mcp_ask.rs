@@ -124,17 +124,30 @@ pub async fn call(
         Err(crate::http::AskError::Refused(why)) => return Ok(error_result(&why)),
         Err(crate::http::AskError::Failed(err)) => return Ok(error_result(&format!("{err:#}"))),
     };
-    let citations: Vec<Value> = answer["citations"]
+    let cited: Vec<&str> = answer["citations"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .collect();
+    // what a live lookup of this ask showed: read again, off the runtime
+    // (a source can hang)
+    let looked = |id: &str| access.is_some() && crate::agents::looks::by_id(id).is_some();
+    let titles = match access {
+        Some(access) => {
+            let ids = cited.iter().filter(|id| looked(id));
+            let ids = ids.map(|id| id.to_string()).collect();
+            crate::agents::looks::titles_of(state, access, ids).await
+        }
+        None => Default::default(),
+    };
+    let citations: Vec<Value> = cited
+        .into_iter()
         .map(|id| {
             // read under this request's scope, as everything it was shown
-            let title = match access.filter(|_| crate::agents::looks::by_id(id).is_some()) {
-                // what a live lookup of this ask showed
-                Some(access) => crate::agents::looks::title_of(state, access, id),
-                None => state.store.episode(id).ok().flatten().map(|e| {
+            let title = match looked(id) {
+                true => titles.get(id).cloned(),
+                false => state.store.episode(id).ok().flatten().map(|e| {
                     hearthloom_core::store::shown_title(&e.source, &e.kind, &e.title).to_string()
                 }),
             };
@@ -174,7 +187,7 @@ pub async fn call(
     }))
 }
 
-fn error_result(message: &str) -> Value {
+pub(crate) fn error_result(message: &str) -> Value {
     json!({
         "content": [{"type": "text", "text": hearthloom_core::unseen::for_model(message)}],
         "isError": true,

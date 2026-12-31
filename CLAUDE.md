@@ -1876,7 +1876,7 @@ the design log 2026-07-14.
   agent unconfined there, and its later migration grandfathering Ask).
   It must also publish `roles.agent_memory_opt_in` (v77): an older build
   reads a missing clearance as `all`, and its later migration would keep
-  that.
+  that; `roles.agent_stop` (v80) and `roles.agent_sees` (v87).
   `unpack` opens the sealed secrets and settles the clearance and charter
   BEFORE it installs the agent, and undoes the install if a later step
   fails, so a failed move never leaves the agent on both nodes. Envelope
@@ -3263,17 +3263,35 @@ the design log 2026-07-14.
   id it gave) and for the owner's preview: `looks::look`, under the same
   `KeyAccess` (`Live`). Read only: it starts, approves and stops nothing, and
   counts no view. Inside each kind the compartments and content labels hold:
-  a row with only a life area by that area; a job's words by the to-do's or
-  report's area and every label it carries (`flow_check`), else only where
-  it stands; a source only when the clearance names it. A vault-born job is
+  a row with only a life area by that area; a source only when the clearance
+  names it. WHAT A JOB SAID IS DECIDED BY ITS REPORT AS IT IS NOW
+  (`Store::agent_task_report_labels`, read past every filter, then
+  `flow_check`; `looks::job_words`) before its raw result, its error or a
+  guess from it is used: a report in the vault, taken away or outside the
+  reader's compartments shows none, and never reads as one that isn't there.
+  An agent's own jobs are no exception (`with_own_reports` alone lets its own
+  through). Why Hearthloom held or refused a job is a fixed phrase to anyone
+  but the owner (`jobs::REASONS`): its own text can name a budget, an account
+  or a folder. LOOKS RUN OFF THE RUNTIME WITH A LIMIT (`looks::aside`,
+  `LOOK_TIME`), an answer's titles too (`titles_of`): a mount can hang. A
+  source that couldn't be read says `looks::UNREAD`, never its own error, and
+  still taints. A SHORT ANSWER SAYS SO (`Found::says`: how many of how many;
+  a source not searched is named). An agent of NO MEMORY stays one for
+  messages and boards whatever is switched on (`coordination::reader_for`),
+  and its words carry the areas its other kinds keep to (`words_label`). A vault-born job is
   never listed; what others wrote taints the reader's running tasks
   (`taint_from_look`). `jobs.rs` makes a job's history from the existing
   statuses — no state of its own — and says "likely" for a guess.
   Refusals are kept per agent and kind on this node, never what was asked.
   Changing a switch and the preview need the owner with the vault open
   (`/v1/agents/sees`, `/v1/agents/sees/preview`; off the ember read list, in
-  no key table). It syncs on the agents leg by its own stamp (`sees_lww`; a
-  tie opens less) and moves with the agent.
+  no key table). A change of memory and switches comes in ONE request
+  (`/v1/agents/clearance` takes `sees`), so its key is judged by both; the
+  screens send only the switches the owner moved, and ask first when a save
+  would end the key. It syncs on the agents leg by its own stamp (`sees_lww`;
+  a tie opens less) and moves with the agent — only to a node that keeps it
+  (`roles.agent_sees`, `agents::SEES_ROLE`: `move_refusal`), and it is set
+  only for an agent whose host does.
 - **CONNECTED APPS ARE AGENTS HEARTHLOOM NEVER RUNS (daemon
   `agents/connections.rs`).** ChatGPT, Claude, Claude Code, Codex or
   another MCP client is an agent of harness `connection`

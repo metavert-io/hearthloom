@@ -38,7 +38,7 @@ use serde_json::json;
 
 use super::agents::{row_to_task, AgentTaskRow, TASK_COLS};
 use super::charters::{takes_stamp, valid_stamp};
-use super::clearance::{agent_id_shaped, governance_row_for};
+use super::clearance::{agent_id_shaped, governance_row_for, ContentLabel};
 use super::coordination::{row_to_message, MESSAGE_COLS};
 use super::{record_mutation, Actor, Store};
 use crate::time::now_utc;
@@ -777,6 +777,31 @@ impl Store {
         report_of_task(&self.lock(), &guard, task_id)
     }
 
+    /// WHAT A RUN'S REPORT IS NOW — its labels (area, source, Projects, whose
+    /// report and under which clearance), whoever asks: a provenance read
+    /// that ignores the vault, the compartments and what is switched off, so
+    /// a report the reader can't see is told from one that isn't there.
+    /// Decide with `flow_check` before anything the run said is shown. None:
+    /// no report was ever filed; empty: it was, and it was replaced or taken
+    /// away since.
+    pub fn agent_task_report_labels(&self, task_id: &str) -> Result<Option<Vec<ContentLabel>>> {
+        let filed: Vec<(String, bool)> = {
+            let conn = self.lock();
+            let mut stmt = conn.prepare(REPORTS_FILED)?;
+            let rows = stmt.query_map([task_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        if filed.is_empty() {
+            return Ok(None);
+        }
+        let standing: Vec<String> = filed
+            .into_iter()
+            .filter(|(_, stands)| *stands)
+            .map(|(id, _)| id)
+            .collect();
+        self.episode_labels(&standing).map(Some)
+    }
+
     /// When a run started and when it ended (None: not yet, or not kept).
     pub fn agent_task_times(&self, task_id: &str) -> Result<(Option<String>, Option<String>)> {
         Ok(self
@@ -1278,6 +1303,11 @@ const REPORT_OF_TASK: &str = "SELECT e.id, e.title, e.event_time, t.status
      JOIN episodes e ON e.source = 'agent' AND e.source_ref = 'task:' || t.id
      WHERE t.id = ?1 AND e.superseded_by IS NULL";
 
+/// Every report filed for one run, and whether it stands. `?1` task.
+const REPORTS_FILED: &str = "SELECT e.id, e.superseded_by IS NULL
+     FROM episodes e /* all-episodes: labels only, to decide what may be shown */
+     WHERE e.source = 'agent' AND e.source_ref = 'task:' || ?1";
+
 /// Messages held for the owner's OK, newest first (`idx_agent_messages_status`),
 /// after the caller's `SELECT … FROM agent_messages`. `?1` the limit.
 const HELD_MESSAGES: &str = "WHERE status = 'held' ORDER BY sent_at DESC, id DESC LIMIT ?1";
@@ -1568,6 +1598,7 @@ mod tests {
                 format!("{REPORT_OF_TASK}{guard}"),
                 &["agent_tasks", "episodes"],
             ),
+            (REPORTS_FILED.to_string(), &["episodes"]),
             (UNREAD_OF.to_string(), &["agent_messages"]),
             (
                 format!("SELECT {MESSAGE_COLS} FROM agent_messages {HELD_MESSAGES}"),

@@ -39,11 +39,7 @@ pub fn extract_hashtags(text: &str) -> (String, Vec<String>) {
     let mut tags = Vec::new();
     let mut clean = Vec::new();
     for word in text.split_whitespace() {
-        if let Some(tag) = word.strip_prefix('#').filter(|t| {
-            t.len() >= 2
-                && t.chars()
-                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-        }) {
+        if let Some(tag) = tag_of(word) {
             let tag = tag.to_lowercase();
             if !tags.contains(&tag) {
                 tags.push(tag);
@@ -53,6 +49,28 @@ pub fn extract_hashtags(text: &str) -> (String, Vec<String>) {
         }
     }
     (clean.join(" "), tags)
+}
+
+/// The tag a word is read as, if it is one.
+fn tag_of(word: &str) -> Option<&str> {
+    word.strip_prefix('#').filter(|t| {
+        t.len() >= 2
+            && t.chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+/// Words that aren't the owner's, for a to-do of theirs: what
+/// `extract_hashtags` would read as a tag stays as a plain word, so it sets
+/// nothing. Every other `#` (a link's, an issue's number, a name's) and the
+/// spacing stay.
+pub fn without_hashtags(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(|part| match tag_of(part.trim_end()) {
+            Some(_) => &part[1..],
+            None => part,
+        })
+        .collect()
 }
 
 /// Rebuild a task's @[Name] mention links from its description — the
