@@ -530,6 +530,94 @@ async fn test_a_report_taken_away_or_not_here_hides_its_message() {
     assert_eq!(ends("cancelled", None, Some("cancelled by you")), 2);
 }
 
+/// AN ENDED RUN'S LINES WAIT FOR ITS REPORT, all of them: until it is here
+/// nobody knows whether it is the vault's. No agent, brief or replayed turn
+/// has them meanwhile, nor the owner with the vault shut. The open vault
+/// shows them, and says why no one else does, however long it takes.
+#[tokio::test]
+async fn test_until_its_report_is_here_only_the_open_vault_shows_a_run() {
+    let (state, _tmp) = state();
+    let (scout, _) = reads_its_own(&state);
+    let store = &state.store;
+    let every = json!({"moments": ["started", "finished", "didnt_finish"]});
+    store.agent_comms_set(&owner(), &scout.id, &every).unwrap();
+    for (what, private) in [("count the ropes", false), ("count the rings", true)] {
+        let run = begins(&state, &scout, what, false);
+        let has = |shown: &str| shown.contains(what);
+        let page_has = || has(&json!(page(&state)).to_string());
+        let looked = || looks_up(&state, &scout);
+        // while it runs its start is told
+        assert!(page_has() && has(&format!("{:?}", looked())));
+        let then = looked();
+        let asked = for_owner(&state, &json!({}), 24_000).unwrap();
+        assert!(has(&asked));
+        let access = clearance::access_for_agent(&state, &scout.id);
+        let replays = || looks::still_shown(&state, &access, &looks::shown_json(&then));
+        assert!(replays());
+        let brief = || {
+            let transcript = json!([{"kind": "tool", "tool": "messages", "args": {},
+                                     "result_full": asked, "failed": false}]);
+            let reads = AskReads {
+                owner_words: vec!["look at the count".into()],
+                evidence: clearance::transcript_reads(&state, &transcript, true),
+                taint_labels: vec![],
+            };
+            let words = "What came of the count?";
+            clearance::brief_for(&state, &scout, "look at the count", words, &reads, false)
+        };
+        let made = brief();
+        assert!(made.limited.is_none(), "{:?}", made.limited);
+        let task = store
+            .create_agent_task(
+                &owner(),
+                None,
+                Some(&scout.id),
+                "look at the count",
+                &made.text,
+                &[],
+                None,
+                false,
+            )
+            .unwrap();
+        let task = store
+            .set_agent_task_brief(&owner(), &task.id, &made.text, None, &made.labels)
+            .unwrap();
+        let goes = || clearance::brief_at_dispatch(&state, &scout, &task).brief;
+        assert_eq!(goes(), made.text);
+
+        // it ended, as the log's leg brings it: the report comes later
+        store
+            .set_agent_task_status(&owner(), &run, "done", Some("DONE. Three."), None, None)
+            .unwrap();
+        assert!(!page_has(), "{:?}", page(&state));
+        assert!(!has(&for_owner(&state, &json!({}), 24_000).unwrap()));
+        assert!(!has(&format!("{:?}", looked())), "{:?}", looked());
+        assert!(!replays());
+        assert!(brief().limited.is_some());
+        assert_ne!(goes(), made.text);
+        store.vault_unlock(5);
+        let mine = page(&state);
+        let its = || mine.iter().filter(|m| m["task"] == run.as_str());
+        assert_eq!(its().count(), 2, "{mine:#?}");
+        assert!(its().all(|m| m["only_open"].as_str().unwrap().contains("isn't here")));
+        store.vault_lock();
+
+        let ended = store.agent_task(&run).unwrap().unwrap();
+        file_report(&state, &scout, &ended, "DONE. Three.");
+        if private {
+            let filed = store.agent_task_report(&run).unwrap().unwrap();
+            store
+                .set_episode_scopes(&owner(), &[filed.episode_id], "private")
+                .unwrap();
+        }
+        assert_eq!(page_has(), !private);
+        assert_eq!(has(&format!("{:?}", looked())), !private);
+        assert_eq!(replays(), !private);
+    }
+    store.vault_unlock(5);
+    assert!(page(&state).iter().all(|m| m["only_open"].is_null()));
+}
+
 /// Only a run's end is its report's words: a cut message leads to itself.
 #[tokio::test]
 async fn test_what_was_cut_leads_to_what_it_was_cut_from() {

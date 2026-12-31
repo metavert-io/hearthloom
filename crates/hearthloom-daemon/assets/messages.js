@@ -31,6 +31,7 @@ export function logRow(m, when = (t) => t, agent = true) {
     ${m.report ? `<a class="section-link" href="#/search/${encodeURIComponent(m.report)}">Whole report</a>` : ""}
     ${m.message ? `<button class="linkish log-whole" data-message="${esc(m.message)}">Whole message</button>` : ""}
     ${m.moment !== "needs_you" ? "" : open ? `<a class="section-link" href="#/agents/decisions">Decide</a>` : `<span class="meta">No longer waiting</span>`}
+    ${m.only_open ? `<p class="meta">${esc(m.only_open)}</p>` : ""}
     ${went(m)}
   </article>`;
 }

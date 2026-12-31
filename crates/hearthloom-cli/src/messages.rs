@@ -91,6 +91,9 @@ fn lines(m: &Value) -> String {
             ));
         }
     }
+    if !s(m, "only_open").is_empty() {
+        out.push_str(&format!("\n    [{}]", s(m, "only_open")));
+    }
     // that it is kept here goes without saying
     for went in m["delivery"].as_array().into_iter().flatten() {
         if !s(went, "label").is_empty() {

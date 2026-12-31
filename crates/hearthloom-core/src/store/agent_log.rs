@@ -726,7 +726,8 @@ pub struct LogStanding {
     /// connection, a restricted Ask, a brief.
     pub others: bool,
     /// Its run hasn't ended, or its report is here. Until then nobody can say
-    /// where the line belongs: the report can turn out to be the vault's.
+    /// where the line belongs (the report can turn out to be the vault's), so
+    /// neither of the two above may read it.
     pub settled: bool,
     /// What they carry: the line's labels and its run's, as the record has
     /// them now.
@@ -845,11 +846,10 @@ fn run_stands(
             "cancelled" | "refused" => !error.is_empty(),
             _ => error == NO_RESULT_WHY,
         };
-        f.owner &= !ends || hearthlooms;
         // the line can be here before its run says it ended
         let over = end || super::agents::TASK_ENDED.contains(&run.status.as_str());
         f.settled = !over || hearthlooms;
-        return Ok(true);
+        return Ok(f.settled);
     }
     for (id, _, private, moved) in filed.into_iter().filter(|(_, stands, ..)| *stands) {
         if private {
