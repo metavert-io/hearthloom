@@ -11,9 +11,14 @@ export function containDialog(host, close, label) {
   const controls = () => [...host.querySelectorAll('button, a[href], input, select, textarea, [tabindex="0"]')]
     .filter((el) => !el.disabled && !el.closest("[hidden]") && el.getClientRects().length);
   const focus = () => (controls()[0] || host).focus();
+  // Escape reaches the field first: a list open there, or an inner editor, closes before the dialog.
+  const escape = (e) => {
+    if (e.key !== "Escape" || e.defaultPrevented || dialogs.at(-1) !== entry) return;
+    e.preventDefault(); e.stopImmediatePropagation(); close();
+  };
   const onKey = (e) => {
     if (dialogs.at(-1) !== entry) return;
-    if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); close(); }
+    if (e.key === "Escape" && !host.contains(e.target)) escape(e);
     if (e.key !== "Tab") return;
     const list = controls();
     const index = list.indexOf(document.activeElement);
@@ -31,6 +36,7 @@ export function containDialog(host, close, label) {
     released = true;
     observer.disconnect();
     document.removeEventListener("keydown", onKey, true);
+    host.removeEventListener("keydown", escape);
     document.removeEventListener("focusin", onFocus);
     const index = dialogs.indexOf(entry);
     if (index >= 0) dialogs.splice(index, 1);
@@ -43,6 +49,7 @@ export function containDialog(host, close, label) {
   const observer = new MutationObserver(() => { if (!host.isConnected || host.hidden) release(); });
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"] });
   document.addEventListener("keydown", onKey, true);
+  host.addEventListener("keydown", escape);
   document.addEventListener("focusin", onFocus);
   queueMicrotask(() => { if (!released && !host.contains(document.activeElement)) focus(); });
   return release;

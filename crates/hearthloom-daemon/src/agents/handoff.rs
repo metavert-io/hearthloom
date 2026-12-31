@@ -58,6 +58,8 @@ const CHECKING_MINUTES: i64 = 10;
 /// How long a finished to-do waits for the node that closes it before it
 /// comes back to the owner (that node may be asleep).
 const CLOSING_MINUTES: i64 = 60;
+/// The most open handed-over to-dos looked at.
+const OPEN_MOST: usize = 5000;
 /// How far back a finished to-do, or agents' talk nobody settled, is listed.
 const LOOK_BACK_DAYS: i64 = 7;
 
@@ -100,21 +102,33 @@ fn clip(text: &str, most: usize) -> String {
     text.trim().chars().take(most).collect()
 }
 
-/// Does what the agent said begin with NOT DONE (however it dressed it)?
-fn says_not_done(result: Option<&str>) -> bool {
+/// The word an agent's answer begins with: DONE, NOT DONE, or neither (a
+/// question, nothing at all), however it dressed it.
+fn says(result: Option<&str>) -> Option<bool> {
     let words: String = result
         .unwrap_or("")
         .trim_start_matches(|c: char| !c.is_alphanumeric())
         .chars()
         .take(12)
         .collect();
-    words.to_uppercase().starts_with("NOT DONE")
+    let words = words.to_uppercase();
+    let begins = |w: &str| {
+        words
+            .strip_prefix(w)
+            .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+    };
+    if begins("NOT DONE") {
+        return Some(false);
+    }
+    begins("DONE").then_some(true)
 }
 
 /// What a run that ended well comes to: a word the Desk shows, or — on whose
-/// word — that the to-do is done (`said` | `checked` | `you`).
+/// word — that the to-do is done (`said` | `checked` | `you`). A run that said
+/// neither DONE nor NOT DONE closes nothing by itself: the owner looks.
 fn outcome(state: &AppState, kept: &Value, job: &AgentTaskRow) -> Result<Outcome> {
-    if says_not_done(job.result.as_deref()) {
+    let said = says(job.result.as_deref());
+    if said == Some(false) {
         return Ok(Outcome::Stands("not_done"));
     }
     let checks = state.store.task_checks(&job.id)?;
@@ -133,7 +147,7 @@ fn outcome(state: &AppState, kept: &Value, job: &AgentTaskRow) -> Result<Outcome
             Outcome::Stands("done")
         }
         Some(_) => Outcome::Stands("unproven"),
-        None if decides == "agent" => Outcome::Done("said"),
+        None if decides == "agent" && said == Some(true) => Outcome::Done("said"),
         None => Outcome::Stands("check"),
     })
 }
@@ -269,11 +283,15 @@ pub fn view(state: &AppState) -> Result<Value> {
     } else {
         None
     };
-    let kept = state.store.task_handoffs(true, false, 300)?;
-    // newest first: the last thing the owner (not a program) chose
+    // the open ones and the finished ones are read apart, so a long history
+    // never pushes out one an agent still has
+    let mut kept = state.store.task_handoffs(true, true, OPEN_MOST)?;
+    kept.extend(state.store.task_handoffs(true, false, 300)?);
+    // the last thing the owner (not a program) chose
     let last = kept
         .iter()
-        .find(|k| k.handoff["via"].is_null())
+        .filter(|k| k.handoff["via"].is_null())
+        .max_by(|a, b| a.handoff["at"].as_str().cmp(&b.handoff["at"].as_str()))
         .map(|k| k.handoff["to"].clone());
     let mut threads = threads(state, open)?;
     let mut tasks = serde_json::Map::new();
@@ -290,6 +308,8 @@ pub fn view(state: &AppState) -> Result<Value> {
                     "id": k.id, "description": k.description, "agent": closed["by"],
                     "agent_id": closed["agent_id"], "how": closed["how"], "at": closed["at"],
                     "job": k.handoff["job"],
+                    // a connected app has no run to open: what it said is here
+                    "result": open.then(|| k.handoff["result"].clone()),
                 }));
             }
             continue;
@@ -437,16 +457,19 @@ fn begun(state: &AppState, to: &str, task: &TaskRow, give: &Give) -> Value {
         _ => "agent",
     };
     json!({
-        "to": to, "at": now_utc(), "node": super::node_id(state), "via": give.via,
+        "to": to, "turn": uuid::Uuid::new_v4().simple().to_string(), "at": now_utc(), "node": super::node_id(state), "via": give.via,
         "words": give.request.trim(),
         "done": {"decides": decides, "when": give.when.trim()},
     })
 }
 
-fn keep(state: &AppState, task_id: &str, handoff: &Value) -> Result<()> {
+const OWNER: &str = "human:dashboard";
+
+/// `by`: whose doing this change is, in the record of changes.
+fn keep(state: &AppState, by: &str, task_id: &str, handoff: &Value) -> Result<()> {
     state
         .store
-        .set_task_handoff(&Actor::new("human:dashboard"), task_id, handoff)?;
+        .set_task_handoff(&Actor::new(by), task_id, handoff)?;
     crate::bus::touch(state, "operational.changed");
     Ok(())
 }
@@ -475,7 +498,7 @@ pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
         }
         kept["pull"] = json!(true);
         kept["state"] = json!("waiting");
-        keep(state, task_id, &kept)?;
+        keep(state, OWNER, task_id, &kept)?;
         return Ok(json!({"waiting": true}));
     }
     let words = give.request.trim();
@@ -483,7 +506,7 @@ pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
     let tainted = give
         .via
         .map(|by| format!("handed over through MCP by {by}, not by you in Hearthloom"));
-    let actor = Actor::new("human:dashboard");
+    let actor = Actor::new(OWNER);
     let job = state.store.create_agent_task_labelled(
         &actor,
         None,
@@ -503,8 +526,23 @@ pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
             .set_task_checks(&actor, &job.id, None, &checks)?;
     }
     kept["job"] = json!(job.id);
-    keep(state, task_id, &kept)?;
-    let card = super::hand_over(state, &actor, &agent, &job, private)?;
+    let by = if give.via.is_some() {
+        "agent:mcp"
+    } else {
+        OWNER
+    };
+    keep(state, by, task_id, &kept)?;
+    // nobody saw a program's words: they wait for the owner's OK even where
+    // the taint rule is off and the agent may do anything
+    let card = super::hand_over_held(
+        state,
+        &actor,
+        &agent,
+        &job,
+        private,
+        give.via
+            .map(|_| "a program handed this over, so it waits for your OK"),
+    )?;
     super::kick();
     crate::bus::touch(state, "operational.changed");
     Ok(card)
@@ -512,43 +550,52 @@ pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
 
 /// Ask is to choose: the to-do says so, and the question to ask comes back.
 /// It starts with the owner's words, since an agent may be told it as is.
-pub fn ask_begins(state: &AppState, task_id: &str, give: &Give) -> Result<String> {
+/// With it comes this hand-over's `turn`, which `ask_ended` must name.
+pub fn ask_begins(state: &AppState, task_id: &str, give: &Give) -> Result<(String, String)> {
     if let Some(why) = view(state)?["ask"]["cannot"].as_str() {
         bail!("{why}");
     }
+    choosing(state, task_id, give)
+}
+
+pub(super) fn choosing(state: &AppState, task_id: &str, give: &Give) -> Result<(String, String)> {
     let (todo, _) = ready(state, task_id, give)?;
     let mut kept = begun(state, ASK, &todo, give);
     kept["state"] = json!("choosing");
-    keep(state, task_id, &kept)?;
-    Ok(format!(
+    keep(state, OWNER, task_id, &kept)?;
+    let question = format!(
         "{}\n\n(This is a task from my Desk. Hand it to whichever of my agents fits it best, \
          and pass on how it should say it has finished.)",
         told(give.request, give.when, give.decides)
-    ))
+    );
+    Ok((question, kept["turn"].as_str().unwrap_or("").to_string()))
 }
 
 /// What the ask came to: a hand-off (its agent task, which gets the to-do's
-/// check), an answer or question instead, or a failure.
+/// check), an answer or question instead, or a failure. It only counts for the
+/// hand-over it was asked for (`turn`): if the owner took the to-do back, gave
+/// it to someone else or finished it meanwhile, what Ask started is stopped
+/// and the to-do is left as it is.
 pub fn ask_ended(
     state: &AppState,
     task_id: &str,
+    turn: &str,
     ask_id: Option<&str>,
     job: Option<&str>,
     ok: bool,
 ) {
     let recorded = (|| -> Result<()> {
-        let mut kept = state
+        let mut kept = state.store.task_handoff(task_id)?.unwrap_or_default();
+        let open = state
             .store
-            .task_handoff(task_id)?
-            .unwrap_or_else(|| json!({"to": ASK, "at": now_utc(), "node": super::node_id(state)}));
-        if kept["state"] == "taken_back" {
-            // the owner took it back while Ask was choosing
+            .task(task_id)?
+            .is_some_and(|t| matches!(t.status.as_str(), "open" | "backlog"));
+        if !open || kept["turn"] != json!(turn) || kept["state"] != "choosing" {
             if let Some(job) = job {
-                super::cancel(state, job, "human:dashboard")?;
+                super::cancel(state, job, OWNER)?;
             }
             return Ok(());
         }
-        kept["to"] = json!(ASK);
         kept["ask_id"] = json!(ask_id);
         kept["job"] = json!(job);
         kept["state"] = json!(if !ok {
@@ -573,15 +620,12 @@ pub fn ask_ended(
             };
             if let Some(check) = check {
                 // a task that came with checks of its own keeps those
-                let _ = state.store.set_task_checks(
-                    &Actor::new("human:dashboard"),
-                    job,
-                    None,
-                    &[check],
-                );
+                let _ = state
+                    .store
+                    .set_task_checks(&Actor::new(OWNER), job, None, &[check]);
             }
         }
-        keep(state, task_id, &kept)
+        keep(state, "system:handoff", task_id, &kept)
     })();
     if let Err(err) = recorded {
         tracing::warn!("a to-do's hand-over by Ask wasn't recorded: {err:#}");
@@ -601,13 +645,13 @@ pub fn take_back(state: &AppState, task_id: &str) -> Result<()> {
     }
     if under_way(now["state"].as_str().unwrap_or("")) {
         if let Some(job) = kept["job"].as_str() {
-            super::cancel(state, job, "human:dashboard")?;
+            super::cancel(state, job, OWNER)?;
         }
     }
     kept["job"] = Value::Null;
     kept["pull"] = json!(false);
     kept["state"] = json!("taken_back");
-    keep(state, task_id, &kept)
+    keep(state, OWNER, task_id, &kept)
 }
 
 /// CLOSE WHAT AGENTS FINISHED (the runner's tick, and the moment an owner's
@@ -618,7 +662,7 @@ pub fn settle(state: &AppState) -> usize {
     let mut closed = 0;
     for todo in state
         .store
-        .task_handoffs(false, true, 500)
+        .task_handoffs(false, true, OPEN_MOST)
         .unwrap_or_default()
     {
         let kept = &todo.handoff;
@@ -671,11 +715,12 @@ fn close(
     )?;
     let mut kept = todo.handoff.clone();
     kept["closed"] = json!({"at": now_utc(), "how": how, "by": name, "agent_id": agent_id});
-    keep(state, &todo.id, &kept)
+    keep(state, "system:handoff", &todo.id, &kept)
 }
 
-/// The owner ticked a to-do off: a question still waiting about its run is
-/// answered with it.
+/// The owner ticked a to-do off: an agent still at it is stopped, and a
+/// question waiting about a run that ended is answered with it. (Reopening it
+/// lets go of the hand-over: core `uncomplete_task`.)
 pub fn ticked(state: &AppState, task_id: &str) {
     let Some(job) = state
         .store
@@ -686,15 +731,22 @@ pub fn ticked(state: &AppState, task_id: &str) {
     else {
         return;
     };
+    if state.store.agent_task(&job).is_ok_and(|j| {
+        j.is_some_and(|j| matches!(j.status.as_str(), "proposed" | "queued" | "running"))
+    }) {
+        if let Err(err) = super::cancel(state, &job, OWNER) {
+            tracing::warn!("the agent on a to-do the owner ticked off wasn't stopped: {err:#}");
+        }
+        return;
+    }
     let Ok(held) = state.store.task_checks(&job) else {
         return;
     };
     for (i, check) in held.checks.iter().enumerate() {
         if matches!(check, Check::Owner { .. }) && !held.results.iter().any(|r| r.index == i) {
-            // (refused while the run still goes: it asks once it ends)
             let _ = super::checks::answer(
                 state,
-                &Actor::new("human:dashboard"),
+                &Actor::new(OWNER),
                 &job,
                 i,
                 true,
@@ -711,7 +763,7 @@ pub fn ticked(state: &AppState, task_id: &str) {
 pub fn given_to(state: &AppState, agent_id: &str) -> Result<Vec<Value>> {
     let agents = super::all_agents(state);
     let mut out = Vec::new();
-    for todo in state.store.task_handoffs(false, true, 500)? {
+    for todo in state.store.task_handoffs(false, true, OPEN_MOST)? {
         if todo.scope == "private" {
             continue;
         }
@@ -745,7 +797,7 @@ pub fn report(
 ) -> Result<Value> {
     let todo = state
         .store
-        .task_handoffs(false, true, 500)?
+        .task_handoffs(false, true, OPEN_MOST)?
         .into_iter()
         .find(|t| t.id == id && t.scope != "private")
         .filter(|t| {
@@ -756,10 +808,11 @@ pub fn report(
     if kept["pull"] != json!(true) {
         bail!("Hearthloom runs this one: it is finished when your run ends. {FINISH}");
     }
+    let by = format!("agent:{}", agent.id);
     let result = clip(result, RESULT_CHARS);
     if mode == "start" {
         kept["state"] = json!("picked_up");
-        keep(state, id, &kept)?;
+        keep(state, &by, id, &kept)?;
         return Ok(json!({"id": id, "state": "picked_up"}));
     }
     if result.is_empty() {
@@ -773,7 +826,7 @@ pub fn report(
         _ => ("not_done", format!("{} couldn't finish a task", agent.name)),
     };
     kept["state"] = json!(word);
-    keep(state, id, &kept)?;
+    keep(state, &by, id, &kept)?;
     if word == "done" {
         let todo = HandedOver {
             handoff: kept,

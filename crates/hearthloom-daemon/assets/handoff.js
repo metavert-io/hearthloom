@@ -32,7 +32,7 @@ function standing(h) {
     failed: h.agent ? [`${who} couldn't finish`, "tag-bad", results] : ["Ask couldn't finish", "tag-bad", ""],
     refused: [`${who} isn't allowed to`, "tag-bad", results],
     cancelled: [`${who}: stopped`, "", results],
-    reopened: [`Reopened: ${who} had finished`, "", results],
+    reopened: [h.agent ? `Reopened: ${who} had finished` : "Reopened", "", results],
     answered: ["Ask replied instead: read it", "tag-now", "ask"],
     no_agent: ["No agent fits this", "tag-bad", "#/agents/add"],
   }[h.state] || ["", "", ""];
@@ -140,7 +140,9 @@ export function wireHandoffs(host, tasks, data, { api, apiPost, moved = () => {}
   const mine = () => host.isConnected && watching.get(host) === me;
   const again = () => {
     clearTimeout(timer);
-    if (data?.other?.length || Object.values(data?.tasks || {}).some((h) => h.side === "agent" && h.state !== "waiting")) timer = setTimeout(refresh, 5000);
+    const states = Object.values(data?.tasks || {}).filter((h) => h.side === "agent").map((h) => h.state);
+    if (data?.other?.length || states.some((s) => s !== "waiting")) timer = setTimeout(refresh, 5000);
+    else if (states.length) timer = setTimeout(refresh, 20000); // a connected app looks when it looks
   };
   const refresh = async () => {
     if (!mine()) return;

@@ -936,7 +936,8 @@ docs/agent-surface.md; keep all of them true when a mode changes.
 | CLI | `task add/list/show/give/take-back/done/reopen`, each with `--json` | | |
 | HTTP | `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`, `/take-back`, `/complete`, `/uncomplete` (hand-over routes: owner only) | `/v1/tasks` | |
 
-Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`;
+Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`, bar core
+`uncomplete_task`, which marks a reopened one let go of;
 `mcp_tasks.rs` the tool; `assets/handoff.js` the rows, tabs and dialog):
 - THREE PARTS, by whose turn it is: Mine, With agents, Agents' own. One row
   per request: agents' talk about a to-do shows inside its row (`steps`), a
@@ -946,11 +947,16 @@ Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`;
 - A RUN THAT ENDED IS NOT WORK DONE. Every brief ends by asking for DONE or
   NOT DONE; NOT DONE returns the to-do. `done.decides` says whose word closes
   it: `agent` (shown as "says it's done", never "checked"), `file`, `me`.
+  An answer that begins with neither closes nothing: the owner looks.
+- The owner's tick ends it: an agent still at it is stopped (`ticked`). What
+  Ask chose counts only for the hand-over it was asked for (`turn`); come
+  too late, it is stopped.
 - ONE NODE CLOSES IT, the one it was given on, on its runner's tick
   (`settle`). The memory it leaves names the agent and carries agent trust
   unless the owner confirmed it. What the owner reopens stays open.
 - The agent's rules, approvals and daily limit apply as to any task. `give`
-  over MCP is tainted: it ALWAYS waits for the owner's OK, never goes to Ask
+  over MCP is tainted and held (`hand_over_held`): it ALWAYS waits for the
+  owner's OK, the taint rule off or not, never goes to Ask
   or a connected app, and doesn't change the dialog's default.
 - A CONNECTED APP can be given a to-do though Hearthloom never runs it: it
   waits until the app calls `tasks`. Never a private one, never a file check.

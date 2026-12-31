@@ -72,7 +72,8 @@ caller is only shown the modes it may use:
 - An agent or app calls `list` when it starts. `done` closes the to-do, or
   asks the owner to check it, as they chose; `not_done` with a `result`
   hands it back. An agent Hearthloom runs has finished when its run ends:
-  it begins its final answer with DONE or NOT DONE.
+  it begins its final answer with DONE or NOT DONE. An answer with neither
+  closes nothing: the owner looks at it.
 
 The shell has the same list (`hearthloom task`, docs/cli.md), and so does
 HTTP: `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`,

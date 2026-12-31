@@ -64,11 +64,17 @@ pub fn caller(auth: &AuthInfo, access: Option<&KeyAccess>) -> Caller {
         return Caller::Owner;
     };
     if let Some(grants) = &claims.grants {
-        if let Some(agent) = &grants.agent {
+        // whose key it is, as the reads resolved it: an older agent's key
+        // names its agent only on the agent's row (`agent_of_key`)
+        let agent = access.and_then(|a| a.agent.as_ref());
+        if let Some(agent) = agent.or(grants.agent.as_ref()) {
             return match access.map(|a| &a.reads) {
                 None | Some(KeyReads::Refused(_)) => Caller::Nobody,
                 _ => Caller::Agent(agent.clone()),
             };
+        }
+        if matches!(access.map(|a| &a.reads), Some(KeyReads::Refused(_))) {
+            return Caller::Nobody;
         }
         return match (grants.tasks.can_read(), grants.tasks.can_write()) {
             (_, true) => Caller::Key { write: true },
@@ -82,7 +88,7 @@ pub fn caller(auth: &AuthInfo, access: Option<&KeyAccess>) -> Caller {
     let has = |s: &str| claims.scopes.iter().any(|x| x == s);
     if has("write") {
         Caller::Key { write: true }
-    } else if has("read") || has("mcp") {
+    } else if has("read") {
         Caller::Key { write: false }
     } else {
         Caller::Nobody
@@ -258,9 +264,14 @@ pub fn call(state: &AppState, auth: &AuthInfo, caller: &Caller, args: &Value) ->
                     via: Some("a program"),
                 },
             )?;
+            let status = &card["task"]["status"];
             Ok(
-                json!({"id": id, "to": card["agent"]["name"], "status": card["task"]["status"],
-                      "note": "nothing runs until the owner approves it in Hearthloom"}),
+                json!({"id": id, "to": card["agent"]["name"], "status": status,
+                "note": if status == "refused" {
+                    "the owner's rules don't let this agent take it, so nothing runs"
+                } else {
+                    "nothing runs until the owner approves it in Hearthloom"
+                }}),
             )
         }
     }
@@ -342,4 +353,36 @@ fn list(state: &AppState, caller: &Caller) -> Result<Value> {
             .collect();
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hearthloom_core::store::{Access, ApiKeyClaims, KeyGrants};
+
+    /// An agent's key made before its grants named the agent is still that
+    /// agent's: it never reads the owner's list with its tasks grant.
+    #[test]
+    fn test_an_older_agent_key_is_its_agents() {
+        let grants = KeyGrants {
+            tasks: Access::Read,
+            ..Default::default()
+        };
+        let auth = AuthInfo(Some(ApiKeyClaims {
+            grants: Some(grants),
+            id: "k".into(),
+            name: "k".into(),
+            scopes: vec![],
+        }));
+        let access = |agent: Option<&str>, reads| KeyAccess {
+            agent: agent.map(String::from),
+            reads,
+        };
+        let its = access(Some("ag_1"), KeyReads::Unlimited);
+        assert_eq!(caller(&auth, Some(&its)), Caller::Agent("ag_1".into()));
+        let stopped = access(Some("ag_1"), KeyReads::Refused("stopped".into()));
+        assert_eq!(caller(&auth, Some(&stopped)), Caller::Nobody);
+        let plain = access(None, KeyReads::Unlimited);
+        assert_eq!(caller(&auth, Some(&plain)), Caller::Key { write: false });
+    }
 }

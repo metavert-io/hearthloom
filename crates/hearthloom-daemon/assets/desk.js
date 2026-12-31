@@ -6,7 +6,7 @@
 //
 // Lazy-loaded like atlas/pulse; helpers passed in from app.js.
 
-import { decisions, changed, preview, loadError, zoneHead } from "/assets/supervision.js";
+import { decisions, changed, stuckLine, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { buildNoteEditor, attachMentionTypeahead, MENTION_RE } from "/assets/notes.js";
 import { handOver, openLinks } from "/assets/ember-shell.js";
 import {
@@ -1253,8 +1253,8 @@ async function paintMail(host) {
   // mail held for a private memory an earlier version kept (sent only to a
   // viewer whose vault is open — virtual_source.rs MailHold)
   const held = data.triage?.held;
-  if (!threads.length && !err && !held) { host.hidden = true; host.innerHTML = ""; return; }
   host.hidden = false;
+  if (!threads.length && !err && !held) { host.innerHTML = `<p class="meta">No mail is waiting for you.</p>`; return; }
   const label = { needs_reply: "reply", scheduling: "a time", opportunity: "a look" };
   const gmail = (id, account) => id
     ? `${gmailBase(account)}#search/${encodeURIComponent("rfc822msgid:" + id)}` : null;
@@ -1333,8 +1333,11 @@ async function paintSupervisor(host) {
   try { d = await api("/v1/agents/digest"); } catch { loadError(host, "agent updates", () => paintSupervisor(host)); return; }
   const c = d.counts || {};
   const total = (c.moved || 0) + (c.stuck || 0) + (c.needs_you || 0);
-  if (!total && !(d.stopped || []).length) { host.hidden = true; host.innerHTML = ""; return; }
+  // what connected apps finished has no run, so the digest doesn't have it
+  const byApps = ((await loadHandoffs(api).catch(() => null))?.finished || []).filter((f) => !f.job);
+  if (!host.isConnected) return;
   host.hidden = false;
+  if (!total && !(d.stopped || []).length && !byApps.length) { host.innerHTML = `<p class="meta">Nothing new from your agents.</p>`; return; }
   const when = (t) => (t || "").replace("T", " ").slice(0, 16);
   const link = (i, text) => `<a href="${esc(i.link || "#/agents")}">${text}</a>`;
   const moved = (i) => i.kind === "thread"
@@ -1390,6 +1393,8 @@ async function paintSupervisor(host) {
     ${group("needs you", d.needs_you || [], needs, c.needs_you || 0)}
     ${group("stuck", d.stuck || [], stuck, c.stuck || 0)}
     ${movedGroup}
+    ${group("finished by connected apps", byApps, (f) => `<b>${esc(f.agent)}</b> says it's done: ${esc(f.description)}${
+      f.result ? ` — ${esc(f.result)}` : ""}`, byApps.length)}
     ${movedItems.length ? `<div class="tend-actions"><button class="btn btn-quiet desk-digest-seen">${movedLater
       ? "I've looked — show the next" : "I've looked"}</button></div>` : ""}`;
   const seen = host.querySelector(".desk-digest-seen");
@@ -1770,7 +1775,7 @@ async function mountHome(container) {
       drawUpdates();
       try {
         const c = await api("/v1/agents/checks");
-        if (decisionsHost.isConnected) decisionsHost.innerHTML = decisions(d, c.tasks);
+        if (decisionsHost.isConnected) decisionsHost.innerHTML = decisions(d, c.tasks) + stuckLine(d);
       } catch { if (decisionsHost.isConnected) loadError(decisionsHost, "decisions", digest); }
     } catch {
       if (!updatesHost.isConnected) return;

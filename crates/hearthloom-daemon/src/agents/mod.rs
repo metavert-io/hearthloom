@@ -1664,7 +1664,20 @@ pub(crate) fn hand_over(
     task: &AgentTaskRow,
     sensitive: bool,
 ) -> Result<Value> {
-    dispatch(state, actor, agent, task, sensitive)?;
+    hand_over_held(state, actor, agent, task, sensitive, None)
+}
+
+/// `hand_over`, where `hold` (why, if anything) makes it wait for the owner's
+/// OK whatever the agent's rules and the taint rule would let start.
+pub(crate) fn hand_over_held(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    sensitive: bool,
+    hold: Option<&str>,
+) -> Result<Value> {
+    dispatch_held(state, actor, agent, task, sensitive, hold)?;
     let task = state
         .store
         .agent_task(&task.id)?
@@ -1801,6 +1814,17 @@ pub(crate) fn dispatch(
     task: &AgentTaskRow,
     sensitive: bool,
 ) -> Result<()> {
+    dispatch_held(state, actor, agent, task, sensitive, None)
+}
+
+fn dispatch_held(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    sensitive: bool,
+    hold: Option<&str>,
+) -> Result<()> {
     let request = task.request.as_str();
     let tainted = task.tainted.as_deref();
     // A STOPPED AGENT IS HANDED NOTHING (v80, supervision.rs) — before any
@@ -1854,6 +1878,9 @@ pub(crate) fn dispatch(
             "the daily limit of {} agent tasks is reached",
             policy.tasks_per_day
         ));
+    }
+    if let (Decision::Auto, Some(why)) = (&decision, hold) {
+        decision = Decision::Ask(why.to_string());
     }
     let summary = format!(
         "{} → {}",

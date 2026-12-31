@@ -1142,6 +1142,7 @@ fn handoff_words(h: &Value) -> String {
         "not_yet" => format!("{who} finished, you said no"),
         "unproven" => format!("{who} finished, but the file isn't there"),
         "not_done" => format!("{who} says it's not done"),
+        "reopened" if h["agent"].is_null() => "reopened".into(),
         "reopened" => format!("reopened: {who} had finished"),
         "taken_back" => "taken back".into(),
         "failed" => format!("{who} couldn't finish"),
@@ -1267,6 +1268,9 @@ pub async fn task_show(client: &Client, id: &str, as_json: bool) -> Result<()> {
             }
         );
     }
+    if let Some(result) = task["result"].as_str().filter(|r| !r.is_empty()) {
+        println!("{result}");
+    }
     let handoff = &task["handoff"];
     if handoff["state"] == "taken_back" {
         return Ok(());
@@ -1326,7 +1330,10 @@ pub async fn task_give(
         Some(words) => words,
         None => {
             let tasks = client
-                .get("/v1/tasks", &[("status", "open".to_string())])
+                .get(
+                    "/v1/tasks",
+                    &[("status", "open".to_string()), ("limit", "500".to_string())],
+                )
                 .await?;
             tasks["tasks"]
                 .as_array()

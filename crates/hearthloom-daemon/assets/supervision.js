@@ -75,6 +75,15 @@ export function decisions(digest, checks, limit = 3) {
     }).join("")}</ul>`;
 }
 
+// Work that can't go on by itself, and stopped agents: one line, only when there is something.
+export function stuckLine(digest) {
+  const n = Number(digest.counts?.stuck || 0), stopped = digest.stopped || [];
+  const parts = [n ? `${n} piece${n === 1 ? "" : "s"} of agent work stuck` : "",
+    stopped.length ? `${esc(preview(stopped.join(", "), 60))} stopped` : ""].filter(Boolean);
+  return parts.length ? `<p class="stuck-line"><a class="section-link" href="#/desk/updates"><span class="${
+    n ? "state-bad" : "meta"}">${parts.join(" · ")}</span></a></p>` : "";
+}
+
 const HOW = { said: "says it's done", checked: "finished, checked", you: "finished, you confirmed" };
 
 // `finished`: to-dos agents closed (handoff.js), each once, in place of its run.
@@ -93,7 +102,8 @@ export function changed(digest, finished = [], limit = 3) {
       if (i.kind === "todo") {
         return `<li class="closed-row"><a class="update-row" href="${i.job && i.agent_id
           ? `#/agents/${esc(encodeURIComponent(i.agent_id))}/results` : "#/desk/tasks"}"><span class="meta">${esc(preview(i.agent, 40))}
-          <span class="state-ok">${HOW[i.how] || "finished"}</span></span><span>${esc(preview(i.description, 120))}</span></a>
+          <span class="state-ok">${HOW[i.how] || "finished"}</span></span><span>${esc(preview(i.description, 120))}${
+          i.result ? ` <span class="meta">${esc(preview(i.result, 160))}</span>` : ""}</span></a>
           <button class="btn btn-quiet" data-reopen="${esc(i.id)}" aria-label="Reopen: ${esc(preview(i.description, 80))}">Reopen</button></li>`;
       }
       const [who, state, text] = row(i);
