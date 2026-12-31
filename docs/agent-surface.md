@@ -17,10 +17,11 @@ Five memory tools (add detail levels, not tools):
 | `traverse` | capped bi-temporal graph walk (`as_of` time travel) | no |
 | `propose_memory` | *suggest* a memory | into **quarantine**, never the graph |
 | `ask` | Hearthloom's Ask: a question in, a cited answer and a `thread` out — only for a key holding the Ask grant (and the owner), on a node with an AI provider | no |
+| `tasks` | the owner's to-do list, and work handed to agents (see "The to-do list" below) | yes, as the caller may |
 
 Every tool carries MCP annotations: `readOnlyHint` is true on the four
 readers and false on every tool that writes (`propose_memory`, and
-`inbox`, `send` and `board` below — acknowledging writes), and no tool is
+`inbox`, `send` and `board` below — acknowledging writes — and `tasks`), and no tool is
 destructive or open-world. Clients act on these (ChatGPT asks before any
 call not marked read-only). `initialize` returns `instructions`: for an
 agent's key, its agent's name, its role when its charter has one, what it
@@ -48,6 +49,34 @@ it only as the agents' words, below). The RLM (`hearthloom
 query` / Ask) follows the same rule at a higher level: it may **suggest**
 writes as prefill buttons (```action fences → the Desk), but a human
 completes every save. Two-phase, always.
+
+## The to-do list (`tasks`)
+
+The owner's Desk is where work is asked for and where it stands. The `tasks`
+tool is the same list for other programs; `mode` says what to do, and each
+caller is only shown the modes it may use:
+
+| caller | modes |
+|---|---|
+| the owner | `list`, `get`, `add`, `done`, `give`, `take_back` |
+| a key with tasks access | `list`, `get`; with write also `add`, `done` |
+| an agent's key, a connected app's included | `list`, `get`, `start`, `done`, `not_done`, on what the owner gave it |
+
+- `list` groups by whose turn it is: `mine` (the owner's) and `with_agents`,
+  and for the owner `other_work`, `agents_own`, `finished_lately` and the
+  `agents` that can take work. A key learns that an agent has a to-do and how
+  it stands, never which agent.
+- `give` (`id`, `to`, optional `request`, `done_when`, `decides`) always
+  waits for the owner's OK in Hearthloom before anything runs, whatever the
+  agent's rules. It can't leave the choice to Ask or go to a connected app.
+- An agent or app calls `list` when it starts. `done` closes the to-do, or
+  asks the owner to check it, as they chose; `not_done` with a `result`
+  hands it back. An agent Hearthloom runs has finished when its run ends:
+  it begins its final answer with DONE or NOT DONE.
+
+The shell has the same list (`hearthloom task`, docs/cli.md), and so does
+HTTP: `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`,
+`/take-back`, `/complete`, `/uncomplete`.
 
 ## CAN / MAY / WILL-ENFORCE
 
@@ -91,13 +120,14 @@ Every write that does land (from any actor) carries identity —
 A chat app or coding agent you connect (ChatGPT, Claude, Claude Code,
 Codex, any MCP client: ☰ → Agents → Connected apps, or `hearthloom
 connections add`) is an agent of harness `connection` that Hearthloom
-never runs: no tasks are handed to it, no standing order names it, Ask
+never runs: it is only told of a to-do you give it when it next looks at
+its `tasks`, no standing order names it, Ask
 never delegates to it, and it can't be moved to another node. It keeps
 what every agent has — a clearance (what it reads), a charter, a stop
 switch — and one key bound to it that reaches only `/mcp` (not even
 `/health`). The key reads memory, may propose memories only if the owner
-allowed it, and may carry the Ask grant with a daily cap; it has no
-tasks, notes or capture.
+allowed it, and may carry the Ask grant with a daily cap; it sees only the
+to-dos you gave it, and no notes or capture.
 
 **Two ways in.**
 

@@ -90,6 +90,25 @@ pub struct TaskRow {
     pub linked_note: Option<String>,
 }
 
+/// A to-do that was handed over, with what its row keeps of it
+/// (`tasks.handoff`, v85).
+#[derive(Debug, Clone)]
+pub struct HandedOver {
+    pub id: String,
+    pub description: String,
+    pub status: String,
+    pub scope: String,
+    pub handoff: Value,
+}
+
+/// Who did a to-do the owner handed over, as its memory says it.
+#[derive(Debug, Clone)]
+pub struct DoneBy {
+    pub line: String,
+    /// The owner said it is done (not only the agent, or a file check).
+    pub owner_confirmed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskTemplate {
     pub id: String,
@@ -729,20 +748,50 @@ impl Store {
         Ok(kept.flatten().and_then(|h| serde_json::from_str(&h).ok()))
     }
 
-    /// Every handed-over to-do, the latest hand-over first.
-    pub fn task_handoffs(&self, limit: usize) -> Result<Vec<(String, Value)>> {
-        let guard = self.scope_guard("scope");
+    /// To-dos that were handed over, the latest hand-over first. `guarded`:
+    /// as the viewer may see them (the vault, a key's areas); without it
+    /// every one, for Hearthloom's own upkeep and for telling an agent what
+    /// the owner gave it. `open_only`: those not finished.
+    pub fn task_handoffs(
+        &self,
+        guarded: bool,
+        open_only: bool,
+        limit: usize,
+    ) -> Result<Vec<HandedOver>> {
+        let guard = if guarded {
+            self.scope_guard("scope")
+        } else {
+            String::new()
+        };
+        let open = if open_only {
+            " AND status IN ('open', 'backlog')"
+        } else {
+            " AND status NOT IN ('archived', 'deleted')"
+        };
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, handoff FROM tasks WHERE handoff IS NOT NULL{guard}
+            "SELECT id, description, status, scope, handoff FROM tasks
+             WHERE handoff IS NOT NULL{guard}{open}
              ORDER BY json_extract(handoff, '$.at') DESC LIMIT {limit}"
         ))?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                HandedOver {
+                    id: r.get(0)?,
+                    description: r.get(1)?,
+                    status: r.get(2)?,
+                    scope: r.get(3)?,
+                    handoff: Value::Null,
+                },
+                r.get::<_, String>(4)?,
+            ))
+        })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, handoff) = row?;
+            let (mut kept, handoff) = row?;
             if let Ok(handoff) = serde_json::from_str(&handoff) {
-                out.push((id, handoff));
+                kept.handoff = handoff;
+                out.push(kept);
             }
         }
         Ok(out)
@@ -758,6 +807,20 @@ impl Store {
         home: &Home,
         id: &str,
         final_payload: Option<&Value>,
+    ) -> Result<CompletionOutcome> {
+        self.complete_task_by(actor, home, id, final_payload, None)
+    }
+
+    /// `complete_task` for a to-do an agent did (v85): `done_by` says who and
+    /// on whose word, in the memory it leaves, which is then filed as an
+    /// agent's (`owner_confirmed` false) and never as the owner's own.
+    pub fn complete_task_by(
+        &self,
+        actor: &Actor,
+        home: &Home,
+        id: &str,
+        final_payload: Option<&Value>,
+        done_by: Option<DoneBy>,
     ) -> Result<CompletionOutcome> {
         let now = now_utc();
         // Phase 1 under the lock: flip status, gather what the mint needs.
@@ -818,7 +881,14 @@ impl Store {
         } else {
             "task_done"
         };
-        let body = render_completion_body(&task, template.as_ref());
+        let mut body = render_completion_body(&task, template.as_ref());
+        if let Some(by) = &done_by {
+            body.push_str(&format!("done by: {}\n", by.line));
+        }
+        let trust = match &done_by {
+            Some(by) if !by.owner_confirmed => "agent",
+            _ => "self",
+        };
         let draft = crate::ingest::EpisodeDraft {
             source: "desk".into(),
             source_ref: format!("{episode_kind}:{id}:{now}"),
@@ -830,7 +900,7 @@ impl Store {
                 tz_offset_minutes: None,
                 uncertainty: crate::time::TimeUncertainty::Minute,
             },
-            trust: "self".into(),
+            trust: trust.into(),
             scope: Some(task.scope.clone()),
             entities: vec![],
             edges: vec![],

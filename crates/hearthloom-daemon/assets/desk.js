@@ -9,7 +9,9 @@
 import { decisions, changed, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { buildNoteEditor, attachMentionTypeahead, MENTION_RE } from "/assets/notes.js";
 import { handOver, openLinks } from "/assets/ember-shell.js";
-import { handoffControls, loadHandoffs, wireHandoffs } from "/assets/handoff.js";
+import {
+  EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, stepsOf, wireHandoffs, workTabs,
+} from "/assets/handoff.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&#39;", "'": "&#39;" }[c]));
@@ -147,7 +149,7 @@ function taskMetaCore(task) {
   if (task.frequency && task.frequency !== "one-time") parts.push(esc(task.frequency));
   if (task.remind_at) {
     const d = task.remind_at.slice(0, 10);
-    const overdue = d < new Date().toISOString().slice(0, 10) && task.status === "open";
+    const overdue = task.status === "open" && dueText(d).startsWith("overdue");
     parts.push(overdue
       ? `<span class="task-overdue">overdue — was due ${esc(d)}</span>`
       : `due ${esc(d)}`);
@@ -168,6 +170,17 @@ function renderExerciseLine(ex) {
 }
 
 let taskTagFilter = null;
+let workTab = "mine"; // whose to-dos show: mine | agents | own — on the Desk and in All tasks alike
+// Draw the switch and make it work; `paint` draws the list again.
+function wireTabs(host, paint) {
+  host.querySelectorAll("[data-tab]").forEach((b) => {
+    b.onclick = async () => {
+      workTab = b.dataset.tab;
+      await paint();
+      host.querySelector(`[data-tab="${workTab}"]`)?.focus();
+    };
+  });
+}
 let myShares = [];   // every explicit share — paints the badges
 let myFriends = [];  // connected brains — the share picker
 async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
@@ -246,7 +259,7 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
               task.goal_id && goalName(task.goal_id)
                 ? `<span class="task-goal" data-sep="${taskMetaCore(task) ? "1" : "0"}">⭑ ${esc(goalName(task.goal_id))}</span>`
                 : ""}
-          </div>
+          </div>${stepsOf(given?.tasks?.[task.id])}
         </div>
         ${handoffControls(task, given)}
         <button class="task-edit-btn" title="edit">✎</button>
@@ -254,13 +267,21 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
       <div class="task-detail" hidden></div>
     </div>`;
 
+  const parts = groups(open, given);
+  // a link to one to-do, or one just added, opens the part it is in
+  const sought = opts.showId || opts.flashId;
+  if (sought) workTab = parts.agents.some((t) => t.id === sought) ? "agents" : "mine";
+  const shown = workTab === "own" ? [] : parts[workTab];
+  const rows = workTab === "own" ? parts.own.map(ownRow) : workTab === "agents" ? parts.other.map(otherRow) : [];
   host.innerHTML = `
+    ${workTabs(parts, workTab)}
     ${sharingFailed ? `<div class="task-sharing-error"></div>` : ""}
     ${allTags.length ? `<div class="desk-tagbar">
       <button class="loom-chip${!taskTagFilter ? "" : " resting"}" data-tag="">all</button>
       ${allTags.map((t) => `<button class="loom-chip${taskTagFilter === t ? "" : " resting"}"
         data-tag="${esc(t)}">#${esc(t)}</button>`).join("")}</div>` : ""}
-    ${open.length ? open.map(card).join("") : `<p class="meta" style="color:var(--ink-mute)">nothing open — the desk is clear.</p>`}
+    ${shown.map(card).join("")}${rows.length ? `<ul class="summary-list">${rows.join("")}</ul>` : ""}
+    ${shown.length || rows.length ? "" : `<p class="meta">${EMPTY[workTab]}</p>`}
     ${backlog.length ? `
       <details class="task-backlog"><summary class="meta">${backlog.length} in the backlog</summary>
         ${backlog.map(card).join("")}</details>` : ""}
@@ -274,7 +295,9 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
     ${total14 ? `<p class="meta" style="margin-top:var(--s3)">${total14} finished in the last two weeks${
       streakOf(completions) >= 2 ? ` · <span class="task-tag">🜂 ${streakOf(completions)}-day streak</span>` : ""}</p>` : ""}`;
 
-  wireHandoffs(host, tasks, given, { api, apiPost });
+  const again = () => paintTasks(host, templates, goals, openNoteEditor);
+  wireHandoffs(host, tasks, given, { api, apiPost, moved: again });
+  wireTabs(host, again);
 
   // The completed drawer: loaded on open — everything finished today, plus
   // up to 10 more recent, newest first. Un-checking a row reopens the task
@@ -1531,7 +1554,7 @@ async function mountTasks(container, helpers) {
   const openNoteEditor = buildNoteEditor(container, () => {}, confirmDanger);
   const taskId = decodeURIComponent(location.hash.split("/")[3] || "");
   if (taskId) taskTagFilter = null;
-  await paintTasks(tasksHost, templates, goals, openNoteEditor);
+  await paintTasks(tasksHost, templates, goals, openNoteEditor, { showId: taskId });
   if (!tasksHost.isConnected) return () => {};
   if (taskId) tasksHost.querySelector(`[data-task="${CSS.escape(taskId)}"] .task-edit-btn`)?.click();
   if (!container.querySelector("#task-new-kind")) return () => {};
@@ -1632,6 +1655,7 @@ async function mountHome(container) {
     <form id="quick-capture" class="quick-capture">
       <label for="capture-text" class="sr-only">Add a task</label>
       <div class="searchbar"><input id="capture-text" placeholder="Add a task…" required autocomplete="off">
+        <label class="capture-for">For <select id="capture-for"><option value="">Me</option></select></label>
         <button class="btn" type="submit">Add</button>
         <button class="btn btn-quiet" type="button" id="capture-options" aria-expanded="false">Options</button></div>
       <div id="capture-fields" class="capture-fields" hidden>
@@ -1661,18 +1685,50 @@ async function mountHome(container) {
   const desc = get("capture-text");
   const kind = get("capture-kind");
   attachMentionTypeahead(desc);
+  let finished = [], latest = null;
+  // who a new task is for: always you to begin with, so a quick note never goes to an agent by accident
+  const whoFor = (given) => {
+    const select = get("capture-for"), now = select.value;
+    const able = (given?.agents || []).filter((a) => !a.cannot);
+    select.innerHTML = `<option value="">Me</option>${given && !given.ask?.cannot && able.length ? `<option value="ask">Let Ask choose</option>` : ""}${
+      able.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("")}`;
+    if ([...(select.options || [])].some((o) => o.value === now)) select.value = now;
+  };
+  const drawUpdates = () => {
+    const host = get("home-updates");
+    if (!latest || !host.isConnected) return;
+    host.innerHTML = changed(latest, finished);
+    host.querySelectorAll("[data-reopen]").forEach((b) => { b.onclick = async () => {
+      b.disabled = true;
+      try {
+        await apiPost(`/v1/tasks/${encodeURIComponent(b.dataset.reopen)}/uncomplete`, { actor: ACTOR });
+        workTab = "mine";
+        toast("Back on your list");
+        tasks();
+      } catch (err) { b.disabled = false; toast(`Couldn't reopen it: ${err.message}`); }
+    }; });
+  };
   const tasks = async () => {
     const host = get("home-tasks");
     try {
-      const [d, given] = await Promise.all([api("/v1/tasks?status=open&limit=5"), loadHandoffs(api).catch(() => null)]);
+      const [d, given] = await Promise.all([api("/v1/tasks?status=open&limit=500"), loadHandoffs(api).catch(() => null)]);
       if (!host.isConnected) return;
-      host.innerHTML = `<ul class="summary-list">${(d.tasks || []).slice(0, 5).map((t) => `<li class="home-task">
+      const parts = groups(d.tasks || [], given);
+      const row = (t) => `<li class="home-task">
         ${t.kind === "plain" ? `<button class="task-done-btn" data-done="${esc(t.id)}" aria-label="Complete: ${esc(preview(t.description, 80))}">✓</button>` : ""}
         <a href="#/desk/tasks/${encodeURIComponent(t.id)}">${esc(preview(t.description, 110))}</a>
         ${t.remind_at ? `<span class="zone-tag${/^overdue|today$/.test(dueText(t.remind_at)) ? " tag-now" : ""}">${esc(dueText(t.remind_at))}</span>` : ""}
-        ${handoffControls(t, given)}</li>`).join("")}</ul>`
-        + (d.tasks?.length ? "" : `<p class="meta">No open tasks.</p>`);
-      wireHandoffs(host, d.tasks || [], given, { api, apiPost });
+        ${handoffControls(t, given)}${stepsOf(given?.tasks?.[t.id])}</li>`;
+      const rows = workTab === "own" ? parts.own.map(ownRow)
+        : workTab === "agents" ? [...parts.agents.map(row), ...parts.other.map(otherRow)] : parts.mine.map(row);
+      host.innerHTML = `${workTabs(parts, workTab)}<ul class="summary-list">${rows.slice(0, 5).join("")}</ul>`
+        + (rows.length ? "" : `<p class="meta">${EMPTY[workTab]}</p>`)
+        + (rows.length > 5 ? `<a class="section-link" href="#/desk/tasks">${rows.length - 5} more</a>` : "");
+      wireTabs(host, tasks);
+      whoFor(given);
+      finished = given?.finished || [];
+      drawUpdates();
+      wireHandoffs(host, d.tasks || [], given, { api, apiPost, moved: () => { tasks(); digest(); } });
       host.querySelectorAll("[data-done]").forEach((b) => { b.onclick = async () => {
         b.disabled = true;
         try {
@@ -1710,7 +1766,8 @@ async function mountHome(container) {
     try {
       const d = await api("/v1/agents/digest");
       if (!updatesHost.isConnected) return;
-      updatesHost.innerHTML = changed(d);
+      latest = d;
+      drawUpdates();
       try {
         const c = await api("/v1/agents/checks");
         if (decisionsHost.isConnected) decisionsHost.innerHTML = decisions(d, c.tasks);
@@ -1757,6 +1814,10 @@ async function mountHome(container) {
       desc.value = "";
       get("capture-status").innerHTML = `Task added. <a href="#/desk/tasks/${encodeURIComponent(made.id)}">Open task</a>`;
       get("capture-date").value = "";
+      const to = get("capture-for").value;
+      get("capture-for").value = "";
+      const gave = to && kind.value !== "workout" && await openGive({ ...body, id: made.id }, { api, apiPost, to });
+      workTab = gave ? "agents" : "mine";
       tasks();
     } catch (err) { if (capture.isConnected) get("capture-status").textContent = `Couldn't add task: ${err.message}`; }
     finally { button.disabled = false; if (capture.isConnected) desc.focus(); }

@@ -182,7 +182,7 @@ const MEMORY_TOOLS: [&str; 5] = ["search", "fetch", "traverse", "recall", "propo
 
 /// THE TOOL SET IS FIXED (names and modes), and each caller sees exactly
 /// what its agent's clearance allows: a key that isn't an agent's sees the
-/// five memory tools alone; an agent's key sees `inbox`, `send` only with a
+/// five memory tools and `tasks` alone; an agent's key sees `inbox`, `send` only with a
 /// talk list, `board` only with a board. A hidden tool is refused when
 /// called, as an unknown one.
 #[tokio::test]
@@ -214,6 +214,7 @@ async fn test_the_tool_set_is_fixed_and_follows_the_clearance() {
         MEMORY_TOOLS
             .iter()
             .chain(extra)
+            .chain(&["tasks"])
             .map(|s| s.to_string())
             .collect()
     };

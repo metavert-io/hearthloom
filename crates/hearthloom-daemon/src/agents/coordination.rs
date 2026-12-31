@@ -206,6 +206,8 @@ pub fn class_of_call(tool: &str, input: &Value) -> Option<&'static str> {
         }),
         "mcp__hearthloom__send" if sends_to_board(input) => Some(BOARD_WRITE_CLASS),
         "mcp__hearthloom__send" => Some("communicate"),
+        // the to-dos the owner gave it (mcp_tasks.rs)
+        "mcp__hearthloom__tasks" => Some(crate::mcp_tasks::class_of(input)),
         _ => None,
     }
 }

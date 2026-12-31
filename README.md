@@ -707,7 +707,10 @@ own can't be written to by an agent, silently phoned home, or shut off.
 - **MCP** (streamable HTTP, stateless, `http://127.0.0.1:43278/mcp`):
   five memory tools — `search`, `fetch` (one memory in full, by id),
   `traverse`, `recall`, `propose_memory` — plus, for an agent's own key
-  only, the fixed coordination set (`inbox`, `send`, `board`). Every tool
+  only, the fixed coordination set (`inbox`, `send`, `board`), and `tasks`,
+  your to-do list and the work you handed to agents, showing each caller
+  only what it may see
+  ([docs/agent-surface.md](docs/agent-surface.md)). Every tool
   says whether it only reads (MCP annotations: the four readers are
   read-only, the writers aren't, none is destructive or reaches outside
   your node), `initialize` tells each caller how to use them (an agent's

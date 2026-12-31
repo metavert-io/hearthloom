@@ -491,6 +491,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/tasks/{id}", post(task_update).delete(task_purge))
         .route("/v1/tasks/deleted", get(tasks_deleted))
         .route("/v1/tasks/handoffs", get(task_handoffs))
+        .route("/v1/tasks/{id}/take-back", post(task_take_back))
         .route("/v1/tasks/{id}/give", post(task_give))
         .route("/v1/tasks/{id}/complete", post(task_complete))
         .route("/v1/tasks/{id}/uncomplete", post(task_uncomplete))
@@ -15844,6 +15845,7 @@ async fn agents_task_check(
             body.passed,
             &body.note,
         )?;
+        crate::agents::handoff::settle(&st);
         Ok::<_, anyhow::Error>(crate::agents::checks::card(&st, &id))
     })
     .await
@@ -19234,6 +19236,38 @@ struct TaskGiveBody {
     to: String,
     /// what the agent is asked to do, as the owner saw and could edit it
     request: String,
+    /// what "done" means, or (decides = file) the file it must leave
+    #[serde(default)]
+    done_when: String,
+    /// who says it is done: agent (default) | me | file
+    #[serde(default)]
+    decides: String,
+}
+
+/// Take a to-do back from an agent: a run under way is stopped. Owner only.
+async fn task_take_back(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "take work back from your agents")?;
+    crate::scoped::spawn_blocking(move || crate::agents::handoff::take_back(&state, &id))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({"taken_back": true})))
+}
+
+impl TaskGiveBody {
+    fn give(&self) -> crate::agents::handoff::Give<'_> {
+        crate::agents::handoff::Give {
+            to: &self.to,
+            request: &self.request,
+            when: &self.done_when,
+            decides: self.decides.trim(),
+            via: None,
+        }
+    }
 }
 
 /// Give a to-do to an agent. `ask` answers at once and chooses in the
@@ -19248,15 +19282,13 @@ async fn task_give(
     require_owner(&auth, "hand work to your agents")?;
     if body.to.trim() != handoff::ASK {
         let st = state.clone();
-        return crate::scoped::spawn_blocking(move || {
-            handoff::give(&st, &id, &body.to, &body.request)
-        })
-        .await
-        .map_err(anyhow::Error::from)?
-        .map(Json)
-        .map_err(|e| bad_request(format!("{e:#}")));
+        return crate::scoped::spawn_blocking(move || handoff::give(&st, &id, &body.give()))
+            .await
+            .map_err(anyhow::Error::from)?
+            .map(Json)
+            .map_err(|e| bad_request(format!("{e:#}")));
     }
-    let question = handoff::ask_begins(&state, &id, &body.request)
+    let question = handoff::ask_begins(&state, &id, &body.give())
         .map_err(|e| bad_request(format!("{e:#}")))?;
     crate::scoped::spawn(async move {
         let (sender, _) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -19295,6 +19327,7 @@ struct TaskCompleteBody {
 
 async fn task_complete(
     State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
     Path(id): Path<String>,
     Json(body): Json<TaskCompleteBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -19308,6 +19341,9 @@ async fn task_complete(
         &id,
         body.payload.as_ref(),
     )?;
+    if require_owner(&auth, "answer for an agent's work").is_ok() {
+        crate::agents::handoff::ticked(&state, &id);
+    }
     // The task â research â note loop: hand the UI a prefilled note —
     // rendered from the bound template's skeleton when there is one.
     let prefill = if outcome.offer_note {

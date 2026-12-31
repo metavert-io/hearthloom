@@ -1135,7 +1135,15 @@ fn handoff_words(h: &Value) -> String {
         "needs_you" => format!("{who} needs you"),
         "queued" => format!("{who}: waiting to start"),
         "running" => format!("{who} is working on it"),
+        "waiting" => format!("{who} hasn't picked it up"),
+        "picked_up" => format!("{who} is working on it"),
         "done" => format!("{who} finished"),
+        "check" => format!("{who} finished: check it"),
+        "not_yet" => format!("{who} finished, you said no"),
+        "unproven" => format!("{who} finished, but the file isn't there"),
+        "not_done" => format!("{who} says it's not done"),
+        "reopened" => format!("reopened: {who} had finished"),
+        "taken_back" => "taken back".into(),
         "failed" => format!("{who} couldn't finish"),
         "refused" => format!("{who} isn't allowed to"),
         "cancelled" => format!("{who}: stopped"),
@@ -1145,35 +1153,156 @@ fn handoff_words(h: &Value) -> String {
     }
 }
 
-pub async fn task_list(client: &Client, as_json: bool) -> Result<()> {
+/// The list as the Desk parts it: `mine`, `with_agents`, `other_work` (asked
+/// of agents, not a to-do), `agents_own`, `finished`. Each to-do carries its
+/// `handoff`.
+async fn task_parts(client: &Client) -> Result<Value> {
     let tasks = client
-        .get("/v1/tasks", &[("status", "open".to_string())])
+        .get(
+            "/v1/tasks",
+            &[("status", "open".to_string()), ("limit", "500".to_string())],
+        )
         .await?;
     let given = client.get("/v1/tasks/handoffs", &[]).await?;
+    let (mut mine, mut with) = (vec![], vec![]);
+    for mut task in tasks["tasks"].as_array().cloned().unwrap_or_default() {
+        let stands = given["tasks"][task["id"].as_str().unwrap_or("")].clone();
+        let agents = stands["side"] == "agent";
+        task["handoff"] = stands;
+        if agents { &mut with } else { &mut mine }.push(task);
+    }
+    Ok(json!({
+        "mine": mine, "with_agents": with, "other_work": given["other"],
+        "agents_own": given["own"], "finished": given["finished"],
+        "agents": given["agents"], "ask": given["ask"], "last": given["last"],
+    }))
+}
+
+fn task_line(task: &Value) -> String {
+    let stands = match &task["handoff"] {
+        Value::Null => String::new(),
+        h if h["state"] == "taken_back" => String::new(),
+        h => format!("  [{}]", handoff_words(h)),
+    };
+    format!(
+        "{}  {}{stands}",
+        task["id"].as_str().unwrap_or(""),
+        task["description"].as_str().unwrap_or("")
+    )
+}
+
+pub async fn task_list(client: &Client, only: Option<&str>, as_json: bool) -> Result<()> {
+    let parts = task_parts(client).await?;
     if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&json!({
-                "tasks": tasks["tasks"], "handoffs": given["tasks"],
-                "agents": given["agents"], "ask": given["ask"], "last": given["last"],
-            }))?
-        );
+        let shown = match only {
+            None => parts,
+            Some("with_agents") => {
+                json!({"with_agents": parts["with_agents"], "other_work": parts["other_work"]})
+            }
+            Some(part) => json!({part: parts[part]}),
+        };
+        println!("{}", serde_json::to_string_pretty(&shown)?);
         return Ok(());
     }
-    let list = tasks["tasks"].as_array().cloned().unwrap_or_default();
-    if list.is_empty() {
-        println!("no open tasks");
+    let rows = |part: &str| parts[part].as_array().cloned().unwrap_or_default();
+    let heading = |name: &str, n: usize| {
+        if only.is_none() {
+            println!("{name} ({n})");
+        }
+    };
+    if only.is_none_or(|o| o == "mine") {
+        let list = rows("mine");
+        heading("Mine", list.len());
+        list.iter().for_each(|t| println!("  {}", task_line(t)));
     }
-    for task in &list {
-        let id = task["id"].as_str().unwrap_or("");
-        let stands = match &given["tasks"][id] {
-            Value::Null => String::new(),
-            h => format!("  [{}]", handoff_words(h)),
-        };
+    if only.is_none_or(|o| o == "with_agents") {
+        let (list, other) = (rows("with_agents"), rows("other_work"));
+        heading("With agents", list.len() + other.len());
+        list.iter().for_each(|t| println!("  {}", task_line(t)));
+        for work in &other {
+            println!(
+                "  (not a task)  {}  [{}]",
+                work["what"].as_str().unwrap_or(""),
+                handoff_words(work)
+            );
+        }
+    }
+    if only.is_none_or(|o| o == "agents_own") {
+        let list = rows("agents_own");
+        heading("Agents' own", list.len());
+        for talk in &list {
+            println!(
+                "  {} and {}: {}  ({} messages)",
+                talk["between"][0].as_str().unwrap_or(""),
+                talk["between"][1].as_str().unwrap_or(""),
+                talk["about"].as_str().unwrap_or("(locked)"),
+                talk["messages"]
+            );
+        }
+    }
+    Ok(())
+}
+
+pub async fn task_show(client: &Client, id: &str, as_json: bool) -> Result<()> {
+    let parts = task_parts(client).await?;
+    let task = ["mine", "with_agents", "finished"]
+        .iter()
+        .filter_map(|part| parts[*part].as_array())
+        .flatten()
+        .find(|t| t["id"] == id)
+        .ok_or_else(|| anyhow::anyhow!("no such task {id} (see: hearthloom task list)"))?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(task)?);
+        return Ok(());
+    }
+    println!("{}", task_line(task));
+    if let Some(how) = task["how"].as_str() {
+        let who = task["agent"].as_str().unwrap_or("an agent");
         println!(
-            "{id}  {}{stands}",
-            task["description"].as_str().unwrap_or("")
+            "finished: {}",
+            match how {
+                "said" => format!("{who} says it's done"),
+                "checked" => format!("{who}, checked"),
+                _ => format!("{who}, you confirmed it"),
+            }
         );
+    }
+    let handoff = &task["handoff"];
+    if handoff["state"] == "taken_back" {
+        return Ok(());
+    }
+    if let Some(when) = handoff["done"]["when"].as_str().filter(|w| !w.is_empty()) {
+        println!("done when: {when}");
+    }
+    if let Some(note) = handoff["note"].as_str().filter(|n| !n.is_empty()) {
+        println!("{note}");
+    }
+    for step in handoff["steps"].as_array().into_iter().flatten() {
+        println!(
+            "  {} and {}: {} messages",
+            step["between"][0].as_str().unwrap_or(""),
+            step["between"][1].as_str().unwrap_or(""),
+            step["messages"]
+        );
+    }
+    Ok(())
+}
+
+/// Tick off, reopen or take back: one POST, and what it means in words.
+pub async fn task_move(
+    client: &Client,
+    id: &str,
+    route: &str,
+    words: &str,
+    as_json: bool,
+) -> Result<()> {
+    let res = client
+        .post(&format!("/v1/tasks/{id}/{route}"), &json!({"actor": ACTOR}))
+        .await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!("✓ {words}");
     }
     Ok(())
 }
@@ -1183,6 +1312,7 @@ pub async fn task_give(
     id: &str,
     to: Option<String>,
     say: Option<String>,
+    (done_when, decides): (&str, &str),
     as_json: bool,
 ) -> Result<()> {
     let to = match to {
@@ -1209,7 +1339,7 @@ pub async fn task_give(
     let res = client
         .post(
             &format!("/v1/tasks/{id}/give"),
-            &json!({"to": to, "request": request}),
+            &json!({"to": to, "request": request, "done_when": done_when, "decides": decides}),
         )
         .await?;
     if as_json {

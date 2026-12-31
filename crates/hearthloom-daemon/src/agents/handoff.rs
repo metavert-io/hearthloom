@@ -1,16 +1,42 @@
-//! A TO-DO HANDED TO AN AGENT (v85): the owner gives a Desk task to an agent
-//! of their choice, or lets Ask choose one. Nothing new runs: the hand-over
-//! makes an agent task and `hand_over` decides it exactly as any other — the
-//! agent's rules, its approvals, the daily limit. The to-do keeps what became
-//! of it (`tasks.handoff`): who it was given to (`ask` or an agent's id),
-//! when, the ask and the agent task. It never completes the to-do: the owner
-//! reads the result and ticks it off.
+//! A TO-DO HANDED TO AN AGENT (v85): the Desk's to-do list is where the
+//! owner asks for work, and where it stays until it is done. The to-do's row
+//! keeps what became of it (`tasks.handoff`); this module alone writes and
+//! reads that.
+//!
+//! - WHO TAKES IT. An agent Hearthloom runs: nothing new runs, the hand-over
+//!   makes an agent task and `hand_over` decides it exactly as any other —
+//!   the agent's rules, its approvals, the daily limit. `ask`: Ask picks the
+//!   agent. A CONNECTED APP (`pull`): Hearthloom never starts it, so the
+//!   to-do waits until the app looks (the MCP `tasks` tool, mcp_tasks.rs)
+//!   and the app says when it is done.
+//! - WHOSE TURN IT IS (`side`). `agent` while someone else works on it; `me`
+//!   as soon as it needs the owner: it failed, was refused, the agent says
+//!   NOT DONE, or the owner is the one to judge it. An approval stays with
+//!   the agent: "Needs your decision" shows it.
+//! - WHO SAYS IT IS DONE (`done.decides`, chosen when it is handed over).
+//!   `agent` (the default): the agent's own word closes it, and everything
+//!   that shows it says so ("says it's done"). `file`: an acceptance check,
+//!   the file is there (checks.rs). `me`: the owner answers. A run that
+//!   ended is not a run that did it: every brief asks for DONE or NOT DONE
+//!   first (`FINISH`), and NOT DONE hands it back.
+//! - ONE NODE CLOSES IT: the one it was handed over on (`node`), on its
+//!   runner's tick (`settle`), so two nodes never complete it twice. The
+//!   memory it leaves names who did it and on whose word, and is an agent's
+//!   unless the owner confirmed it. What the owner reopens stays open.
 //!
 //! The words handed over are the ones the owner saw and could edit in the
-//! dialog, so they are the owner's words whoever wrote the to-do.
+//! dialog, so they are the owner's words whoever wrote the to-do. Handed over
+//! through MCP (`via`) nobody saw them: the task is tainted, so it waits for
+//! the owner's OK whatever the agent's rules.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
-use hearthloom_core::store::{Actor, AgentRow, ContentLabel, TaskRow};
+use hearthloom_core::recipe::Check;
+use hearthloom_core::store::{
+    Actor, AgentRow, AgentTaskRow, ContentLabel, DoneBy, HandedOver, TaskRow,
+};
+use hearthloom_core::time::now_utc;
 use serde_json::{json, Value};
 
 use crate::AppState;
@@ -20,17 +46,42 @@ pub const ASK: &str = "ask";
 
 /// The longest request a hand-over takes (what an agent task keeps of it).
 const REQUEST_CHARS: usize = 4000;
+/// The longest "done when", and the most kept of what an agent reports.
+const WHEN_CHARS: usize = 300;
+const RESULT_CHARS: usize = 2000;
 
 /// How long an ask may take to choose before the to-do says it didn't finish
 /// (a restart in between leaves nothing to say so).
 const CHOOSING_MINUTES: i64 = 15;
+/// How long a finished run's file check may still be on its way.
+const CHECKING_MINUTES: i64 = 10;
+/// How long a finished to-do waits for the node that closes it before it
+/// comes back to the owner (that node may be asleep).
+const CLOSING_MINUTES: i64 = 60;
+/// How far back a finished to-do, or agents' talk nobody settled, is listed.
+const LOOK_BACK_DAYS: i64 = 7;
+
+/// Every hand-over's brief ends with this, whatever runs the agent.
+const FINISH: &str = "When you have finished, begin your final answer with DONE or NOT DONE, \
+                      then say what you did or what is still missing.";
+
+/// A hand-over as the owner (or, `via`, a program speaking for them) asks it.
+#[derive(Debug, Default, Clone)]
+pub struct Give<'a> {
+    /// `ask`, an agent's id, or a name only one agent has.
+    pub to: &'a str,
+    pub request: &'a str,
+    /// What "done" means, or (`decides: file`) the file it must leave.
+    pub when: &'a str,
+    /// `agent` (or empty), `me` or `file`.
+    pub decides: &'a str,
+    /// Handed over by a program through MCP, not in Hearthloom.
+    pub via: Option<&'a str>,
+}
 
 /// Why the owner can't give this agent work now. "Ask may use" is not asked:
 /// the owner named the agent, as with a standing order.
 fn cannot_take(state: &AppState, agent: &AgentRow) -> Option<String> {
-    if super::is_connected_app(agent) {
-        return Some(super::connected_app_takes_no_work(agent));
-    }
     if state.store.agent_stopped(&agent.id) {
         return Some("Stopped. Start it again on the Agents page.".into());
     }
@@ -40,73 +91,164 @@ fn cannot_take(state: &AppState, agent: &AgentRow) -> Option<String> {
     None
 }
 
-/// Where a handed-over to-do stands, from its agent task: one word the Desk
-/// shows, and the agent it is with.
-fn standing(state: &AppState, handoff: &Value, agents: &[(AgentRow, String)]) -> Result<Value> {
-    let mut out = json!({
-        "to": handoff["to"], "at": handoff["at"], "ask_id": handoff["ask_id"],
-        "job": handoff["job"], "agent": null, "agent_id": null,
-    });
-    let Some(job) = handoff["job"].as_str() else {
-        let old = handoff["at"]
-            .as_str()
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-            .is_none_or(|at| {
-                chrono::Utc::now().signed_duration_since(at)
-                    > chrono::Duration::minutes(CHOOSING_MINUTES)
-            });
-        let said = handoff["state"].as_str().unwrap_or("choosing");
-        out["state"] = json!(if said == "choosing" && old {
-            "failed"
-        } else {
-            said
-        });
-        return Ok(out);
-    };
-    let Some(task) = state.store.agent_task(job)? else {
-        out["state"] = json!("given"); // its row hasn't reached this node yet
-        return Ok(out);
-    };
-    if let Some((agent, _)) = agents
-        .iter()
-        .find(|(a, _)| Some(&a.id) == task.agent_id.as_ref())
-    {
-        out["agent"] = json!(agent.name);
+fn minutes_since(at: Option<&str>) -> Option<i64> {
+    let at = chrono::DateTime::parse_from_rfc3339(at?).ok()?;
+    Some(chrono::Utc::now().signed_duration_since(at).num_minutes())
+}
+
+fn clip(text: &str, most: usize) -> String {
+    text.trim().chars().take(most).collect()
+}
+
+/// Does what the agent said begin with NOT DONE (however it dressed it)?
+fn says_not_done(result: Option<&str>) -> bool {
+    let words: String = result
+        .unwrap_or("")
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .chars()
+        .take(12)
+        .collect();
+    words.to_uppercase().starts_with("NOT DONE")
+}
+
+/// What a run that ended well comes to: a word the Desk shows, or — on whose
+/// word — that the to-do is done (`said` | `checked` | `you`).
+fn outcome(state: &AppState, kept: &Value, job: &AgentTaskRow) -> Result<Outcome> {
+    if says_not_done(job.result.as_deref()) {
+        return Ok(Outcome::Stands("not_done"));
     }
-    out["agent_id"] = json!(task.agent_id);
-    out["state"] = json!(match task.status.as_str() {
-        _ if task.agent_id.is_none() => "no_agent",
-        "proposed" | "queued" | "running"
-            if state
-                .store
-                .task_approvals(&task.id)?
-                .iter()
-                .any(|a| a["status"] == "pending") =>
-            "needs_you",
-        "proposed" => "queued",
-        other => other,
+    let checks = state.store.task_checks(&job.id)?;
+    let by_owner = checks.checks.iter().enumerate().any(|(i, c)| {
+        matches!(c, Check::Owner { .. }) && !checks.results.iter().any(|r| r.index == i)
     });
+    let decides = kept["done"]["decides"].as_str().unwrap_or("agent");
+    Ok(match checks.verdict() {
+        Some("passed") if decides == "me" => Outcome::Done("you"),
+        Some("passed") => Outcome::Done("checked"),
+        Some("failed") if decides == "me" => Outcome::Stands("not_yet"),
+        Some("waiting") if by_owner => Outcome::Stands("check"),
+        Some("waiting")
+            if minutes_since(Some(&job.updated_at)).is_some_and(|m| m < CHECKING_MINUTES) =>
+        {
+            Outcome::Stands("done")
+        }
+        Some(_) => Outcome::Stands("unproven"),
+        None if decides == "agent" => Outcome::Done("said"),
+        None => Outcome::Stands("check"),
+    })
+}
+
+enum Outcome {
+    Stands(&'static str),
+    Done(&'static str),
+}
+
+/// Where a handed-over to-do that isn't finished stands: one word the Desk
+/// shows, whose turn it is, and the agent it is with.
+fn standing(state: &AppState, kept: &Value, agents: &[(AgentRow, String)]) -> Result<Value> {
+    let mut out = json!({
+        "to": kept["to"], "at": kept["at"], "ask_id": kept["ask_id"], "job": kept["job"],
+        "done": kept["done"], "agent": null, "agent_id": null, "note": null,
+    });
+    let name = |id: Option<&str>| {
+        id.and_then(|id| agents.iter().find(|(a, _)| a.id == id))
+            .map(|(a, _)| a.name.clone())
+    };
+    let open = !state.store.vault_status().0;
+    let said = kept["state"].as_str().unwrap_or("choosing");
+    let word: &str = if kept["closed"].is_object() {
+        out["agent"] = kept["closed"]["by"].clone();
+        "reopened"
+    } else if said == "taken_back" {
+        said
+    } else if kept["pull"] == json!(true) {
+        out["agent_id"] = kept["to"].clone();
+        out["agent"] = json!(name(kept["to"].as_str()));
+        out["pull"] = json!(true);
+        if open {
+            out["note"] = kept["result"].clone();
+        }
+        said
+    } else if let Some(id) = kept["job"].as_str() {
+        match state.store.agent_task(id)? {
+            None => "given", // its row hasn't reached this node yet
+            Some(job) => {
+                out["agent"] = json!(name(job.agent_id.as_deref()));
+                out["agent_id"] = json!(job.agent_id);
+                if open {
+                    out["note"] = json!(job
+                        .result
+                        .as_deref()
+                        .or(job.error.as_deref())
+                        .map(|r| clip(r, WHEN_CHARS)));
+                }
+                match job.status.as_str() {
+                    _ if job.agent_id.is_none() => "no_agent",
+                    "proposed" | "queued" | "running"
+                        if state
+                            .store
+                            .task_approvals(&job.id)?
+                            .iter()
+                            .any(|a| a["status"] == "pending") =>
+                    {
+                        "needs_you"
+                    }
+                    "proposed" | "queued" => "queued",
+                    "running" => "running",
+                    "refused" => "refused",
+                    "cancelled" => "cancelled",
+                    "done" => match outcome(state, kept, &job)? {
+                        Outcome::Stands(word) => word,
+                        Outcome::Done(_)
+                            if minutes_since(Some(&job.updated_at))
+                                .is_some_and(|m| m > CLOSING_MINUTES) =>
+                        {
+                            "check"
+                        }
+                        Outcome::Done(_) => "done",
+                    },
+                    _ => "failed",
+                }
+            }
+        }
+    } else if said == "choosing"
+        && minutes_since(kept["at"].as_str()).is_none_or(|m| m > CHOOSING_MINUTES)
+    {
+        "failed"
+    } else {
+        said
+    };
+    out["state"] = json!(word);
+    out["side"] = json!(if with_agent(word) { "agent" } else { "me" });
     Ok(out)
 }
 
-/// Is it still being worked on (so it can't be given again)?
-fn under_way(standing: &Value) -> bool {
+/// Is it with someone else for now?
+fn with_agent(word: &str) -> bool {
+    under_way(word) || matches!(word, "waiting" | "picked_up" | "done")
+}
+
+/// Is it being worked on by an agent Hearthloom runs (so it can't be given
+/// again)? What waits on a connected app can: it may never look.
+fn under_way(word: &str) -> bool {
     matches!(
-        standing["state"].as_str(),
-        Some("choosing" | "given" | "needs_you" | "queued" | "running")
+        word,
+        "choosing" | "given" | "needs_you" | "queued" | "running"
     )
 }
 
-/// What the dialog and the Desk's rows need: the agents and whether each can
-/// take work, whether Ask can choose, the owner's last choice, and where every
-/// handed-over to-do stands. An agent's role shows only with the vault open,
-/// as on the Agents page.
+/// WHAT THE DESK'S LIST NEEDS (`GET /v1/tasks/handoffs`): who a to-do can go
+/// to and the owner's last choice; where each open handed-over to-do stands
+/// (`tasks`; one without a row there is simply the owner's); the work asked
+/// of agents that isn't a to-do — through Ask, or a schedule, one row each
+/// (`other`); what agents are settling with each other (`own`); and what
+/// agents finished lately (`finished`), which the owner can reopen. An
+/// agent's role, and any agent's words, show only with the vault open.
 pub fn view(state: &AppState) -> Result<Value> {
     let agents = super::all_agents(state);
     let open = !state.store.vault_status().0;
     let listed: Vec<Value> = agents
         .iter()
-        .filter(|(a, _)| !super::is_connected_app(a))
         .map(|(a, node)| {
             let role = open
                 .then(|| state.store.agent_charter(&a.id).ok())
@@ -114,7 +256,7 @@ pub fn view(state: &AppState) -> Result<Value> {
                 .map(|c| c.role)
                 .filter(|r| !r.trim().is_empty());
             json!({"id": a.id, "name": a.name, "node": node, "role": role,
-                   "cannot": cannot_take(state, a)})
+                   "pull": super::is_connected_app(a), "cannot": cannot_take(state, a)})
         })
         .collect();
     let ask_cannot = if state.llm.is_none() {
@@ -127,26 +269,133 @@ pub fn view(state: &AppState) -> Result<Value> {
     } else {
         None
     };
-    let kept = state.store.task_handoffs(300)?;
-    // newest first: the last thing the owner chose
-    let last = kept.first().map(|(_, h)| h["to"].clone());
+    let kept = state.store.task_handoffs(true, false, 300)?;
+    // newest first: the last thing the owner (not a program) chose
+    let last = kept
+        .iter()
+        .find(|k| k.handoff["via"].is_null())
+        .map(|k| k.handoff["to"].clone());
+    let mut threads = threads(state, open)?;
     let mut tasks = serde_json::Map::new();
-    for (id, handoff) in &kept {
-        tasks.insert(id.clone(), standing(state, handoff, &agents)?);
+    let mut jobs = HashSet::new();
+    let mut finished = Vec::new();
+    for k in &kept {
+        if k.status == "done" {
+            let closed = &k.handoff["closed"];
+            if closed.is_object()
+                && minutes_since(closed["at"].as_str())
+                    .is_some_and(|m| m <= LOOK_BACK_DAYS * 24 * 60)
+            {
+                finished.push(json!({
+                    "id": k.id, "description": k.description, "agent": closed["by"],
+                    "agent_id": closed["agent_id"], "how": closed["how"], "at": closed["at"],
+                    "job": k.handoff["job"],
+                }));
+            }
+            continue;
+        }
+        let mut stands = standing(state, &k.handoff, &agents)?;
+        if let Some(job) = k.handoff["job"].as_str() {
+            jobs.insert(job.to_string());
+            stands["steps"] = json!(threads.remove(job).unwrap_or_default());
+        }
+        tasks.insert(k.id.clone(), stands);
     }
-    Ok(json!({"agents": listed, "ask": {"cannot": ask_cannot}, "last": last, "tasks": tasks}))
+    finished.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+    finished.truncate(20);
+    let mut other = Vec::new();
+    for job in state.store.agent_tasks(200, open)? {
+        if jobs.contains(&job.id)
+            || job.agent_id.is_none()
+            || !matches!(job.status.as_str(), "proposed" | "queued" | "running")
+        {
+            continue;
+        }
+        let mut row = standing(state, &json!({"job": job.id}), &agents)?;
+        let order = job
+            .order_id
+            .as_deref()
+            .and_then(|id| state.store.order(id).ok().flatten());
+        row["id"] = json!(job.id);
+        row["from"] = json!(if job.order_id.is_some() {
+            "schedule"
+        } else if job.ask_id.is_some() {
+            "ask"
+        } else {
+            "agents"
+        });
+        row["what"] = json!(order.map_or_else(|| clip(&job.request, 160), |o| o.name));
+        row["steps"] = json!(threads.remove(&job.id).unwrap_or_default());
+        other.push(row);
+    }
+    let mut own: Vec<Value> = threads.into_values().flatten().collect();
+    own.sort_by(|a, b| b["at"].as_str().cmp(&a["at"].as_str()));
+    Ok(json!({
+        "agents": listed, "ask": {"cannot": ask_cannot}, "last": last,
+        "tasks": tasks, "other": other, "own": own, "finished": finished,
+    }))
+}
+
+/// What agents are saying to each other and haven't settled, by the run that
+/// started each thread ("" when none did): so talk about a to-do shows inside
+/// it, never as a row of its own.
+fn threads(state: &AppState, open: bool) -> Result<HashMap<String, Vec<Value>>> {
+    let since = LOOK_BACK_DAYS * 24 * 60;
+    let mut seen: BTreeMap<String, Vec<_>> = BTreeMap::new();
+    for m in state.store.messages_window(None, false, 300, 0)? {
+        seen.entry(m.thread.clone()).or_default().push(m); // newest first
+    }
+    let mut out: HashMap<String, Vec<Value>> = HashMap::new();
+    for (thread, messages) in seen {
+        let between_agents = messages
+            .iter()
+            .all(|m| m.sender.starts_with("agent:") && m.recipient.starts_with("ag_"));
+        let sent: Vec<_> = messages.iter().filter(|m| m.status == "sent").collect();
+        let (Some(latest), Some(first)) = (sent.first(), sent.last()) else {
+            continue;
+        };
+        if !between_agents
+            || sent.iter().any(|m| m.settles)
+            || minutes_since(Some(&latest.sent_at)).is_none_or(|m| m > since)
+        {
+            continue;
+        }
+        out.entry(first.task_id.clone().unwrap_or_default())
+            .or_default()
+            .push(json!({
+                "thread": thread, "between": [first.sender_name, first.recipient_name],
+                "messages": sent.len(), "at": latest.sent_at,
+                "about": open.then(|| clip(&hearthloom_core::one_line(&first.body), 160)),
+            }));
+    }
+    Ok(out)
 }
 
 /// The to-do and the words to hand over, checked: it is open, and not already
 /// with an agent.
-fn ready(state: &AppState, task_id: &str, request: &str) -> Result<(TaskRow, String)> {
-    let request = request.trim();
-    if request.is_empty() {
+fn ready(state: &AppState, task_id: &str, give: &Give) -> Result<(TaskRow, Vec<Check>)> {
+    if give.request.trim().is_empty() {
         bail!("say what the agent should do");
     }
-    if request.chars().count() > REQUEST_CHARS {
+    if give.request.trim().chars().count() > REQUEST_CHARS {
         bail!("that's too long to hand over: keep it under {REQUEST_CHARS} characters");
     }
+    let when = give.when.trim();
+    if when.chars().count() > WHEN_CHARS {
+        bail!("keep \"done when\" under {WHEN_CHARS} characters");
+    }
+    let checks = match give.decides {
+        "" | "agent" => vec![],
+        "me" if when.is_empty() => vec![Check::Owner {
+            question: "Is this done the way you wanted?".into(),
+        }],
+        "me" => vec![Check::Owner {
+            question: when.into(),
+        }],
+        "file" if when.is_empty() => bail!("name the file the agent must leave"),
+        "file" => vec![Check::parse(&format!("file {when}"))?],
+        other => bail!("who decides it's done is agent, me or file (not {other:?})"),
+    };
     let task = state
         .store
         .task(task_id)?
@@ -156,14 +405,42 @@ fn ready(state: &AppState, task_id: &str, request: &str) -> Result<(TaskRow, Str
     }
     if let Some(kept) = state.store.task_handoff(task_id)? {
         let now = standing(state, &kept, &super::all_agents(state))?;
-        if under_way(&now) {
+        if under_way(now["state"].as_str().unwrap_or("")) {
             bail!(
                 "this task is already with {}",
                 now["agent"].as_str().unwrap_or("Ask")
             );
         }
     }
-    Ok((task, request.to_string()))
+    Ok((task, checks))
+}
+
+/// What the agent is told: the owner's words, what done means, and how to say
+/// it is done.
+fn told(words: &str, when: &str, decides: &str) -> String {
+    let when = when.trim();
+    let done = match decides {
+        _ if when.is_empty() => String::new(),
+        "file" => format!("\n\nLeave the result in this file: {when}"),
+        _ => format!("\n\nDone when: {when}"),
+    };
+    format!("{}{done}\n\n{FINISH}", words.trim())
+}
+
+/// What the row keeps of a hand-over from the start.
+fn begun(state: &AppState, to: &str, task: &TaskRow, give: &Give) -> Value {
+    // a form or a workout is the owner's to fill in, so theirs to close
+    let decides = match give.decides {
+        "file" => "file",
+        "me" => "me",
+        _ if matches!(task.kind.as_str(), "form" | "workout") => "me",
+        _ => "agent",
+    };
+    json!({
+        "to": to, "at": now_utc(), "node": super::node_id(state), "via": give.via,
+        "words": give.request.trim(),
+        "done": {"decides": decides, "when": give.when.trim()},
+    })
 }
 
 fn keep(state: &AppState, task_id: &str, handoff: &Value) -> Result<()> {
@@ -174,51 +451,60 @@ fn keep(state: &AppState, task_id: &str, handoff: &Value) -> Result<()> {
     Ok(())
 }
 
-/// Give it to the agent the owner chose (its id, or a name only one has).
-/// Claimed as `read`: a harness that shows Hearthloom each action has every
-/// further one judged as it comes, and for the others `dispatch_classes`
-/// judges the send on everything they can do.
-pub fn give(state: &AppState, task_id: &str, wanted: &str, request: &str) -> Result<Value> {
-    let (_, request) = ready(state, task_id, request)?;
-    let agents: Vec<AgentRow> = super::all_agents(state)
-        .into_iter()
-        .map(|(a, _)| a)
-        .collect();
-    let named: Vec<&AgentRow> = match agents.iter().find(|a| a.id == wanted.trim()) {
-        Some(a) => vec![a],
-        None => agents
-            .iter()
-            .filter(|a| a.name.eq_ignore_ascii_case(wanted.trim()))
-            .collect(),
-    };
-    let agent = match named.as_slice() {
-        [one] => *one,
-        [] => bail!("no agent {wanted:?}"),
-        _ => bail!("more than one agent is called {wanted:?}: give its id"),
-    };
-    if let Some(why) = cannot_take(state, agent) {
+/// Give it to the agent the owner chose. Claimed as `read`: a harness that
+/// shows Hearthloom each action has every further one judged as it comes, and
+/// for the others `dispatch_classes` judges the send on everything they can
+/// do. A connected app is only told when it looks.
+pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
+    let (todo, checks) = ready(state, task_id, give)?;
+    let agent = super::supervision::find(state, give.to)
+        .map_err(|_| anyhow!("no one agent is called {:?}", give.to.trim()))?;
+    if let Some(why) = cannot_take(state, &agent) {
         bail!("{}: {why}", agent.name);
     }
+    let mut kept = begun(state, &agent.id, &todo, give);
+    if super::is_connected_app(&agent) {
+        if give.via.is_some() {
+            bail!("only you can give work to a connected app, on the Desk");
+        }
+        if todo.scope == "private" {
+            bail!("this task is in your vault, which no connected app sees");
+        }
+        if give.decides == "file" {
+            bail!("Hearthloom can't see the files {} works with", agent.name);
+        }
+        kept["pull"] = json!(true);
+        kept["state"] = json!("waiting");
+        keep(state, task_id, &kept)?;
+        return Ok(json!({"waiting": true}));
+    }
+    let words = give.request.trim();
+    let private = todo.scope == "private";
+    let tainted = give
+        .via
+        .map(|by| format!("handed over through MCP by {by}, not by you in Hearthloom"));
     let actor = Actor::new("human:dashboard");
     let job = state.store.create_agent_task_labelled(
         &actor,
         None,
         Some(&agent.id),
-        &request,
-        &request,
+        words,
+        &told(words, give.when, give.decides),
         &["read".into()],
-        None,
-        false,
+        tainted.as_deref(),
+        private,
         &[],
         None,
-        &[ContentLabel::owner_words(&request)],
+        &[ContentLabel::owner_words(words)],
     )?;
-    keep(
-        state,
-        task_id,
-        &json!({"to": agent.id, "at": hearthloom_core::time::now_utc(), "job": job.id}),
-    )?;
-    let card = super::hand_over(state, &actor, agent, &job, false)?;
+    if !checks.is_empty() {
+        state
+            .store
+            .set_task_checks(&actor, &job.id, None, &checks)?;
+    }
+    kept["job"] = json!(job.id);
+    keep(state, task_id, &kept)?;
+    let card = super::hand_over(state, &actor, &agent, &job, private)?;
     super::kick();
     crate::bus::touch(state, "operational.changed");
     Ok(card)
@@ -226,23 +512,23 @@ pub fn give(state: &AppState, task_id: &str, wanted: &str, request: &str) -> Res
 
 /// Ask is to choose: the to-do says so, and the question to ask comes back.
 /// It starts with the owner's words, since an agent may be told it as is.
-pub fn ask_begins(state: &AppState, task_id: &str, request: &str) -> Result<String> {
+pub fn ask_begins(state: &AppState, task_id: &str, give: &Give) -> Result<String> {
     if let Some(why) = view(state)?["ask"]["cannot"].as_str() {
         bail!("{why}");
     }
-    let (_, request) = ready(state, task_id, request)?;
-    keep(
-        state,
-        task_id,
-        &json!({"to": ASK, "at": hearthloom_core::time::now_utc(), "state": "choosing"}),
-    )?;
+    let (todo, _) = ready(state, task_id, give)?;
+    let mut kept = begun(state, ASK, &todo, give);
+    kept["state"] = json!("choosing");
+    keep(state, task_id, &kept)?;
     Ok(format!(
-        "{request}\n\n(This is a task from my Desk. Hand it to whichever of my agents fits it best.)"
+        "{}\n\n(This is a task from my Desk. Hand it to whichever of my agents fits it best, \
+         and pass on how it should say it has finished.)",
+        told(give.request, give.when, give.decides)
     ))
 }
 
-/// What the ask came to: a hand-off (its agent task), an answer or question
-/// instead, or a failure.
+/// What the ask came to: a hand-off (its agent task, which gets the to-do's
+/// check), an answer or question instead, or a failure.
 pub fn ask_ended(
     state: &AppState,
     task_id: &str,
@@ -250,11 +536,264 @@ pub fn ask_ended(
     job: Option<&str>,
     ok: bool,
 ) {
-    let handoff = json!({
-        "to": ASK, "at": hearthloom_core::time::now_utc(), "ask_id": ask_id, "job": job,
-        "state": if !ok { "failed" } else if job.is_some() { "given" } else { "answered" },
-    });
-    if let Err(err) = keep(state, task_id, &handoff) {
+    let recorded = (|| -> Result<()> {
+        let mut kept = state
+            .store
+            .task_handoff(task_id)?
+            .unwrap_or_else(|| json!({"to": ASK, "at": now_utc(), "node": super::node_id(state)}));
+        if kept["state"] == "taken_back" {
+            // the owner took it back while Ask was choosing
+            if let Some(job) = job {
+                super::cancel(state, job, "human:dashboard")?;
+            }
+            return Ok(());
+        }
+        kept["to"] = json!(ASK);
+        kept["ask_id"] = json!(ask_id);
+        kept["job"] = json!(job);
+        kept["state"] = json!(if !ok {
+            "failed"
+        } else if job.is_some() {
+            "given"
+        } else {
+            "answered"
+        });
+        if let Some(job) = job {
+            let when = kept["done"]["when"].as_str().unwrap_or("");
+            let check = match kept["done"]["decides"].as_str() {
+                Some("file") => Check::parse(&format!("file {when}")).ok(),
+                Some("me") => Some(Check::Owner {
+                    question: if when.is_empty() {
+                        "Is this done the way you wanted?".into()
+                    } else {
+                        when.into()
+                    },
+                }),
+                _ => None,
+            };
+            if let Some(check) = check {
+                // a task that came with checks of its own keeps those
+                let _ = state.store.set_task_checks(
+                    &Actor::new("human:dashboard"),
+                    job,
+                    None,
+                    &[check],
+                );
+            }
+        }
+        keep(state, task_id, &kept)
+    })();
+    if let Err(err) = recorded {
         tracing::warn!("a to-do's hand-over by Ask wasn't recorded: {err:#}");
     }
+}
+
+/// The owner takes it back: a run that hasn't ended is stopped, and the to-do
+/// is the owner's again.
+pub fn take_back(state: &AppState, task_id: &str) -> Result<()> {
+    let mut kept = state
+        .store
+        .task_handoff(task_id)?
+        .ok_or_else(|| anyhow!("this task isn't with an agent"))?;
+    let now = standing(state, &kept, &super::all_agents(state))?;
+    if now["side"] != "agent" {
+        bail!("this task isn't with an agent");
+    }
+    if under_way(now["state"].as_str().unwrap_or("")) {
+        if let Some(job) = kept["job"].as_str() {
+            super::cancel(state, job, "human:dashboard")?;
+        }
+    }
+    kept["job"] = Value::Null;
+    kept["pull"] = json!(false);
+    kept["state"] = json!("taken_back");
+    keep(state, task_id, &kept)
+}
+
+/// CLOSE WHAT AGENTS FINISHED (the runner's tick, and the moment an owner's
+/// answer lands): each to-do handed over on this node whose run ended and
+/// whose "done" is met. Returns how many.
+pub fn settle(state: &AppState) -> usize {
+    let me = super::node_id(state);
+    let mut closed = 0;
+    for todo in state
+        .store
+        .task_handoffs(false, true, 500)
+        .unwrap_or_default()
+    {
+        let kept = &todo.handoff;
+        if kept["node"] != json!(me) || kept["closed"].is_object() {
+            continue;
+        }
+        let Some(job) = kept["job"]
+            .as_str()
+            .and_then(|id| state.store.agent_task(id).ok().flatten())
+            .filter(|j| j.status == "done")
+        else {
+            continue;
+        };
+        let Ok(Outcome::Done(how)) = outcome(state, kept, &job) else {
+            continue;
+        };
+        let name = super::all_agents(state)
+            .into_iter()
+            .find(|(a, _)| Some(&a.id) == job.agent_id.as_ref())
+            .map_or_else(|| "an agent".to_string(), |(a, _)| a.name);
+        match close(state, &todo, how, &name, job.agent_id.as_deref()) {
+            Ok(()) => closed += 1,
+            Err(err) => tracing::warn!("a to-do an agent finished wasn't closed: {err:#}"),
+        }
+    }
+    closed
+}
+
+fn close(
+    state: &AppState,
+    todo: &HandedOver,
+    how: &str,
+    name: &str,
+    agent_id: Option<&str>,
+) -> Result<()> {
+    let line = match how {
+        "checked" => format!("{name} (the file it had to leave is there)"),
+        "you" => format!("{name} (confirmed by the owner)"),
+        _ => format!("{name} (its own word; not checked)"),
+    };
+    state.store.complete_task_by(
+        &Actor::new("system:handoff"),
+        &state.home,
+        &todo.id,
+        None,
+        Some(DoneBy {
+            line,
+            owner_confirmed: how == "you",
+        }),
+    )?;
+    let mut kept = todo.handoff.clone();
+    kept["closed"] = json!({"at": now_utc(), "how": how, "by": name, "agent_id": agent_id});
+    keep(state, &todo.id, &kept)
+}
+
+/// The owner ticked a to-do off: a question still waiting about its run is
+/// answered with it.
+pub fn ticked(state: &AppState, task_id: &str) {
+    let Some(job) = state
+        .store
+        .task_handoff(task_id)
+        .ok()
+        .flatten()
+        .and_then(|k| k["job"].as_str().map(String::from))
+    else {
+        return;
+    };
+    let Ok(held) = state.store.task_checks(&job) else {
+        return;
+    };
+    for (i, check) in held.checks.iter().enumerate() {
+        if matches!(check, Check::Owner { .. }) && !held.results.iter().any(|r| r.index == i) {
+            // (refused while the run still goes: it asks once it ends)
+            let _ = super::checks::answer(
+                state,
+                &Actor::new("human:dashboard"),
+                &job,
+                i,
+                true,
+                "you ticked it off",
+            );
+        }
+    }
+}
+
+/* ————— an agent's side (the MCP `tasks` tool, mcp_tasks.rs) ————— */
+
+/// What the owner gave this agent and it hasn't finished — never what is in
+/// the vault, nor anything of the to-do but the words handed over.
+pub fn given_to(state: &AppState, agent_id: &str) -> Result<Vec<Value>> {
+    let agents = super::all_agents(state);
+    let mut out = Vec::new();
+    for todo in state.store.task_handoffs(false, true, 500)? {
+        if todo.scope == "private" {
+            continue;
+        }
+        let now = standing(state, &todo.handoff, &agents)?;
+        if now["agent_id"] != json!(agent_id) || now["side"] != "agent" {
+            continue;
+        }
+        let done = &todo.handoff["done"];
+        out.push(json!({
+            "id": todo.id, "state": now["state"], "given_at": todo.handoff["at"],
+            "what": todo.handoff["words"],
+            "done_when": done["when"].as_str().filter(|w| !w.is_empty()),
+            "who_decides_done": match done["decides"].as_str() {
+                Some("me") => "the owner",
+                Some("file") => "Hearthloom, by looking for the file",
+                _ => "you",
+            },
+        }));
+    }
+    Ok(out)
+}
+
+/// A connected app says how a to-do it was given stands: `start`, `done` or
+/// `not_done`, with what it did or what is missing.
+pub fn report(
+    state: &AppState,
+    agent: &AgentRow,
+    id: &str,
+    mode: &str,
+    result: &str,
+) -> Result<Value> {
+    let todo = state
+        .store
+        .task_handoffs(false, true, 500)?
+        .into_iter()
+        .find(|t| t.id == id && t.scope != "private")
+        .filter(|t| {
+            given_to(state, &agent.id).is_ok_and(|mine| mine.iter().any(|m| m["id"] == json!(t.id)))
+        })
+        .ok_or_else(|| anyhow!("no open task {id} is yours (list shows what you were given)"))?;
+    let mut kept = todo.handoff.clone();
+    if kept["pull"] != json!(true) {
+        bail!("Hearthloom runs this one: it is finished when your run ends. {FINISH}");
+    }
+    let result = clip(result, RESULT_CHARS);
+    if mode == "start" {
+        kept["state"] = json!("picked_up");
+        keep(state, id, &kept)?;
+        return Ok(json!({"id": id, "state": "picked_up"}));
+    }
+    if result.is_empty() {
+        bail!("say in `result` what you did, or what is missing");
+    }
+    kept["result"] = json!(result);
+    let owner_decides = kept["done"]["decides"] == "me";
+    let (word, title) = match mode {
+        "done" if owner_decides => ("check", format!("Check {}'s work", agent.name)),
+        "done" => ("done", format!("{} finished a task", agent.name)),
+        _ => ("not_done", format!("{} couldn't finish a task", agent.name)),
+    };
+    kept["state"] = json!(word);
+    keep(state, id, &kept)?;
+    if word == "done" {
+        let todo = HandedOver {
+            handoff: kept,
+            ..todo.clone()
+        };
+        close(state, &todo, "said", &agent.name, Some(&agent.id))?;
+    }
+    let _ = state.store.notify(
+        &Actor::new("system:handoff"),
+        "system:handoff",
+        "info",
+        &title,
+        &clip(&todo.description, 160),
+        Some(("#/desk", Some("see it"))),
+        Some(&format!("handoff:{id}:{word}:{}", now_utc())),
+    );
+    crate::bus::touch(state, "notification.created");
+    Ok(json!({"id": id, "state": word, "note": match word {
+        "done" => "closed on the owner's Desk, on your word",
+        "check" => "the owner will check it and close it",
+        _ => "back with the owner",
+    }}))
 }

@@ -2943,6 +2943,7 @@ pub fn report(state: &AppState, task_id: &str, ok: bool, text: &str) -> Result<A
         orders::after_run(state, &agent, &task, ok, None, &episode);
     }
     chain::catch_up(state);
+    handoff::settle(state);
     Ok(task)
 }
 
@@ -3012,6 +3013,8 @@ fn runner_turn(state: &AppState, announced: &mut std::time::Instant) {
     // a fetch that finished (here, or elsewhere and synced) hands its
     // output on to the task waiting for it
     chain::catch_up(state);
+    // a to-do of the owner's an agent finished is closed on the Desk
+    handoff::settle(state);
     // standing orders: fire what is due here, escalate what waits
     // (off the runtime, at most every 20 seconds, one at a time)
     orders::tick_soon(state);

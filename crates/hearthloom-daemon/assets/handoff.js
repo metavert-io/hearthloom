@@ -1,5 +1,6 @@
-// handoff.js — give a Desk to-do to an agent. The owner picks one, or lets Ask choose; the choice
-// is remembered with the to-do on the server, so it is the default on every device.
+// handoff.js — the Desk's list as the place work is asked for: whose turn each to-do is (yours, an
+// agent's, or agents among themselves), and giving one to an agent. The owner picks an agent, or lets
+// Ask choose; the choice is remembered on the server, so it is the default on every device.
 import { containDialog } from "/assets/dialogs.js";
 import { agentMark } from "/assets/supervision.js";
 
@@ -13,49 +14,118 @@ const UNDER_WAY = ["choosing", "given", "needs_you", "queued", "running"];
 // Where a handed-over to-do stands: words, tone, and where a click goes.
 function standing(h) {
   const who = h.agent || "The agent";
-  const work = h.agent_id ? `#/agents/${encodeURIComponent(h.agent_id)}` : "#/agents";
+  const work = h.agent_id && !h.pull ? `#/agents/${encodeURIComponent(h.agent_id)}` : "#/agents";
+  const results = h.agent_id && !h.pull ? `${work}/results` : "";
   return {
     choosing: ["Ask is choosing an agent…", "", ""],
     given: ["Handed over", "", work],
+    waiting: [`${who} hasn't picked it up`, "", ""],
+    picked_up: [`${who} is working on it`, "tag-ok", ""],
     needs_you: [`${who} needs you`, "tag-now", "#/agents/decisions"],
     queued: [`${who}: waiting to start`, "", `${work}/work`],
     running: [`${who} is working on it`, "tag-ok", `${work}/work`],
-    done: [`${who} finished: see the result`, "tag-ok", `${work}/results`],
-    failed: h.agent ? [`${who} couldn't finish`, "tag-bad", `${work}/results`] : ["Ask couldn't finish", "tag-bad", ""],
-    refused: [`${who} isn't allowed to`, "tag-bad", `${work}/results`],
-    cancelled: [`${who}: stopped`, "", `${work}/results`],
+    done: [`${who} finished`, "tag-ok", results],
+    check: [`${who} finished: check it`, "tag-now", results],
+    not_yet: [`${who} finished, you said no`, "tag-bad", results],
+    unproven: [`${who} finished, but the file isn't there`, "tag-bad", results],
+    not_done: [`${who} says it's not done`, "tag-bad", results],
+    failed: h.agent ? [`${who} couldn't finish`, "tag-bad", results] : ["Ask couldn't finish", "tag-bad", ""],
+    refused: [`${who} isn't allowed to`, "tag-bad", results],
+    cancelled: [`${who}: stopped`, "", results],
+    reopened: [`Reopened: ${who} had finished`, "", results],
     answered: ["Ask replied instead: read it", "tag-now", "ask"],
     no_agent: ["No agent fits this", "tag-bad", "#/agents/add"],
-  }[h.state] || [h.state, "", work];
+  }[h.state] || ["", "", ""];
 }
 
-/// The hand-over controls of one to-do's row: where it stands, and the button that gives it.
+const chipOf = (h) => {
+  const [text, tone, link] = h ? standing(h) : [];
+  const title = h?.note ? ` title="${esc(h.note)}"` : "";
+  return !text ? "" : link === "ask"
+    ? `<button class="zone-tag ${tone} handoff-ask" data-ask="${esc(h.ask_id)}">${esc(text)}</button>`
+    : link ? `<a class="zone-tag ${tone}" href="${esc(link)}"${title}>${esc(text)}</a>`
+      : `<span class="zone-tag ${tone}"${title}>${esc(text)}</span>`;
+};
+
+/// The hand-over controls of one to-do's row: where it stands, the button that gives it, and, while
+/// an agent has it, the one that takes it back.
 export function handoffControls(task, data) {
   if (task.kind === "workout") return "";
   const h = data?.tasks?.[task.id];
-  const [text, tone, link] = h ? standing(h) : [];
-  const chip = !h ? "" : link === "ask"
-    ? `<button class="zone-tag ${tone} handoff-ask" data-ask="${esc(h.ask_id)}">${esc(text)}</button>`
-    : link ? `<a class="zone-tag ${tone}" href="${esc(link)}">${esc(text)}</a>`
-      : `<span class="zone-tag ${tone}">${esc(text)}</span>`;
-  const give = h && UNDER_WAY.includes(h.state) ? "" : `<button class="give-btn" data-give="${esc(task.id)}"
-    title="Give this to an agent" aria-label="Give to an agent: ${esc(task.description.slice(0, 80))}">${agentMark}</button>`;
-  return `<span class="handoff" data-handoff="${esc(task.id)}">${chip}${give}</span>`;
+  const name = esc(task.description.slice(0, 80));
+  const give = h && (UNDER_WAY.includes(h.state) || h.state === "done") ? ""
+    : `<button class="give-btn" data-give="${esc(task.id)}"
+    title="Give this to an agent" aria-label="Give to an agent: ${name}">${agentMark}</button>`;
+  const back = h?.side === "agent" && !["done", "choosing"].includes(h.state)
+    ? `<button class="give-btn" data-back="${esc(task.id)}" title="Take it back" aria-label="Take back: ${name}">${backMark}</button>` : "";
+  return `<span class="handoff" data-handoff="${esc(task.id)}">${chipOf(h)}${give}${back}</span>`;
 }
+
+const backMark = `<svg class="zone-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6L4.5 10.5 9 15M5 10.500h9a5 5 0 0 1 0 10h-3"/></svg>`;
+
+/* ————— whose turn ————— */
+
+/// The list's three parts. A to-do is the owner's unless an agent has it.
+export function groups(tasks, data) {
+  const withAgent = (t) => data?.tasks?.[t.id]?.side === "agent";
+  return { mine: tasks.filter((t) => !withAgent(t)), agents: tasks.filter(withAgent),
+    other: data?.other || [], own: data?.own || [] };
+}
+
+/// The switch between them, with how many each holds.
+export function workTabs(parts, current) {
+  const tabs = [["mine", "Mine", parts.mine.length], ["agents", "With agents", parts.agents.length + parts.other.length],
+    ["own", "Agents' own", parts.own.length]];
+  return `<div class="work-tabs" role="group" aria-label="Whose to-dos">${tabs.map(([id, name, n]) =>
+    `<button data-tab="${id}" aria-pressed="${id === current}">${name} <span class="zone-count">${n}</span></button>`).join("")}</div>`;
+}
+
+/// What agents said to each other about a piece of work, inside its row.
+export const stepsOf = (h) => (h?.steps || []).map((s) => `<a class="work-step" href="#/agents/messages">${
+  esc(s.between.join(" and "))}: ${s.messages} message${s.messages === 1 ? "" : "s"}</a>`).join("");
+
+const FROM = { ask: "asked through Ask", schedule: "on a schedule", agents: "" };
+
+/// Work asked of agents that isn't a to-do.
+export const otherRow = (h) => `<li class="home-task work-row"><span class="work-what">${esc(h.what)}${
+  FROM[h.from] ? ` <span class="meta">${FROM[h.from]}</span>` : ""}${stepsOf(h)}</span>${chipOf(h)}</li>`;
+
+/// What agents are settling between themselves.
+export const ownRow = (t) => `<li class="home-task work-row"><a href="#/agents/messages"><span class="work-what">${
+  esc(t.about || "A conversation")}<span class="meta">${esc(t.between.join(" and "))}</span></span></a>
+  <span class="zone-tag">${t.messages} message${t.messages === 1 ? "" : "s"}</span></li>`;
+
+/// What to say where a part is empty.
+export const EMPTY = { mine: "Nothing for you to do.", agents: "Nothing is with an agent.",
+  own: "Your agents aren't settling anything between themselves." };
 
 const words = (task) => {
   const items = task.kind === "checklist" ? (task.payload?.items || []).filter((i) => !i.done) : [];
   return task.description + items.map((i) => `\n- ${i.text ?? i.label ?? i.name ?? ""}`).join("");
 };
 
-/// Wire every row under `host`, and keep the ones under way current while it is on screen.
-export function wireHandoffs(host, tasks, data, { api, apiPost }) {
+// what decides which rows a part shows: when it changes, the list is drawn again
+const layout = (d) => JSON.stringify([Object.entries(d?.tasks || {}).map(([id, h]) => [id, h.side, h.steps]).sort(),
+  (d?.other || []).map((o) => [o.id, o.state]), (d?.own || []).map((o) => [o.thread, o.messages])]);
+
+const watching = new WeakMap(); // a list drawn again replaces its watcher
+
+/// Wire every row under `host`, and keep the ones under way current while it is on screen. `moved`
+/// is called when one changed hands or finished, so the list can be drawn again.
+export function wireHandoffs(host, tasks, data, { api, apiPost, moved = () => {} }) {
   const byId = new Map(tasks.map((t) => [t.id, t]));
   let timer;
   const wire = () => {
     host.querySelectorAll("[data-give]").forEach((b) => {
       b.onclick = async () => {
         if (await openGive(byId.get(b.dataset.give), { api, apiPost })) refresh();
+      };
+    });
+    host.querySelectorAll("[data-back]").forEach((b) => {
+      b.onclick = async () => {
+        b.disabled = true;
+        try { await apiPost(`/v1/tasks/${encodeURIComponent(b.dataset.back)}/take-back`, {}); } catch { /* it moved on: the refresh shows where to */ }
+        refresh();
       };
     });
     host.querySelectorAll(".handoff-ask").forEach((b) => {
@@ -65,14 +135,19 @@ export function wireHandoffs(host, tasks, data, { api, apiPost }) {
       };
     });
   };
+  const me = {};
+  watching.set(host, me);
+  const mine = () => host.isConnected && watching.get(host) === me;
   const again = () => {
     clearTimeout(timer);
-    if ([...byId.keys()].some((id) => UNDER_WAY.includes(data?.tasks?.[id]?.state))) timer = setTimeout(refresh, 5000);
+    if (data?.other?.length || Object.values(data?.tasks || {}).some((h) => h.side === "agent" && h.state !== "waiting")) timer = setTimeout(refresh, 5000);
   };
   const refresh = async () => {
-    if (!host.isConnected) return;
+    if (!mine()) return;
+    const before = layout(data);
     try { data = await loadHandoffs(api); } catch { /* keep what's shown; the next look tries again */ }
-    if (!host.isConnected) return;
+    if (!mine()) return;
+    if (layout(data) !== before && !document.querySelector(".give-card") && !host.querySelector(".editing")) { moved(); return; }
     host.querySelectorAll("[data-handoff]").forEach((el) => {
       const html = handoffControls(byId.get(el.dataset.handoff), data);
       const now = document.createElement("template");
@@ -91,7 +166,7 @@ export function wireHandoffs(host, tasks, data, { api, apiPost }) {
 }
 
 /// The dialog. Resolves true once the to-do was handed over.
-export async function openGive(task, { api, apiPost }) {
+export async function openGive(task, { api, apiPost, to = "" }) {
   const overlay = document.createElement("div");
   overlay.className = "confirm-overlay";
   overlay.innerHTML = `<div class="confirm-card give-card"><h3>Give this to an agent</h3><p>Loading your agents…</p></div>`;
@@ -105,9 +180,10 @@ export async function openGive(task, { api, apiPost }) {
       if (!overlay.isConnected) return;
       const choices = [{ id: "ask", name: "Let Ask choose", cannot: data.ask.cannot,
         about: "Ask looks up what the task needs, picks the agent that fits, and briefs it. It takes a minute or so." },
-      ...data.agents.map((a) => ({ ...a, about: [a.role, a.node].filter(Boolean).join(" · ") }))];
+      ...data.agents.map((a) => ({ ...a, about: a.pull
+        ? "A connected app: it sees this the next time it looks at its tasks" : [a.role, a.node].filter(Boolean).join(" · ") }))];
       const able = choices.filter((c) => !c.cannot);
-      const chosen = able.find((c) => c.id === data.last) || able[0];
+      const chosen = able.find((c) => c.id === to) || able.find((c) => c.id === data.last) || able[0];
       overlay.innerHTML = `<form class="confirm-card give-card"><h3>Give this to an agent</h3>
         <label class="give-label" for="give-words">What to do</label>
         <textarea id="give-words" rows="3" maxlength="4000" required>${esc(words(task))}</textarea>
@@ -116,7 +192,11 @@ export async function openGive(task, { api, apiPost }) {
           <input type="radio" name="give-to" value="${esc(c.id)}" ${c === chosen ? "checked" : ""} ${c.cannot ? "disabled" : ""}>
           <span><b>${esc(c.name)}</b><small>${esc(c.cannot || c.about)}</small></span></label>`).join("")}</fieldset>
         ${data.agents.length ? "" : `<p>You have no agents yet. <a href="#/agents/add">Add one</a></p>`}
-        <p>The agent's own rules still apply, so it may ask for your OK. The task stays on your Desk until you tick it off.</p>
+        <div class="give-done"><label><span class="give-label">Who says it's done</span>
+          <select name="decides"><option value="agent">The agent</option><option value="me">I'll check it</option>
+            <option value="file">A file is there</option></select></label>
+          <label><span class="give-label" id="give-when-label"></span><input name="when" maxlength="300" autocomplete="off"></label></div>
+        <p>The agent's own rules still apply, so it may ask for your OK. When it's done the task leaves your Desk; you can reopen it.</p>
         <p class="give-error" role="alert" hidden></p>
         <div class="confirm-actions"><button type="button" class="btn btn-quiet give-cancel">Cancel</button>
           <button class="btn give-ok" ${chosen ? "" : "disabled"}></button></div></form>`;
@@ -125,7 +205,14 @@ export async function openGive(task, { api, apiPost }) {
       const picked = () => choices.find((c) => c.id === form.querySelector('[name="give-to"]:checked')?.value);
       const label = () => { const c = picked(); ok.textContent = !c || c.id === "ask" ? "Let Ask choose" : `Give to ${c.name}`; };
       label();
-      form.onchange = label;
+      const whenLabel = () => {
+        const file = form.elements.decides.value === "file";
+        form.querySelector("#give-when-label").textContent = file ? "File it must leave" : "Done when (optional)";
+        form.elements.when.required = file;
+        form.elements.when.placeholder = file ? "summary.md" : "";
+      };
+      whenLabel();
+      form.onchange = () => { label(); whenLabel(); };
       form.querySelector(".give-cancel").onclick = () => close();
       form.querySelector("a")?.addEventListener("click", () => close());
       (form.querySelector('[name="give-to"]:checked') || form.querySelector(".give-cancel")).focus();
@@ -134,7 +221,8 @@ export async function openGive(task, { api, apiPost }) {
         ok.disabled = true;
         try {
           await apiPost(`/v1/tasks/${encodeURIComponent(task.id)}/give`,
-            { to: picked().id, request: form.querySelector("textarea").value });
+            { to: picked().id, request: form.querySelector("textarea").value,
+              done_when: form.elements.when.value, decides: form.elements.decides.value });
           close(true);
         } catch (err) {
           const said = form.querySelector(".give-error");

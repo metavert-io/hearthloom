@@ -35,7 +35,7 @@ const MODE_LABEL = { auto: "do it", ask: "ask me first", never: "never" };
 // What an agent may read of your record (its clearance — v74). Said
 // plainly: the vault never reaches any agent, whatever is chosen here.
 export const MEMORY_LEVEL = {
-  all: ["all memories", "Every memory but the vault's. Its key reads them, and Ask may tell it what it found. It can't see your other agents, live notes, tasks or goals."],
+  all: ["all memories", "Every memory but the vault's. Its key reads them, and Ask may tell it what it found. It can't see your other agents, live notes or goals, and of your tasks only the ones you give it."],
   compartments: ["only what I choose", "Only the life areas, sources and Projects (with the repos you put under them) ticked below — never the vault. A task Ask hands it carries only what those allow, checked again when the task starts; anything more is cut back to your own words."],
   none: ["nothing", "None of your record: it gets no key, and a task Ask hands it carries only your own words. It still works under the rules below. Every new agent starts here."],
 };
@@ -296,9 +296,6 @@ function rosterCard(a) {
   const orders = a.orders || [];
   const next = orders.filter((o) => o.next_run).map((o) => o.next_run).sort()[0];
   const blockedOrder = orders.find((o) => o.state === "waiting" || o.state === "failing");
-  const doing = a.stopped ? "Stopped" : a.connected_app ? "Connected app: it calls in on its own" : running.length
-    ? `${running.length > 1 ? `${running.length} running: ` : a.host?.live ? "Running: " : "Last reported running: "}${preview(running[0].request)}`
-    : a.queued_total ? `${a.queued_total} waiting to run` : "Idle";
   const waitsForOwner = ownerChecks(data.checks).some((i) => i.agent === a.name)
     || (data.digest?.needs_you || []).some((i) => i.agent === a.name || i.from === a.name || i.writer === a.name);
   const blocker = a.approvals_total ? `Waiting on you: ${a.approvals_total} approval${a.approvals_total === 1 ? "" : "s"}`
@@ -312,7 +309,6 @@ function rosterCard(a) {
       blocker ? `<span class="zone-tag ${needsOwner ? "tag-now" : ""}">${esc(blocker)}</span>` : ""}</p>
     <dl class="roster-facts">
       <dt>Role</dt><dd>${esc(a.charter ? preview(a.charter.role || orders.map((o) => o.name).join("; ") || "No role set", 100) : "Unlock the vault to see setup")}</dd>
-      ${doing === state[1] ? "" : `<dt>Now</dt><dd>${esc(doing)}</dd>`}
       <dt>Last result</dt><dd>${a.last_report ? `<a href="${esc(a.last_report.link)}">${esc(preview(a.last_report.title, 85))}</a>` : "No report yet"}</dd>
       <dt>Next</dt><dd>${a.connected_app ? "Never run by Hearthloom" : next ? esc(localTime(next)) : orders.length && orders.every((o) => !o.enabled) ? "Schedules paused" : "No timed run"}</dd>
       <dt>Host</dt><dd>${esc(a.host?.node || "Unknown host")} · ${LIVE[!!a.host?.live]}</dd>
@@ -365,7 +361,7 @@ function wireRoster(body) {
   });
 }
 
-const agentViews = [["schedules", "Schedules"], ["messages", "Messages"], ["runs", "Runs"],
+const agentViews = [["schedules", "Schedules"], ["messages", "Messages"], ["runs", "History"],
   ["recipes", "Recipes & tools"], ["connections", "Connected apps"], ["rules", "Rules for all agents"], ["add", "Add agent"]];
 
 const decisionOffsets = () => routePath.split("/").slice(1, 3).concat([0, 0]).slice(0, 2)
@@ -390,8 +386,9 @@ function paint() {
   const failed = (name) => d.errors.includes(name);
   let content = "";
   if (!part) {
+    const waiting = Number(d.digest?.counts?.needs_you || 0) + ownerChecks(d.checks).length;
     content = `${failed("decisions") || failed("checks") ? `<div data-load-error="decisions"></div>`
-      : `<section class="zone zone-decide">${decisions(d.digest, d.checks)}</section>`}
+      : `<p class="meta agents-lead">${waiting ? `<a class="zone-tag tag-now" href="#/agents/decisions">${waiting} need${waiting === 1 ? "s" : ""} your decision</a> ` : ""}Set up your agents here. What they're working on is on your <a href="#/desk">Desk</a>.</p>`}
       <section class="zone zone-agents">${zoneHead("agents", "Your agents", { count: (d.roster?.agents || []).length })}
       ${failed("roster") ? `<div data-load-error="roster"></div>`
         : `<div class="roster-grid">${(d.roster?.agents || []).map(rosterCard).join("")}</div>` + (d.roster?.agents?.length ? "" : `<p>No agents yet. Choose Add agent.</p>`)}</section>`;
@@ -435,7 +432,7 @@ function paint() {
     const a = (d.roster?.agents || []).find((a) => a.id === part);
     const entry = (d.agents || []).find((e) => e.agent.id === part);
     ui.openAgent = part;
-    const tabs = [["work", "Work"], ["results", "Results"], ["access", "Access & rules"], ["setup", "Setup"]];
+    const tabs = [["work", "Overview"], ["results", "Results"], ["access", "Access & rules"], ["setup", "Setup"]];
     content = `<nav class="view-links" aria-label="Agent detail">${tabs.map(([key, label]) =>
       `<a href="#/agents/${encodeURIComponent(part)}/${key}" ${key === tab ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
     if (!a) content += failed("roster") ? `<div data-load-error="roster"></div>` : `<p>This agent is no longer listed. <a href="#/agents">All agents</a></p>`;

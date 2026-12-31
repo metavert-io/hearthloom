@@ -383,8 +383,27 @@ enum AuthCmd {
 enum TaskCmd {
     /// Add a task — #tags and @[mentions] work like the Desk.
     Add { description: Vec<String> },
-    /// Open tasks with their ids, and which agent has each one you gave away.
-    List,
+    /// The to-do list by whose turn it is: yours, with your agents, and what
+    /// agents are settling between themselves. A flag shows one part.
+    List {
+        /// Only what is yours to do.
+        #[arg(long, conflicts_with_all = ["with_agents", "agents_own"])]
+        mine: bool,
+        /// Only what an agent has, and how it stands.
+        #[arg(long, conflicts_with = "agents_own")]
+        with_agents: bool,
+        /// Only what agents are settling between themselves.
+        #[arg(long)]
+        agents_own: bool,
+    },
+    /// One task: who has it, how it stands and what the agent said.
+    Show { id: String },
+    /// Tick a task off.
+    Done { id: String },
+    /// Put a finished task back on your list.
+    Reopen { id: String },
+    /// Take a task back from an agent; a run under way is stopped.
+    TakeBack { id: String },
     /// Give a task to one of your agents, or let Ask choose. With neither
     /// --to nor --ask it goes where the last one went. The agent's own rules
     /// apply, so it may wait for your OK.
@@ -400,6 +419,12 @@ enum TaskCmd {
         /// What to do, in your words (default: the task's text).
         #[arg(long)]
         say: Option<String>,
+        /// What done means; with --decides file, the file it must leave.
+        #[arg(long, default_value = "")]
+        done_when: String,
+        /// Who says it's done.
+        #[arg(long, value_parser = ["agent", "me", "file"], default_value = "agent")]
+        decides: String,
     },
 }
 
@@ -2467,14 +2492,47 @@ async fn main() -> Result<()> {
                 let client = Client::with_url(home, url.clone())?;
                 ops::task_add(&client, &description.join(" ")).await?;
             }
-            TaskCmd::List => {
+            TaskCmd::List {
+                mine,
+                with_agents,
+                agents_own,
+            } => {
                 let client = Client::with_url(home, url.clone())?;
-                ops::task_list(&client, as_json).await?;
+                let only = [
+                    (mine, "mine"),
+                    (with_agents, "with_agents"),
+                    (agents_own, "agents_own"),
+                ];
+                let only = only.iter().find(|(on, _)| *on).map(|(_, part)| *part);
+                ops::task_list(&client, only, as_json).await?;
             }
-            TaskCmd::Give { id, to, ask, say } => {
+            TaskCmd::Show { id } => {
+                let client = Client::with_url(home, url.clone())?;
+                ops::task_show(&client, &id, as_json).await?;
+            }
+            TaskCmd::Done { id } => {
+                let client = Client::with_url(home, url.clone())?;
+                ops::task_move(&client, &id, "complete", "done", as_json).await?;
+            }
+            TaskCmd::Reopen { id } => {
+                let client = Client::with_url(home, url.clone())?;
+                ops::task_move(&client, &id, "uncomplete", "back on your list", as_json).await?;
+            }
+            TaskCmd::TakeBack { id } => {
+                let client = Client::with_url(home, url.clone())?;
+                ops::task_move(&client, &id, "take-back", "yours again", as_json).await?;
+            }
+            TaskCmd::Give {
+                id,
+                to,
+                ask,
+                say,
+                done_when,
+                decides,
+            } => {
                 let client = Client::with_url(home, url.clone())?;
                 let to = if ask { Some("ask".to_string()) } else { to };
-                ops::task_give(&client, &id, to, say, as_json).await?;
+                ops::task_give(&client, &id, to, say, (&done_when, &decides), as_json).await?;
             }
         },
         Cmd::Note { command } => {

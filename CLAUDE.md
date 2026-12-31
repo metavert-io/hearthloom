@@ -110,13 +110,8 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v85**: v85 a to-do handed to an agent (`tasks.handoff` — JSON
-  `{to, at, ask_id, job, state}`; daemon `agents/handoff.rs`: the owner's
-  words from the dialog become an ordinary agent task through `hand_over`,
-  so its agent's rules decide it; `to` = `ask` runs `http.rs::owner_ask` in
-  the background; the latest `to` is the dialog's default; it never
-  completes the to-do; routes `GET /v1/tasks/handoffs` and
-  `POST /v1/tasks/{id}/give`, owner only), v84 the node's OAuth server for MCP clients
+  **currently v85**: v85 a to-do handed to an agent (`tasks.handoff`, JSON — see
+  "The to-do list is where agents are asked for work"), v84 the node's OAuth server for MCP clients
   (`oauth_clients` — a pre-registered confidential client per connection:
   its secret's SHA-256, its kind chatgpt|claude|local|other, which fixes
   its redirect addresses (core `oauth.rs::redirect_allowed`, exact
@@ -595,7 +590,8 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   propose_memory — each with annotations, `instructions` in `initialize`,
   `structuredContent` on every result —
   plus the fixed coordination set inbox, send, board, which only an
-  agent's key sees, as its clearance allows; see COORDINATION);
+  agent's key sees, as its clearance allows; see COORDINATION; and `tasks`,
+  the to-do list: "The to-do list is where agents are asked for work");
   consolidation loop (source refresh ≤1/20h, location backfill,
   embeddings backfill, intents, daily LLM digest, scope classification,
   entity extraction, monthly CHAPTER headings — kind=chapter episodes,
@@ -923,6 +919,43 @@ step numbers are computed, don't hardcode).
   companion `.foo[hidden]{display:none}` rule. Badge counts
   `review_pending + quarantine_pending + propositions_pending +
   opportunities_pending` (NOT intents).
+
+## The to-do list is where agents are asked for work (v85)
+
+The Desk's Next actions, `hearthloom task` and the MCP `tasks` tool are ONE
+list. The owner asks for work there and it stays until it is done. Before
+adding another place to ask for or watch agent work, use this one. How to
+find it from outside: the tool's own description and `initialize`'s
+instructions (MCP), `hearthloom task --help`, docs/cli.md and
+docs/agent-surface.md; keep all of them true when a mode changes.
+
+| | the owner | a key with tasks access | an agent's key |
+|---|---|---|---|
+| MCP `tasks` modes | list, get, add, done, give, take_back | list, get; with write add, done | list, get, start, done, not_done |
+| sees | everything | whether an agent has a to-do, never which | only what the owner gave it |
+| CLI | `task add/list/show/give/take-back/done/reopen`, each with `--json` | | |
+| HTTP | `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`, `/take-back`, `/complete`, `/uncomplete` (hand-over routes: owner only) | `/v1/tasks` | |
+
+Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`;
+`mcp_tasks.rs` the tool; `assets/handoff.js` the rows, tabs and dialog):
+- THREE PARTS, by whose turn it is: Mine, With agents, Agents' own. One row
+  per request: agents' talk about a to-do shows inside its row (`steps`), a
+  standing order's runs are one row, and agents never add rows to Mine.
+- Whatever needs the owner comes back to Mine (failed, refused, NOT DONE, a
+  check to answer). An approval stays in "Needs your decision".
+- A RUN THAT ENDED IS NOT WORK DONE. Every brief ends by asking for DONE or
+  NOT DONE; NOT DONE returns the to-do. `done.decides` says whose word closes
+  it: `agent` (shown as "says it's done", never "checked"), `file`, `me`.
+- ONE NODE CLOSES IT, the one it was given on, on its runner's tick
+  (`settle`). The memory it leaves names the agent and carries agent trust
+  unless the owner confirmed it. What the owner reopens stays open.
+- The agent's rules, approvals and daily limit apply as to any task. `give`
+  over MCP is tainted: it ALWAYS waits for the owner's OK, never goes to Ask
+  or a connected app, and doesn't change the dialog's default.
+- A CONNECTED APP can be given a to-do though Hearthloom never runs it: it
+  waits until the app calls `tasks`. Never a private one, never a file check.
+- Agents can't add to-dos or give each other work yet. When they can, it is
+  capped and lands in Agents' own.
 
 ## Materialized vs virtualized sources (architectural direction)
 
@@ -3785,7 +3818,8 @@ the design log 2026-07-14.
 - BRAIN.md regeneration must stay byte-stable for unchanged store contents
   (≤200 lines / ≤25KB); the self-model section renders the latest stored
   consolidation digest, never fresh LLM output.
-- MCP keeps FIVE MEMORY TOOLS PLUS ONE FIXED COORDINATION SET (v79):
+- MCP keeps FIVE MEMORY TOOLS PLUS ONE FIXED COORDINATION SET (v79) PLUS
+  `tasks` (v85) and, for a key with the grant, `ask`:
   search, fetch, traverse, recall, propose_memory, and inbox, send, board
   (every tool has a row in `mcp.rs::annotations`, every record read is in
   `MEMORY_READS`, which the key gates, the backstop and the taint rule
