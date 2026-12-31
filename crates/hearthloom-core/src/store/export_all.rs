@@ -122,6 +122,8 @@ pub const TABLE_CLASSES: &[(&str, TableClass)] = &[
     ("tasks", TableClass::Exported),
     // v86: tasks agents made — primary state, like the messages they send
     ("agent_todos", TableClass::Exported),
+    // v88: what agents told the owner — rebuildable from nothing else
+    ("agent_log", TableClass::Exported),
     ("task_templates", TableClass::Exported),
     ("task_mentions", TableClass::Exported),
     ("notes_index", TableClass::Exported),

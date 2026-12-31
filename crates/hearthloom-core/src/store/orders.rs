@@ -403,6 +403,7 @@ fn cancel_unstarted(
                 rusqlite::params![id, why, now],
             )?;
             super::journal_row(conn, actor, "agent_task", "agent_tasks", &id, "update")?;
+            super::agent_log::log_task(conn, actor, &id, "queued")?;
             cancelled += 1;
             let waiting: Vec<(String, String)> = {
                 let mut stmt = conn.prepare(

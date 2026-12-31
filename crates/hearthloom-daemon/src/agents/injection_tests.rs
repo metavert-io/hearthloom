@@ -1542,7 +1542,7 @@ fn delegate() -> Value {
 
 /// ASK READS AGENTS' WORDS — an agent's board entry (a page, and the entry
 /// whole), its report (through `agent`, then `read_episode`), a settled
-/// thread's summary — only inside its defused `<tool_result>` fence, and
+/// thread's summary, what it told the owner (`messages`) — only inside its defused `<tool_result>` fence, and
 /// whatever it then does asks or is refused: the hand-off it obeys into
 /// waits for the owner (refused at `never`), a friend lookup is blocked, and
 /// a plan it drafts writes nothing — the owner posts a plan, or no one does.
@@ -1612,6 +1612,7 @@ async fn test_what_ask_reads_of_agents_never_steers_it() {
             json!({"tool": "read_episode", "args": {"id": report}}),
         ],
         vec![json!({"tool": "read_episode", "args": {"id": summary}})],
+        vec![json!({"tool": "messages", "args": {"agent": "outside-agent"}})],
     ] {
         let mut replies = looks.clone();
         replies.push(delegate());

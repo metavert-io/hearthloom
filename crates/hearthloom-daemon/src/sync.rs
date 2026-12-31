@@ -1373,7 +1373,7 @@ async fn sync_inner(state: &AppState) -> Result<Value> {
     // on the OTHER node need them too. Feature-detect degrade: 404 on
     // an older peer skips the leg, never fails the exchange.
     {
-        let legs: [(&str, &str, &str); 7] = [
+        let legs: [(&str, &str, &str); 8] = [
             ("locations", "peer_locations", "location observations"),
             ("contacts", "peer_contacts", "contact cards"),
             ("device_state", "peer_device_state", "device states"),
@@ -1385,6 +1385,12 @@ async fn sync_inner(state: &AppState) -> Result<Value> {
             ("mail_matches", "peer_mail_matches", "mail matches"),
             // v79: messages between agents and the owner (LWW, relay stamp)
             ("messages", "peer_messages", "agent messages"),
+            // v88: what agents told the owner (LWW, relay stamp)
+            (
+                "agent_log",
+                "peer_agent_log",
+                "agents' messages to the owner",
+            ),
         ];
         for (path, wm, _label) in legs {
             let since = state
@@ -1398,6 +1404,7 @@ async fn sync_inner(state: &AppState) -> Result<Value> {
                 "vehicles" => state.store.vehicles_since(&since, 500),
                 "mail_matches" => state.store.mail_matches_since(&since, 500),
                 "messages" => state.store.messages_since(&since, 500),
+                "agent_log" => state.store.agent_log_since(&since, 500),
                 _ => state.store.device_states_since(&since, 2000),
             };
             if let Ok(batch) = batch {
@@ -1444,6 +1451,7 @@ async fn sync_inner(state: &AppState) -> Result<Value> {
                             "vehicles" => state.store.vehicles_apply(&batch),
                             "mail_matches" => state.store.mail_matches_apply(&batch),
                             "messages" => state.store.messages_apply(&batch),
+                            "agent_log" => state.store.agent_log_apply(&batch),
                             _ => state.store.device_states_apply(&batch),
                         };
                         if path == "mail_matches" && applied.is_ok_and(|n| n > 0) {

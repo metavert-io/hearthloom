@@ -1307,6 +1307,8 @@ pub const PEER_CURSOR_KEYS: &[&str] = &[
     "peer_mail_matches_pull_ts",
     "peer_messages_push_ts",
     "peer_messages_pull_ts",
+    "peer_agent_log_push_ts",
+    "peer_agent_log_pull_ts",
     "peer_notif_push_ts",
     "peer_notif_pull_ts",
     "peer_verdict_push_ts",

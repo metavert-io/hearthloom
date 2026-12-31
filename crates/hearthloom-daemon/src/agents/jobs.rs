@@ -404,7 +404,7 @@ impl Job {
 
 /// Does what the agent said begin with NOT DONE?
 fn says_not_done(result: Option<&str>) -> bool {
-    super::handoff::says(result) == Some(false)
+    hearthloom_core::store::says_done(result) == Some(false)
 }
 
 /// HOW FRESH THIS IS: this computer's own rows are live; what another one

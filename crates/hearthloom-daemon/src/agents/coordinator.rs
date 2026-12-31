@@ -58,7 +58,7 @@ use super::orders::{Host, Hosts};
 use crate::AppState;
 
 /// The roster handles, as Ask names them.
-pub const HANDLES: &[&str] = &["agents", "agent", "jobs", "board", "recipes"];
+pub const HANDLES: &[&str] = &["agents", "agent", "jobs", "messages", "board", "recipes"];
 
 /// How a `board` result's first line ends when every entry it shows is the
 /// owner's own (`rlm::Flow`: only this positive mark keeps the ask clean).
@@ -119,6 +119,7 @@ pub fn run(state: &AppState, tool: &str, args: &Value) -> Result<String> {
         "agent" => describe(state, args),
         // where each job stands and why (jobs.rs)
         "jobs" => super::jobs::for_owner(state, args),
+        "messages" => super::agent_log::for_owner(state, args, RESULT_BYTES),
         "board" => board(state, args),
         "recipes" => recipes(state, args),
         other => Err(anyhow!("unknown roster handle {other}")),

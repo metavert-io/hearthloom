@@ -504,4 +504,22 @@ async fn test_a_connected_app_picks_its_to_dos_up_itself() {
     give(&state, &id, "Chat", "Once more").unwrap();
     report(&state, &chat, &id, "not_done", "no access").unwrap();
     assert_eq!(stands(&state, &id), ("not_done".into(), "me".into()));
+    // each is among the owner's messages, by the words the app was given
+    let told = super::agent_log::list(&state, &Default::default(), 10, 0).unwrap();
+    let mut told: Vec<_> = told["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["label"].clone(), m["about"].clone(), m["text"].clone()))
+        .collect();
+    told.sort_by_key(|t| t.2.to_string());
+    let line = |a: &str, b: &str, c: &str| (json!(a), json!(b), json!(c));
+    assert_eq!(
+        told,
+        [
+            line("Finished", "Draft a refund letter", "Here it is"),
+            line("Didn't finish", "Once more", "no access"),
+            line("Finished", "Another", "ok"),
+        ]
+    );
 }

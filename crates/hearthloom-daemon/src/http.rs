@@ -205,6 +205,10 @@ pub fn router(state: AppState) -> Router {
             get(sync_messages_get).post(sync_messages_post),
         )
         .route(
+            "/v1/sync/agent_log",
+            get(sync_agent_log_get).post(sync_agent_log_post),
+        )
+        .route(
             "/v1/sync/locations",
             get(sync_locations_get).post(sync_locations_post),
         )
@@ -548,6 +552,13 @@ pub fn router(state: AppState) -> Router {
             get(agents_sees_view).post(agents_sees_set),
         )
         .route("/v1/agents/sees/preview", get(agents_sees_preview))
+        // what agents told the owner, and how each is asked to communicate
+        // (v88, agents/agent_log.rs): owner-only
+        .route("/v1/agents/log", get(agents_log_list))
+        .route(
+            "/v1/agents/comms",
+            get(agents_comms_view).post(agents_comms_set),
+        )
         .route(
             "/v1/agents/charter",
             get(agents_charter_view).post(agents_charter_set),
@@ -988,6 +999,9 @@ const KEY_ROUTES: &[(&str, &str, &[&str])] = &[
     // v79: messages between agents and the owner, to every node of theirs
     ("GET", "/v1/sync/messages", &["peer"]),
     ("POST", "/v1/sync/messages", &["peer"]),
+    // v88: what agents told the owner
+    ("GET", "/v1/sync/agent_log", &["peer"]),
+    ("POST", "/v1/sync/agent_log", &["peer"]),
     ("GET", "/v1/sync/locations", &["peer"]),
     ("POST", "/v1/sync/locations", &["peer"]),
     ("GET", "/v1/sync/contacts", &["peer"]),
@@ -4297,6 +4311,8 @@ pub(crate) mod key_ceiling_tests {
             "/v1/agents/connections/ag_x",
             "/v1/agents/sees",
             "/v1/agents/sees/preview",
+            "/v1/agents/log",
+            "/v1/agents/comms",
             "/v1/boards",
             "/v1/sources/virtual/x/search",
             "/v1/something-added-later",
@@ -10273,6 +10289,29 @@ async fn sync_messages_post(
     Ok(Json(json!({"applied": applied})))
 }
 
+/// v88: what agents told the owner, by the same rules.
+async fn sync_agent_log_get(
+    State(state): State<AppState>,
+    Query(params): Query<TelemetrySinceParams>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_scope(&auth, "peer")?;
+    Ok(Json(state.store.agent_log_since(&params.since, 500)?))
+}
+
+async fn sync_agent_log_post(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(batch): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require_scope(&auth, "peer")?;
+    let applied = state.store.agent_log_apply(&batch)?;
+    if applied > 0 {
+        crate::bus::touch(&state, "operational.changed");
+    }
+    Ok(Json(json!({"applied": applied})))
+}
+
 /// v51 unified-location peer legs (telemetry pattern) — the phone posts
 /// observations to the tenant, the Mac photo scan lands on the laptop;
 /// visit clustering on either node needs the union.
@@ -15294,6 +15333,7 @@ async fn agents_view(
                 "moving": !crate::agents::hosted_here(&state, &a.id),
                 "clearance": clearance_json(&state, &a.id),
                 "charter": charter_json(&state, &a.id),
+                "comms": comms_of(&state, &a.id),
                 "envelope": crate::agents::has_envelope(&a)
                     .then(|| crate::agents::envelope::view(&state, &a)),
             })
@@ -15315,7 +15355,8 @@ async fn agents_view(
             json!({"id": a.id, "name": a.name, "harness": a.harness, "enabled": a.enabled,
             "node": node, "depth": crate::agents::harness(&a.harness).map(|h| h.depth),
             "clearance": clearance_json(&state, &a.id),
-            "charter": charter_json(&state, &a.id)})
+            "charter": charter_json(&state, &a.id),
+            "comms": comms_of(&state, &a.id)})
         })
         .collect();
     // the Claude accounts this machine's Claude Code agents run on
@@ -15347,6 +15388,10 @@ async fn agents_view(
         "run_secrets": crate::agents::envelope::run_secret_names(),
         "sandbox_support": crate::agents::envelope::sandbox_support(),
     })))
+}
+
+fn comms_of(state: &AppState, agent_id: &str) -> Value {
+    crate::agents::agent_log::comms_json(&state.store.agent_comms(agent_id).unwrap_or_default())
 }
 
 /// One agent's clearance for the owner: what is stored (or the default),
@@ -15570,6 +15615,107 @@ async fn agents_sees_set(
     Ok(Json(json!({
         "agent": {"id": agent.id, "name": agent.name},
         "sees": crate::agents::looks::sees_json(&state, &agent.id),
+    })))
+}
+
+#[derive(Deserialize)]
+struct AgentLogQuery {
+    /// an agent, by id or name
+    agent: Option<String>,
+    /// one of `LOG_MOMENTS`
+    moment: Option<String>,
+    /// a run (`at_…`) or a to-do
+    about: Option<String>,
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: usize,
+}
+
+/// What the owner's agents told them (Agents → Messages; `hearthloom agents
+/// messages`), newest first, as this viewer may see it.
+async fn agents_log_list(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Query(q): Query<AgentLogQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see your agents' messages")?;
+    let given = |v: &Option<String>| v.clone().filter(|v| !v.trim().is_empty());
+    let moments = hearthloom_core::store::LOG_MOMENTS;
+    let which = hearthloom_core::store::LogFilter {
+        agent: match given(&q.agent) {
+            Some(wanted) => Some(agent_by_id_or_name(&state, &wanted)?.id),
+            None => None,
+        },
+        moment: given(&q.moment),
+        about: given(&q.about),
+    };
+    if which
+        .moment
+        .as_deref()
+        .is_some_and(|m| !moments.contains(&m))
+    {
+        return Err(bad_request(format!(
+            "moment is one of {}",
+            moments.join(", ")
+        )));
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    // off the runtime: with the vault shut it goes through many lines
+    let page = crate::scoped::spawn_blocking(move || {
+        crate::agents::agent_log::list(&state, &which, limit, q.offset)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("reading the messages stopped: {e}"))??;
+    Ok(Json(page))
+}
+
+/// How an agent communicates: the owner with the vault open, like the rest
+/// of how an agent is set up.
+async fn agents_comms_view(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Query(params): Query<AgentParams>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see how your agents communicate")?;
+    agents_vault_open(&state)?;
+    let agent = agent_by_id_or_name(&state, &params.id)?;
+    Ok(Json(json!({
+        "agent": {"id": agent.id, "name": agent.name},
+        "comms": crate::agents::agent_log::comms_json(&state.store.agent_comms(&agent.id)?),
+    })))
+}
+
+#[derive(Deserialize)]
+struct CommsBody {
+    id: String,
+    /// detail, moments, note: those it leaves out stay as they are
+    comms: Value,
+}
+
+async fn agents_comms_set(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<CommsBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "change how your agents communicate")?;
+    agents_vault_open(&state)?;
+    let agent = agent_by_id_or_name(&state, &body.id)?;
+    // an older host drops it and tells its runs nothing (agents::COMMS_ROLE)
+    if !crate::agents::host_announces(&state, &agent.id, crate::agents::COMMS_ROLE) {
+        return Err(bad_request(format!(
+            "{} lives on a node whose Hearthloom is too old to keep this — update it, let the \
+             nodes sync, then set it",
+            agent.name
+        )));
+    }
+    let comms = state
+        .store
+        .agent_comms_set(&Actor::new("human:dashboard"), &agent.id, &body.comms)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(&state, "operational.changed");
+    Ok(Json(json!({
+        "agent": {"id": agent.id, "name": agent.name},
+        "comms": crate::agents::agent_log::comms_json(&comms),
     })))
 }
 

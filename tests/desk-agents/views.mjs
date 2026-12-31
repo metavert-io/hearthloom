@@ -9,9 +9,11 @@ const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
 const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
 const sees = new Function(`${source("sees.js")}\nreturn {anySees, changedSees, endsItsKey, seesSection, seesSwitches, setSees, wireSees};`)();
+const told = new Function(`${source("messages.js")}\nreturn {commsSection, logRow, logSection, newestLine, wireComms, wireLog};`)();
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
-const context = { ...summaries, seesSection: sees.seesSection, wireSees() {}, connectionsSection: () => "", wireConnections() {},
+const context = { ...summaries, seesSection: sees.seesSection, wireSees() {},
+  commsSection: told.commsSection, logSection: told.logSection, newestLine: told.newestLine, wireComms() {}, wireLog() {}, connectionsSection: () => "", wireConnections() {},
   location: { hash: "#/agents" }, CSS: { escape: (s) => s } };
 // Give the renderer its DOM host without adding a production test export.
 const render = new Function(...Object.keys(context), "argumentsTarget", `${source("agents.js")}
@@ -48,7 +50,7 @@ const overviewHTML = target.innerHTML.replace(/<div id="agents-body">[\s\S]*$/, 
 assert.ok(words(overviewHTML) <= 350);
 assert.ok(count(overviewHTML) <= 24);
 console.log(`Demo-shaped Agents: ${words(overviewHTML)} words, ${count(overviewHTML)} controls.`);
-for (const route of ["decisions", "decisions/25/50", "schedules", "messages", "runs", "recipes", "connections", "rules", "add", "ag_0/work", "ag_0/results"]) {
+for (const route of ["decisions", "decisions/25/50", "schedules", "messages", "runs", "recipes", "connections", "rules", "add", "ag_0/work", "ag_0/results", "ag_0/messages"]) {
   render.state(data, route);
   assert.doesNotThrow(() => render.paint(), route);
 }
@@ -258,6 +260,69 @@ assert.match(card, /<option value="status" selected>/);
 assert.doesNotMatch(card, /data-sees="memories"/, "memories are chosen by their own setting");
 assert.doesNotMatch(connections.connectionsSection({connections: [{...app, sees: {...app.sees, undecided: []}}], clients: []}, {}), /can't see: /);
 
+// What agents told you: escaped, folded when long, the way on only while there is one, and shown
+// without the vault; how an agent communicates isn't.
+{
+  const line = {id: "al_1", at: "2026-05-01T08:12:00Z", agent: {id: "ag_0", name: "Marketing lead"}, moment: "finished",
+    label: "Finished", about: "count <the> boats", text: "Twelve<script>bad()</script>⟦U+200B⟧", hidden: 1, delivery: []};
+  const row = told.logRow(line);
+  assert.ok(!row.toLowerCase().includes("<script"), "the words are escaped");
+  assert.match(row, /<mark class="unseen">⟦U\+200B⟧<\/mark>/);
+  assert.match(row, /1 hidden character,/);
+  assert.match(row, /#\/agents\/ag_0\/messages/);
+  assert.doesNotMatch(row, /Whole report|Show all|Decide/);
+  assert.doesNotMatch(told.logRow(line, (t) => t, false), /Marketing lead/);
+  const longRow = told.logRow({...line, text: "word ".repeat(200), report: "ep_1"});
+  assert.match(longRow, /Show all/);
+  assert.match(longRow, /#\/search\/ep_1/);
+  assert.doesNotMatch(longRow, /Whole message/);
+  assert.match(told.logRow({...line, moment: "note", message: "am_1"}), /data-message="am_1">Whole message/);
+  const asks = {...line, moment: "needs_you", label: "Needs you", waiting: true};
+  assert.match(told.logRow(asks), /href="#\/agents\/decisions">Decide/);
+  assert.doesNotMatch(told.logRow({...asks, waiting: false}), /decisions|tag-now/);
+  const comms = {detail: "normal", moments: ["finished", "didnt_finish", "needs_you"], note: "", choices: {detail: ["short", "normal", "full"],
+    moments: [["started", "Started"], ["finished", "Finished"], ["didnt_finish", "Didn't finish"], ["needs_you", "Needs you"]].map(([id, label]) => ({id, label})), note_chars: 600}};
+  const settings = told.commsSection(comms, "ag_0");
+  assert.equal((settings.match(/checked/g) || []).length, 3);
+  assert.match(settings, /value="started" >/);
+  assert.match(settings, /never what the agent may do/);
+  const newest = {moment: "finished", label: "Finished", line: "Twelve <boats>", at: line.at};
+  assert.match(render.rosterCard({...roster[0], newest_message: newest}), /Finished: Twelve &lt;boats&gt;/);
+  const mine = {...data, agents: [{agent: {id: "ag_0", name: "Marketing lead", harness: "claude_code"}, comms}]};
+  for (const [d, how] of [[mine, true], [{...mine, locked: true}, false]]) {
+    render.state(d, "ag_0/messages");
+    render.paint();
+    assert.match(body.innerHTML, /data-log-of="ag_0"/);
+    assert.equal(/data-comms-of/.test(body.innerHTML), how);
+    render.state(d, "messages");
+    render.paint();
+    assert.match(body.innerHTML, /data-log-of=""/);
+    assert.equal(/agent-inbox/.test(body.innerHTML), how);
+  }
+  assert.ok(words(told.logSection("", roster)) <= 40, "the page is its messages");
+  {
+    // the list asks for what the filters say, and a slower earlier answer never replaces a later one
+    const calls = [];
+    const el = (o = {}) => ({ value: "", innerHTML: "", hidden: false, querySelectorAll: () => [], insertAdjacentHTML(_, h) { this.innerHTML += h; }, ...o });
+    const parts = {".log-lines": el(), ".log-earlier": el(), ".log-agent": el(), ".log-moment": el()};
+    const host = { dataset: { logOf: "" }, querySelector: (q) => parts[q] };
+    told.wireLog({ querySelectorAll: () => [host] }, { when: (t) => t, api: (url) => new Promise((done) => calls.push([url, done])) });
+    parts[".log-moment"].value = "needs_you";
+    parts[".log-moment"].onchange();
+    assert.match(calls[1][0], /moment=needs_you/);
+    calls[1][1]({messages: [asks], next_offset: 30});
+    calls[0][1]({messages: [line, line], next_offset: null});
+    await new Promise((r) => setTimeout(r));
+    assert.equal((parts[".log-lines"].innerHTML.match(/log-line/g) || []).length, 1);
+    assert.equal(parts[".log-earlier"].hidden, false);
+    parts[".log-earlier"].onclick();
+    assert.match(calls[2][0], /offset=30/);
+    assert.doesNotMatch(parts[".log-lines"].innerHTML, /looked through/);
+    calls[2][1]({messages: [], next_offset: null, stopped: true});
+    await new Promise((r) => setTimeout(r));
+    assert.match(parts[".log-lines"].innerHTML, /Older messages weren't looked through/);
+  }
+}
 // SAVING A CARD: only what the owner moved is sent, memories and switches in one request, and a save
 // that leaves nothing on asks first (it ends the key)
 const dial = (kind, was, value = was) => ({value, dataset: {sees: kind, was}});

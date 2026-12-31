@@ -671,7 +671,7 @@ pub fn settle(state: &AppState) -> usize {
         let (how, by) = match job_of(state, &t) {
             Ok(Some(job)) => match job.status.as_str() {
                 // a run that ended without saying DONE isn't work done
-                "done" => match handoff::says(job.result.as_deref()) {
+                "done" => match hearthloom_core::store::says_done(job.result.as_deref()) {
                     Some(true) => ("done", t.assignee.as_str()),
                     _ => ("not_done", t.assignee.as_str()),
                 },

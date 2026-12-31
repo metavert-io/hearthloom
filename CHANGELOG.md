@@ -6,6 +6,23 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## 0.5.108 — 2026-12-31
+
+### Added
+- **Messages from your agents**, on Agents → Messages and each agent's page:
+  when a run finished, didn't finish or needs you, with the start of its
+  report. Hearthloom notes these itself, once each; an agent can add a short
+  note of its own while it works. Filter by agent and moment; the newest is on
+  the agent's card. Kept 30 days, and nothing is sent anywhere. In the shell:
+  `hearthloom agents messages`. A message hides once its report or to-do goes
+  into the vault, is retired or falls under a privacy rule.
+- `hearthloom show <id>` prints one memory whole.
+- **How an agent communicates**, on its Messages tab: how much detail, which
+  moments to tell you of, and a note on style and what to always include. Its
+  reports follow it from the next run; it never allows the agent anything. In
+  the shell: `hearthloom agents communicates`. Schema v88: `agent_log`,
+  `governance.comms`, `agent_messages.sensitive`, `agent_tasks.report_kept`.
+
 ## 0.5.107 — 2026-12-31
 
 ### Added

@@ -84,7 +84,7 @@ caller is only shown the modes it may use:
 |---|---|
 | the owner | `list`, `get`, `add`, `done`, `give`, `take_back` |
 | a key with tasks access | `list`, `get`; with write also `add`, `done` |
-| an agent's key, a connected app's included | `list`, `get`, `add`, `start`, `done`, `not_done`, on what the owner gave it and on tasks agents made that are its own |
+| an agent's key, a connected app's included | `list`, `get`, `add`, `start`, `done`, `not_done`, on what the owner gave it and on tasks agents made that are its own; `tell` |
 
 - `list` groups by whose turn it is: `mine` (the owner's) and `with_agents`,
   and for the owner `other_work`, `agents_own`, `agents_own_tasks`, `finished_lately` and the
@@ -117,6 +117,28 @@ only withdraw it, before it begins. What an agent wrote in a run started from
 the owner's vault shows only to such a run. An agent may have 10 open and make 20 in 24
 hours, and a task made while working on another agent's task goes no more than
 2 deep; a refusal says which limit was met.
+
+### What an agent tells the owner
+
+The owner has a page of messages from their agents. An agent needn't write
+most of them: Hearthloom notes when a run started, finished, didn't finish or
+needs an OK, and shows the start of the agent's final answer beside it. For
+something that can't wait for the final answer, `tell` with `text` (up to
+1,000 characters), and optionally `id`, a to-do of its own. It is kept in
+Hearthloom and sent nowhere. The agent's policy for adding to Hearthloom must
+not be `never`; an agent may do it 5 times in a run and 20 times in 24 hours.
+
+The owner can say how an agent communicates: how much detail, which moments
+they want, and a note on style and what to always include. A run's brief then
+ends with `<your_report>`, about how to write the final answer. It gives no
+access, allows no action, and names no one to send anything to.
+
+HTTP, owner only: `GET /v1/agents/log?agent=&moment=&about=&limit=&offset=`
+(without the vault, what is in it is left out; `stopped` says older ones
+weren't looked through), and `GET`/`POST /v1/agents/comms` (`{id, comms:
+{detail, moments, note}}`, vault open). An agent that may see agents can look
+them up through its Ask, with the words only where it would be shown the
+job's report now, its own jobs included. Messages are kept 30 days.
 
 The shell has the same list (`hearthloom task`, docs/cli.md), and so does
 HTTP: `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`,

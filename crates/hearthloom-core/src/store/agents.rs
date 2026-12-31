@@ -995,6 +995,20 @@ impl Store {
         self.agent_task(id)?.ok_or_else(|| anyhow!("no such task"))
     }
 
+    /// A run's report was filed in the vault only to keep it from agents
+    /// (daemon `report_place`): not born of the vault, and matched by no
+    /// privacy rule.
+    pub fn set_agent_task_report_kept(&self, id: &str) -> Result<()> {
+        self.lock().execute(
+            &format!(
+                "UPDATE agent_tasks SET report_kept = ?2, updated_at = {} WHERE id = ?1",
+                task_stamp_sql(3)
+            ),
+            rusqlite::params![id, super::REPORT_KEPT_FROM_AGENTS, now_utc()],
+        )?;
+        Ok(())
+    }
+
     /// Record the labels of what a task brought back (each once).
     pub fn set_agent_task_output_labels(&self, id: &str, labels: &[ContentLabel]) -> Result<()> {
         let conn = self.lock();
@@ -1201,7 +1215,12 @@ impl Store {
             return Err(anyhow!("that task already ended ({})", task.status));
         }
         let now = now_utc();
-        let conn = self.lock();
+        let mut held = self.lock();
+        let conn = held.transaction()?;
+        let before: String =
+            conn.query_row("SELECT status FROM agent_tasks WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })?;
         let under = clearance_under(&conn, task.agent_id.as_deref())?;
         conn.execute(
             &format!(
@@ -1222,7 +1241,9 @@ impl Store {
             rusqlite::params![id, status, result, error, now, node, under, harness],
         )?;
         super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
-        drop(conn);
+        super::agent_log::log_task(&conn, actor, id, &before)?;
+        conn.commit()?;
+        drop(held);
         self.agent_task(id)?
             .ok_or_else(|| anyhow!("task vanished after write"))
     }
@@ -1262,7 +1283,8 @@ impl Store {
         harness: &str,
     ) -> Result<TaskStart> {
         let now = now_utc();
-        let conn = self.lock();
+        let mut held = self.lock();
+        let conn = held.transaction()?;
         let Some((status, agent, order, made_in)) = conn
             .query_row(
                 "SELECT status, agent_id, order_id, order_gen FROM agent_tasks WHERE id = ?1",
@@ -1319,6 +1341,8 @@ impl Store {
                     rusqlite::params![id, why, now],
                 )?;
                 super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+                super::agent_log::log_task(&conn, actor, id, "queued")?;
+                conn.commit()?;
                 return Ok(TaskStart::Cancelled(why));
             }
         }
@@ -1396,6 +1420,8 @@ impl Store {
                     rusqlite::params![id, why, now],
                 )?;
                 super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+                super::agent_log::log_task(&conn, actor, id, "queued")?;
+                conn.commit()?;
                 return Ok(TaskStart::Cancelled(why));
             }
         } else if let Some(agent) = &agent {
@@ -1432,7 +1458,9 @@ impl Store {
             rusqlite::params![id, now, clear_waiting, node, under, harness],
         )?;
         super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
-        drop(conn);
+        super::agent_log::log_task(&conn, actor, id, "queued")?;
+        conn.commit()?;
+        drop(held);
         Ok(match self.agent_task(id)? {
             Some(task) => TaskStart::Started(Box::new(task)),
             None => TaskStart::NotQueued,
@@ -1642,7 +1670,8 @@ impl Store {
         let id = new_id("ap");
         let now = now_utc();
         let decided_at = (status != "pending").then(|| now.clone());
-        let conn = self.lock();
+        let mut conn = self.lock();
+        let conn = conn.transaction()?;
         conn.execute(
             "INSERT INTO agent_approvals (id, task_id, kind, class, summary, detail, status,
                  decided_by, decided_at, created_at, updated_at)
@@ -1660,14 +1689,20 @@ impl Store {
                 now,
             ],
         )?;
+        let actor = Actor::new(decided_by.unwrap_or("system:governance"));
         super::journal_row(
             &conn,
-            &Actor::new(decided_by.unwrap_or("system:governance")),
+            &actor,
             "agent_approval",
             "agent_approvals",
             &id,
             "create",
         )?;
+        if status == "pending" {
+            let text = super::agent_log::approval_words(kind, summary, detail);
+            super::agent_log::log_approval(&conn, &actor, task_id, &id, text, &now)?;
+        }
+        conn.commit()?;
         Ok(id)
     }
 
@@ -2114,6 +2149,7 @@ impl Store {
              WHERE (charter IS NOT NULL AND charter_at > ?1)
                 OR (stop IS NOT NULL AND stop_at > ?1)
                 OR (sees IS NOT NULL AND sees_at > ?1)
+                OR (comms IS NOT NULL AND comms_at > ?1)
              ORDER BY id",
             &super::charters::sends_again_after(),
         )? {
@@ -2125,7 +2161,8 @@ impl Store {
             };
             let again = super::charters::sends_again(&stamp("charter_at"))
                 || super::charters::sends_again(&stamp("stop_at"))
-                || super::charters::sends_again(&stamp("sees_at"));
+                || super::charters::sends_again(&stamp("sees_at"))
+                || super::charters::sends_again(&stamp("comms_at"));
             if again && id_of(&row).is_some_and(|id| sent.insert(id)) {
                 governance.push(row);
             }
@@ -2137,8 +2174,9 @@ impl Store {
     }
 
     /// Last-writer-wins by `updated_at`, per row — except an agent's
-    /// clearance, charter, stop and what it can see, each by its own stamp
-    /// (`clearance_at`, `charter_at`, `stop_at`, `sees_at`). A decided approval is never reopened by a stale
+    /// clearance, charter, stop, what it can see and how it communicates,
+    /// each by its own stamp (`clearance_at`, `charter_at`, `stop_at`,
+    /// `sees_at`, `comms_at`). A decided approval is never reopened by a stale
     /// pending copy (its stamp is newer).
     pub fn agents_sync_apply(&self, batch: &Value) -> Result<usize> {
         const TABLES: &[(&str, &str, &[&str])] = &[
@@ -2211,6 +2249,7 @@ impl Store {
                     "recipe",
                     "checks",
                     "check_results",
+                    "report_kept",
                 ],
             ),
             (
@@ -2486,6 +2525,10 @@ impl Store {
                     // never opens or closes a kind
                     if let (Some(id), Some(raw), Some(at)) = (id, text("sees"), text("sees_at")) {
                         applied += super::sees::sees_lww(&tx, id, raw, at)?;
+                    }
+                    // how it communicates (v88): the same
+                    if let (Some(id), Some(raw), Some(at)) = (id, text("comms"), text("comms_at")) {
+                        applied += super::agent_log::comms_lww(&tx, id, raw, at)?;
                     }
                 }
             }

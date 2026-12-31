@@ -529,6 +529,7 @@ pub(crate) fn roster_on(state: &AppState, today: chrono::NaiveDate) -> Result<Va
             "approvals": its_approvals,
             "approvals_total": approvals_total,
             "unread": state.store.agent_unread_count(&agent.id)?,
+            "newest_message": super::agent_log::newest(state, &agent.id)?,
         });
         if open {
             let clearance = crate::http::clearance_json(state, &agent.id);
@@ -940,17 +941,15 @@ pub(crate) fn shown_while_locked(
     if fresh.len() != all.len() {
         return vec![false; labels.len()];
     }
-    let mut fresh = fresh.into_iter();
+    // each entry is judged by its own labels, all of them passed over even
+    // when the first already hides it
+    let mut rest = fresh.as_slice();
     labels
         .iter()
         .map(|carried| {
-            fresh.by_ref().take(carried.len()).fold(true, |shown, l| {
-                shown
-                    && l.area.as_deref() != Some("private")
-                    && (l.kind == hearthloom_core::store::OWNER_WORDS
-                        || l.area.is_some()
-                        || l.locked)
-            })
+            let (own, after) = rest.split_at(carried.len());
+            rest = after;
+            own.iter().all(|l| l.open_while_locked())
         })
         .collect()
 }

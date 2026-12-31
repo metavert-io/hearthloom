@@ -22,6 +22,9 @@
 pub mod acp;
 #[cfg(test)]
 mod acp_tests;
+pub mod agent_log;
+#[cfg(test)]
+mod agent_log_tests;
 pub mod chain;
 #[cfg(test)]
 mod charter_tests;
@@ -720,6 +723,8 @@ pub fn publish_self(state: &AppState) {
         "agent_stop": true,
         // keeps what an agent sees beside its memories (v87, `SEES_ROLE`)
         "agent_sees": true,
+        // keeps how an agent communicates (v88, `COMMS_ROLE`)
+        "agent_comms": true,
         // keeps a task's acceptance checks and runs its file checks when a
         // run ends (v82, checks.rs `CHECKS_ROLE`)
         "agent_checks": true,
@@ -777,6 +782,11 @@ pub fn publish_self(state: &AppState) {
 /// envelope, and when that node later upgrades its migration would let
 /// Ask use an agent made since — so neither is handed to it.
 pub const CHARTERS_ROLE: &str = "agent_charters";
+
+/// The roles flag a node publishes when it keeps how an agent communicates
+/// (v88, store agent_log.rs) and tells its runs: an older host drops it, and
+/// the owner would be told it is followed.
+pub const COMMS_ROLE: &str = "agent_comms";
 
 /// The roles flag a node publishes when it keeps a task's acceptance
 /// checks and runs a run's file checks as it ends (v82, checks.rs): an
@@ -2643,6 +2653,7 @@ fn record_outcome(
         agent.harness.as_str()
     };
     let (scope, projects) = report_place(state, task);
+    let in_vault = scope == "private";
     let draft = hearthloom_core::EpisodeDraft {
         source: "agent".into(),
         source_ref: format!("task:{}", task.id),
@@ -2680,6 +2691,17 @@ fn record_outcome(
             .collect(),
         edges: vec![],
     };
+    // in the vault only to keep it from agents: said on the run, so the owner
+    // reads its message with the vault shut (`agent_log_standing`) — never of
+    // one born of the vault or matched by a rule
+    let kept_from_agents = in_vault
+        && matches!(state.store.agent_task(&task.id), Ok(Some(t)) if !t.sensitive)
+        && matches!(
+            state
+                .store
+                .privacy_rules_match(&format!("{}\n{}", draft.title, draft.body)),
+            Ok(false)
+        );
     let _ = state.store.apply_batch(
         &state.home,
         &hearthloom_core::IngestBatch {
@@ -2690,6 +2712,9 @@ fn record_outcome(
     );
     let episode = hearthloom_core::ids::episode_id("agent", &format!("task:{}", task.id));
     let _ = state.store.set_origin_task(&episode, &task.id);
+    if kept_from_agents {
+        let _ = state.store.set_agent_task_report_kept(&task.id);
+    }
     let title = match &order {
         // a standing order's failure is escalated (orders.rs), once a day
         Some(_) if !ok => None,
@@ -2817,6 +2842,8 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let task = clearance::brief_at_dispatch(&state, &agent, &task);
     // the messages waiting in its inbox, as references (coordination.rs)
     let task = coordination::with_inbox(&state, &agent, task);
+    // how the owner wants its report written (agent_log.rs)
+    let task = agent_log::with_comms(&state, &agent, task);
     // a waiting note goes once the task runs
     let clear = task
         .error
@@ -3222,7 +3249,7 @@ fn expire_overdue(state: &AppState, agents: &[AgentRow], now: chrono::DateTime<c
                 &task.id,
                 "failed",
                 None,
-                Some("no result arrived in time"),
+                Some(hearthloom_core::store::NO_RESULT_WHY),
                 None,
             );
             revoke_tokens(&task.id);
@@ -3557,10 +3584,15 @@ fn carried_governance(state: &AppState, agent_id: &str) -> Result<Value> {
         Ok(Some((raw, at))) => (json!(raw), json!(at)),
         _ => (Value::Null, Value::Null),
     };
+    let (comms, comms_at) = match state.store.agent_comms_stored(agent_id) {
+        Ok(Some((raw, at))) => (json!(raw), json!(at)),
+        _ => (Value::Null, Value::Null),
+    };
     Ok(json!({"clearance": clearance, "clearance_at": clearance_at,
               "charter": charter, "charter_at": charter_at,
               "stop": stop, "stop_at": stop_at,
-              "sees": sees, "sees_at": sees_at}))
+              "sees": sees, "sees_at": sees_at,
+              "comms": comms, "comms_at": comms_at}))
 }
 
 /// A stored text a bundle carries (`key`), with its stamp (`key_at`; one
@@ -3664,6 +3696,12 @@ fn install(state: &AppState, bundle: &Value, agent: AgentRow) -> Result<AgentRow
     // doesn't carry stays undecided, so off
     if let Some((raw, at)) = carried(bundle, "sees") {
         state.store.agent_sees_adopt(&actor, &agent.id, &raw, &at)?;
+    }
+    // how it communicates (v88)
+    if let Some((raw, at)) = carried(bundle, "comms") {
+        state
+            .store
+            .agent_comms_adopt(&actor, &agent.id, &raw, &at)?;
     }
     // and its stop (v80), by the stop's own rule (a tie to the stop): a
     // stopped agent lands stopped — its key refused at the door, nothing of

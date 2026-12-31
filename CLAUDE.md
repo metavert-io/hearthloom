@@ -110,7 +110,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v87**: v87 what an agent or connected app sees beside its
+  **currently v88**: v88 what agents tell the owner (`agent_log`) and how each
+  communicates (`governance.comms` + `comms_at`, its own LWW) — see WHAT
+  AGENTS TELL THE OWNER, v87 what an agent or connected app sees beside its
   memories (`governance.sees` + `sees_at`, JSON kind → level, its own LWW —
   see WHAT AN AGENT CAN SEE), v86 the tasks agents make (`agent_todos`, never rows of
   `tasks`), v85 a to-do handed to an agent (`tasks.handoff`, JSON) — see for both
@@ -1014,6 +1016,45 @@ mode `add` with an agent's key; ids start `ao_`:
   approvals waiting on the task in the same transaction.
 - THE OWNER'S TASK AND THE END are one transaction (`agent_todo_take`), and
   an agent's words are never read for #tags.
+
+WHAT AGENTS TELL THE OWNER (v88; core `store/agent_log.rs` the table
+`agent_log`, daemon `agents/agent_log.rs`, `assets/messages.js`): one line per
+moment of a run, kept and synced. NOTHING IS SENT ANYWHERE; `delivery` is
+`[{channel: "hearthloom", state: "kept"}]`, with room for a channel's
+sent/waiting/failed and why.
+- THE FACTS ARE HEARTHLOOM'S. started, finished, didnt_finish and needs_you
+  are written by `log_task` / `log_approval` / `log_message` INSIDE the
+  transaction that changes the status. Any new place that changes
+  `agent_tasks.status` must call `log_task`; applying a peer's page never
+  does. The words are the start of the run's own final report (no model
+  call); one that begins NOT DONE didn't finish (`says_done`, THE one
+  reading of that word).
+- ONCE PER EVENT, by the line's id (`al_<task>_started`, `al_<task>_end`,
+  `al_<approval>`): a restart or a peer's copy is the same line. Leg
+  `/v1/sync/agent_log` (LWW, relay stamp).
+- An agent adds a `note` with MCP `tasks`, mode `tell`: decided as its other
+  writes are (`decide_write`), labelled with what its runs took in, capped in
+  the transaction (`TELLS_A_RUN`, `TELLS_A_DAY`).
+- A LINE IS A COPY, and ONE FUNCTION decides who may read its words NOW:
+  daemon `agent_log::shown` (the owner, or a reader by its access — for its
+  own lines too), on core `agent_log_standing` (the state of its run, report,
+  to-do, labels and the privacy rules). Every reader goes through it: the
+  page, card, CLI, Ask, `looks::look`, a replayed turn, and a brief — words
+  taken from a line carry `LOG_WORDS`, which `labels_read_again` makes
+  `private` once the line is put away. Never add a check beside it; what
+  can't be told hides the line. Left out before the limit, never counted.
+- A report in the vault is hidden from everyone but the owner. With the vault
+  shut they read its line only when the run says the report is there just to
+  keep it from agents (`agent_tasks.report_kept`, set by `record_outcome`), no
+  rule matches it and nobody moved it. A message's `sensitive` is decided when
+  it is recorded, never when it is approved.
+- HOW AN AGENT COMMUNICATES (`Comms`: detail, moments, note) says which
+  moments are kept, how much of a report, and how to write it
+  (`with_comms`, in the brief handed over, never stored). It must never grant
+  an action, access or a recipient. Not kept: a moment turned off when it
+  happened. Changing it needs the owner with the vault open.
+- Kept `LOG_KEEP_DAYS`, by every node alike; an older line is refused from a
+  peer, so there are no tombstones.
 
 ## Materialized vs virtualized sources (architectural direction)
 
