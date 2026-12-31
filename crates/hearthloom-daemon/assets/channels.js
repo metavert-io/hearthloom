@@ -111,7 +111,14 @@ function standing(entry) {
 
 const STATUS = { no_tokens: "Needs its tokens", connected: "Not paired yet", paused: "Paused", paired: "On" };
 
-/// One provider's card. `ui`: {open, code, found, said, take} — what the page keeps between paints.
+/// The tokens are refused: new ones, in place of the old.
+function againStep(entry, view, ui) {
+  if (!ui.again) return `<button class="btn" data-do="again">Connect again</button>`;
+  if (!view.vault_open) return locked;
+  return `${tokenForm(entry, "Connect again")}<p class="meta">With the same app, your pairing, places and settings stay. Another app or workspace is paired anew.</p>`;
+}
+
+/// One provider's card. `ui`: {open, code, found, said, take, again} — what the page keeps between paints.
 export function channelCard(entry, view, ui = {}) {
   const c = entry.channel;
   const tag = c ? `<span class="zone-tag ${c.problem ? "tag-bad" : c.status === "paired" ? "tag-ok" : ""}">${c.problem ? (c.problem.only ? "Partly on" : "Not sending") : STATUS[c.status]}</span>` : "";
@@ -128,16 +135,18 @@ export function channelCard(entry, view, ui = {}) {
   } else {
     const end = `<div class="chan-end"><button class="linkish" data-do="unpair" ${c.status === "connected" || c.status === "no_tokens" ? "hidden" : ""}>Unpair…</button>
       <button class="linkish" data-do="disconnect">Disconnect…</button></div>`;
+    const refused = c.problem?.tokens;
     const about = `<p class="meta">${esc(c.workspace)} · sent by this node (${esc(c.host.name)}). While it's off, messages wait up to ${c.gives_up_after_hours} hours.</p>`;
     if (c.status === "no_tokens") {
       body = `<p role="alert">This node no longer has the tokens. Enter them again.</p>${view.vault_open ? tokenForm(entry, "Connect") : locked}${end}`;
     } else if (c.status === "connected") {
-      body = pairStep(entry, view.vault_open, ui.code) + end;
+      body = (refused ? standing(entry) + againStep(entry, view, ui) : pairStep(entry, view.vault_open, ui.code)) + end;
     } else {
       const choose = view.vault_open ? chooseForm(entry, view, ui.found) : locked;
       const first = !c.last_sent && c.memory === "none" && !ui.saved;
       body = standing(entry)
-        + `<div class="chan-acts">${c.status === "paused" ? `<button class="btn" data-do="resume">Resume</button>`
+        + (refused ? againStep(entry, view, ui) : "")
+        + `<div class="chan-acts" ${refused ? "hidden" : ""}>${c.status === "paused" ? `<button class="btn" data-do="resume">Resume</button>`
           : `<button class="btn" data-do="test">Send a test</button><button class="btn btn-quiet" data-do="pause">Pause</button>`}</div>`
         + (first ? step(3, "Choose what it may show", choose)
           : `<details class="chan-more" ${ui.more ? "open" : ""}><summary>What it shows, and when <span class="meta">${esc(c.reads)}</span></summary>${choose}</details>`)
@@ -187,7 +196,7 @@ export async function paintChannels(host, { api, apiPost, confirmDanger }) {
       say(doing);
       try { await work(); } catch (err) { say(err.message); button.disabled = false; }
     };
-    const changed = (next, said = "") => { view = next; ui.said = said; paint(); };
+    const changed = (next, said = "") => { view = next; kept[id].said = said; paint(); };
     const watch = () => {
       clearTimeout(ui.timer);
       ui.timer = setTimeout(async () => {
@@ -202,6 +211,7 @@ export async function paintChannels(host, { api, apiPost, confirmDanger }) {
     const acts = {
       open: () => { ui.open = true; paint(); },
       take: () => { ui.take = true; paint(); },
+      again: () => { ui.again = true; paint(); },
       pair: (b) => run(b, "", async () => { ui.code = await post("pair"); changed(await api("/v1/channels")); }),
       places: (b) => run(b, "Looking…", async () => {
         const { places } = await api(`/v1/channels/${encodeURIComponent(id)}/places`);
@@ -215,7 +225,10 @@ export async function paintChannels(host, { api, apiPost, confirmDanger }) {
         say(places.length ? `Found ${places.length}: choose one under Where.` : "No private channel has the bot in it yet.");
         b.disabled = false;
       }),
-      test: (b) => run(b, "Sending…", async () => { await post("test"); changed(await api("/v1/channels"), `Sent. Look in ${entry.name}.`); }),
+      test: (b) => run(b, "Sending…", async () => {
+        const said = await post("test").then(() => `Sent. Look in ${entry.name}.`, (err) => err.message);
+        changed(await api("/v1/channels"), said);
+      }),
       pause: (b) => run(b, "", async () => changed(await post("pause"))),
       resume: (b) => run(b, "", async () => changed(await post("resume"), "On again. Only new messages are sent.")),
       unpair: async (b) => {
@@ -237,7 +250,7 @@ export async function paintChannels(host, { api, apiPost, confirmDanger }) {
         const given = Object.fromEntries([...tokens.querySelectorAll("[data-token]")].map((i) => [i.dataset.token, i.value.trim()]));
         const next = await post("connect", { tokens: given, take_over: "takeOver" in tokens.dataset });
         kept[id] = {};
-        changed(next);
+        changed(next, next.said || "");
       });
     };
     const form = card.querySelector(".chan-choose");

@@ -43,6 +43,9 @@ const TRIES: i64 = 10;
 /// How long a line may wait to be told what may be shown of it: its report
 /// can still be on its way here.
 const DECIDE_MINUTES: i64 = 15;
+/// How long one that may have arrived is looked for. Less than a message may
+/// wait, so the rest of its thread, as old as it is, can still go.
+const LOOK_HOURS: i64 = CHANNEL_WAIT_HOURS - 1;
 /// Between looks at what only the owner can put right.
 const LOOK_AGAIN: Duration = Duration::from_secs(300);
 /// Before the next message, when the provider failed on one or at one place.
@@ -113,7 +116,7 @@ async fn channel_turn(state: &AppState, c: &MessagingChannel) -> Result<()> {
     }
     let Some(tokens) = tokio::task::spawn_blocking(move || tokens_of(&st, &id)).await? else {
         let why = "this node no longer has the tokens: connect it again";
-        state.store.channel_problem(&c.id, &me, why, None)?;
+        state.store.channel_problem(&c.id, &me, why, None, false)?;
         rt.hold(&c.id, LOOK_AGAIN);
         return Ok(());
     };
@@ -186,6 +189,7 @@ async fn one(
     let key = key_of(&row);
     let given_up = older_than(&row.queued_at, chrono::Duration::hours(CHANNEL_WAIT_HOURS));
     if row.state == "sending" {
+        let given_up = older_than(&row.queued_at, chrono::Duration::hours(LOOK_HOURS));
         return look(state, adapter, tokens, &c, &row, &key, given_up).await;
     }
     if !c.senders.include(&row.agent) {
@@ -259,11 +263,11 @@ async fn one(
     }
 
     message.key = key;
-    if !store.outbox_take(&row, &c, &place)? {
+    let root = store.outbox_root(id, &place, &row.thread)?;
+    if !store.outbox_take(&row, &c, &place, root.as_deref())? {
         // something changed since: look at all of it again
         return Ok(Then::Hold(Duration::ZERO));
     }
-    let root = store.outbox_root(id, &place, &row.thread)?;
     match adapter
         .send(tokens, &place, root.as_deref(), &message)
         .await
@@ -311,7 +315,8 @@ async fn one(
     }
 }
 
-/// It may have arrived: look for it where it was sent.
+/// It may have arrived: look for it where it was sent, in the thread it was
+/// sent into then, whatever began since.
 async fn look(
     state: &AppState,
     adapter: &dyn Adapter,
@@ -323,14 +328,13 @@ async fn look(
 ) -> Result<Then> {
     let store = &state.store;
     let there = row.place.clone().unwrap_or_default();
-    let root = store.outbox_root(&c.id, &there, &row.thread)?;
     // from the first time it was sent, and a little: the clocks differ
     let tried = row.tried_at.as_deref().unwrap_or(&row.queued_at);
     let since =
         chrono::DateTime::parse_from_rfc3339(tried).map_or(0, |t| (t.timestamp() - 300).max(0));
     let unknown = || Sent::Never("it isn't known whether it arrived".into());
     let found = adapter
-        .find(tokens, &there, root.as_deref(), key, since)
+        .find(tokens, &there, row.root.as_deref(), key, since)
         .await;
     let (outcome, then) = match found {
         Ok(Some(receipt)) => {
@@ -421,9 +425,15 @@ fn lasting(row: &OutboxRow) -> bool {
 }
 
 /// Tell the owner why nothing is sent, there or at all.
-fn tell(state: &AppState, c: &MessagingChannel, fault: &Fault, place: Option<&str>) -> Result<()> {
+pub(super) fn tell(
+    state: &AppState,
+    c: &MessagingChannel,
+    fault: &Fault,
+    place: Option<&str>,
+) -> Result<()> {
     let why = fault.why();
-    if (state.store).channel_problem(&c.id, &here(state), &why, place)? {
+    let tokens = matches!(fault, Fault::Account(_));
+    if (state.store).channel_problem(&c.id, &here(state), &why, place, tokens)? {
         tracing::warn!("channel {}: {why}", c.id);
         crate::bus::touch(state, "operational.changed");
     }

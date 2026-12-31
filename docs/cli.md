@@ -70,7 +70,9 @@ link. Agents are named by their ids (`hearthloom agents roster --json` lists
 them), and quiet hours come with their time zone. `pair` waits for the code to arrive (`--no-wait` doesn't), and
 `disconnect` asks for `--yes`. Connecting, pairing, resuming and `set` need
 the vault unlocked; stopping doesn't. `connect --take-over` moves sending to
-this node when the one that had it is gone. All take `--json`. The whole
+this node when the one that had it is gone. On a connected channel, `connect`
+replaces the tokens: with the same app the pairing and settings stay, otherwise
+it says so and you pair again. All take `--json`. The whole
 story: `docs/messaging.md`.
 
 ### `completions` — shell completions
@@ -703,7 +705,8 @@ hearthloom agents communicates Scout --note "Always say what it cost."
 The moments: `started` (off at first), `finished`, `didnt_finish`,
 `needs_you`, and `note`, which an agent adds itself. `--detail` (`short`,
 `normal`, `full`) is how much of a report a message keeps. Reading them works
-without the vault, leaving out what is in it; `communicates` needs it
+without the vault, leaving out what is in it and any run whose report isn't
+here yet; `communicates` needs it
 unlocked. A message cut short names the command that prints it whole. Kept 30 days.
 If you connected a channel, each says whether it was sent there. Messages between agents are `hearthloom inbox`. Both
 take `--json`.

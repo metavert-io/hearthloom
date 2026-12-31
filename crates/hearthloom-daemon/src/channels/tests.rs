@@ -1038,6 +1038,184 @@ async fn test_a_clean_up_waits_for_a_connection() {
     assert!(kept());
 }
 
+/// THE FIRST MESSAGE OF A THREAD MAY HAVE ARRIVED: the rest of its thread
+/// waits until that is known, so it stays the first; other threads go on.
+#[tokio::test]
+async fn test_a_thread_waits_for_its_uncertain_first_message() {
+    let (state, fake, _tmp) = with_slack().await;
+    let scout = new_agent(&state, "Scout");
+    let run = runs(&state, &scout, "count the boats", "DONE. Twelve boats.");
+    let (first, end) = (format!("al_{run}_started"), format!("al_{run}_end"));
+    let other = tell(&state, &scout, "the lighthouse is dark");
+    fake.world().fails.push_back(Fail::Swallow);
+    send(&state).await;
+    // it takes a breath first
+    send(&state).await;
+    assert_eq!(the_row(&state, &first).state, "sending");
+    assert_eq!(the_row(&state, &end).state, "waiting");
+    assert_eq!(the_row(&state, &other).state, "sent");
+    due(&state, &first);
+    send(&state).await;
+    let posts = fake.world().posts.clone();
+    assert_eq!(posts.len(), 3, "{posts:#?}");
+    assert!(posts[0]["thread_ts"].is_null());
+    assert!(posts[2].to_string().contains("Twelve"));
+    assert_eq!(posts[2]["thread_ts"], posts[0]["ts"]);
+}
+
+/// IT IS LOOKED FOR WHERE IT WAS SENT, though its thread has a first message
+/// by now that isn't it.
+#[tokio::test]
+async fn test_a_message_is_looked_for_where_it_was_sent() {
+    let (state, fake, _tmp) = with_slack().await;
+    let scout = new_agent(&state, "Scout");
+    let run = runs(&state, &scout, "count the boats", "DONE. Twelve boats.");
+    let (first, end) = (format!("al_{run}_started"), format!("al_{run}_end"));
+    fake.world().fails.push_back(Fail::Swallow);
+    send(&state).await;
+    assert_eq!(the_row(&state, &first).state, "sending");
+    let ts = {
+        let mut world = fake.world();
+        let secs = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+        let ts = format!("{secs}.900000");
+        world.posts.push(json!({"channel": DM, "ts": &ts}));
+        ts
+    };
+    change_row(&state, &end, |r| {
+        (r.state, r.place, r.root) = ("sent".into(), Some(DM.into()), Some(ts));
+    });
+    due(&state, &first);
+    send(&state).await;
+    assert_eq!(the_row(&state, &first).state, "sent");
+    assert_eq!(fake.world().posts.len(), 2, "sent twice");
+}
+
+/// Given up, it holds its thread no longer: what is as old as it still goes.
+#[tokio::test]
+async fn test_a_thread_goes_on_once_its_first_message_is_given_up() {
+    let (state, fake, _tmp) = with_slack().await;
+    let scout = new_agent(&state, "Scout");
+    let run = runs(&state, &scout, "count the boats", "DONE. Twelve boats.");
+    let (first, end) = (format!("al_{run}_started"), format!("al_{run}_end"));
+    fake.world().fails.push_back(Fail::Swallow);
+    send(&state).await;
+    let refused = "missing_scope".to_string();
+    (fake.world().refuses).insert("conversations.history".into(), refused);
+    due(&state, &first);
+    send(&state).await;
+    assert_eq!(the_row(&state, &first).state, "sending");
+    assert_eq!(the_row(&state, &end).state, "waiting");
+    for line in [&first, &end] {
+        change_row(&state, line, |r| {
+            (r.queued_at, r.next_at) = (ago(23 * 60 + 30), ago(1));
+        });
+    }
+    send(&state).await;
+    assert_eq!(the_row(&state, &first).state, "failed");
+    assert_eq!(the_row(&state, &end).state, "sent");
+    assert_eq!(fake.world().posts.len(), 2);
+}
+
+/// REFUSED TOKENS ARE REPLACED, NOT STARTED OVER: said as soon as anything
+/// finds them refused, kept until new ones are taken, and those of the same
+/// app leave the pairing, places and settings as they were.
+#[tokio::test]
+async fn test_new_tokens_of_the_same_app_keep_everything() {
+    let (state, fake, _tmp) = with_slack().await;
+    let scout = new_agent(&state, "Scout");
+    let set = json!({"places": {&scout.id: "C0SCOUT"}, "senders": [&scout.id],
+        "quiet": {"from": "03:00", "to": "03:01", "tz": "Europe/Paris"}});
+    settings(&state, "slack", &set).await.unwrap();
+    let before = row(&state, "slack");
+    fake.world().revoked = true;
+    assert_eq!(problem(&state), Value::Null);
+    test(&state, "slack", None).await.unwrap_err();
+    assert_eq!(problem(&state)["tokens"], true);
+    // no other change makes it look mended
+    settings(&state, "slack", &json!({"clearance": {"memory": "all"}}))
+        .await
+        .unwrap();
+    act(&state, "slack", "pause").unwrap();
+    act(&state, "slack", "resume").unwrap();
+    assert_eq!(problem(&state)["tokens"], true);
+    tell(&state, &scout, "the lighthouse is dark");
+    send(&state).await;
+    // refused again: nothing is replaced
+    connect(&state, "slack", &tokens(), false)
+        .await
+        .unwrap_err();
+    assert_eq!(problem(&state)["tokens"], true);
+
+    fake.world().revoked = false;
+    let said = connect(&state, "slack", &tokens(), false).await.unwrap();
+    assert!(said.unwrap().contains("are as they were"));
+    let now = row(&state, "slack");
+    assert_eq!(problem(&state), Value::Null);
+    let kept = |c: &MessagingChannel| {
+        json!([
+            c.person,
+            c.dm,
+            c.place,
+            c.places,
+            c.senders,
+            c.clearance,
+            c.quiet
+        ])
+    };
+    assert_eq!(kept(&now), kept(&before));
+    send(&state).await;
+    let posts = fake.world().posts.clone();
+    assert_eq!(posts.len(), 1, "{posts:#?}");
+    assert_eq!(posts[0]["channel"], "C0SCOUT");
+}
+
+/// TOKENS OF ANOTHER WORKSPACE, OR ANOTHER APP, say so, and nobody is paired
+/// any more: nothing is sent.
+#[tokio::test]
+async fn test_tokens_from_elsewhere_never_use_the_old_pairing() {
+    let elsewhere = "another workspace: Harbour and Co, not Hearth and Co";
+    for (team, bot, says) in [
+        ("T0HARBOUR", BOT_USER, elsewhere),
+        (TEAM, "U0NEWBOT", "another app in Hearth and Co"),
+    ] {
+        let (state, fake, _tmp) = with_slack().await;
+        let scout = new_agent(&state, "Scout");
+        let place = json!({"places": {&scout.id: "C0SCOUT"}});
+        settings(&state, "slack", &place).await.unwrap();
+        fake.world().revoked = true;
+        tell(&state, &scout, "the lighthouse is dark");
+        send(&state).await;
+        assert_eq!(problem(&state)["tokens"], true);
+        {
+            let mut w = fake.world();
+            (w.revoked, w.team, w.bot) = (false, team.into(), bot.into());
+        }
+        let said = connect(&state, "slack", &tokens(), false).await.unwrap();
+        assert!(said.clone().unwrap().contains(says), "{said:?}");
+        let now = row(&state, "slack");
+        assert!(now.person.is_none() && now.places.is_empty(), "{now:?}");
+        assert_eq!(now.clearance, Clearance::nothing());
+        let shown = view(&state).unwrap()["channels"][0]["channel"].clone();
+        assert_eq!(shown["status"], "connected");
+        send(&state).await;
+        test(&state, "slack", None).await.unwrap_err();
+        assert!(fake.world().posts.is_empty());
+    }
+}
+
+/// Tokens refused while the code is waited for: the same way out.
+#[tokio::test]
+async fn test_tokens_refused_while_pairing_ask_for_new_ones() {
+    let (state, _tmp) = state();
+    let fake = Fake::start(0).await;
+    set_runtime(&state, vec![Arc::new(slack::Slack::new(Some(&fake.base)))]);
+    let said = connect(&state, "slack", &tokens(), false).await.unwrap();
+    assert_eq!(said, None, "the first time there is nothing to say");
+    fake.world().revoked = true;
+    pair(&state, "slack").await.unwrap();
+    until("the refusal", || problem(&state)["tokens"] == true).await;
+}
+
 /// The routes are the owner's: no other key reaches one, what lets more out
 /// needs the vault open, and stopping doesn't.
 #[tokio::test]

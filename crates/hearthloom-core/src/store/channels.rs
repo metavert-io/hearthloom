@@ -88,6 +88,9 @@ pub struct ChannelProblem {
     /// The one place it is about. None: the whole channel.
     #[serde(default)]
     pub place: Option<String>,
+    /// The tokens are refused: only new ones end it.
+    #[serde(default)]
+    pub tokens: bool,
 }
 
 impl ChannelProblem {
@@ -171,7 +174,8 @@ pub struct OutboxRow {
     #[serde(default)]
     pub tried_at: Option<String>,
     /// Where it went, and the provider's reference to the first message of
-    /// its thread there.
+    /// its thread there. While it is `sending`: the thread it was sent into,
+    /// none when it was to begin one. It is looked for there.
     pub place: Option<String>,
     pub root: Option<String>,
     pub queued_at: String,
@@ -579,12 +583,14 @@ impl Store {
         host: &str,
         why: &str,
         place: Option<&str>,
+        tokens: bool,
     ) -> Result<bool> {
         self.problem_is(id, host, |_| {
             Some(ChannelProblem {
                 why: short(why, WHY_CHARS),
                 at: now_utc(),
                 place: place.map(String::from),
+                tokens,
             })
         })
     }
@@ -606,7 +612,7 @@ impl Store {
             return Ok(false);
         };
         let next = now(c.problem.clone());
-        let said = |p: &Option<ChannelProblem>| p.clone().map(|p| (p.why, p.place));
+        let said = |p: &Option<ChannelProblem>| p.clone().map(|p| (p.why, p.place, p.tokens));
         if said(&c.problem) == said(&next) {
             return Ok(false);
         }
@@ -630,6 +636,8 @@ impl Store {
 
     /// The next one due that `held` doesn't name (it asks nothing of the
     /// store): first what may have been sent already, then the oldest line.
+    /// While it isn't known whether one arrived, the rest of its thread waits:
+    /// it may be the one they belong under.
     pub fn outbox_next(
         &self,
         id: &str,
@@ -640,6 +648,9 @@ impl Store {
             "SELECT {OUT_COLS} FROM channel_outbox o
              WHERE channel = ?1 AND state IN ('waiting', 'deciding', 'sending')
                AND next_at <= ?2
+               AND (state = 'sending' OR thread = '' OR NOT EXISTS (
+                 SELECT 1 FROM channel_outbox u
+                 WHERE u.channel = o.channel AND u.thread = o.thread AND u.state = 'sending'))
              ORDER BY state = 'sending' DESC,
                (SELECT at FROM agent_log WHERE id = o.line),
                -- within one second: a run's start, what came in it, its end
@@ -661,11 +672,13 @@ impl Store {
     /// TAKE A ROW TO SEND IT, right before the request: marked `sending` only
     /// while the channel still stands as the caller saw it (this node its
     /// host, not paused, the same person), in the same store operation.
+    /// `root`: the thread it is sent into.
     pub fn outbox_take(
         &self,
         row: &OutboxRow,
         seen: &MessagingChannel,
         place: &str,
+        root: Option<&str>,
     ) -> Result<bool> {
         let mut conn = self.lock();
         let conn = conn.transaction()?;
@@ -681,9 +694,10 @@ impl Store {
         let taken = stands
             && conn.execute(
                 "UPDATE channel_outbox SET state = 'sending', attempts = attempts + 1,
-                     tried_at = COALESCE(tried_at, ?4), place = ?3, updated_at = ?4
+                     tried_at = COALESCE(tried_at, ?4), place = ?3, root = ?6,
+                     updated_at = ?4
                  WHERE channel = ?1 AND line = ?2 AND state = ?5",
-                rusqlite::params![row.channel, row.line, place, now_utc(), row.state],
+                rusqlite::params![row.channel, row.line, place, now_utc(), row.state, root],
             )? > 0;
         conn.commit()?;
         Ok(taken)
@@ -1021,10 +1035,10 @@ mod tests {
         let row = store.outbox_next("chat", |_| false).unwrap().unwrap();
         let mut other = seen.clone();
         other.person = Some("them".into());
-        assert!(!store.outbox_take(&row, &other, "dm").unwrap());
-        assert!(!store.outbox_take(&row, &seen, "room").unwrap());
-        assert!(store.outbox_take(&row, &seen, "dm").unwrap());
-        assert!(!store.outbox_take(&row, &seen, "dm").unwrap());
+        assert!(!store.outbox_take(&row, &other, "dm", None).unwrap());
+        assert!(!store.outbox_take(&row, &seen, "room", None).unwrap());
+        assert!(store.outbox_take(&row, &seen, "dm", None).unwrap());
+        assert!(!store.outbox_take(&row, &seen, "dm", None).unwrap());
         // what may have been sent comes first at the next look
         assert_eq!(
             store.outbox_next("chat", |_| false).unwrap().unwrap().state,
@@ -1068,7 +1082,7 @@ mod tests {
         assert!(after["channels"].as_array().unwrap().is_empty());
 
         let row = a.outbox_next("chat", |_| false).unwrap().unwrap();
-        a.outbox_take(&row, &seen, "dm").unwrap();
+        a.outbox_take(&row, &seen, "dm", None).unwrap();
         a.outbox_settle(&row, &Sent::Yes { root: "m1".into() })
             .unwrap();
         b.channels_apply(&a.channels_since("", 100).unwrap())
@@ -1117,7 +1131,7 @@ mod tests {
         store.outbox_fill("chat", "here").unwrap();
         let next = || store.outbox_next("chat", |_| false).unwrap().unwrap();
         assert_eq!(next().tried_at, None);
-        assert!(store.outbox_take(&next(), &seen, "dm").unwrap());
+        assert!(store.outbox_take(&next(), &seen, "dm", None).unwrap());
         let first = next().tried_at;
         assert!(first.is_some());
         wait_a_second();
@@ -1125,7 +1139,7 @@ mod tests {
         let next_at = first.clone().unwrap();
         let later = Sent::Later { why, next_at };
         store.outbox_settle(&next(), &later).unwrap();
-        assert!(store.outbox_take(&next(), &seen, "dm").unwrap());
+        assert!(store.outbox_take(&next(), &seen, "dm", None).unwrap());
         assert_eq!((next().tried_at, next().attempts), (first, 2));
     }
 

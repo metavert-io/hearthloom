@@ -187,6 +187,17 @@ async function main() {
     assert.equal((await sent("not for others"))[0].channel, DM);
     step("held back while someone else could read it");
 
+    await node.slack({ revoked: true });
+    await node.tell("on the new tokens");
+    await until("the refusal", async () => (await node.channel()).problem?.tokens);
+    assert.match((await node.cli(["list"])).out, /"tokens":true/);
+    await node.slack({ revoked: false });
+    const again = await node.cli(["connect", "slack"], `${APP}\n${BOT}\n`);
+    assert.equal(again.code, 0, again.err);
+    assert.match(JSON.parse(again.out).said, /as they were/);
+    await arrives("on the new tokens");
+    step("new tokens of the same app: still paired, and it goes on");
+
     const log = await node.api("/v1/agents/log?limit=50");
     assert.ok(log.messages.every((m) => m.delivery.some((d) => d.label === "Sent to Slack")), JSON.stringify(log.messages, null, 1));
     const unpaired = await node.cli(["unpair", "slack"]);
@@ -197,6 +208,12 @@ async function main() {
     assert.equal((await node.posts()).length, before);
     assert.notEqual((await node.cli(["test", "slack"])).code, 0);
     step("unpaired: nothing more is sent");
+
+    await node.slack({ team: "T0HARBOUR" });
+    const elsewhere = await node.cli(["connect", "slack"], `${APP}\n${BOT}\n`);
+    assert.match(JSON.parse(elsewhere.out).said, /another workspace/);
+    assert.equal((await node.channel()).status, "connected");
+    step("tokens of another workspace: said, and to be paired again");
 
     const sealed = path.join(node.home, "data/channels/slack.sealed");
     assert.ok(fs.existsSync(sealed));

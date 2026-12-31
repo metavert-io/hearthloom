@@ -1044,6 +1044,12 @@ did with a line is joined in as it is shown (`channels::deliveries`).
   taken from a line carry `LOG_WORDS`, which `labels_read_again` makes
   `private` once the line is put away. Never add a check beside it; what
   can't be told hides the line. Left out before the limit, never counted.
+- UNTIL AN ENDED RUN'S REPORT IS HERE (`LogStanding::settled`, folded into
+  `owner` and `others` in core `run_stands`, so briefs, replayed turns and
+  channels follow) every line of that run is hidden from all but the owner with
+  the vault open: the report can turn out to be the vault's. If it never comes,
+  that stays so, and the open vault's page says why (`only_open`). Ends that are
+  Hearthloom's own doing have no report to wait for.
 - A report in the vault is hidden from everyone but the owner. With the vault
   shut they read its line only when the run says the report is there just to
   keep it from agents (`agent_tasks.report_kept`, set by `record_outcome`), no
@@ -1079,18 +1085,24 @@ sends; the socket is open only while a pairing code is live.
   that is new, so showing less always saves.
 - WHAT CAN'T GO HOLDS UP NOTHING ELSE: a place that fails waits alone
   (`hold_place`), and so does a message; only "slow down" and refused tokens
-  hold the channel. A problem says which place it is about, if one.
+  hold the channel. A problem says which place it is about, if one. The one
+  exception: while a message may have arrived, the rest of ITS thread waits
+  (`outbox_next`), or a later one would begin the thread. It is given up an
+  hour before they are (`LOOK_HOURS`).
 - ONE HOST, the node the tokens were entered on; `mine` guards every write.
   Tokens are in `<home>/channels/<id>.sealed` (`seal_node`): never in the
   database, a log, an error, an export or a sync page. `Tokens` prints as
   nothing; a provider's error text is never passed on. Another node takes over
   only when the owner says so there; the old one then deletes its tokens.
   Entering and deleting them take turns (`Runtime::turn`), each reading the
-  channel as it is then.
+  channel as it is then. REFUSED TOKENS (`ChannelProblem::tokens`, kept until
+  new ones work) offer "Connect again": the same workspace and bot keep
+  everything (`channel_claim`), any other keeps nothing and is paired anew.
 - THE OUTBOX HOLDS NO WORDS, one row per line and channel, whose id is the
   attempt key. `sending` is written BEFORE the request; a row found in it (a
   restart, no answer) is looked for in Slack by that key, from its first
-  attempt (`tried_at`) to the last page, before it is sent again. So: at least
+  attempt (`tried_at`) to the last page, where it was sent (`root` while
+  `sending`: the thread it went into, none at the top), before it is sent again. So: at least
   once, and twice only when Slack doesn't show one that arrived; a look Slack
   refuses never leads to a second send.
 - NO REPLAY: pairing, resuming or changing who sends moves `since`; pause,

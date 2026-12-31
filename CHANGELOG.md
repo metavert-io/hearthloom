@@ -18,6 +18,16 @@ pin release tags, never a branch.
   or wasn't and why. It only sends: answering from Slack comes later. In the
   shell: `hearthloom channels`. See `docs/messaging.md`. Schema v89:
   `channels`, `channel_outbox`.
+- **Connect again** when Slack no longer takes the tokens, on the Slack card or
+  with `hearthloom channels connect slack`. New tokens of the same app keep the
+  pairing, places and settings; those of another app or workspace say so, and
+  are paired anew.
+
+### Fixed
+- When a run has ended and its report isn't here yet, agents, connected apps
+  and Ask no longer see its messages, nor do you with the vault locked: only
+  the report says whether they belong in your vault. With the vault open you
+  always see them; if the report never comes, the message says so.
 
 ## 0.5.108 — 2026-12-31
 

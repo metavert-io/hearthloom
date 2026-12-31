@@ -491,8 +491,15 @@ fn changed(state: &AppState, id: &str) {
 
 /// CONNECT IT HERE: the tokens are tried, then sealed on this node, which
 /// from now on is the one that sends. Taking it over from another node has to
-/// be said, since that one may be sending still.
-pub async fn connect(state: &AppState, id: &str, given: &Value, take_over: bool) -> Result<()> {
+/// be said, since that one may be sending still. New tokens of the same app
+/// change nothing else; those of another account or app start afresh, with
+/// nobody paired. Answers which it was, when something was connected before.
+pub async fn connect(
+    state: &AppState,
+    id: &str,
+    given: &Value,
+    take_over: bool,
+) -> Result<Option<String>> {
     let rt = runtime(state);
     let adapter = rt.adapter(id)?;
     let tokens = Tokens::check(adapter.tokens(), given)?;
@@ -512,12 +519,13 @@ pub async fn connect(state: &AppState, id: &str, given: &Value, take_over: bool)
         .map_err(|fault| anyhow!("{}", fault.why()))?;
     let st = state.clone();
     let (id, name) = (id.to_string(), crate::agents::node_name(state));
-    tokio::task::spawn_blocking(move || -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<Option<String>> {
         let _turn = rt.turn.lock().unwrap();
+        let before = st.store.channel(&id)?.filter(|c| !c.closed);
         save_tokens(&st, &id, &tokens)?;
         rt.pairing.lock().unwrap().remove(&id);
         let now = hearthloom_core::time::now_utc();
-        st.store.channel_claim(
+        let new = st.store.channel_claim(
             &owner(),
             &MessagingChannel {
                 id: id.clone(),
@@ -543,9 +551,41 @@ pub async fn connect(state: &AppState, id: &str, given: &Value, take_over: bool)
             },
         )?;
         changed(&st, &id);
-        Ok(())
+        Ok(before.map(|before| after_new_tokens(&before, &new)))
     })
     .await?
+}
+
+/// What new tokens left of what was connected before.
+fn after_new_tokens(before: &MessagingChannel, new: &MessagingChannel) -> String {
+    let now = &new.workspace_name;
+    if before.workspace != new.workspace {
+        format!(
+            "These tokens are for another workspace: {now}, not {}. Nothing of the old pairing or \
+             its settings is kept: pair it with you again.",
+            before.workspace_name
+        )
+    } else if before.bot != new.bot {
+        format!(
+            "These tokens are for another app in {now}. Nothing of the old pairing or its \
+             settings is kept: pair it with you again."
+        )
+    } else if new.person.is_none() {
+        "Connected again. Now pair it with you.".into()
+    } else {
+        "Connected again. Your pairing, places and settings are as they were.".into()
+    }
+}
+
+/// A call of the owner's own failed. Refused tokens are kept as the channel's
+/// problem at once, so the page can offer new ones.
+fn failed(state: &AppState, c: &MessagingChannel, fault: Fault) -> anyhow::Error {
+    if matches!(fault, Fault::Account(_)) {
+        if let Err(e) = deliver::tell(state, c, &fault, None) {
+            tracing::warn!("channel {}: {e:#}", c.id);
+        }
+    }
+    anyhow!("{}", fault.why())
 }
 
 /// Eight letters and digits none of which is taken for another.
@@ -641,8 +681,10 @@ async fn wait_for_code(
     let said = loop {
         tokio::select! {
             () = &mut deadline => return pairing_ended(&rt, &id, turn, "expired", None),
-            fault = &mut listening =>
-                return pairing_ended(&rt, &id, turn, "failed", Some(fault.why())),
+            fault = &mut listening => {
+                let why = failed(&state, &channel, fault).to_string();
+                return pairing_ended(&rt, &id, turn, "failed", Some(why));
+            }
             Some(m) = messages.recv() => {
                 if m.workspace != channel.workspace || m.person == channel.bot {
                     continue;
@@ -692,7 +734,7 @@ async fn bind(
     let audience = adapter
         .audience(tokens, &said.place)
         .await
-        .map_err(|f| anyhow!("{}", f.why()))?;
+        .map_err(|f| failed(state, seen, f))?;
     theirs_alone(&audience, &said.person, &seen.bot)?;
     let place = ChannelPlace {
         id: said.place.clone(),
@@ -896,7 +938,7 @@ pub async fn settings(state: &AppState, id: &str, given: &Value) -> Result<()> {
             let audience = adapter
                 .audience(&tokens, &place)
                 .await
-                .map_err(|f| anyhow!("{}", f.why()))?;
+                .map_err(|f| failed(state, &channel, f))?;
             theirs_alone(&audience, person, &channel.bot)?;
             to.push((
                 of,
@@ -941,7 +983,7 @@ pub async fn settings(state: &AppState, id: &str, given: &Value) -> Result<()> {
                     (None, None) => {}
                 }
             }
-            c.problem = None;
+            c.problem = c.problem.take().filter(|p| p.tokens);
             Ok(())
         },
     )?;
@@ -976,7 +1018,10 @@ pub fn act(state: &AppState, id: &str, what: &str) -> Result<()> {
         |c| {
             match what {
                 "pause" => c.paused = true,
-                "resume" => (c.paused, c.problem) = (false, None),
+                "resume" => {
+                    c.paused = false;
+                    c.problem = c.problem.take().filter(|p| p.tokens);
+                }
                 _ => {
                     c.unpair();
                     c.closed = what == "disconnect";
@@ -994,12 +1039,12 @@ pub fn act(state: &AppState, id: &str, what: &str) -> Result<()> {
 
 /// The private places it can be sent to besides the direct messages.
 pub async fn places(state: &AppState, id: &str) -> Result<Value> {
-    let (_, adapter, _) = known(state, id)?;
+    let (_, adapter, channel) = known(state, id)?;
     let tokens = need_tokens(state, adapter.name(), id)?;
     let found = adapter
         .places(&tokens)
         .await
-        .map_err(|f| anyhow!("{}", f.why()))?;
+        .map_err(|f| failed(state, &channel, f))?;
     Ok(
         json!({"places": found.iter().map(|p| json!({"id": p.id, "name": p.name}))
         .collect::<Vec<_>>(), "how": adapter.setup()["place"]}),
@@ -1022,7 +1067,7 @@ pub async fn test(state: &AppState, id: &str, agent: Option<&str>) -> Result<Val
     let audience = adapter
         .audience(&tokens, &place.id)
         .await
-        .map_err(|f| anyhow!("{}", f.why()))?;
+        .map_err(|f| failed(state, &channel, f))?;
     theirs_alone(&audience, person, &channel.bot)?;
     let message = Message {
         key: format!("hl_test_{}", uuid::Uuid::new_v4().simple()),
@@ -1033,7 +1078,7 @@ pub async fn test(state: &AppState, id: &str, agent: Option<&str>) -> Result<Val
     adapter
         .send(&tokens, &place.id, None, &message)
         .await
-        .map_err(|f| anyhow!("{}", f.why()))?;
+        .map_err(|f| failed(state, &channel, f))?;
     state
         .store
         .channel_works(id, &here(state), &place.id)
@@ -1186,7 +1231,7 @@ fn channel_view(state: &AppState, rt: &Runtime, c: &MessagingChannel, open: bool
     let problem = c
         .problem
         .as_ref()
-        .map(|p| json!({"why": p.why, "at": p.at, "only": only}));
+        .map(|p| json!({"why": p.why, "at": p.at, "only": only, "tokens": p.tokens}));
     Ok(json!({
         "id": c.id, "status": status, "mine": mine,
         "host": {"id": c.host, "name": c.host_name, "last_seen": last_seen},

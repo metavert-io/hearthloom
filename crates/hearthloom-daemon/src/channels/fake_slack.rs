@@ -65,6 +65,9 @@ pub struct World {
     sockets: BTreeMap<usize, UnboundedSender<Value>>,
     /// The tokens are refused.
     pub revoked: bool,
+    /// The workspace and the bot the tokens belong to.
+    pub team: String,
+    pub bot: String,
     /// Methods it refuses, each with its error.
     pub refuses: BTreeMap<String, String>,
     /// The most a page holds, whatever limit is asked (0: Slack's own most).
@@ -89,7 +92,11 @@ impl Fake {
             .await
             .unwrap();
         let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut world = World::default();
+        let mut world = World {
+            team: TEAM.into(),
+            bot: BOT_USER.into(),
+            ..Default::default()
+        };
         let two = |other: &[&str]| -> Vec<String> {
             [BOT_USER, OWNER]
                 .iter()
@@ -265,8 +272,13 @@ async fn method(
     let channel = arg("channel");
     match method.as_str() {
         "auth.test" => {
-            let who = json!({"ok": true, "team": "Hearth and Co", "team_id": TEAM,
-                "user_id": BOT_USER, "bot_id": "B0BOT", "url": "https://hearth.example/"});
+            let name = if w.team == TEAM {
+                "Hearth and Co"
+            } else {
+                "Harbour and Co"
+            };
+            let who = json!({"ok": true, "team": name, "team_id": w.team,
+                "user_id": w.bot, "bot_id": "B0BOT", "url": "https://hearth.example/"});
             ([("x-oauth-scopes", SCOPES)], Json(who)).into_response()
         }
         "apps.connections.open" => Json(json!({"ok": true, "url": fake.socket})).into_response(),
@@ -377,7 +389,8 @@ async fn look(State(fake): State<Fake>) -> Json<Value> {
 }
 
 /// `{direct: {person, text}}`, `{fail: "rate:2" | "status:500" | "swallow" |
-/// "error:<code>"}`, `{members: {channel, people}}`, `{revoked}`, `{say}`.
+/// "error:<code>"}`, `{members: {channel, people}}`, `{revoked}`, `{team}`,
+/// `{say}`.
 async fn control(State(fake): State<Fake>, Json(what): Json<Value>) -> Json<Value> {
     if what["direct"].is_object() {
         fake.direct(
@@ -406,6 +419,9 @@ async fn control(State(fake): State<Fake>, Json(what): Json<Value>) -> Json<Valu
     }
     if let Some(revoked) = what["revoked"].as_bool() {
         w.revoked = revoked;
+    }
+    if let Some(team) = what["team"].as_str() {
+        w.team = team.into();
     }
     Json(json!({"ok": true}))
 }

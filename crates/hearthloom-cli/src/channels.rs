@@ -16,7 +16,8 @@ pub enum Cmd {
     /// How to make the app and where its tokens are.
     Setup { channel: String },
     /// Connect on this node: it asks for the tokens, or reads them from
-    /// stdin, one a line. Again with new ones replaces them.
+    /// stdin, one a line. Again with new ones replaces them: those of the
+    /// same app keep the pairing and settings, others begin afresh.
     Connect {
         channel: String,
         /// Another node of yours has it and is gone: send from here instead.
@@ -182,6 +183,10 @@ fn lines(entry: &Value, agents: &Value) -> String {
         let only = s(problem, "only");
         let to = if only.is_empty() { "" } else { " to " };
         out.push_str(&format!("\n  not sending{to}{only}: {}", s(problem, "why")));
+        if problem["tokens"] == true && c["mine"] == true {
+            let id = s(entry, "id");
+            out.push_str(&format!("\n  new tokens: hearthloom channels connect {id}"));
+        }
     }
     if ["connected", "no_tokens"].contains(&s(c, "status")) {
         return out;
@@ -315,6 +320,9 @@ pub async fn run(client: &Client, cmd: Cmd, as_json: bool) -> Result<()> {
                 )
                 .await?;
             print(&view, Some(&channel), as_json)?;
+            if !as_json && !s(&view, "said").is_empty() {
+                println!("{}", s(&view, "said"));
+            }
             if !as_json && one(&view, &channel)?["channel"]["status"] == "connected" {
                 println!("next: hearthloom channels pair {channel}");
             }

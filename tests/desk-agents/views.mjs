@@ -277,6 +277,7 @@ assert.doesNotMatch(connections.connectionsSection({connections: [{...app, sees:
   assert.match(longRow, /Show all/);
   assert.match(longRow, /#\/search\/ep_1/);
   assert.doesNotMatch(longRow, /Whole message/);
+  assert.match(told.logRow({...line, only_open: "Not <here>"}), /class="meta">Not &lt;here&gt;</);
   assert.match(told.logRow({...line, moment: "note", message: "am_1"}), /data-message="am_1">Whole message/);
   const asks = {...line, moment: "needs_you", label: "Needs you", waiting: true};
   assert.match(told.logRow(asks), /href="#\/agents\/decisions">Decide/);
@@ -388,6 +389,15 @@ assert.deepEqual([saved.sent.length, saved.said], [0, "Nothing changed."]);
   const partly = card({ ...paired, problem: { why: "1 other person is in #x", only: "#x <i>" } });
   assert.match(partly, /Partly on<[^]*To your direct messages[^]*Not sending to #x &lt;i&gt;: 1 other person/, "one place, the rest going on");
   assert.match(card({ ...paired, status: "paused" }), /data-do="resume"/);
+  // refused tokens: one way on, which opens the token step
+  const refused = { ...paired, problem: { why: "Chat refuses them", tokens: true } };
+  assert.match(card(refused), /Not sending: Chat refuses them[^]*data-do="again">Connect again</);
+  assert.match(card(refused), /class="chan-acts" hidden/);
+  assert.doesNotMatch(card(refused), /type="password"/);
+  assert.match(card(refused, { again: true }), /type="password"[^]*pairing, places and settings stay/);
+  assert.doesNotMatch(card(refused, { again: true }, { ...view, vault_open: false }), /type="password"/);
+  assert.match(card({ ...refused, status: "connected" }), /data-do="again"/, "before pairing too");
+  assert.doesNotMatch(card({ ...paired, problem: { why: "Chat is away" } }), /data-do="again"/);
   // quiet hours keep the zone they were saved in, and say it; only changed hours are in this browser's
   const quiet = card({ ...paired, quiet: { from: "22:00", to: "07:00", tz: "Europe/Paris" } });
   assert.match(quiet, /data-from="22:00" data-to="07:00" data-tz="Europe\/Paris"[^]*Europe\/Paris time/);

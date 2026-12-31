@@ -84,9 +84,9 @@ wasn't sent and why.
 |---|---|
 | The node is off, or Slack can't be reached | Messages wait up to 24 hours. They are tried again by themselves. |
 | Slack says to slow down | Hearthloom waits as long as Slack asks. |
-| The connection broke while sending | Hearthloom looks in Slack for the message before it sends it again. If Slack doesn't show one that did arrive, you may get it twice. If Slack doesn't let it look, it isn't sent again, and after 24 hours the page says that it isn't known whether it arrived. |
+| The connection broke while sending | Hearthloom looks in Slack for the message before it sends it again. If Slack doesn't show one that did arrive, you may get it twice. If Slack doesn't let it look, it isn't sent again, and after 23 hours the page says that it isn't known whether it arrived. Later messages about the same job wait until then; the others go on. |
 | One message, or one place, fails | It is tried again on its own. Your other messages go on. |
-| Slack no longer takes the tokens | It stops and says so. Connect again with new ones. |
+| Slack no longer takes the tokens | It stops and says so. Press **Connect again** on the Slack card, or run `hearthloom channels connect slack`, and enter new ones. With the same app, your pairing, places and settings stay. Tokens of another app or workspace begin afresh: you pair it again. |
 | Someone joined the private channel | Nothing is sent there until they leave or you choose another place. You can always change the settings to show less. |
 
 **Pause** sends nothing until you resume; what comes meanwhile stays in

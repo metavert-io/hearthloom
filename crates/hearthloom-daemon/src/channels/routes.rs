@@ -66,10 +66,12 @@ async fn connect(
     Json(body): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
     may_change(&state, &auth)?;
-    super::connect(&state, &id, &body["tokens"], body["take_over"] == true)
+    let said = super::connect(&state, &id, &body["tokens"], body["take_over"] == true)
         .await
         .map_err(wrong)?;
-    now(state).await
+    let mut view = now(state).await?;
+    view["said"] = json!(said);
+    Ok(view)
 }
 
 async fn pair(
