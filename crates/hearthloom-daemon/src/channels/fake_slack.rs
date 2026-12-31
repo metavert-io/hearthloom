@@ -244,7 +244,8 @@ async fn method(
     {
         serde_json::from_str(&body).unwrap_or_default()
     } else {
-        let form: BTreeMap<String, String> = serde_urlencoded::from_str(&body).unwrap_or_default();
+        let form = reqwest::Url::parse(&format!("http://form/?{body}")).unwrap();
+        let form: BTreeMap<String, String> = form.query_pairs().into_owned().collect();
         json!(form)
     };
     let arg = |k: &str| args[k].as_str().unwrap_or("").to_string();
@@ -412,7 +413,10 @@ async fn control(State(fake): State<Fake>, Json(what): Json<Value>) -> Json<Valu
         });
     }
     if let Some(id) = what["members"]["channel"].as_str() {
-        let people = serde_json::from_value(what["members"]["people"].clone()).unwrap_or_default();
+        let people = what["members"]["people"].as_array().into_iter().flatten();
+        let people = people
+            .filter_map(|p| Some(p.as_str()?.to_string()))
+            .collect();
         if let Some(c) = w.channels.get_mut(id) {
             c.1 = people;
         }
