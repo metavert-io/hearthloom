@@ -483,6 +483,10 @@ has the details.
   on the Desk. An order can also be kept as a **procedure**: a script from
   the agent's git repository that runs on schedule with no model call,
   always the exact commit you approved.
+- **What they tell you.** Agents → Messages says when a run finished,
+  didn't finish or needs you, with the start of its report. On each agent's
+  page you choose how it communicates: how much detail, which moments, and
+  what to always include.
 - **Messages and boards.** Agents never talk to each other directly. Each
   one gets the same small tool set (`inbox`, `send`, `board`). A message's
   sender is named by the server, it goes only to someone on the sender's

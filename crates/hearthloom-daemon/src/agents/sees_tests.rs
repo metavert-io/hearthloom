@@ -468,6 +468,11 @@ async fn test_status_only_shows_no_report() {
     assert_eq!(one["isError"], false, "{one}");
     assert!(one.to_string().contains("finished"), "{one}");
     assert!(!one.to_string().contains("compost"), "{one}");
+    // nor in what its agent told the owner
+    let message = format!("al_{done}_end");
+    let one = w.tool(&key, "fetch", json!({"id": message})).await;
+    assert!(one.to_string().contains("Finished: Check"), "{one}");
+    assert!(!one.to_string().contains("compost"), "{one}");
     let saved = w.tool(&key, "search", json!({"query": "compost"})).await;
     assert!(!saved.to_string().contains("two bags"), "{saved}");
     let told = w
@@ -478,8 +483,10 @@ async fn test_status_only_shows_no_report() {
         )
         .await;
     assert_eq!(told.0, StatusCode::OK);
-    let one = w.tool(&key, "fetch", json!({"id": done})).await;
-    assert!(one.to_string().contains("two bags of compost"), "{one}");
+    for id in [done, &message] {
+        let one = w.tool(&key, "fetch", json!({ "id": id })).await;
+        assert!(one.to_string().contains("two bags of compost"), "{one}");
+    }
 }
 
 /// COMPARTMENTS APPLY INSIDE EACH KIND: one that reads work sees no

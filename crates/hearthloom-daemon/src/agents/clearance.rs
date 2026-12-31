@@ -929,6 +929,19 @@ pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> V
                     }
                 }
             }
+            // what agents told the owner: each line's own labels, read again
+            // below; one no longer kept can't be told
+            "messages" => {
+                for id in super::agent_log::shown_ids(result) {
+                    match state.store.agent_log_entry(&id) {
+                        Ok(Some(row)) => carried.extend(row.labels),
+                        _ => other.push(ContentLabel::unlabeled(
+                            "an agent's message no longer kept",
+                            locked,
+                        )),
+                    }
+                }
+            }
             "board" => {
                 for id in super::coordinator::shown_entry_ids(result) {
                     match state.store.board_entry(&id) {

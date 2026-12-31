@@ -2494,3 +2494,29 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
   .home-task .handoff { min-height: 32px; }
 }
 .stuck-line { margin: var(--s2) 0 0; }
+
+/* what agents told you, and how each communicates (messages.js) */
+.log-filters { display: flex; flex-wrap: wrap; gap: var(--s2); margin: 0 0 var(--s3); }
+.log-filters select, .comms-row select { min-height: 44px; font-size: 16px; max-width: 100%; }
+.log-line { padding: var(--s3) 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.log-line p { margin: 0; }
+.log-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px var(--s2); }
+.log-head a { color: var(--ink); font-weight: 600; }
+.log-line .log-about { margin-top: 6px; color: var(--ink); }
+.log-line .log-text { margin-top: 6px; color: var(--ink-mute); line-height: 1.5; }
+.log-line p.log-text, .log-line .log-text > div { white-space: pre-wrap; }
+.log-text > summary { cursor: pointer; }
+.log-text[open] > summary { font-size: 0; }
+.log-text[open] > summary::after { content: "Show less"; font-size: 14px; }
+.log-more { color: var(--accent); white-space: nowrap; }
+.log-line mark.unseen { background: var(--chart-3, #d9a441); color: #000; border-radius: 2px; padding: 0 1px; }
+/* one line, however long: the page it opens has the rest */
+.log-newest a { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; overflow: hidden; overflow-wrap: anywhere; }
+.agent-comms { margin: 0 0 var(--s4); padding: var(--s2) 0; }
+.agent-comms > summary, .agent-inbox > summary { min-height: 44px; display: list-item; align-content: center; cursor: pointer; }
+.agent-inbox { margin-top: var(--s4); border-top: 1px solid var(--line); }
+.comms-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); min-height: 44px; margin: 0; padding: 8px 0; border: 0; color: var(--ink); }
+.comms-row legend { float: left; padding: 0; }
+.comms-row label { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; }
+.comms-note { display: block; }
+.comms-note textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 6px; font: 400 16px/1.4 var(--font-body); }

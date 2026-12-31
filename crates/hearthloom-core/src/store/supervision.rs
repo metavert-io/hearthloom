@@ -235,6 +235,7 @@ fn end_open_tasks(
             continue;
         }
         super::journal_row(conn, actor, "agent_task", "agent_tasks", &id, "update")?;
+        super::agent_log::log_task(conn, actor, &id, &status)?;
         let waiting: Vec<(String, String)> = {
             let mut stmt = conn.prepare(
                 "SELECT id, updated_at FROM agent_approvals

@@ -18,6 +18,7 @@
 //!   one for itself, for another agent, or as a proposal to the owner. On
 //!   what the owner gave it, `start`, `done` and `not_done` are for a
 //!   connected app; an agent Hearthloom runs has finished when its run ends.
+//!   `tell` keeps a message for the owner (agents/agent_log.rs).
 //!   This needs no grant and shows nothing of the owner's list.
 
 use anyhow::{anyhow, bail, Result};
@@ -25,7 +26,7 @@ use hearthloom_core::store::is_agent_todo;
 use serde_json::{json, Value};
 
 use crate::agents::clearance::{KeyAccess, KeyReads};
-use crate::agents::{handoff, own_tasks};
+use crate::agents::{agent_log, handoff, own_tasks};
 use crate::http::AuthInfo;
 use crate::AppState;
 
@@ -54,7 +55,7 @@ impl Caller {
             Caller::Owner => &["list", "get", "add", "done", "give", "take_back"],
             Caller::Key { write: true } => &["list", "get", "add", "done"],
             Caller::Key { write: false } => &["list", "get"],
-            Caller::Agent(_) => &["list", "get", "add", "start", "done", "not_done"],
+            Caller::Agent(_) => &["list", "get", "add", "start", "done", "not_done", "tell"],
             Caller::Nobody => &[],
         }
     }
@@ -112,7 +113,7 @@ fn mode(args: &Value) -> &str {
 pub fn definitions(caller: &Caller) -> Vec<Value> {
     let mut fields = json!({
         "mode": {"type": "string", "enum": caller.modes(), "description": "list (default)"},
-        "id": {"type": "string", "description": "The to-do's id, as list gives it (every mode but list and add)"},
+        "id": {"type": "string", "description": "The to-do's id, as list gives it (every mode but list and add; optional with tell)"},
     });
     let mut field = |name: &str, kind: &str, what: &str| {
         fields[name] = json!({"type": kind, "description": what});
@@ -125,7 +126,11 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                 "string",
                 "done: what you did. not_done: what is missing, or why you can't",
             );
-            field("text", "string", "add: the task, in plain words");
+            field(
+                "text",
+                "string",
+                "add: the task, in plain words. tell: what the owner should know, in a sentence or two",
+            );
             field(
                 "done_when",
                 "string",
@@ -136,7 +141,7 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                 "string",
                 "add: who it is for. Yourself when left out; another agent on your talk list (name or id); or \"owner\", to propose it to them",
             );
-            "What the owner gave you to do, and the tasks agents make. \"list\" (default) shows your open to-dos (`to_do`: the owner's words, what done means and who decides it) and the tasks you made or another agent gave you (`own`: read one with \"get\"). \"add\" makes a task: for yourself, a note of what is left for a later run, which starts nothing; for another agent, work that usually waits for the owner's OK; for the owner, a proposal they may take or dismiss. Add few: there is a limit on how many are open and made in a day. Mark yours \"done\" as soon as what done means is so, or \"not_done\" if you can't or it no longer matters. If the owner connected you as an app: \"start\" says you are on it, \"done\" says you finished (it closes the to-do, or asks the owner to check, as they chose), \"not_done\" hands it back. If Hearthloom runs you, your to-do is finished when your run ends: begin your final answer with DONE or NOT DONE."
+            "What the owner gave you to do, and the tasks agents make. \"list\" (default) shows your open to-dos (`to_do`: the owner's words, what done means and who decides it) and the tasks you made or another agent gave you (`own`: read one with \"get\"). \"add\" makes a task: for yourself, a note of what is left for a later run, which starts nothing; for another agent, work that usually waits for the owner's OK; for the owner, a proposal they may take or dismiss. Add few: there is a limit on how many are open and made in a day. Mark yours \"done\" as soon as what done means is so, or \"not_done\" if you can't or it no longer matters. \"tell\" keeps a short message for the owner while you work, when something can't wait for your final answer (which they get anyway, with when you started and finished): use it rarely, there is a limit for each run and each day, and nothing is sent anywhere. If the owner connected you as an app: \"start\" says you are on it, \"done\" says you finished (it closes the to-do, or asks the owner to check, as they chose), \"not_done\" hands it back. If Hearthloom runs you, your to-do is finished when your run ends: begin your final answer with DONE or NOT DONE."
         }
         _ => {
             if caller.modes().contains(&"add") {
@@ -324,6 +329,10 @@ fn for_agent(
     if mode == "add" {
         let (what, when) = (text(args, "text")?, optional(args, "done_when"));
         return own_tasks::add(state, &agent()?, what, when, optional(args, "to"));
+    }
+    if mode == "tell" {
+        let what = text(args, "text")?;
+        return agent_log::tell(state, &agent()?, what, optional(args, "id"));
     }
     let task = text(args, "id")?;
     if is_agent_todo(task) {

@@ -6,6 +6,7 @@
 //! append-only `mutations` log with actor identity and an idempotency
 //! key; the change feed is a cursor over that log.
 
+mod agent_log;
 mod agents;
 mod api_keys;
 mod ask;
@@ -73,6 +74,11 @@ mod trace;
 mod vectors;
 mod verdicts;
 
+pub use agent_log::{
+    log_cutoff, says_done, AgentLogRow, AppReport, Comms, LogFilter, NewTell, COMMS_DETAIL,
+    COMMS_MOMENTS, COMMS_NOTE_CHARS, LOG_KEEP_DAYS, LOG_MOMENTS, LOG_NOTE, TELLS_A_DAY,
+    TELLS_A_RUN, TELL_CHARS,
+};
 pub use agents::{
     decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, Policy, TaskStart,
     ACTION_CLASSES, BRIDGE_KEY, CHAIN_CLAIMED, ENVELOPE_KEY, HARNESSES, MAX_BRIEF_LABELS,
@@ -502,7 +508,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 87;
+const SCHEMA_VERSION: i64 = 88;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3367,6 +3373,50 @@ impl Store {
                 &[
                     ("governance", "sees", "TEXT"),
                     ("governance", "sees_at", "TEXT"),
+                ],
+            )?;
+        }
+        if version < 88 {
+            // v88: `agent_log` — what agents tell the owner, a line per
+            // moment of their work, and `governance.comms`, how each is
+            // asked to communicate, under its own stamp `comms_at`
+            // (store/agent_log.rs). On a leg of its own, paged by a relay
+            // stamp; a node without the table skips it.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_log (
+                     id TEXT PRIMARY KEY,
+                     at TEXT NOT NULL,
+                     agent TEXT NOT NULL,
+                     agent_name TEXT NOT NULL DEFAULT '',
+                     task TEXT,
+                     todo TEXT,
+                     moment TEXT NOT NULL,
+                     about TEXT NOT NULL DEFAULT '',
+                     text TEXT NOT NULL DEFAULT '',
+                     labels TEXT NOT NULL DEFAULT '[]',
+                     sensitive INTEGER NOT NULL DEFAULT 0,
+                     delivery TEXT NOT NULL DEFAULT '[]',
+                     thread TEXT NOT NULL DEFAULT '',
+                     ref TEXT,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_agent_log_at ON agent_log(at);
+                 CREATE INDEX IF NOT EXISTS idx_agent_log_agent ON agent_log(agent, at);",
+            )?;
+            // not in RELAY_STAMPED, as for `agent_messages` (v79)
+            let stamped: bool = conn.query_row(
+                "SELECT COUNT(*) > 0 FROM pragma_table_info('agent_log') WHERE name = 'synced_at'",
+                [],
+                |r| r.get(0),
+            )?;
+            if !stamped {
+                conn.execute_batch(&relay_stamp_sql("agent_log", "synced_at", "updated_at", ""))?;
+            }
+            add_missing_columns(
+                &conn,
+                &[
+                    ("governance", "comms", "TEXT"),
+                    ("governance", "comms_at", "TEXT"),
                 ],
             )?;
         }

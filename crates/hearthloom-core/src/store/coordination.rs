@@ -633,6 +633,7 @@ impl Store {
             [&id],
             row_to_message,
         )?;
+        super::agent_log::log_message(&conn, actor, &row)?;
         conn.commit()?;
         Ok(row)
     }
@@ -755,7 +756,8 @@ impl Store {
         send: bool,
         reason: Option<&str>,
     ) -> Result<MessageRow> {
-        let conn = self.lock();
+        let mut conn = self.lock();
+        let conn = conn.transaction()?;
         let now = now_utc();
         let status = if send { "sent" } else { "refused" };
         let changed = conn.execute(
@@ -773,12 +775,14 @@ impl Store {
             &format!("message_decided:{id}"),
             &json!({"id": id, "status": status, "reason": reason}),
         )?;
-        conn.query_row(
+        let row = conn.query_row(
             &format!("SELECT {MESSAGE_COLS} FROM agent_messages WHERE id = ?1"),
             [id],
             row_to_message,
-        )
-        .map_err(Into::into)
+        )?;
+        super::agent_log::log_message(&conn, actor, &row)?;
+        conn.commit()?;
+        Ok(row)
     }
 
     /// The messages leg's page: rows past `since` (relay stamp), up to the

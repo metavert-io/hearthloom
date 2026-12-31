@@ -228,6 +228,7 @@ pub const TABLE_KINDS: &[(TableKind, &[&str])] = &[
         &[
             "agent_approvals",
             "agent_directory",
+            "agent_log",
             "agent_tasks",
             "agents",
             "nodes",

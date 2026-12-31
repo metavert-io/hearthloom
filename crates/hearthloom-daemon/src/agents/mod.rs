@@ -22,6 +22,9 @@
 pub mod acp;
 #[cfg(test)]
 mod acp_tests;
+pub mod agent_log;
+#[cfg(test)]
+mod agent_log_tests;
 pub mod chain;
 #[cfg(test)]
 mod charter_tests;
@@ -2789,6 +2792,8 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let task = clearance::brief_at_dispatch(&state, &agent, &task);
     // the messages waiting in its inbox, as references (coordination.rs)
     let task = coordination::with_inbox(&state, &agent, task);
+    // how the owner wants its report written (agent_log.rs)
+    let task = agent_log::with_comms(&state, &agent, task);
     // a waiting note goes once the task runs
     let clear = task
         .error
@@ -3529,10 +3534,15 @@ fn carried_governance(state: &AppState, agent_id: &str) -> Result<Value> {
         Ok(Some((raw, at))) => (json!(raw), json!(at)),
         _ => (Value::Null, Value::Null),
     };
+    let (comms, comms_at) = match state.store.agent_comms_stored(agent_id) {
+        Ok(Some((raw, at))) => (json!(raw), json!(at)),
+        _ => (Value::Null, Value::Null),
+    };
     Ok(json!({"clearance": clearance, "clearance_at": clearance_at,
               "charter": charter, "charter_at": charter_at,
               "stop": stop, "stop_at": stop_at,
-              "sees": sees, "sees_at": sees_at}))
+              "sees": sees, "sees_at": sees_at,
+              "comms": comms, "comms_at": comms_at}))
 }
 
 /// A stored text a bundle carries (`key`), with its stamp (`key_at`; one
@@ -3636,6 +3646,12 @@ fn install(state: &AppState, bundle: &Value, agent: AgentRow) -> Result<AgentRow
     // doesn't carry stays undecided, so off
     if let Some((raw, at)) = carried(bundle, "sees") {
         state.store.agent_sees_adopt(&actor, &agent.id, &raw, &at)?;
+    }
+    // how it communicates (v88)
+    if let Some((raw, at)) = carried(bundle, "comms") {
+        state
+            .store
+            .agent_comms_adopt(&actor, &agent.id, &raw, &at)?;
     }
     // and its stop (v80), by the stop's own rule (a tie to the stop): a
     // stopped agent lands stopped — its key refused at the door, nothing of

@@ -1431,6 +1431,10 @@ reader ──inbox / board──▶ labels read again ─▶ flow_check ─▶ s
                                                       reaches only the board's readers)
 ```
 
+- **What agents tell the owner** (`agent_log`, v88): a line per moment of a
+  run, written by the transaction that changes its status, plus an agent's
+  own capped notes. It syncs on `/v1/sync/agent_log` (LWW by `updated_at`,
+  relay stamp), is deleted by age on every node alike, and is sent nowhere.
 - **Messages** (`agent_messages`): a server-named sender (`agent:<id>`,
   `owner`, `system:<what>`), one recipient (an agent or `owner`), a thread,
   a bounded body, the labels it carries, sent/held/refused (with why), read

@@ -1681,7 +1681,9 @@ mod tests {
         );
         assert_eq!(
             modes(Some(hands.clone())).await,
-            Some(json!(["list", "get", "add", "start", "done", "not_done"]))
+            Some(json!([
+                "list", "get", "add", "start", "done", "not_done", "tell"
+            ]))
         );
         let refused = call(&state, Some(&none), "tasks", json!({})).await;
         assert!(refused.unwrap_err().contains("unknown tool"));

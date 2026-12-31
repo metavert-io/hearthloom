@@ -21,7 +21,10 @@
 //!   came from or of its report, and by every content label it carries
 //!   (`flow_check`); a source only when it is named. What has no area this
 //!   build can tell is not shown.
-//! - Another agent's messages, its brief, its approvals' contents and what
+//! - What agents told the owner (`messages`) shows as their jobs do: the
+//!   moment to one that sees agents, the words only where its jobs' reports
+//!   show, and of an approval or a message in the inbox never the words.
+//! - Another agent's messages to agents, its brief, its approvals' contents and what
 //!   it may do are shown by no look.
 //! - Raw SQL and a source's numbers (`vquery`) are not looks.
 
@@ -78,6 +81,12 @@ pub const LOOKS: &[Look] = &[
         usage: "agents {} which agents they have, where each runs and what it is on",
     },
     Look {
+        handle: "messages",
+        kind: "agents",
+        usage: "messages {agent?, moment?: started|finished|didnt_finish|needs_you|note} what \
+                agents told the person, newest first; messages {id} one (al_…)",
+    },
+    Look {
         handle: "jobs",
         kind: "agents",
         usage: "jobs {agent?, state?: going|waiting|finished|failed} what agents were given and \
@@ -112,7 +121,12 @@ pub fn look_in(
     let mut all: Option<Found> = None;
     // jobs before the agents that have them
     for l in LOOKS.iter().rev().filter(|l| l.kind == kind) {
-        let found = look(state, access, l.handle, &json!({"query": query}))?;
+        let mut args = json!({"query": query});
+        // the rest of an agent's messages say what its jobs do, beside them
+        if l.handle == "messages" {
+            args["moment"] = json!(hearthloom_core::store::LOG_NOTE);
+        }
+        let found = look(state, access, l.handle, &args)?;
         match &mut all {
             None => all = Some(found),
             Some(all) => {
@@ -131,6 +145,7 @@ pub fn by_id(id: &str) -> Option<&'static Look> {
         "nt" => "notes",
         "tk" | "in" => "tasks",
         "at" => "jobs",
+        "al" => "messages",
         "or" => "origin",
         _ => return None,
     };
@@ -496,6 +511,7 @@ pub fn look(
         "tasks" => tasks(state, access, args),
         "agents" => agents(state, args),
         "jobs" => jobs_of(state, access, args),
+        "messages" => messages(state, access, args),
         "origin" => origin(state, access, args),
         "usage" => usage(state, args),
         _ => Err(anyhow!("there is no lookup {handle:?}")),
@@ -906,6 +922,98 @@ fn jobs_of(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> 
     }
     ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     found.items = ranked.into_iter().take(MOST).map(|(_, i)| i).collect();
+    found.labels.dedup();
+    Ok(found)
+}
+
+/// What agents told the owner. A line about a job shows as much of it as the
+/// job itself would (`job_words`); one about none, by the area of its to-do.
+fn messages(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
+    const MOST: usize = 25;
+    let one = arg(args, "id");
+    let words = words_in(args);
+    let rows = match one {
+        Some(id) => state.store.agent_log_entry(id)?.into_iter().collect(),
+        None => {
+            let which = super::agent_log::filter_of(state, args)?;
+            state.store.agent_log(&which, false, 200, 0)?
+        }
+    };
+    let hosts = Hosts::default();
+    let agents = jobs::agents_by_id(state);
+    let areas = Areas::read(state)?;
+    let mut found = Found {
+        note: jobs::freshness(state, true),
+        ..Default::default()
+    };
+    for row in rows {
+        // the vault's never show here, whoever's is open
+        if row.sensitive || state.store.agent_log_put_away(&row)? {
+            continue;
+        }
+        let own = access.agent.as_deref() == Some(row.agent.as_str());
+        let (about, report) = match &row.task {
+            Some(task) => match state.store.agent_task(task)? {
+                Some(task) => {
+                    let job = Job::of(state, &hosts, &agents, task)?;
+                    job_words(state, access, &areas, &job)?
+                }
+                None => (own, own),
+            },
+            None => {
+                let area = match &row.todo {
+                    Some(todo) => state.store.task(todo)?.map(|t| t.scope),
+                    None => None,
+                };
+                let within = own || in_areas(access, area.as_deref());
+                (
+                    within,
+                    within && (own || access.live.sees.reaches("agents", "reports")),
+                )
+            }
+        };
+        let text = own || (report && row.of.is_none() && flows(state, access, &row.labels)?);
+        // whom it writes to stays between them
+        let inbox = row.of.as_deref().is_some_and(|of| of.starts_with("am_"));
+        let title = if about && !inbox && !row.about.is_empty() {
+            format!(
+                "{}: {}",
+                super::agent_log::moment_label(&row.moment),
+                line(&row.about, 160)
+            )
+        } else {
+            super::agent_log::moment_label(&row.moment).to_string()
+        };
+        let mut says = format!("{} told the owner", line(&row.agent_name, 60));
+        if text && !row.text.is_empty() {
+            says.push_str(&format!(
+                " (its words, not checked): {}",
+                if one.is_some() {
+                    row.text.clone()
+                } else {
+                    line(&row.text, 300)
+                }
+            ));
+        }
+        if !words.is_empty() && hits(&words, &format!("{title} {says}")) == 0 {
+            continue;
+        }
+        if text || about {
+            found.labels.extend(row.labels);
+        }
+        found.items.push(Item {
+            id: row.id,
+            title,
+            text: says,
+            at: Some(row.at),
+        });
+        if found.items.len() == MOST {
+            break;
+        }
+    }
+    if one.is_some() && found.items.is_empty() {
+        return Err(anyhow!("no message with that id"));
+    }
     found.labels.dedup();
     Ok(found)
 }

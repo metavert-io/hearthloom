@@ -1296,7 +1296,7 @@ pub fn tend(state: &AppState) -> Result<(usize, usize)> {
     let trimmed = state
         .store
         .messages_trim(&Actor::new("system:coordination"), &before)?;
-    let forgotten = super::own_tasks::trim(state)?;
+    let forgotten = super::own_tasks::trim(state)? + super::agent_log::trim(state)?;
     if filed > 0 || trimmed > 0 || forgotten > 0 {
         crate::bus::touch(state, "operational.changed");
     }

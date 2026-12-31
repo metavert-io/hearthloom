@@ -103,32 +103,11 @@ fn clip(text: &str, most: usize) -> String {
     text.trim().chars().take(most).collect()
 }
 
-/// The word an agent's answer begins with: DONE, NOT DONE, or neither (a
-/// question, nothing at all), however it dressed it.
-pub(super) fn says(result: Option<&str>) -> Option<bool> {
-    let words: String = result
-        .unwrap_or("")
-        .trim_start_matches(|c: char| !c.is_alphanumeric())
-        .chars()
-        .take(12)
-        .collect();
-    let words = words.to_uppercase();
-    let begins = |w: &str| {
-        words
-            .strip_prefix(w)
-            .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
-    };
-    if begins("NOT DONE") {
-        return Some(false);
-    }
-    begins("DONE").then_some(true)
-}
-
 /// What a run that ended well comes to: a word the Desk shows, or — on whose
 /// word — that the to-do is done (`said` | `checked` | `you`). A run that said
 /// neither DONE nor NOT DONE closes nothing by itself: the owner looks.
 fn outcome(state: &AppState, kept: &Value, job: &AgentTaskRow) -> Result<Outcome> {
-    let said = says(job.result.as_deref());
+    let said = hearthloom_core::store::says_done(job.result.as_deref());
     if said == Some(false) {
         return Ok(Outcome::Stands("not_done"));
     }
@@ -823,6 +802,7 @@ pub fn report(
     if mode == "start" {
         kept["state"] = json!("picked_up");
         keep(state, &by, id, &kept)?;
+        super::agent_log::app_reported(state, agent, &todo, "started", "")?;
         return Ok(json!({"id": id, "state": "picked_up"}));
     }
     if result.is_empty() {
@@ -837,6 +817,12 @@ pub fn report(
     };
     kept["state"] = json!(word);
     keep(state, &by, id, &kept)?;
+    let moment = if word == "not_done" {
+        "didnt_finish"
+    } else {
+        "finished"
+    };
+    super::agent_log::app_reported(state, agent, &todo, moment, &result)?;
     if word == "done" {
         let todo = HandedOver {
             handoff: kept,

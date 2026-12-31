@@ -31,6 +31,17 @@ pin release tags, never a branch.
   may propose work for one of your agents; it always waits for you, whatever
   that agent may do by itself. In the shell: `hearthloom quarantine todo`.
   Schema v87: `governance.sees`.
+- **Messages from your agents**, on Agents → Messages and each agent's page:
+  when a run finished, didn't finish or needs you, with the start of its
+  report. Hearthloom notes these itself, once each; an agent can add a short
+  note of its own while it works. Filter by agent and moment; the newest is on
+  the agent's card. Kept 30 days, and nothing is sent anywhere. In the shell:
+  `hearthloom agents messages`.
+- **How an agent communicates**, on its Messages tab: how much detail, which
+  moments to tell you of, and a note on style and what to always include. Its
+  reports follow it from the next run; it never allows the agent anything. In
+  the shell: `hearthloom agents communicates`. Schema v88: `agent_log`,
+  `governance.comms`.
 
 ### Changed
 - "Everything but the vault" means it. A connected app or agent set to it can

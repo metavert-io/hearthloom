@@ -13,6 +13,7 @@ mod coordinate;
 mod embers;
 mod eval;
 mod mail;
+mod messages;
 mod mine;
 mod ops;
 mod orders;
@@ -1080,6 +1081,20 @@ enum AgentsCmd {
     /// The newest few things of each kind an agent would get now (needs the
     /// vault unlocked).
     Preview { agent: String },
+    /// What your agents told you, newest first: when a run finished, didn't
+    /// finish or needs you, and what an agent added itself. Works without
+    /// the vault, leaving out what is in it. (Messages between agents:
+    /// `hearthloom inbox`.)
+    Messages(messages::Which),
+    /// How an agent communicates: how much detail, which moments you're told
+    /// of, and your note on style and what to always include. Its reports
+    /// follow it; it never allows the agent anything. Needs the vault
+    /// unlocked.
+    Communicates {
+        agent: String,
+        #[command(flatten)]
+        change: messages::Comms,
+    },
     /// What each agent is for: role, strengths, a monthly budget, the
     /// commands that count as reading (Claude Code), and whether Ask may
     /// use it. With no agent, lists every agent's. Needs the vault
@@ -2991,6 +3006,18 @@ async fn main() -> Result<()> {
         } => {
             let client = Client::with_url(home, url.clone())?;
             sees::preview(&client, &agent, as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Messages(which),
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            messages::list(&client, &which, as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Communicates { agent, change },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            messages::comms(&client, &agent, &change, as_json).await?;
         }
         Cmd::Agents {
             command:

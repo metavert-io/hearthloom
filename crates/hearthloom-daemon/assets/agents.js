@@ -11,6 +11,7 @@
 import { decisions, decisionLine, ownerChecks, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { connectionsSection, wireConnections } from "/assets/connections.js";
 import { seesSection, wireSees } from "/assets/sees.js";
+import { commsSection, logSection, newestLine, wireComms, wireLog } from "/assets/messages.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -311,6 +312,7 @@ function rosterCard(a) {
     <dl class="roster-facts">
       <dt>Role</dt><dd>${esc(a.charter ? preview(a.charter.role || orders.map((o) => o.name).join("; ") || "No role set", 100) : "Unlock the vault to see setup")}</dd>
       <dt>Last result</dt><dd>${a.last_report ? `<a href="${esc(a.last_report.link)}">${esc(preview(a.last_report.title, 85))}</a>` : "No report yet"}</dd>
+      ${newestLine(a.id, a.newest_message)}
       <dt>Next</dt><dd>${a.connected_app ? "Never run by Hearthloom" : next ? esc(localTime(next)) : orders.length && orders.every((o) => !o.enabled) ? "Schedules paused" : "No timed run"}</dd>
       <dt>Host</dt><dd>${esc(a.host?.node || "Unknown host")} · ${LIVE[!!a.host?.live]}</dd>
     </dl>
@@ -409,13 +411,16 @@ function paint() {
       <a class="section-link" href="#/notes">All boards in Notes</a>
       <h3>Checks to answer</h3>
       ${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard(true) || `<p class="meta">No checks waiting.</p>`}`;
+  } else if (part === "messages") {
+    // what agents told you shows without the vault (the server leaves out what is in it)
+    content = logSection("", d.roster?.agents || []) + (d.locked ? "" : `<details class="agent-inbox"><summary>Between your agents and you${
+      d.unread ? ` <span class="zone-tag tag-now">${Number(d.unread)} unread</span>` : ""}</summary>${
+      failed("messages") ? `<div data-load-error="messages"></div>` : messagesCard()}</details>`);
   } else if (d.locked && agentViews.some(([key]) => key === part)) {
     content = restricted;
   } else if (part === "schedules") {
     content = failed("schedules") ? `<div data-load-error="schedules"></div>` : `<p class="meta">Work an agent does on a schedule or trigger, under its own access and rules.</p>` + (agents.filter((a) => !harnessOf(a.harness).connected_app)
       .map((a) => `<h2 class="section-title">${esc(a.name)}</h2>${ordersSection(a)}`).join("") || `<p>No agents with schedules.</p>`);
-  } else if (part === "messages") {
-    content = failed("messages") ? `<div data-load-error="messages"></div>` : messagesCard();
   } else if (part === "runs") {
     content = `${activity()}<h2 class="section-title">Checks</h2>${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard()}`;
   } else if (part === "recipes") {
@@ -433,13 +438,14 @@ function paint() {
     const a = (d.roster?.agents || []).find((a) => a.id === part);
     const entry = (d.agents || []).find((e) => e.agent.id === part);
     ui.openAgent = part;
-    const tabs = [["work", "Overview"], ["results", "Results"], ["access", "Access & rules"], ["setup", "Setup"]];
+    const tabs = [["work", "Overview"], ["results", "Results"], ["messages", "Messages"], ["access", "Access & rules"], ["setup", "Setup"]];
     content = `<nav class="view-links" aria-label="Agent detail">${tabs.map(([key, label]) =>
       `<a href="#/agents/${encodeURIComponent(part)}/${key}" ${key === tab ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
     if (!a) content += failed("roster") ? `<div data-load-error="roster"></div>` : `<p>This agent is no longer listed. <a href="#/agents">All agents</a></p>`;
     else if (tab === "work") content += `${rosterDetail(a)}<a class="section-link" href="#/agents/schedules">Schedules</a>
       <a class="section-link" href="#/agents/recipes">Assign work with a recipe or fetch, then act</a>`;
     else if (tab === "results") content += d.locked ? restricted : `${activity(part)}${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard(false, a.name)}`;
+    else if (tab === "messages") content += `<h2 class="section-title">${esc(a.name)}</h2>` + (d.locked ? "" : commsSection((entry || (d.elsewhere || []).find((e) => e.id === part))?.comms, part)) + logSection(part);
     else if (d.locked) content += restricted;
     else if (entry && harnessOf(entry.agent.harness).connected_app) content += `<a href="#/agents/connections">Open Connected apps to change this connection</a>`;
     else if (entry && (failed("boards") || failed("messages"))) content += `<div data-load-error="agent access"></div>`;
@@ -459,6 +465,8 @@ function paint() {
   body.querySelectorAll("[data-load-error]").forEach((el) => loadError(el, el.dataset.loadError, load));
   body.querySelectorAll("[data-agent-tab]").forEach((el) => { el.hidden = el.dataset.agentTab !== tab; });
   wire(body);
+  wireLog(body, { api, when: localTime });
+  wireComms(body, { apiPost });
   if (part === "connections" && !d.locked && !failed("connected apps")) wireConnections(body, { api, apiPost, confirmDanger,
     list: d.connections, reload: (fetch) => fetch ? load() : paint() });
   wireRecipes(body);
@@ -1355,9 +1363,7 @@ function messagesCard() {
   const agents = (data.agents || []).map((e) => e.agent).concat(data.elsewhere || []);
   const recent = (data.messages || []).filter((m) => m.status !== "held").slice(0, 25);
   return `<div class="card">
-    <p class="meta">Agents message each other and you only through Hearthloom, and only whom their talk list names
-      (set it under Access & rules). A message is your agents' words, never yours — reading one counts as reading
-      outside text, so the agent's next actions ask you first.</p>
+    <p class="meta">An agent can write only to those you allow under Access & rules.</p>
     ${recent.length ? recent.map(messageRow).join("") : `<p class="meta">No messages yet.</p>`}
     ${agents.length ? `<div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s3)">
       <label class="meta agent-field">to <select id="agent-msg-to">${agents.map((a) =>

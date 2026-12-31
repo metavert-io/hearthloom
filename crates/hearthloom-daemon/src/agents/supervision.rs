@@ -529,6 +529,7 @@ pub(crate) fn roster_on(state: &AppState, today: chrono::NaiveDate) -> Result<Va
             "approvals": its_approvals,
             "approvals_total": approvals_total,
             "unread": state.store.agent_unread_count(&agent.id)?,
+            "newest_message": super::agent_log::newest(state, &agent.id)?,
         });
         if open {
             let clearance = crate::http::clearance_json(state, &agent.id);
