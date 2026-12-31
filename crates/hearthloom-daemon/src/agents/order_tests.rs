@@ -1042,7 +1042,8 @@ async fn test_a_pull_pauses_the_orders_where_it_is_asked() {
             "nd_b",
             "b",
             "laptop",
-            &json!({"agent_charters": true, "agent_memory_opt_in": true, "agent_stop": true}),
+            &json!({"agent_charters": true, "agent_memory_opt_in": true, "agent_stop": true,
+                    "agent_sees": true}),
             "0.5.101",
         )
         .unwrap();

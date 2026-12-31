@@ -24,6 +24,7 @@ use hearthloom_core::store::{
 };
 use serde_json::{json, Value};
 
+use super::looks::{areas_of, Live};
 use crate::AppState;
 use hearthloom_core::store::{Actor, AgentRow, AgentTaskRow};
 
@@ -47,6 +48,9 @@ pub enum KeyReads {
 pub struct KeyAccess {
     pub agent: Option<String>,
     pub reads: KeyReads,
+    /// What the agent sees beside its memories (`looks.rs`); nothing for a
+    /// key that is no agent's.
+    pub live: Live,
 }
 
 /// The agent a key belongs to: its grants name it, or an agent configured
@@ -76,11 +80,13 @@ pub fn key_access(state: &AppState, claims: &ApiKeyClaims) -> KeyAccess {
     let refused = |agent: Option<String>, why: &str| KeyAccess {
         agent,
         reads: KeyReads::Refused(why.into()),
+        live: Live::default(),
     };
     let Some(grants) = &claims.grants else {
         return KeyAccess {
             agent: None,
             reads: KeyReads::Unlimited,
+            live: Live::default(),
         };
     };
     // the key's own limit; one that can't be resolved admits nothing
@@ -93,11 +99,33 @@ pub fn key_access(state: &AppState, claims: &ApiKeyClaims) -> KeyAccess {
             None => KeyReads::Unlimited,
             Some(filter) => KeyReads::Within(filter.clone()),
         },
+        live: Live::default(),
     };
     let agent_id = match agent_of_key(state, claims) {
         Ok(Some(agent_id)) => agent_id,
         Ok(None) => return own(None),
         Err(_) => return refused(None, "this key's agent couldn't be looked up"),
+    };
+    agent_access(state, agent_id, own_filter)
+}
+
+/// What an agent living here reads under, through a key with no limit of
+/// its own: the owner's preview of it (`looks::preview`).
+pub(super) fn access_for_agent(state: &AppState, agent_id: &str) -> KeyAccess {
+    agent_access(state, agent_id.to_string(), None)
+}
+
+/// An agent's access: its stop, its clearance and what it sees beside it,
+/// narrowed by `own_filter` (its key's own limit, if it has one).
+fn agent_access(
+    state: &AppState,
+    agent_id: String,
+    own_filter: Option<CompartmentFilter>,
+) -> KeyAccess {
+    let refused = |agent: Option<String>, why: &str| KeyAccess {
+        agent,
+        reads: KeyReads::Refused(why.into()),
+        live: Live::default(),
     };
     let agent = Some(agent_id.clone());
     if !matches!(state.store.agent(&agent_id), Ok(Some(_))) {
@@ -122,8 +150,26 @@ pub fn key_access(state: &AppState, claims: &ApiKeyClaims) -> KeyAccess {
         Ok(true) => {}
         Err(_) => return refused(agent, "this agent's clearance couldn't be read"),
     }
+    // what it sees beside its memories; a row that can't be read fails the
+    // request, never opens a kind
+    let Ok(sees) = state.store.agent_sees(&agent_id) else {
+        return refused(agent, "what this agent can see couldn't be read");
+    };
+    let mut clearance = Clearance::nothing();
+    let own_limit = own_filter.clone();
     let reads = match state.store.resolve_clearance(&agent_id) {
-        Ok(resolved) => match (resolved.read_access(), own_filter) {
+        Ok(resolved) => match (
+            {
+                clearance = resolved.clearance.clone();
+                resolved.read_access()
+            },
+            own_filter,
+        ) {
+            // no memory, but other kinds of data the owner turned on: no
+            // memory passes the filter, and each kind has its own rules
+            (ReadAccess::Nothing, _) if sees.any() => {
+                KeyReads::Within(CompartmentFilter::default())
+            }
             (ReadAccess::Nothing, _) => {
                 KeyReads::Refused("this agent is cleared for none of your record".into())
             }
@@ -134,16 +180,30 @@ pub fn key_access(state: &AppState, claims: &ApiKeyClaims) -> KeyAccess {
         },
         Err(_) => KeyReads::Refused("this agent's clearance couldn't be read".into()),
     };
-    KeyAccess { agent, reads }
+    let areas = match (areas_of(&clearance, &reads), own_limit) {
+        // the key's own limit holds for these too
+        (Some(areas), Some(own)) if clearance.memory == MemoryLevel::None => Some(own.and(areas)),
+        (areas, _) => areas,
+    };
+    KeyAccess {
+        agent,
+        reads,
+        live: Live {
+            sees,
+            clearance,
+            areas,
+        },
+    }
 }
 
-/// May this agent read the record at all (is it cleared for more than
-/// none)? Fails closed.
+/// May this agent read anything at all (is it cleared for more than none,
+/// or was another kind of data turned on for it)? Fails closed.
 pub fn may_read_memory(state: &AppState, agent_id: &str) -> bool {
     state
         .store
         .agent_clearance(agent_id)
         .is_ok_and(|c| c.memory != MemoryLevel::None)
+        || state.store.agent_sees(agent_id).is_ok_and(|s| s.any())
 }
 
 /// Save an agent's clearance (the caller has checked the owner and the
@@ -233,7 +293,7 @@ pub fn adopt_legacy_areas(state: &AppState, agent: &AgentRow) {
 }
 
 /// The clearance a key reads under, as the flow check takes it.
-fn resolved_for_key(agent_id: &str, reads: &KeyReads) -> ResolvedClearance {
+pub(super) fn resolved_for_key(agent_id: &str, reads: &KeyReads) -> ResolvedClearance {
     let (memory, filter) = match reads {
         KeyReads::Unlimited => (MemoryLevel::All, None),
         KeyReads::Within(f) => (MemoryLevel::Compartments, Some(f.clone())),
@@ -312,6 +372,11 @@ pub fn check_read(
     let unchecked = |_| "what this read returned couldn't be checked".to_string();
     let mut labels = state.store.episode_labels(&episodes).map_err(unchecked)?;
     labels.extend(state.store.entity_labels(&entities).map_err(unchecked)?);
+    if let Some(off) = access.live.sees.hides_saved(Some(agent_id)) {
+        if labels.iter().any(|l| off.hides(l)) {
+            return Err("it holds a saved copy of something switched off for it".into());
+        }
+    }
     let resolved = resolved_for_key(agent_id, reads);
     flow_check(&labels, &resolved, Channel::Read).inspect_err(|why| {
         tracing::warn!("agent {agent_id}: a read returned what its clearance refuses ({why})");
@@ -353,10 +418,16 @@ pub fn refused_reads(
     // who the flow check reads for: the agent, or a key that is no agent's
     let reader = access.agent.as_deref().unwrap_or("key");
     let resolved = resolved_for_key(reader, &access.reads);
+    let off = access.live.sees.hides_saved(access.agent.as_deref());
     let mut labelled = std::collections::BTreeSet::new();
     for label in &labels {
         let Some(id) = &label.id else { continue };
         labelled.insert(id.clone());
+        // a saved copy of a kind the owner turned off
+        if off.as_ref().is_some_and(|off| off.hides(label)) {
+            refused.insert(id.clone());
+            continue;
+        }
         if let Err(why) = flow_check(std::slice::from_ref(label), &resolved, Channel::Read) {
             tracing::warn!("{reader}: an ask read what its access refuses ({why})");
             refused.insert(id.clone());
@@ -388,12 +459,20 @@ pub fn turn_still_readable(state: &AppState, access: &KeyAccess, transcript: &Va
         if !matches!(step["kind"].as_str(), Some("tool" | "seed")) {
             continue;
         }
-        // a lookup that failed returned nothing (a restricted ask runs no
-        // lookup in place, whose error could quote its source)
+        // a lookup that failed returned nothing (a source read in place says
+        // only `looks::UNREAD` to a restricted ask, never its own error)
         if step["failed"] == true {
             continue;
         }
         let shown = &step["shown"];
+        // a lookup beside the memories (looks.rs): its kind still on, and
+        // each thing it showed still there for this reader
+        if !shown["look"].is_null() {
+            if !super::looks::still_shown(state, access, &shown["look"]) {
+                return false;
+            }
+            continue;
+        }
         let (Some(read), Some(named)) =
             (shown["episodes"].as_array(), shown["entities"].as_array())
         else {
@@ -775,6 +854,15 @@ pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> V
                 locked,
             ));
         }
+        // a restricted ask's look beside the memories says what it read
+        // itself (`looks::Found::labels`)
+        if !step["shown"]["look"].is_null() {
+            match serde_json::from_value::<Vec<ContentLabel>>(step["shown"]["labels"].clone()) {
+                Ok(labels) => other.extend(labels),
+                Err(_) => other.push(ContentLabel::unlabeled("what a lookup read", locked)),
+            }
+            continue;
+        }
         match tool {
             t if crate::rlm::is_friend_tool(t) => {
                 let friend = step["args"]["friend"].as_str().unwrap_or("a friend");
@@ -786,6 +874,15 @@ pub fn transcript_reads(state: &AppState, transcript: &Value, locked: bool) -> V
             // read in place through a virtual-source handle — archived
             // mail, the `gmail` source, HearthFS and other mounts, here or
             // on another node: never in a brief, whatever the clearance
+            // (`origin` gets here only when it failed: its item's id names
+            // the source)
+            "origin" => other.push(ContentLabel::read_in_place(
+                step["args"]["source"]
+                    .as_str()
+                    .or_else(|| step["args"]["id"].as_str()?.split(':').nth(1))
+                    .unwrap_or("?"),
+                locked,
+            )),
             "vsearch" | "vfetch" | "vquery" => other.push(ContentLabel::read_in_place(
                 step["args"]["source"].as_str().unwrap_or("?"),
                 locked,

@@ -2106,11 +2106,14 @@ impl Store {
             governance.iter().filter_map(id_of).collect();
         // So does a STOP (v80, store/supervision.rs), by the same rule on its
         // own stamp: a node that couldn't take it yet must not keep running
-        // the agent once its cursor is past the page that carried it.
+        // the agent once its cursor is past the page that carried it. And
+        // what an agent can SEE (v87, store/sees.rs): a kind turned off must
+        // reach every node.
         for row in rows_of(
             "SELECT * FROM governance
              WHERE (charter IS NOT NULL AND charter_at > ?1)
                 OR (stop IS NOT NULL AND stop_at > ?1)
+                OR (sees IS NOT NULL AND sees_at > ?1)
              ORDER BY id",
             &super::charters::sends_again_after(),
         )? {
@@ -2121,7 +2124,8 @@ impl Store {
                     .to_string()
             };
             let again = super::charters::sends_again(&stamp("charter_at"))
-                || super::charters::sends_again(&stamp("stop_at"));
+                || super::charters::sends_again(&stamp("stop_at"))
+                || super::charters::sends_again(&stamp("sees_at"));
             if again && id_of(&row).is_some_and(|id| sent.insert(id)) {
                 governance.push(row);
             }
@@ -2133,8 +2137,8 @@ impl Store {
     }
 
     /// Last-writer-wins by `updated_at`, per row — except an agent's
-    /// clearance, charter and stop, each by its own stamp (`clearance_at`,
-    /// `charter_at`, `stop_at`). A decided approval is never reopened by a stale
+    /// clearance, charter, stop and what it can see, each by its own stamp
+    /// (`clearance_at`, `charter_at`, `stop_at`, `sees_at`). A decided approval is never reopened by a stale
     /// pending copy (its stamp is newer).
     pub fn agents_sync_apply(&self, batch: &Value) -> Result<usize> {
         const TABLES: &[(&str, &str, &[&str])] = &[
@@ -2477,6 +2481,11 @@ impl Store {
                     // as it is: its row never starts a stopped agent again.
                     if let (Some(id), Some(raw), Some(at)) = (id, text("stop"), text("stop_at")) {
                         applied += super::supervision::stop_lww(&tx, id, raw, at)?;
+                    }
+                    // what it can see (v87): the same — an older node's row
+                    // never opens or closes a kind
+                    if let (Some(id), Some(raw), Some(at)) = (id, text("sees"), text("sees_at")) {
+                        applied += super::sees::sees_lww(&tx, id, raw, at)?;
                     }
                 }
             }

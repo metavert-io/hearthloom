@@ -451,6 +451,7 @@ mod tests {
         let access = |agent: Option<&str>, reads| KeyAccess {
             agent: agent.map(String::from),
             reads,
+            live: Default::default(),
         };
         let its = access(Some("ag_1"), KeyReads::Unlimited);
         assert_eq!(caller(&auth, Some(&its)), Caller::Agent("ag_1".into()));

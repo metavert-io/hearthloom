@@ -12,9 +12,11 @@
 //!   connection's key is refused at the door, a revoked one doesn't verify;
 //! - reaches `/mcp` and nothing else (`grants.mcp_only`, enforced in
 //!   `KeyGrants::permits`);
-//! - reads memory, and proposes memories (into quarantine, for the owner's
-//!   yes) only when the owner allowed proposals; never tasks, notes or the
-//!   capture door;
+//! - reads memory and the kinds of data the owner turned on for it
+//!   (`sees`, core store/sees.rs — through `/mcp` alone, never those
+//!   routes), and proposes memories, or work for one of the owner's agents
+//!   (both into quarantine, for the owner's yes), only when the owner
+//!   allowed proposals; never the capture door;
 //! - may carry Ask (`grants.ask` + `asks_per_day`) — the one permission is
 //!   still what it may read: Ask for such a key works within its clearance.
 //!
@@ -42,7 +44,7 @@ use std::collections::HashSet;
 use anyhow::{anyhow, Result};
 use hearthloom_core::store::{
     redirect_registrable, Access, Actor, AgentIn, AgentRow, ApiKeyRow, Clearance, KeyGrants,
-    OAuthClientRow,
+    OAuthClientRow, Sees,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -59,7 +61,8 @@ pub const CLIENTS: &[(&str, &str)] = &[
 ];
 
 /// The reach presets offered when connecting — every one an existing
-/// clearance. The vault never reaches a connection, at any of them.
+/// clearance and a set of switches (`reach_sees`). The vault never reaches
+/// a connection, at any of them.
 pub const REACHES: &[&str] = &["none", "everything_but_health", "all", "compartments"];
 
 /// "Everything except health": the compartments it names.
@@ -86,6 +89,10 @@ pub struct ConnectIn {
     pub reach: String,
     #[serde(default)]
     pub compartments: Vec<String>,
+    /// What it sees beside its memory, kind → level, over what the preset
+    /// turns on (core `store/sees.rs`).
+    #[serde(default)]
+    pub sees: Option<Value>,
     #[serde(default)]
     pub ask: bool,
     #[serde(default)]
@@ -212,6 +219,16 @@ pub fn reach_clearance(reach: &str, compartments: &[String]) -> Result<Clearance
         return Err(anyhow!("compartments are only for reach: compartments"));
     }
     Clearance::check(&raw)
+}
+
+/// What a preset turns on beside the memory: "everything but the vault"
+/// means EVERY kind there is, with or without health; a narrower one
+/// decides nothing, so each kind is off until the owner says yes.
+pub fn reach_sees(reach: &str) -> Sees {
+    match reach {
+        "all" | "everything_but_health" => Sees::everything(),
+        _ => Sees::default(),
+    }
 }
 
 /// Which preset a clearance reads as (for the list): one of `REACHES`.
@@ -543,6 +560,9 @@ pub fn view(state: &AppState, agent: &AgentRow) -> Result<Value> {
         "reach": reach_of(&clearance),
         "compartments": clearance.compartments,
         "says": clearance.describe(),
+        "sees": super::looks::sees_json(state, &agent.id),
+        // whole, so a change of its memory keeps its talk list and boards
+        "clearance": clearance,
         "ask": grants.as_ref().is_some_and(|g| g.ask),
         "asks_per_day": grants.as_ref().and_then(|g| g.asks_per_day),
         "may_propose": grants.as_ref().is_some_and(|g| g.memory.can_write()),
@@ -600,6 +620,13 @@ pub fn list(state: &AppState) -> Result<Value> {
         "oauth": oauth_on(),
         "clients": CLIENTS.iter().map(|(id, label)| json!({"id": id, "label": label})).collect::<Vec<_>>(),
         "reaches": REACHES,
+        // the kinds of data and what each preset turns on: the form is made
+        // of these
+        "kinds": hearthloom_core::store::SEEN_KINDS,
+        "but_health": BUT_HEALTH,
+        "reach_sees": REACHES.iter()
+            .map(|r| (r.to_string(), json!(reach_sees(r).levels())))
+            .collect::<serde_json::Map<String, Value>>(),
     }))
 }
 
@@ -778,6 +805,10 @@ pub fn create(state: &AppState, input: &ConnectIn, actor: &Actor) -> Result<Valu
         _ => {}
     }
     let clearance = reach_clearance(&input.reach, &input.compartments)?;
+    let sees = match &input.sees {
+        Some(chosen) => reach_sees(&input.reach).with(&Sees::check(chosen)?),
+        None => reach_sees(&input.reach),
+    };
     let charter = match input
         .role
         .as_deref()
@@ -820,6 +851,11 @@ pub fn create(state: &AppState, input: &ConnectIn, actor: &Actor) -> Result<Valu
             false,
             false,
         )?;
+        // before its clearance: one that reads no memory keeps its key only
+        // for what is on here
+        if sees != Sees::default() {
+            state.store.agent_sees_set(actor, &agent.id, &sees)?;
+        }
         super::clearance::set_clearance(state, &agent.id, &clearance, actor)?;
         if let Some(charter) = &charter {
             state.store.agent_charter_set(actor, &agent.id, charter)?;

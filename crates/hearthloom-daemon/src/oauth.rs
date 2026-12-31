@@ -640,7 +640,6 @@ fn kind_label(kind: &str) -> &'static str {
 
 /// The connection's name and what it may read, in plain words.
 fn describe_connection(state: &AppState, client: &OAuthClientRow) -> (String, String) {
-    use hearthloom_core::store::MemoryLevel;
     let key = state.store.api_key(&client.key_id).ok().flatten();
     let agent_id = key
         .as_ref()
@@ -660,28 +659,12 @@ fn describe_connection(state: &AppState, client: &OAuthClientRow) -> (String, St
             "Nothing while this connection is stopped — start it again on the Agents page."
                 .to_string()
         }
-        Some(id) => match state.store.agent_clearance(id) {
-            Ok(c) if matches!(c.memory, MemoryLevel::All) => {
-                "Every memory except the vault. Not your agents and their jobs, live notes or goals, and of your tasks only the ones you give it."
-                    .to_string()
+        // the one table's words (core store/sees.rs), what is off named
+        Some(id) => match (state.store.agent_clearance(id), state.store.agent_sees(id)) {
+            (Ok(clearance), Ok(sees)) => {
+                format!("{}.", hearthloom_core::store::sees_label(&clearance, &sees))
             }
-            Ok(c)
-                if matches!(c.memory, MemoryLevel::Compartments) && !c.compartments.is_empty() =>
-            {
-                let parts: Vec<String> = c
-                    .compartments
-                    .iter()
-                    .map(|label| match label.split_once(':') {
-                        Some(("area", area)) => format!("your {area} life"),
-                        Some(("source", source)) => format!("what came from {source}"),
-                        Some(("project", project)) => format!("the project {project}"),
-                        _ => label.clone(),
-                    })
-                    .collect();
-                format!("Only {} — never the vault.", parts.join(", "))
-            }
-            _ => "Nothing from your record yet: choose what it may read on the Agents page."
-                .to_string(),
+            _ => "Nothing from your record: what it may read couldn't be looked up.".to_string(),
         },
     };
     (name, reach)
@@ -724,7 +707,7 @@ fn consent_page(state: &AppState, request: &AuthorizeRequest, session: &str) -> 
     }
     let body = format!(
         "<p><b>{kind}</b> wants to use your Hearthloom as the connection <b>{name}</b>.</p>\n\
-         <p class=\"meta\">It may read: {reach}<br>Anything it asks to add waits for your OK.</p>\n\
+         <p class=\"meta\">It may read: {reach}<br>Never the vault. Anything it asks to add or have done waits for your OK.</p>\n\
          <p>After you decide, you go back to<br><b style=\"font-size:var(--step-2)\">{host}</b></p>\n\
          <p class=\"meta\">Only approve if you just started connecting this app yourself.</p>\n\
          <form method=\"post\" action=\"/oauth/authorize\">\n{fields}\n\

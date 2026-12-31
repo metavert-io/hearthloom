@@ -47,6 +47,27 @@ const chipOf = (h) => {
       : `<span class="zone-tag ${tone}"${title}>${esc(text)}</span>`;
 };
 
+/// WHAT SAVING A PROPOSAL STORES, all of it, as its card shows it (http.rs `resolve_quarantine`): its
+/// title and `text`; without a `text`, the whole of what was sent, so every field is shown by its name.
+export function proposalBody(p, md) {
+  const c = p.content;
+  if (!c || typeof c !== "object") return `<div class="md">${md(String(c ?? ""))}</div>`;
+  const said = (v) => typeof v === "string" ? v : JSON.stringify(v);
+  if (p.kind === "assignment") { // never saved: a to-do takes its words and what done means
+    const words = [c.text, c.description, c.request, c.content, c.body].find((v) => typeof v === "string") || "";
+    return `<div class="md">${md(words || JSON.stringify(c))}</div>
+      ${c.done_when ? `<p class="meta">Done when: ${esc(said(c.done_when))}</p>` : ""}
+      ${c.agent ? `<p class="meta">It suggests ${esc(said(c.agent))}.</p>` : ""}`;
+  }
+  if (typeof c.text === "string") {
+    const title = typeof c.title === "string" && !c.text.startsWith(c.title) ? c.title : "";
+    return `${title ? `<p><b>${esc(title)}</b></p>` : ""}<div class="md">${md(c.text)}</div>
+      ${p.reads_like_work && c.done_when ? `<p class="meta">Done when: ${esc(said(c.done_when))}</p>` : ""}`;
+  }
+  return Object.entries(c).filter(([k, v]) => k !== "kind" || v !== p.kind)
+    .map(([k, v]) => `<p><span class="meta">${esc(k)}:</span> ${esc(said(v))}</p>`).join("");
+}
+
 /// The hand-over controls of one to-do's row: where it stands, the button that gives it, and, while
 /// an agent has it, the one that takes it back.
 export function handoffControls(task, data) {
@@ -199,7 +220,8 @@ export function wireHandoffs(host, tasks, data, { api, apiPost, moved = () => {}
   again();
 }
 
-/// The dialog. Resolves true once the to-do was handed over.
+/// The dialog. Resolves true once the to-do was handed over. A task with no id yet is made by its
+/// `make` when the owner gives it, never before.
 export async function openGive(task, { api, apiPost, to = "" }) {
   const overlay = document.createElement("div");
   overlay.className = "confirm-overlay";
@@ -229,7 +251,7 @@ export async function openGive(task, { api, apiPost, to = "" }) {
         <div class="give-done"><label><span class="give-label">Who says it's done</span>
           <select name="decides"><option value="agent">The agent</option><option value="me">I'll check it</option>
             <option value="file">A file is there</option></select></label>
-          <label><span class="give-label" id="give-when-label"></span><input name="when" maxlength="300" autocomplete="off"></label></div>
+          <label><span class="give-label" id="give-when-label"></span><input name="when" maxlength="300" autocomplete="off" value="${esc(task.done_when)}"></label></div>
         <p>The agent's own rules still apply, so it may ask for your OK. When it's done the task leaves your Desk; you can reopen it.</p>
         <p class="give-error" role="alert" hidden></p>
         <div class="confirm-actions"><button type="button" class="btn btn-quiet give-cancel">Cancel</button>
@@ -254,6 +276,7 @@ export async function openGive(task, { api, apiPost, to = "" }) {
         e.preventDefault();
         ok.disabled = true;
         try {
+          task.id ||= await task.make();
           await apiPost(`/v1/tasks/${encodeURIComponent(task.id)}/give`,
             { to: picked().id, request: form.querySelector("textarea").value,
               done_when: form.elements.when.value, decides: form.elements.decides.value });

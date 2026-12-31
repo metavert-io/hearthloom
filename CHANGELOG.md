@@ -6,6 +6,43 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## 0.5.107 — 2026-12-31
+
+### Added
+- **Ask knows where a job stands.** It looks up when agent work was asked for,
+  approved, started and ended, or what it waits for, and tells a known cause
+  from a likely one. Live state beats an old note, and "I can't see that" is
+  no longer "it didn't happen". It says which computer it read and how fresh
+  that is. Ask through a connection stays read only.
+- **See what a connection sees.** Its card, and an agent's page, show the
+  newest few things of each kind it would get now. In the shell:
+  `hearthloom connections sees|preview` and `agents sees|preview`.
+- **From a proposal to work.** A proposal that reads like work can be given to
+  an agent from its card, through the same dialog as any task. A connected app
+  may propose work for one of your agents; it always waits for you, whatever
+  that agent may do by itself. In the shell: `hearthloom quarantine todo`.
+  Schema v87: `governance.sees`.
+
+### Changed
+- "Everything but the vault" means it. A connected app or agent set to it can
+  look up your notes, tasks and goals, agents and their jobs, sources read in
+  place, and AI usage as they are now, not only saved memories. Each has its
+  own switch (agents: off, status, or status and reports), and the label
+  always names what is off.
+- Connections you already have gain nothing by themselves: the card says what
+  one can't see and asks once, Turn on or Keep off. Turning one on needs the
+  vault open.
+- Turning a kind off also hides its saved copies from that app or agent
+  (finished to-dos, settled notes, other agents' reports).
+- Direct MCP lookups and Ask follow the same switches. When an answer needs
+  something that is off, it says so and where to turn it on, and the card
+  shows what was asked for.
+- Accepting a proposed memory says "Saves a memory. Nothing will run.", and its
+  card shows everything that will be saved.
+- What an agent sees beside its memories can be set, and an agent moved, only
+  where that computer's Hearthloom is new enough to keep it.
+- A proposal made into a to-do keeps what "done" means, and its words as they were.
+
 ## 0.5.106 — 2026-12-31
 
 ### Added

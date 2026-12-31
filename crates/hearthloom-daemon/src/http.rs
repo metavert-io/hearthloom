@@ -541,6 +541,13 @@ pub fn router(state: AppState) -> Router {
             "/v1/agents/clearance",
             get(agents_clearance_view).post(agents_clearance_set),
         )
+        // what an agent or connected app sees beside its memory (v87,
+        // agents/looks.rs): the switches, and a look at what they let through
+        .route(
+            "/v1/agents/sees",
+            get(agents_sees_view).post(agents_sees_set),
+        )
+        .route("/v1/agents/sees/preview", get(agents_sees_preview))
         .route(
             "/v1/agents/charter",
             get(agents_charter_view).post(agents_charter_set),
@@ -4288,6 +4295,8 @@ pub(crate) mod key_ceiling_tests {
             "/v1/agents",
             "/v1/agents/connections",
             "/v1/agents/connections/ag_x",
+            "/v1/agents/sees",
+            "/v1/agents/sees/preview",
             "/v1/boards",
             "/v1/sources/virtual/x/search",
             "/v1/something-added-later",
@@ -5102,6 +5111,17 @@ async fn authenticate(
                     return ApiError(StatusCode::FORBIDDEN, why.clone()).into_response();
                 }
             };
+            // a kind of data the owner turned off for this agent is off on
+            // every road to it, and so are the saved copies of it
+            if let Some(why) = crate::agents::looks::route_refused(
+                &state,
+                &access,
+                req.method().as_str(),
+                req.uri().path(),
+            ) {
+                return ApiError(StatusCode::FORBIDDEN, why).into_response();
+            }
+            let scope = scope.without_saved(&access.live.sees, access.agent.as_deref());
             req.extensions_mut().insert(access);
             scope
         }
@@ -5619,7 +5639,19 @@ async fn events(
 }
 
 async fn quarantine(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
-    let pending = state.store.quarantine_pending(100)?;
+    let pending: Vec<Value> = state
+        .store
+        .quarantine_pending(100)?
+        .into_iter()
+        .map(|entry| {
+            let work = hearthloom_core::store::reads_like_work(&entry.kind, &entry.content);
+            let mut out = json!(entry);
+            // what a yes does is said by the card; one that reads like work
+            // is offered to an agent too
+            out["reads_like_work"] = json!(work);
+            out
+        })
+        .collect();
     let resolved = state.store.resolved_memories(50)?;
     Ok(Json(json!({"pending": pending, "resolved": resolved})))
 }
@@ -5627,8 +5659,10 @@ async fn quarantine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
 #[derive(Deserialize)]
 struct QuarantineResolveBody {
     actor: String,
-    /// accept | reject. Accepted proposals become agent-trust episodes
-    /// (source `memory`, or a registered virtual source's promotion).
+    /// accept | reject | todo. Accepted proposals become agent-trust
+    /// episodes (source `memory`, or a registered virtual source's
+    /// promotion) and NOTHING RUNS; `todo` makes the words a to-do of the
+    /// owner's, which they can then give to an agent.
     resolution: String,
 }
 
@@ -5643,9 +5677,10 @@ async fn resolve_quarantine(
     let accept = match body.resolution.as_str() {
         "accept" => true,
         "reject" => false,
+        "todo" => return proposal_to_todo(&state, &Actor::new(body.actor), &id),
         other => {
             return Err(bad_request(format!(
-                "resolution must be accept|reject, got {other:?}"
+                "resolution must be accept|reject|todo, got {other:?}"
             )))
         }
     };
@@ -5653,9 +5688,15 @@ async fn resolve_quarantine(
     // Fetch the entry before resolving so acceptance can promote it.
     let entry = state
         .store
-        .quarantine_pending(1000)?
-        .into_iter()
-        .find(|entry| entry.id == id);
+        .quarantine_entry(&id)?
+        .filter(|entry| entry.status == "pending");
+    if accept && entry.as_ref().is_some_and(|e| e.kind == "assignment") {
+        // the store refuses it too; here it is the caller's mistake
+        return Err(bad_request(
+            "this asks for work to be done, so there is no memory to save: make it a to-do \
+             (and give it to an agent), or reject it",
+        ));
+    }
     state.store.resolve_quarantine(&actor, &id, accept)?;
 
     let mut episode_id = None;
@@ -5781,6 +5822,22 @@ async fn resolve_quarantine(
         "id": id,
         "resolution": body.resolution,
         "episode_id": episode_id,
+    })))
+}
+
+/// A proposal's words as a to-do on the owner's Desk, for them to do or to
+/// give to an agent there (agents/handoff.rs) — nothing starts by itself.
+fn proposal_to_todo(state: &AppState, actor: &Actor, id: &str) -> Result<Json<Value>, ApiError> {
+    let task = state
+        .store
+        .proposal_to_todo(actor, id)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::bus::touch(state, "operational.changed");
+    Ok(Json(json!({
+        "id": id,
+        "resolution": "todo",
+        "landed": "todo",
+        "task_id": task,
     })))
 }
 
@@ -15306,6 +15363,7 @@ pub(crate) fn clearance_json(state: &AppState, agent_id: &str) -> Value {
         "boards": clearance.boards,
         "set": state.store.agent_clearance_is_set(agent_id).unwrap_or(false),
         "says": clearance.describe(),
+        "sees": crate::agents::looks::sees_json(state, agent_id),
     })
 }
 
@@ -15361,12 +15419,18 @@ struct ClearanceBody {
     /// the agent's id, or its exact name
     id: String,
     clearance: Value,
+    /// What it sees beside its memories, changed with it (as
+    /// `/v1/agents/sees` takes it).
+    #[serde(default)]
+    sees: Option<Value>,
 }
 
 /// Change an agent's clearance. ONLY THE OWNER WITH THE VAULT OPEN:
 /// never an agent's key, an ember, a friend or a peer (they don't pass
 /// `require_owner`; peers sync the result, they never ask for it). `none`
-/// takes its key away at once.
+/// takes its key away at once, unless another kind of data stays on for it
+/// — so a change of both comes in one request (`sees`), and its key is
+/// judged by both.
 async fn agents_clearance_set(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
@@ -15390,19 +15454,51 @@ async fn agents_clearance_set(
         .ok_or_else(|| bad_request("no such agent (give its id, or a name only one agent has)"))?;
     let clearance = hearthloom_core::store::Clearance::check(&body.clearance)
         .map_err(|e| bad_request(format!("{e:#}")))?;
-    let stored = crate::agents::clearance::set_clearance(
-        &state,
-        &agent.id,
-        &clearance,
-        &Actor::new("human:dashboard"),
-    )
-    .map_err(|e| bad_request(format!("{e:#}")))?;
+    let owner = Actor::new("human:dashboard");
+    let sees = body.sees.as_ref().map(|s| checked_sees(&state, &agent, s));
+    let sees = sees.transpose()?;
+    let set_sees = || match &sees {
+        Some(sees) => crate::agents::looks::set_sees(&state, &agent.id, sees, &owner).map(|_| ()),
+        None => Ok(()),
+    };
+    // what it gains or keeps is stored first: between the two it is never
+    // cleared for nothing, which would end its key
+    let keeps_memory = clearance.memory != hearthloom_core::store::MemoryLevel::None;
+    let failed = |e: anyhow::Error| bad_request(format!("{e:#}"));
+    if !keeps_memory {
+        set_sees().map_err(failed)?;
+    }
+    let stored = crate::agents::clearance::set_clearance(&state, &agent.id, &clearance, &owner)
+        .map_err(failed)?;
+    if keeps_memory {
+        set_sees().map_err(failed)?;
+    }
     Ok(Json(json!({
         "agent": {"id": agent.id, "name": agent.name},
         "stored": stored,
         "clearance": clearance_json(&state, &agent.id),
         "has_key": crate::agents::secret(&agent.id, "KEY").is_some(),
     })))
+}
+
+/// The owner's change to what an agent sees beside its memories, checked —
+/// refused while its host is too old to keep it (`agents::SEES_ROLE`): what
+/// they close would stay open there.
+fn checked_sees(
+    state: &AppState,
+    agent: &hearthloom_core::store::AgentRow,
+    raw: &Value,
+) -> Result<hearthloom_core::store::Sees, ApiError> {
+    let changes =
+        hearthloom_core::store::Sees::check(raw).map_err(|e| bad_request(format!("{e:#}")))?;
+    if !crate::agents::host_announces(state, &agent.id, crate::agents::SEES_ROLE) {
+        return Err(bad_request(format!(
+            "{} lives on a node whose Hearthloom is too old to keep this — update it, let the \
+             nodes sync, then set it",
+            agent.name
+        )));
+    }
+    Ok(changes)
 }
 
 /// An agent by its id, or by a name only one agent has (here or on
@@ -15429,6 +15525,76 @@ fn agent_by_id_or_name(
             "no such agent (give its id, or a name only one agent has)",
         )),
     }
+}
+
+#[derive(Deserialize)]
+struct AgentParams {
+    /// the agent's id, or a name only one has
+    id: String,
+}
+
+/// What an agent or connected app can see, kind by kind: the owner only.
+async fn agents_sees_view(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Query(params): Query<AgentParams>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see what your agents can see")?;
+    let agent = agent_by_id_or_name(&state, &params.id)?;
+    Ok(Json(json!({
+        "agent": {"id": agent.id, "name": agent.name},
+        "sees": crate::agents::looks::sees_json(&state, &agent.id),
+    })))
+}
+
+#[derive(Deserialize)]
+struct SeesBody {
+    id: String,
+    /// kind → level (or on/off); the kinds it leaves out stay as they are
+    sees: Value,
+}
+
+/// Turn kinds of data on or off for an agent or connected app. ONLY THE
+/// OWNER WITH THE VAULT OPEN, as every change to what one may read.
+async fn agents_sees_set(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(body): Json<SeesBody>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "change what your agents can see")?;
+    agents_vault_open(&state)?;
+    let agent = agent_by_id_or_name(&state, &body.id)?;
+    let changes = checked_sees(&state, &agent, &body.sees)?;
+    crate::agents::looks::set_sees(&state, &agent.id, &changes, &Actor::new("human:dashboard"))
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({
+        "agent": {"id": agent.id, "name": agent.name},
+        "sees": crate::agents::looks::sees_json(&state, &agent.id),
+    })))
+}
+
+/// See what this agent or connected app sees: the newest few things of each
+/// kind it would get now, by its own lookups under its own access. The owner
+/// with the vault open (it shows what one could read); the vault itself
+/// stays shut inside.
+async fn agents_sees_preview(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Query(params): Query<AgentParams>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see what your agents can see")?;
+    agents_vault_open(&state)?;
+    let agent = agent_by_id_or_name(&state, &params.id)?;
+    let out = crate::scoped::spawn_blocking(move || {
+        json!({
+            "agent": {"id": agent.id, "name": agent.name},
+            "sees": crate::agents::looks::sees_json(&state, &agent.id),
+            "preview": crate::agents::looks::preview(&state, &agent.id),
+        })
+    })
+    .await
+    .map_err(anyhow::Error::from)?;
+    Ok(Json(out))
 }
 
 /// One agent's charter for the owner: as stored (or none), what Ask is

@@ -8,9 +8,10 @@ const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..
 const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
 const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
+const sees = new Function(`${source("sees.js")}\nreturn {anySees, changedSees, endsItsKey, seesSection, seesSwitches, setSees, wireSees};`)();
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
-const context = { ...summaries, connectionsSection: () => "", wireConnections() {},
+const context = { ...summaries, seesSection: sees.seesSection, wireSees() {}, connectionsSection: () => "", wireConnections() {},
   location: { hash: "#/agents" }, CSS: { escape: (s) => s } };
 // Give the renderer its DOM host without adding a production test export.
 const render = new Function(...Object.keys(context), "argumentsTarget", `${source("agents.js")}
@@ -115,7 +116,7 @@ const element = (key) => {
   return elements.get(key);
 };
 const home = {innerHTML: "", classList: {add() {}}, querySelector: (q) => element(q)};
-const handoff = new Function("containDialog", "agentMark", `${source("handoff.js")}\nreturn {EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark);
+const handoff = new Function("containDialog", "agentMark", `${source("handoff.js")}\nreturn {EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, proposalBody, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark);
 const deskContext = {...summaries, changed: summaries.changed, window: {}, location: {hash: "#/desk"},
   sessionStorage: {getItem: () => null}, attachMentionTypeahead() {}, buildNoteEditor() {}, handOver() {}, openLinks() {}, containDialog() {}, ...handoff, MENTION_RE: /never/g};
 const desk = new Function(...Object.keys(deskContext), `${source("desk.js")}\nreturn {mount};`)(...Object.values(deskContext));
@@ -141,6 +142,17 @@ assert.match(row({state: "not_done", side: "me", agent: "Hand", agent_id: "ag_1"
 assert.doesNotMatch(row({state: "done", side: "agent", agent: "Hand", agent_id: "ag_1"}), /data-give|data-back/);
 assert.match(row({state: "running", side: "agent", agent: "Hand", agent_id: "ag_1"}), /data-back="t"/);
 assert.doesNotMatch(row({state: "taken_back", side: "me"}), /zone-tag|data-back/);
+// A proposal's card shows all that Save stores, whatever its fields are called.
+const proposal = (content, more = {}) => handoff.proposalBody({kind: "note", content, ...more}, (t) => `[md ${t}]`);
+const odd = proposal({kind: "note", title: "Seats", body: "Prefers window seats", extra: "<pay the invoice>", deep: {by: ["Friday"]}});
+for (const all of ["title:", "Seats", "Prefers window seats", "extra:", "&lt;pay the invoice&gt;", "deep:", "Friday"]) {
+  assert.ok(odd.includes(all), `${all} would be saved unseen: ${odd}`);
+}
+assert.match(proposal({title: "Pay <Ada>", text: "Prefers window seats"}), /Pay &lt;Ada&gt;[\s\S]*\[md Prefers window seats\]/);
+assert.doesNotMatch(proposal({title: "Prefers", text: "Prefers window seats"}), /<b>/, "a title its words already say");
+assert.match(proposal({text: 7, more: "x"}), /text:[\s\S]*7[\s\S]*more:/, "a text that isn't words is saved whole");
+assert.match(proposal({request: "Sort seeds", done_when: "dated", agent: "Gardener"}, {kind: "assignment"}),
+  /\[md Sort seeds\][\s\S]*Done when: dated[\s\S]*It suggests Gardener/);
 const parts = handoff.groups([{id: "a"}, {id: "b"}], {tasks: {b: {side: "agent"}}, other: [{}], own: []});
 assert.deepEqual([parts.mine.length, parts.agents.length], [1, 1]);
 assert.match(handoff.workTabs(parts, "mine"), /data-tab="mine" aria-pressed="true"[\s\S]*With agents <span class="zone-count">2</);
@@ -227,4 +239,57 @@ observers[0].fire();
 assert.equal(documentMock.activeElement, opener);
 assert.equal(listeners.size, 0);
 console.log("Dialog Tab containment, Escape and focus return passed.");
+// what a connection sees: the server's words, one question for what it was never given, no question once decided
+const kinds = [
+  {id: "memories", name: "memories", what: "Saved memories", level: "all", by_clearance: true, levels: []},
+  {id: "notes", name: "live notes", what: "Your notes", set: null, level: "off", levels: [{id: "off", label: "Off"}, {id: "on", label: "On"}]},
+  {id: "agents", name: "agents", what: "Your agents", set: "status", level: "status",
+    levels: [{id: "off", label: "Off"}, {id: "status", label: "Status"}, {id: "reports", label: "Status and reports"}]},
+];
+const app = {id: "ag_9", name: "Chat app", client_label: "ChatGPT", reach: "all", clearance: {memory: "all"},
+  sees: {label: "Everything but the vault and <live notes>", kinds, undecided: [{id: "notes", name: "live notes"}],
+    refused: [{kind: "notes", name: "live notes", count: 2, at: "2026-02-03T00:00:00Z"}]}};
+const connections = new Function(...Object.keys(sees), `${source("connections.js")}\nreturn {connectionsSection, wireConnections};`)(...Object.values(sees));
+const card = connections.connectionsSection({connections: [app], clients: [], kinds, reach_sees: {}}, {areas: ["work"]});
+assert.match(card, /Can see:<\/b> Everything but the vault and &lt;live notes&gt;/);
+assert.equal((card.match(/can't see: live notes/g) || []).length, 1, "asked once");
+assert.match(card, /live notes \(2 times, last 2026-02-03\)/);
+assert.match(card, /<option value="status" selected>/);
+assert.doesNotMatch(card, /data-sees="memories"/, "memories are chosen by their own setting");
+assert.doesNotMatch(connections.connectionsSection({connections: [{...app, sees: {...app.sees, undecided: []}}], clients: []}, {}), /can't see: /);
+
+// SAVING A CARD: only what the owner moved is sent, memories and switches in one request, and a save
+// that leaves nothing on asks first (it ends the key)
+const dial = (kind, was, value = was) => ({value, dataset: {sees: kind, was}});
+assert.deepEqual(sees.changedSees({querySelectorAll: () => [dial("notes", "off"), dial("tasks", "on", "off"), dial("usage", "off", "on")]}),
+  {tasks: "off", usage: "on"}, "a kind nobody decided is never sent as off");
+const preset = [dial("notes", "off"), dial("agents", "off")];
+sees.setSees({querySelectorAll: () => preset}, {agents: "reports"});
+assert.deepEqual(sees.changedSees({querySelectorAll: () => preset}), {}, "a preset's own switches are not a change");
+async function saveCard({reach, dials, c, yes = true, by = ".conn-memory-save"}) {
+  const sent = [], asked = [];
+  const said = {hidden: true};
+  const parts = {".conn-reach:checked": {value: reach}, ".conn-note": said, ".conn-memory-save": {}, ".sees-note": {},
+    ".sees-save": {}, ".sees-preview": {}};
+  const card = {dataset: {connection: c.id, seesOf: c.id}, querySelector: (q) => parts[q] || null, closest: () => card,
+    querySelectorAll: (q) => q === "[data-sees]" ? dials : []};
+  const body = {querySelector: () => null, querySelectorAll: (q) => q === "[data-connection]" || q === "[data-sees-of]" ? [card] : []};
+  connections.wireConnections(body, {apiPost: async (url, what) => sent.push([url, what]), reload() {},
+    confirmDanger: async (what) => {asked.push(what); return yes;}, list: {connections: [c], but_health: ["area:work"]}});
+  await parts[by].onclick({currentTarget: parts[by]});
+  return {sent, asked, said: said.textContent};
+}
+const all = {id: "ag_9", name: "Chat app", reach: "all", clearance: {memory: "all"}};
+let saved = await saveCard({reach: "none", dials: [dial("notes", "off"), dial("tasks", "on", "off")], c: all, yes: false});
+assert.equal(saved.asked.length, 1, "it would end its key: asked");
+assert.equal(saved.sent.length, 0, "and a no sends nothing");
+saved = await saveCard({reach: "none", dials: [dial("notes", "off", "on")], c: all});
+assert.equal(saved.asked.length, 0, "notes stay on: its key lives");
+assert.deepEqual(saved.sent.map(([url, w]) => [url, w.clearance.memory, w.sees]), [["/v1/agents/clearance", "none", {notes: "on"}]]);
+saved = await saveCard({reach: "none", dials: [dial("notes", "on", "off")], by: ".sees-save",
+  c: {...all, reach: "none", clearance: {memory: "none"}}, yes: false});
+assert.deepEqual([saved.asked.length, saved.sent.length], [1, 0], "the last switch, turned off: asked too");
+saved = await saveCard({reach: "all", dials: [dial("notes", "off")], c: all});
+assert.deepEqual([saved.sent.length, saved.said], [0, "Nothing changed."]);
+console.log("Connection cards passed.");
 process.exit(0); // the Desk keeps looking while an agent has a task

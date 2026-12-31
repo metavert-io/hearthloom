@@ -2004,10 +2004,25 @@ async fn test_an_agent_moves_only_to_a_node_that_keeps_its_envelope_and_charter(
     state
         .store
         .publish_node(
+            "nd_stop",
+            "Stop",
+            "laptop",
+            &json!({"agent_charters": true, "agent_memory_opt_in": true, "agent_stop": true}),
+            "0.5.103",
+        )
+        .unwrap();
+    // one that doesn't keep what it may see (v87) would open what was closed
+    assert!(move_refusal(&state, &hand, Some("nd_stop"), "Stop")
+        .unwrap()
+        .contains("let Hand see"));
+    state
+        .store
+        .publish_node(
             "nd_new",
             "New",
             "laptop",
-            &json!({"agent_charters": true, "agent_memory_opt_in": true, "agent_stop": true}),
+            &json!({"agent_charters": true, "agent_memory_opt_in": true, "agent_stop": true,
+                    "agent_sees": true}),
             "0.5.103",
         )
         .unwrap();

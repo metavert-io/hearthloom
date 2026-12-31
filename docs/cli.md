@@ -629,11 +629,30 @@ syncing and retires this node's key on the other one when it answers.
 ```
 hearthloom quarantine list
 hearthloom quarantine accept qr_123
+hearthloom quarantine todo qr_123
 hearthloom quarantine reject qr_123
 ```
 
-Reviews agent-proposed memories. Accepting writes the episode; this is
-deliberately a human act — don't script it.
+Reviews what agents propose. `accept` saves a memory and runs nothing;
+`todo` makes its words one of your to-dos, to do or to give to an agent
+(`hearthloom task give`). Work a connected app proposes can only be made a
+to-do or rejected. This is deliberately a human act — don't script it.
+
+### `connections sees`, `agents sees` — what one can see
+
+```
+hearthloom connections sees ChatGPT                 # its label, each kind, what it asked for
+hearthloom connections sees ChatGPT --on notes,tasks --off usage
+hearthloom connections sees ChatGPT --on agents:status
+hearthloom connections preview ChatGPT              # the newest few of each kind it gets
+hearthloom agents sees Scout --on everything
+hearthloom connections add Helper --client claude --reach all --off usage
+```
+
+The kinds: `notes`, `tasks` (and goals), `agents` (and their jobs:
+`agents:status`, or `agents` with reports), `origin` (sources read in place)
+and `usage`. Changing them and the preview need the vault unlocked. Memories
+and health are `hearthloom agents clearance`. All take `--json`.
 
 ### `query` — the deep-query engine (RLM)
 

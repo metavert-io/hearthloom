@@ -198,6 +198,7 @@ pub async fn asset(Path(name): Path<String>) -> Response {
         "network.js" => (include_bytes!("../assets/network.js"), "text/javascript"),
         "monitor.js" => (include_bytes!("../assets/monitor.js"), "text/javascript"),
         "dialogs.js" => (include_bytes!("../assets/dialogs.js"), "text/javascript"),
+        "sees.js" => (include_bytes!("../assets/sees.js"), "text/javascript"),
         "handoff.js" => (include_bytes!("../assets/handoff.js"), "text/javascript"),
         "supervision.js" => (
             include_bytes!("../assets/supervision.js"),

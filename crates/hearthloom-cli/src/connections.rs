@@ -1,4 +1,4 @@
-//! `hearthloom connections list|add|show|key|revoke`: chat apps and agents
+//! `hearthloom connections list|add|show|sees|preview|key|revoke`: chat apps and agents
 //! (ChatGPT, Claude, Claude Code, Codex, any MCP client) connected to
 //! Hearthloom as agents it never runs — through the HTTP API
 //! (`/v1/agents/connections`). Each has one key that reaches only `/mcp`
@@ -7,8 +7,10 @@
 //! a public https address) gets an OAuth client standing for that key
 //! instead, and never the key. Adding one, or replacing its key, needs the
 //! owner and the vault unlocked; revoking needs only the owner. A key or a
-//! client secret is printed ONCE, on `add` and `key`. What it may read, and its role, change later through
-//! `hearthloom agents clearance` / `agents charter`.
+//! client secret is printed ONCE, on `add` and `key`. What it can see beside its
+//! memories changes with `sees` (`preview` shows what that lets through);
+//! which memories it reads, and its role, through `hearthloom agents
+//! clearance` / `agents charter`.
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 
@@ -29,6 +31,8 @@ pub enum Op {
         agent: String,
         yes: bool,
     },
+    Sees(String, crate::sees::Switches),
+    Preview(String),
 }
 
 pub struct AddSpec {
@@ -37,6 +41,7 @@ pub struct AddSpec {
     pub role: Option<String>,
     pub reach: String,
     pub compartments: Vec<String>,
+    pub sees: Option<Value>,
     pub ask: bool,
     pub asks_per_day: Option<u32>,
     pub may_propose: bool,
@@ -60,23 +65,6 @@ fn segment(raw: &str) -> String {
         .collect()
 }
 
-fn reach_words(c: &Value) -> String {
-    match s(c, "reach") {
-        "none" => "none of your record".into(),
-        "all" => "all memories but the vault".into(),
-        "everything_but_health" => "everything except health (work, personal, family)".into(),
-        _ => {
-            let list: Vec<&str> = c["compartments"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|x| x.as_str())
-                .collect();
-            format!("only {}", list.join(", "))
-        }
-    }
-}
-
 fn line(c: &Value) -> String {
     let state = if c["revoked"] == json!(true) {
         "REVOKED"
@@ -94,12 +82,12 @@ fn line(c: &Value) -> String {
         "its key".to_string()
     };
     format!(
-        "{}  {} ({}) — {state}\n  reads: {}\n  signs in with: {sign_in}\n  Ask: {}{} · proposes \
-         memories: {} · last used: {}",
+        "{}  {} ({}) — {state}\n  {}\n  signs in with: {sign_in}\n  Ask: {}{} · proposes \
+         memories and work: {} · last used: {}",
         s(c, "id"),
         s(c, "name"),
         s(c, "client_label"),
-        reach_words(c),
+        crate::sees::lines(&c["sees"], s(c, "id")),
         if c["ask"] == json!(true) { "on" } else { "off" },
         c["asks_per_day"]
             .as_u64()
@@ -190,6 +178,8 @@ pub async fn run(client: &Client, op: Op, as_json: bool) -> Result<()> {
             }
             println!("MCP URL: {}", s(&view, "mcp_url"));
         }
+        Op::Sees(agent, flags) => crate::sees::run(client, &agent, &flags, as_json).await?,
+        Op::Preview(agent) => crate::sees::preview(client, &agent, as_json).await?,
         Op::Show(agent) => {
             let view = client
                 .get(&format!("/v1/agents/connections/{}", segment(&agent)), &[])
@@ -212,6 +202,7 @@ pub async fn run(client: &Client, op: Op, as_json: bool) -> Result<()> {
                     &json!({
                         "name": spec.name, "client": spec.client, "role": spec.role,
                         "reach": spec.reach, "compartments": spec.compartments,
+                        "sees": spec.sees,
                         "ask": spec.ask, "asks_per_day": spec.asks_per_day,
                         "may_propose": spec.may_propose, "sign_in": spec.sign_in,
                         "redirect_uri": spec.redirect_uri,
@@ -296,10 +287,11 @@ mod tests {
     #[test]
     fn test_a_line_never_shows_a_secret_and_says_its_state() {
         let c = json!({"id": "ag_1", "name": "helper", "client_label": "Claude", "reach": "all",
+                       "sees": {"label": "Everything but the vault, except notes"},
                        "ask": false, "may_propose": true, "revoked": false, "stopped": true});
         let l = line(&c);
         assert!(
-            l.contains("STOPPED") && l.contains("all memories but the vault"),
+            l.contains("STOPPED") && l.contains("Everything but the vault, except notes"),
             "{l}"
         );
         assert!(l.contains("never"));

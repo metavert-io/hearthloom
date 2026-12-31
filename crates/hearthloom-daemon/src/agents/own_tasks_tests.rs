@@ -121,6 +121,7 @@ fn access(agent: &AgentRow) -> clearance::KeyAccess {
     clearance::KeyAccess {
         agent: Some(agent.id.clone()),
         reads: clearance::KeyReads::Unlimited,
+        live: Default::default(),
     }
 }
 

@@ -44,6 +44,8 @@ mod handoff_tests;
 pub mod hermes;
 #[cfg(test)]
 mod injection_tests;
+pub mod jobs;
+pub mod looks;
 pub mod openclaw;
 #[cfg(test)]
 mod order_tests;
@@ -55,6 +57,8 @@ pub mod procedure;
 #[cfg(test)]
 mod recipe_tests;
 pub mod recipes;
+#[cfg(test)]
+mod sees_tests;
 pub mod supervision;
 #[cfg(test)]
 mod supervision_tests;
@@ -714,6 +718,8 @@ pub fn publish_self(state: &AppState) {
         // keeps the owner's stop switch: refuses a stopped agent's key and
         // starts nothing of it (v80, supervision.rs `STOP_ROLE`)
         "agent_stop": true,
+        // keeps what an agent sees beside its memories (v87, `SEES_ROLE`)
+        "agent_sees": true,
         // keeps a task's acceptance checks and runs its file checks when a
         // run ends (v82, checks.rs `CHECKS_ROLE`)
         "agent_checks": true,
@@ -784,6 +790,12 @@ pub const CHECKS_ROLE: &str = "agent_checks";
 /// and when it later upgrades, its migration would keep that for every
 /// agent it hosts — so an agent is never moved to one.
 pub const MEMORY_OPT_IN_ROLE: &str = "agent_memory_opt_in";
+
+/// The roles flag a node publishes when it keeps what an agent sees beside
+/// its memories (v87, looks.rs): set for an agent it hosts, and moved with
+/// one. An older build drops it — what the owner closed would be open
+/// there, by the roads the agent always had — so neither is handed to it.
+pub const SEES_ROLE: &str = "agent_sees";
 
 /// A node not seen for this long doesn't hold up what needs every node
 /// (repair.rs uses the same span).
@@ -949,7 +961,8 @@ pub fn host_announces(state: &AppState, agent_id: &str, role: &str) -> bool {
 /// whole record, and keep that on its later upgrade. A node the list
 /// doesn't hold, or that sent no id (an older build), doesn't. Nor one
 /// that doesn't keep the owner's stop switch (`supervision::STOP_ROLE`,
-/// v80): it would run the agent while it is stopped.
+/// v80): it would run the agent while it is stopped. Nor one that doesn't
+/// keep what the owner lets it see (`SEES_ROLE`, v87).
 pub fn move_refusal(
     state: &AppState,
     agent: &AgentRow,
@@ -960,9 +973,21 @@ pub fn move_refusal(
         Some(node)
             if node_announces(state, node, CHARTERS_ROLE)
                 && node_announces(state, node, MEMORY_OPT_IN_ROLE)
-                && node_announces(state, node, supervision::STOP_ROLE) =>
+                && node_announces(state, node, supervision::STOP_ROLE)
+                && node_announces(state, node, SEES_ROLE) =>
         {
             None
+        }
+        Some(node)
+            if node_announces(state, node, CHARTERS_ROLE)
+                && node_announces(state, node, MEMORY_OPT_IN_ROLE)
+                && node_announces(state, node, supervision::STOP_ROLE) =>
+        {
+            Some(format!(
+                "{to_name} runs a Hearthloom too old to keep what you let {} see beside its \
+                 memories — update it, let the nodes sync, then move the agent",
+                agent.name
+            ))
         }
         Some(node)
             if node_announces(state, node, CHARTERS_ROLE)
@@ -2232,6 +2257,35 @@ pub fn taint_from_record_read(state: &AppState, key_id: &str, tool: &str, result
     }
 }
 
+/// The same for what an agent looked up beside its memories
+/// (agents/looks.rs): words the owner didn't write among it taint the
+/// agent's running tasks, by the labels the lookup came with.
+pub fn taint_from_look(
+    state: &AppState,
+    agent_id: &str,
+    tool: &str,
+    labels: &[hearthloom_core::store::ContentLabel],
+) {
+    let outside = clearance::outside_labels(labels);
+    if outside.is_empty() {
+        return;
+    }
+    for task in state
+        .store
+        .running_agent_tasks(agent_id)
+        .unwrap_or_default()
+    {
+        for label in &outside {
+            let why = label.what.clone().unwrap_or_else(|| label.describe());
+            let _ = state.store.taint_agent_task(&task, &why, Some(label));
+            let _ =
+                state
+                    .store
+                    .add_agent_task_input(&task, &why, &format!("mcp__hearthloom__{tool}"));
+        }
+    }
+}
+
 /// An agent's key asking Hearthloom (a restricted ask, `http::run_ask`):
 /// when the ask read words the owner didn't write (`why`, Ask's own taint
 /// rule), its answer carries them to the agent, so the agent's running
@@ -3476,8 +3530,9 @@ pub fn keep_after_refusal(state: &AppState, agent: &AgentRow, move_id: &str) -> 
             .unwrap_or(false)
 }
 
-/// The clearance, charter and stop a move carries: as stored here, each
-/// with its own stamp (`clearance_at`, `charter_at`, `stop_at`), so the
+/// The clearance, charter, stop and what it may see beside its memory
+/// (`sees`, v87) a move carries: as stored here, each with its own stamp
+/// (`clearance_at`, `charter_at`, `stop_at`, `sees_at`), so the
 /// receiver settles them by the same last-writer-wins as the agents leg — a
 /// change the owner makes after the move, on either node, still wins
 /// everywhere. The stop travels too (v80): a stopped agent moved before the
@@ -3498,9 +3553,14 @@ fn carried_governance(state: &AppState, agent_id: &str) -> Result<Value> {
         Some((raw, at)) => (json!(raw), json!(at)),
         None => (Value::Null, Value::Null),
     };
+    let (sees, sees_at) = match state.store.agent_sees_stored(agent_id) {
+        Ok(Some((raw, at))) => (json!(raw), json!(at)),
+        _ => (Value::Null, Value::Null),
+    };
     Ok(json!({"clearance": clearance, "clearance_at": clearance_at,
               "charter": charter, "charter_at": charter_at,
-              "stop": stop, "stop_at": stop_at}))
+              "stop": stop, "stop_at": stop_at,
+              "sees": sees, "sees_at": sees_at}))
 }
 
 /// A stored text a bundle carries (`key`), with its stamp (`key_at`; one
@@ -3599,6 +3659,11 @@ fn install(state: &AppState, bundle: &Value, agent: AgentRow) -> Result<AgentRow
         state
             .store
             .agent_charter_adopt(&actor, &agent.id, &raw, &at)?;
+    }
+    // what it may see beside its memory (v87): one an older node's bundle
+    // doesn't carry stays undecided, so off
+    if let Some((raw, at)) = carried(bundle, "sees") {
+        state.store.agent_sees_adopt(&actor, &agent.id, &raw, &at)?;
     }
     // and its stop (v80), by the stop's own rule (a tie to the stop): a
     // stopped agent lands stopped — its key refused at the door, nothing of

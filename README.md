@@ -348,13 +348,18 @@ shows the exact steps for that app.
 
 **What a connected app may do.** It reads your record through the MCP
 tools (`search`, `fetch`, `recall`, `traverse`), limited to what you
-pick: everything except health (the suggestion for a general assistant),
-everything but the vault, chosen life areas, sources and Projects, or
-nothing yet. The vault never reaches it. If you allow it, it may
-propose memories (each waits for your yes on Tend; an accepted one is
-filed as the app's words, never yours), and it may use Ask (`ask`: a
-question in, a cited answer out), within the same limits and a daily cap
-you set. It can't run tasks, change the Desk, or reach any other part of
+pick: everything but the vault and your health (the suggestion for a
+general assistant), everything but the vault, chosen life areas, sources
+and Projects, or no memories. Beside memories there is a switch each for
+your notes, tasks and goals, agents and their jobs (status only, or with
+reports), sources read in place, and AI usage. The first two choices start
+with all of them on. The card always names what is off, shows what the
+app asked for and didn't get, and has a preview of what it sees. The
+vault never reaches it. If you allow it, it may propose memories, or work
+for one of your agents (each waits for your yes on Tend; an accepted
+memory is filed as the app's words, never yours, and starts nothing), and
+it may use Ask (`ask`: a question in, a cited answer out), within the
+same limits and a daily cap you set. It can't run tasks, change the Desk, or reach any other part of
 your node. Stop it on its card and it is cut off at once; revoking it
 ends its key and its sign-ins for good. Everything it reads leaves your
 node for that app's servers, under that company's terms: choose its reach
@@ -854,6 +859,7 @@ hearthloom repair calendar --file cal.ics      # events that took in alarm text;
 hearthloom repair chatgpt --export chatgpt.zip # transcripts with abandoned branches; also: health --export
 hearthloom repair copies                       # days stored differently on each node; also: photo-days
 hearthloom quarantine list                     # the human gate for agent writes
+hearthloom connections sees ChatGPT --off usage  # what a connected app can see
 ```
 
 Operations:
