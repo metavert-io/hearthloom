@@ -1,5 +1,6 @@
-//! ASK AS COORDINATOR: the three roster handles Ask reads (`rlm.rs`) —
-//! `agents` (find), `agent` (describe) and `board` (read). Few handles with
+//! ASK AS COORDINATOR: the roster handles Ask reads (`rlm.rs`) — `agents`
+//! (find), `agent` (describe), `jobs` (where each job stands, and why —
+//! jobs.rs), `board` (read) and `recipes`. Few handles with
 //! arguments, never one per question: the owner's rule for agent tool
 //! surfaces. They are READS of what the owner's own Agents page shows them,
 //! never a write: Ask still hands work on only through `delegate`
@@ -57,7 +58,7 @@ use super::orders::{Host, Hosts};
 use crate::AppState;
 
 /// The roster handles, as Ask names them.
-pub const HANDLES: &[&str] = &["agents", "agent", "board", "recipes"];
+pub const HANDLES: &[&str] = &["agents", "agent", "jobs", "board", "recipes"];
 
 /// How a `board` result's first line ends when every entry it shows is the
 /// owner's own (`rlm::Flow`: only this positive mark keeps the ask clean).
@@ -116,6 +117,8 @@ pub fn run(state: &AppState, tool: &str, args: &Value) -> Result<String> {
     match tool {
         "agents" => find(state, args),
         "agent" => describe(state, args),
+        // where each job stands and why (jobs.rs)
+        "jobs" => super::jobs::for_owner(state, args),
         "board" => board(state, args),
         "recipes" => recipes(state, args),
         other => Err(anyhow!("unknown roster handle {other}")),
@@ -173,7 +176,7 @@ pub fn shown_entry_ids(text: &str) -> Vec<String> {
 }
 
 /// One line, at most `max` characters, for text that isn't ours.
-fn line(text: &str, max: usize) -> String {
+pub(super) fn line(text: &str, max: usize) -> String {
     let one = hearthloom_core::one_line(text);
     if one.chars().count() > max {
         format!("{}…", one.chars().take(max).collect::<String>())
@@ -283,7 +286,7 @@ fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 /// Where an agent lives, in words.
-fn where_it_runs(state: &AppState, host: &Host) -> String {
+pub(super) fn where_it_runs(state: &AppState, host: &Host) -> String {
     match host {
         Host::Here(_) => format!("on {} (this node, live)", super::node_name(state)),
         Host::Disabled(_) => format!("on {} (this node)", super::node_name(state)),

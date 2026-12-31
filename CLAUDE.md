@@ -110,7 +110,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v85**: v85 a to-do handed to an agent (`tasks.handoff`, JSON — see
+  **currently v86**: v86 what an agent or connected app sees beside its
+  memories (`governance.sees` + `sees_at`, JSON kind → level, its own LWW —
+  see WHAT AN AGENT CAN SEE), v85 a to-do handed to an agent (`tasks.handoff`, JSON — see
   "The to-do list is where agents are asked for work"), v84 the node's OAuth server for MCP clients
   (`oauth_clients` — a pre-registered confidential client per connection:
   its secret's SHA-256, its kind chatgpt|claude|local|other, which fixes
@@ -728,9 +730,11 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   `agents checks [answer]` (0.5.102, cli recipes.rs — a run as an order
   needs the vault open), `agents tools [list|add|remove|grant|revoke]`
   and `agents skills grant|revoke` (0.5.102, cli tools.rs — reads owner,
-  changes owner + vault open), `connections list|add|show|key|revoke` (cli connections.rs — add and
+  changes owner + vault open), `connections list|add|show|sees|preview|key|revoke` (cli connections.rs — add and
   key owner + vault open, the key printed once; `revoke` asks for
-  `--yes`), `agents stop <agent>
+  `--yes`), `agents sees|preview <agent>` and `connections sees|preview`
+  (`--on kind,… --off kind,…`, cli sees.rs — reading owner, changing and
+  the preview owner + vault open), `agents stop <agent>
   [--why …]|start <agent>` (v80, cli supervision.rs — the roster and a
   stop need the owner, a start the vault open too), `repair mail|calendar
   --file <ics>…|chatgpt --export <path>|health --export <path>|copies|
@@ -956,6 +960,14 @@ Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`;
   waits until the app calls `tasks`. Never a private one, never a file check.
 - Agents can't add to-dos or give each other work yet. When they can, it is
   capped and lands in Agents' own.
+- WORK A CONNECTION PROPOSES (`propose_memory`, kind `assignment`) ALWAYS
+  WAITS in quarantine, whatever the policy of the agent it names, and the
+  answer never says whether there is such an agent. A yes can't save it as a
+  memory: resolution `todo` (`Store::proposal_to_todo`, its hashtags set
+  nothing) makes it one of the owner's to-dos, and the Desk's dialog gives it
+  out (`openGive` with a `make()`: the to-do is made only when the owner
+  presses Give). Accepting a memory says "Saves a memory. Nothing will run.";
+  `reads_like_work` only decides whether its card offers the dialog too.
 
 ## Materialized vs virtualized sources (architectural direction)
 
@@ -1483,10 +1495,19 @@ the design log 2026-07-14.
   read_episode — each reading through `episode_guard`/`scope_guard`/
   `scope_hider` only, in the request's read scope via
   `scoped::spawn_blocking`; search without its live-notes leg,
-  read_episode without the provenance line); any other handle is refused
-  before it runs and recorded as a `refused` step, never as a read. Its
-  system prompt is the fixed `RESTRICTED_SYSTEM_PROMPT` — nothing of the
-  record (no BRAIN.md, inventory, virtual, network or agents section).
+  read_episode without the provenance line) and, for an AGENT'S key, the
+  LOOKS its switches turn on (`agents/looks.rs`: notes, tasks, agents, jobs,
+  origin, usage — see WHAT AN AGENT CAN SEE); any other handle is refused
+  before it runs and recorded as a `refused` step, never as a read.
+  `rlm::HANDLE_KINDS` decides every handle (`not_for`; a test fails on one
+  `run_tool` runs and nobody decided). Its system prompt is the fixed
+  `RESTRICTED_SYSTEM_PROMPT` plus what the one table says it can and can't
+  see (`restricted_prompt`, byte-stable while the switches stay) — nothing
+  of the record (no BRAIN.md, inventory, virtual or network section). When
+  the answer needed a kind that is off — the model names it in `needed`,
+  checked against what is really off, or tried its handle — Hearthloom adds
+  its own line saying so and where to turn it on (`say_what_is_off`), and
+  the card shows it was asked for.
   Every result is checked again under the access
   (`clearance::refused_reads`, MCP's backstop, per item: what fails is
   dropped and logged) and so is every citation (`readable_citations`). It
@@ -1500,7 +1521,8 @@ the design log 2026-07-14.
   over the whole conversation as recorded, never the turns the request
   names). What a turn read is what each of its lookups RECORDED it
   returned, by id (`rlm::Shown`, the step's `shown`: graph entities too,
-  and what a clipped trace cut) — never ids read back from the text; a
+  and what a clipped trace cut; a look records its kind and ids, looked up
+  again by `looks::still_shown`) — never ids read back from the text; a
   lookup that ran without them can't be checked and withholds the turn,
   and an id the record no longer holds is refused. An agent's key
   that read outside text through Ask taints its running tasks
@@ -3181,6 +3203,43 @@ the design log 2026-07-14.
   `grants` column that fails to parse reads as deny-all, never as an
   unscoped key. `key_requests` holds a minted secret for ONE collection
   and erases it.
+- **WHAT AN AGENT CAN SEE IS ONE TABLE (v86, core `store/sees.rs`, daemon
+  `agents/looks.rs` + `agents/jobs.rs`).** `SEEN_KINDS` lists every kind of
+  data an agent or connected app can be given: memories and health (decided
+  by the clearance), notes, tasks and goals, agents and their jobs (off /
+  status / reports), sources read in place, AI usage and cost (each a switch
+  in `governance.sees`). It drives the enforcement AND every word about it:
+  the card, the form, the sign-in page, MCP's `initialize` and `search {in}`,
+  the restricted Ask's prompt, the CLI. Never write a second list or a
+  sentence about reach by hand: use `sees_label` / `kinds_seen`.
+  `TABLE_KINDS` decides every database table; a new one fails
+  `test_every_table_has_a_decision` until it is a kind, another door or
+  never. A new KIND needs its row, a look, and a line in `sees_tests.rs`
+  (`TELL`).
+  FAILS CLOSED: no entry, an unknown kind or level, an unreadable row and an
+  older node's row are off. NOTHING IS WIDENED SILENTLY: a kind never decided
+  is off and the card asks once (Turn on / Keep off); an explicit OFF also
+  hides that kind's saved copies (`SeenKind::saved_as`:
+  `ReadScope::without_saved`, `SavedHidden` in `episode_guard` and the
+  backstops; an agent's own reports stay its own) and closes `/v1/notes` and
+  `/v1/tasks` to an ordinary agent's key (`route_refused`), which undecided
+  leaves as they were. Presets: `all` and `everything_but_health` turn every
+  kind on; `compartments` and `none` decide nothing beside the memory.
+  ONE LOOKUP for Ask, for direct MCP lookups (`search {in}`, `fetch` of an
+  id it gave) and for the owner's preview: `looks::look`, under the same
+  `KeyAccess` (`Live`). Read only: it starts, approves and stops nothing, and
+  counts no view. Inside each kind the compartments and content labels hold:
+  a row with only a life area by that area; a job's words by the to-do's or
+  report's area and every label it carries (`flow_check`), else only where
+  it stands; a source only when the clearance names it. A vault-born job is
+  never listed; what others wrote taints the reader's running tasks
+  (`taint_from_look`). `jobs.rs` makes a job's history from the existing
+  statuses — no state of its own — and says "likely" for a guess.
+  Refusals are kept per agent and kind on this node, never what was asked.
+  Changing a switch and the preview need the owner with the vault open
+  (`/v1/agents/sees`, `/v1/agents/sees/preview`; off the ember read list, in
+  no key table). It syncs on the agents leg by its own stamp (`sees_lww`; a
+  tie opens less) and moves with the agent.
 - **CONNECTED APPS ARE AGENTS HEARTHLOOM NEVER RUNS (daemon
   `agents/connections.rs`).** ChatGPT, Claude, Claude Code, Codex or
   another MCP client is an agent of harness `connection`
@@ -3192,7 +3251,8 @@ the design log 2026-07-14.
   `mint_agent_key` refuses it. It keeps the clearance, charter, talk list,
   boards and stop switch of every agent. Its ONE key is bound to it
   (`grants.agent`), reads memory (proposes only when the owner allowed
-  it), no tasks/notes/capture, and carries `grants.mcp_only`: `permits`
+  it) and, through `/mcp` alone, the kinds of data switched on for it; it has
+  no tasks/notes/capture grant, and carries `grants.mcp_only`: `permits`
   refuses it on every path but `/mcp` (not even `/health`) —
   `test_a_connections_key_is_refused_on_every_route_but_mcp` sends it to
   every route the router registers. A stopped connection's key is refused
@@ -3825,7 +3885,8 @@ the design log 2026-07-14.
   `MEMORY_READS`, which the key gates, the backstop and the taint rule
   read; `fetch` reads a memory it may not show as not found) — add
   detail levels and modes, never tools (search and recall both take
-  `detail: summary|full`; summary is the default; inbox and board take
+  `detail: summary|full`; summary is the default; an agent's `search` takes
+  `in`, one of the live kinds switched on for it; inbox and board take
   `mode`). `agents/coordination_tests.rs` pins the names, the modes and
   which caller sees which.
 - The system must run degraded-but-useful with NO LLM provider configured

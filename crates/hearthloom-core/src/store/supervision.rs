@@ -770,6 +770,26 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// One run's report, if the reader may see it (`episode_guard`), and when
+    /// the run started and finished: its history (daemon `agents/jobs.rs`).
+    pub fn agent_task_report(&self, task_id: &str) -> Result<Option<ReportRef>> {
+        let guard = self.episode_guard("e");
+        report_of_task(&self.lock(), &guard, task_id)
+    }
+
+    /// When a run started and when it ended (None: not yet, or not kept).
+    pub fn agent_task_times(&self, task_id: &str) -> Result<(Option<String>, Option<String>)> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT started_at, finished_at FROM agent_tasks WHERE id = ?1",
+                [task_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
     /// ONE AGENT'S RUNS THAT ENDED IN `[from, to)` — its roster card's
     /// month (`MONTH_RUNS`): how many, how each ended, and how many the
     /// owner was asked about. One statement, a seek to the span on the

@@ -8,9 +8,10 @@ const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..
 const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
 const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
+const sees = new Function(`${source("sees.js")}\nreturn {chosenSees, seesSection, seesSwitches, setSees, wireSees};`)();
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
-const context = { ...summaries, connectionsSection: () => "", wireConnections() {},
+const context = { ...summaries, seesSection: sees.seesSection, wireSees() {}, connectionsSection: () => "", wireConnections() {},
   location: { hash: "#/agents" }, CSS: { escape: (s) => s } };
 // Give the renderer its DOM host without adding a production test export.
 const render = new Function(...Object.keys(context), "argumentsTarget", `${source("agents.js")}
@@ -197,3 +198,21 @@ assert.equal(documentMock.activeElement, opener);
 assert.equal(listeners.size, 0);
 console.log("Dialog Tab containment, Escape and focus return passed.");
 process.exit(0); // the Desk keeps looking while an agent has a task
+// what a connection sees: the server's words, one question for what it was never given, no question once decided
+const kinds = [
+  {id: "memories", name: "memories", what: "Saved memories", level: "all", by_clearance: true, levels: []},
+  {id: "notes", name: "live notes", what: "Your notes", set: null, level: "off", levels: [{id: "off", label: "Off"}, {id: "on", label: "On"}]},
+  {id: "agents", name: "agents", what: "Your agents", set: "status", level: "status",
+    levels: [{id: "off", label: "Off"}, {id: "status", label: "Status"}, {id: "reports", label: "Status and reports"}]},
+];
+const app = {id: "ag_9", name: "Chat app", client_label: "ChatGPT", reach: "all", clearance: {memory: "all"},
+  sees: {label: "Everything but the vault and <live notes>", kinds, undecided: [{id: "notes", name: "live notes"}],
+    refused: [{kind: "notes", name: "live notes", count: 2, at: "2026-02-03T00:00:00Z"}]}};
+const connections = new Function(...Object.keys(sees), `${source("connections.js")}\nreturn {connectionsSection};`)(...Object.values(sees));
+const card = connections.connectionsSection({connections: [app], clients: [], kinds, reach_sees: {}}, {areas: ["work"]});
+assert.match(card, /Can see:<\/b> Everything but the vault and &lt;live notes&gt;/);
+assert.equal((card.match(/can't see: live notes/g) || []).length, 1, "asked once");
+assert.match(card, /live notes \(2 times, last 2026-02-03\)/);
+assert.match(card, /<option value="status" selected>/);
+assert.doesNotMatch(card, /data-sees="memories"/, "memories are chosen by their own setting");
+assert.doesNotMatch(connections.connectionsSection({connections: [{...app, sees: {...app.sees, undecided: []}}], clients: []}, {}), /can't see: /);

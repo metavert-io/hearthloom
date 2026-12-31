@@ -835,6 +835,21 @@ impl Store {
 
     /// Index row + body (from the file). Vault-guarded.
     pub fn note(&self, home: &Home, id: &str) -> Result<Option<(NoteRow, String)>> {
+        let note = self.note_uncounted(home, id)?;
+        if note.is_some() {
+            // access telemetry for the Notes dial (counter, not a
+            // mutation — the intents-watermark precedent)
+            self.lock().execute(
+                "UPDATE notes_index SET views = views + 1 WHERE id = ?1",
+                [id],
+            )?;
+        }
+        Ok(note)
+    }
+
+    /// `note` without counting a view: an agent's look isn't the owner's,
+    /// and a read for one changes nothing.
+    pub fn note_uncounted(&self, home: &Home, id: &str) -> Result<Option<(NoteRow, String)>> {
         let guard = self.note_guard("");
         let row = {
             let conn = self.lock();
@@ -847,14 +862,6 @@ impl Store {
         };
         match row {
             Some(row) => {
-                // access telemetry for the Notes dial (counter, not a
-                // mutation — the intents-watermark precedent)
-                let conn = self.lock();
-                conn.execute(
-                    "UPDATE notes_index SET views = views + 1 WHERE id = ?1",
-                    [id],
-                )?;
-                drop(conn);
                 let body = home.read_note(&row.path).unwrap_or_default();
                 Ok(Some((row, body)))
             }

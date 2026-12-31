@@ -23,6 +23,19 @@ pin release tags, never a branch.
   depend on the caller; giving work through it always waits for your OK. From
   the shell: `hearthloom task list|show|give|take-back|done|reopen`, all with
   `--json`.
+- **Ask knows where a job stands.** It looks up when agent work was asked for,
+  approved, started and ended, or what it waits for, and tells a known cause
+  from a likely one. Live state beats an old note, and "I can't see that" is
+  no longer "it didn't happen". It says which computer it read and how fresh
+  that is. Ask through a connection stays read only.
+- **See what a connection sees.** Its card, and an agent's page, show the
+  newest few things of each kind it would get now. In the shell:
+  `hearthloom connections sees|preview` and `agents sees|preview`.
+- **From a proposal to work.** A proposal that reads like work can be given to
+  an agent from its card, through the same dialog as any task. A connected app
+  may propose work for one of your agents; it always waits for you, whatever
+  that agent may do by itself. In the shell: `hearthloom quarantine todo`.
+  Schema v86: `governance.sees`.
 
 ### Changed
 - Desk, Agents and Tend group like with like: one panel, mark and colour per
@@ -44,10 +57,20 @@ pin release tags, never a branch.
   warnings for files not shown. The read route has the approval's owner and
   vault gate. Clipped action inputs can only be declined, including through
   the API.
-- The access choices for connected apps and agents say what they cover: memories
-  only, not agents and their jobs, live notes or goals, and of your tasks only those you give them. Connected apps
-  and their Ask are told the same, so an old note about an agent is no longer
-  taken for its current state.
+- "Everything but the vault" means it. A connected app or agent set to it can
+  look up your notes, tasks and goals, agents and their jobs, sources read in
+  place, and AI usage as they are now, not only saved memories. Each has its
+  own switch (agents: off, status, or status and reports), and the label
+  always names what is off.
+- Connections you already have gain nothing by themselves: the card says what
+  one can't see and asks once, Turn on or Keep off. Turning one on needs the
+  vault open.
+- Turning a kind off also hides its saved copies from that app or agent
+  (finished to-dos, settled notes, other agents' reports).
+- Direct MCP lookups and Ask follow the same switches. When an answer needs
+  something that is off, it says so and where to turn it on, and the card
+  shows what was asked for.
+- Accepting a proposed memory says "Saves a memory. Nothing will run."
 - A paused schedule no longer shows a next run. Approvals name the agent that
   asks and say how long a scrolling input is.
 - Desk and Agents use readable errors with Retry, reflowing layouts, larger

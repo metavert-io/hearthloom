@@ -760,10 +760,11 @@ impl Store {
     /// both persisted artifacts — so private is excluded even when the
     /// vault is open.
     pub fn recent_episodes(&self, limit: usize) -> Result<Vec<EpisodeRow>> {
+        let guard = self.episode_guard("");
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT {EPISODE_COLUMNS} FROM episodes
-             WHERE scope != 'private' AND superseded_by IS NULL
+             WHERE scope != 'private' AND superseded_by IS NULL{guard}
              ORDER BY COALESCE(event_time, ingest_time) DESC LIMIT ?1"
         ))?;
         let rows = stmt.query_map([limit as i64], episode_from_row)?;

@@ -8,6 +8,8 @@
 //! BLANKET-GATED on the vault: traces and spend patterns can reveal
 //! vaulted activity, so with the vault locked they refuse outright
 //! (Jon 2026-08-16 — deliberately stricter than scope_guard filtering).
+//! `llm_usage_shareable` serves an agent the owner lets see usage: totals
+//! that leave out whatever was asked with the vault open.
 //! The peer-sync legs are NOT gated: peering replicates private data
 //! by design (telemetry precedent).
 
@@ -117,6 +119,45 @@ impl Store {
                         output_tokens: row.get(2)?,
                         cache_creation_tokens: row.get(3)?,
                         cache_read_tokens: row.get(4)?,
+                    },
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Token totals in `[from, to)` by what the work was for and which model
+    /// did it — for an agent or a connected app the owner lets see usage
+    /// (`sees.rs`), so NOT vault-gated and never what the vault could show:
+    /// a call made for a question or an agent's job counts only when that
+    /// one is held here and wasn't born with the vault open.
+    pub fn llm_usage_shareable(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<(String, String, Usage)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT purpose, model, SUM(input_tokens), SUM(output_tokens),
+                    SUM(cache_creation_tokens), SUM(cache_read_tokens)
+             FROM llm_usage u WHERE ts >= ?1 AND ts < ?2
+               AND (ref_id IS NULL AND purpose NOT IN ('ask', 'agent')
+                    OR EXISTS (SELECT 1 FROM ask_log a WHERE a.id = u.ref_id
+                               AND NOT EXISTS (SELECT 1 FROM ask_log s WHERE s.sensitive != 0
+                                               AND COALESCE(s.thread, s.id) = COALESCE(a.thread, a.id)))
+                    OR EXISTS (SELECT 1 FROM agent_tasks t WHERE t.id = u.ref_id AND t.sensitive = 0))
+             GROUP BY 1, 2 ORDER BY 1, 2",
+        )?;
+        let rows = stmt
+            .query_map([from, to], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    Usage {
+                        input_tokens: row.get(2)?,
+                        output_tokens: row.get(3)?,
+                        cache_creation_tokens: row.get(4)?,
+                        cache_read_tokens: row.get(5)?,
                     },
                 ))
             })?

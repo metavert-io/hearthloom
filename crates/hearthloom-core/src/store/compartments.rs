@@ -569,8 +569,9 @@ impl Store {
 
     /// The episode tail every episode read under a compartment filter
     /// needs: the vault (as `scope_guard`) and, under a filter, its
-    /// areas, sources and Projects. `alias` is the episodes table's alias
-    /// ("" when the statement reads `episodes` alone).
+    /// areas, sources and Projects — less the saved copies of the kinds the
+    /// owner turned off for this reader (`SavedHidden`). `alias` is the
+    /// episodes table's alias ("" when the statement reads `episodes` alone).
     pub(crate) fn episode_guard(&self, alias: &str) -> String {
         let p = if alias.is_empty() {
             String::new()
@@ -585,6 +586,7 @@ impl Store {
         if let Some(filter) = current_compartments() {
             clause.push_str(&filter.episode_sql(alias));
         }
+        clause.push_str(&super::saved_hidden_sql(alias));
         clause
     }
 }

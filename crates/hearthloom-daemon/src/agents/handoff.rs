@@ -101,7 +101,7 @@ fn clip(text: &str, most: usize) -> String {
 }
 
 /// Does what the agent said begin with NOT DONE (however it dressed it)?
-fn says_not_done(result: Option<&str>) -> bool {
+pub(super) fn says_not_done(result: Option<&str>) -> bool {
     let words: String = result
         .unwrap_or("")
         .trim_start_matches(|c: char| !c.is_alphanumeric())

@@ -165,7 +165,8 @@ export function wireHandoffs(host, tasks, data, { api, apiPost, moved = () => {}
   again();
 }
 
-/// The dialog. Resolves true once the to-do was handed over.
+/// The dialog. Resolves true once the to-do was handed over. A task with no id yet is made by its
+/// `make` when the owner gives it, never before.
 export async function openGive(task, { api, apiPost, to = "" }) {
   const overlay = document.createElement("div");
   overlay.className = "confirm-overlay";
@@ -195,7 +196,7 @@ export async function openGive(task, { api, apiPost, to = "" }) {
         <div class="give-done"><label><span class="give-label">Who says it's done</span>
           <select name="decides"><option value="agent">The agent</option><option value="me">I'll check it</option>
             <option value="file">A file is there</option></select></label>
-          <label><span class="give-label" id="give-when-label"></span><input name="when" maxlength="300" autocomplete="off"></label></div>
+          <label><span class="give-label" id="give-when-label"></span><input name="when" maxlength="300" autocomplete="off" value="${esc(task.done_when)}"></label></div>
         <p>The agent's own rules still apply, so it may ask for your OK. When it's done the task leaves your Desk; you can reopen it.</p>
         <p class="give-error" role="alert" hidden></p>
         <div class="confirm-actions"><button type="button" class="btn btn-quiet give-cancel">Cancel</button>
@@ -220,6 +221,7 @@ export async function openGive(task, { api, apiPost, to = "" }) {
         e.preventDefault();
         ok.disabled = true;
         try {
+          task.id ||= await task.make();
           await apiPost(`/v1/tasks/${encodeURIComponent(task.id)}/give`,
             { to: picked().id, request: form.querySelector("textarea").value,
               done_when: form.elements.when.value, decides: form.elements.decides.value });

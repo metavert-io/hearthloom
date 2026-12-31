@@ -10,16 +10,17 @@
 //
 // Talks to /v1/agents/connections*; the server enforces all of it.
 
+import { chosenSees, seesSection, seesSwitches, setSees, wireSees } from "/assets/sees.js";
+
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-// each preset said in one plain sentence (all are ordinary clearances)
+// each preset said in one plain sentence (an ordinary clearance, and the switches it starts with)
 export const REACH = {
-  everything_but_health: ["everything except health",
-    "Your work, personal and family memories. Not health, never the vault. Suggested for ChatGPT or Claude as a general assistant."],
-  compartments: ["only what I choose", "Only the life areas, sources and Projects you tick below."],
-  all: ["all memories but the vault", "Every memory, health included, except what's in the vault."],
-  none: ["nothing yet", "None of your record: it gets no key until you raise what it can read."],
+  everything_but_health: ["Everything but the vault and your health", "Your work, personal and family life."],
+  all: ["Everything but the vault", "Your health too."],
+  compartments: ["Only what I choose", "Only the life areas, sources and Projects you tick."],
+  none: ["No memories", "Only what you switch on below. With nothing on, it gets no key yet."],
 };
 
 const CLIENT_HINT = {
@@ -36,12 +37,11 @@ const state = { open: false, made: null };
 
 const when = (t) => (t ? String(t).replace("T", " ").slice(0, 16) : "never");
 
-function reachText(c) {
-  if (c.reach === "compartments") return `only ${(c.compartments || []).join(", ") || "—"}`;
-  return (REACH[c.reach] || [c.reach])[0];
-}
+const reachChoice = (key, now, scope) => `<label class="meta conn-choice">
+    <input type="radio" name="conn-reach-${esc(scope)}" class="conn-reach" value="${key}" ${key === now ? "checked" : ""}>
+    <span><b>${esc(REACH[key][0])}</b>${key === "everything_but_health" && !scope ? ` <span class="task-tag plain-tag">suggested</span>` : ""} — ${esc(REACH[key][1])}</span></label>`;
 
-function row(c) {
+function row(c, choices) {
   const status = c.revoked ? "revoked" : c.stopped ? "stopped" : "on";
   const oauth = c.sign_in === "oauth";
   const client = (c.oauth_clients || [])[0];
@@ -50,8 +50,8 @@ function row(c) {
     <div class="task-row" style="align-items:baseline; flex-wrap:wrap">
       <b>${esc(c.name)}</b><span class="meta">${esc(c.client_label)}</span>
       <span class="task-tag plain-tag">${esc(status)}</span>
-      <span class="meta">reads ${esc(reachText(c))} · Ask ${c.ask ? "on" : "off"}${c.ask && c.asks_per_day ? ` (${esc(c.asks_per_day)} a day)` : ""}
-        · ${c.may_propose ? "may propose memories" : "reads only"}
+      <span class="meta">Ask ${c.ask ? "on" : "off"}${c.ask && c.asks_per_day ? ` (${esc(c.asks_per_day)} a day)` : ""}
+        · ${c.may_propose ? "may propose memories and work" : "reads only"}
         · signs in with ${oauth ? `OAuth${client ? ` (client ${esc(client.client_id)})` : ""}` : "its key"}
         · last used ${esc(when(c.last_used_at))}</span>
       ${c.revoked ? "" : `<button class="btn btn-quiet conn-revoke">revoke…</button>`}
@@ -59,14 +59,18 @@ function row(c) {
       ${oauth && !c.revoked ? `<button class="btn btn-quiet conn-new-client">new client secret…</button>` : ""}
     </div>
     ${c.role ? `<p class="meta">${esc(c.role)}</p>` : ""}
-    <p class="meta">To change what it can read: <code>hearthloom agents clearance ${esc(c.id)} --memory all</code>
-      (or <code>--compartments area:work,…</code>). Stop or start it from its card above.</p>
+    ${seesSection(c.sees, c.id)}
+    <details class="conn-memory"><summary>Choose which memories it can read</summary>
+      ${["everything_but_health", "all", "compartments", "none"].map((key) => reachChoice(key, c.reach, c.id)).join("")}
+      <div class="conn-comps" ${c.reach === "compartments" ? "" : "hidden"}>${chooser(choices, c.compartments)}</div>
+      <button class="btn btn-quiet conn-memory-save">Save</button></details>
     <p class="meta conn-note" hidden></p>
   </div>`;
 }
 
-function chooser(choices) {
-  const box = (label, text) => `<label class="meta"><input type="checkbox" class="conn-comp" value="${esc(label)}"> ${esc(text)}</label>`;
+function chooser(choices, chosen = []) {
+  const box = (label, text) => `<label class="meta"><input type="checkbox" class="conn-comp" value="${esc(label)}"
+    ${chosen.includes(label) ? "checked" : ""}> ${esc(text)}</label>`;
   const group = (title, boxes) => boxes ? `<div class="searchbar" style="flex-wrap:wrap; align-items:baseline">
     <span class="meta"><b>${esc(title)}</b></span>${boxes}</div>` : "";
   return group("life areas", (choices.areas || []).map((a) => box(`area:${a}`, a)).join(""))
@@ -76,9 +80,6 @@ function chooser(choices) {
 
 function form(list, choices) {
   const clients = (list.clients || []).map((c) => `<option value="${esc(c.id)}">${esc(c.label)}</option>`).join("");
-  const reach = (key) => `<label class="meta" style="display:block; margin-top:var(--s1)">
-    <input type="radio" name="conn-reach" class="conn-reach" value="${key}" ${key === "everything_but_health" ? "checked" : ""}>
-    <b>${esc(REACH[key][0])}</b>${key === "everything_but_health" ? ` <span class="task-tag plain-tag">suggested</span>` : ""} — ${esc(REACH[key][1])}</label>`;
   return `
   <div class="card conn-form">
     <b>Connect an app</b>
@@ -97,15 +98,14 @@ function form(list, choices) {
       (ChatGPT, Claude on the web) can't sign in here: give it one (HEARTHLOOM_DASHBOARD_URL, https), or connect
       them to a node that has one.</p>`}
     <p class="meta" id="conn-client-hint">${esc(CLIENT_HINT.chatgpt)}</p>
-    <div class="meta" style="margin-top:var(--s2)"><b>Which memories it can read</b></div>
-    <p class="meta">Memories only: no choice here lets it see your agents and their jobs, live notes, Desk tasks, goals,
-      or sources Hearthloom looks up where they live.</p>
-    ${reach("everything_but_health")}${reach("compartments")}
+    <div class="meta" style="margin-top:var(--s2)"><b>What it can see</b>. The vault never.</div>
+    ${["everything_but_health", "all", "compartments"].map((key) => reachChoice(key, "everything_but_health", "")).join("")}
     <div class="conn-comps" hidden>${chooser(choices)}</div>
-    ${reach("all")}${reach("none")}
+    ${reachChoice("none", "everything_but_health", "")}
+    ${seesSwitches(list.kinds || [], list.reach_sees?.everything_but_health || {}, "new")}
     <div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s2); align-items:end">
-      <label class="meta"><input type="checkbox" id="conn-propose"> it may propose memories (each waits for your yes on Tend)</label>
-      <label class="meta"><input type="checkbox" id="conn-ask"> it may use Ask, within what it can read</label>
+      <label class="meta"><input type="checkbox" id="conn-propose"> it may propose memories and work for your agents (each waits for your yes on Tend)</label>
+      <label class="meta"><input type="checkbox" id="conn-ask"> it may use Ask, within what it can see</label>
       <label class="meta agent-field">Asks a day <input id="conn-asks" type="number" min="1" max="10000" placeholder="no limit"></label>
     </div>
     <div class="tend-actions">
@@ -158,7 +158,7 @@ function made(m) {
 /** The "Connected apps" section: its rows, the form, the result. */
 export function connectionsSection(list, choices) {
   if (!list) return `<p class="meta">Connected apps couldn't be read.</p>`;
-  const rows = (list.connections || []).map(row).join("");
+  const rows = (list.connections || []).map((c) => row(c, choices || {})).join("");
   return `
     ${state.made ? made(state.made) : ""}
     ${rows || `<p class="meta">No apps connected yet. Connect ChatGPT, Claude, Claude Code, Codex or another MCP client
@@ -166,9 +166,16 @@ export function connectionsSection(list, choices) {
     ${state.open ? form(list, choices || {}) : `<div class="tend-actions"><button class="btn" id="conn-open">connect an app…</button></div>`}`;
 }
 
-/** Wire the section: `helpers` = {apiPost, confirmDanger, reload, list};
+const chosenMemory = (card) => {
+  const reach = card.querySelector(".conn-reach:checked")?.value || "none";
+  return { reach, compartments: reach === "compartments"
+    ? [...card.querySelectorAll(".conn-comp:checked")].map((b) => b.value) : [] };
+};
+
+/** Wire the section: `helpers` = {api, apiPost, confirmDanger, reload, list};
     reload(true) reads again from the server, reload(false) only repaints. */
-export function wireConnections(body, { apiPost, confirmDanger, reload, list }) {
+export function wireConnections(body, { api, apiPost, confirmDanger, reload, list }) {
+  wireSees(body, { api, apiPost, changed: () => reload(true) });
   const note = (el, text) => { if (el) { el.hidden = false; el.textContent = text; } };
   const open = body.querySelector("#conn-open");
   if (open) open.onclick = () => { state.open = true; reload(false); };
@@ -204,15 +211,17 @@ export function wireConnections(body, { apiPost, confirmDanger, reload, list }) 
   if (name) name.oninput = () => { name.dataset.typed = "1"; };
   body.querySelectorAll(".conn-reach").forEach((radio) => {
     radio.onchange = () => {
-      body.querySelector(".conn-comps").hidden = body.querySelector(".conn-reach:checked")?.value !== "compartments";
+      const card = radio.closest(".card");
+      card.querySelector(".conn-comps").hidden = radio.value !== "compartments";
+      // a new one starts with what the preset turns on; each switch can still be changed
+      if (card.matches(".conn-form")) setSees(card, list?.reach_sees?.[radio.value]);
     };
   });
   const create = body.querySelector("#conn-create");
   if (create) create.onclick = async () => {
     const formNote = body.querySelector("#conn-form-note");
-    const reach = body.querySelector(".conn-reach:checked")?.value || "everything_but_health";
-    const compartments = reach === "compartments"
-      ? [...body.querySelectorAll(".conn-comp:checked")].map((b) => b.value) : [];
+    const formCard = body.querySelector(".conn-form");
+    const { reach, compartments } = chosenMemory(formCard);
     if (reach === "compartments" && !compartments.length) {
       note(formNote, "tick at least one area, source or project — or choose another reach");
       return;
@@ -226,6 +235,7 @@ export function wireConnections(body, { apiPost, confirmDanger, reload, list }) 
       role: body.querySelector("#conn-role").value.trim() || null,
       reach,
       compartments,
+      sees: chosenSees(formCard),
       ask: body.querySelector("#conn-ask").checked,
       asks_per_day: asks > 0 ? asks : null,
       may_propose: body.querySelector("#conn-propose").checked,
@@ -248,6 +258,25 @@ export function wireConnections(body, { apiPost, confirmDanger, reload, list }) 
     const id = card.dataset.connection;
     const c = (list?.connections || []).find((x) => x.id === id) || {};
     const cardNote = card.querySelector(".conn-note");
+    card.querySelector(".conn-memory-save").onclick = async (e) => {
+      const { reach, compartments } = chosenMemory(card);
+      const known = new Set([...card.querySelectorAll(".conn-comp")].map((b) => b.value));
+      const held = c.clearance || {};
+      const named = reach === "everything_but_health" ? list.but_health
+        : reach === "compartments" ? compartments.concat((held.compartments || []).filter((l) => !known.has(l))) : [];
+      if (reach === "compartments" && !named.length) {
+        note(cardNote, "Tick at least one area, source or Project.");
+        return;
+      }
+      e.currentTarget.disabled = true;
+      const button = e.currentTarget;
+      try {
+        await apiPost("/v1/agents/clearance", { id, clearance: {
+          memory: reach === "all" ? "all" : reach === "none" ? "none" : "compartments", compartments: named,
+          talk: held.talk || [], boards: held.boards || [] } });
+      } catch (err) { button.disabled = false; note(cardNote, err.message); return; }
+      reload(true);
+    };
     const revoke = card.querySelector(".conn-revoke");
     if (revoke) revoke.onclick = async () => {
       const ok = await confirmDanger({

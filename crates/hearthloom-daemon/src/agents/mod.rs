@@ -44,6 +44,8 @@ mod handoff_tests;
 pub mod hermes;
 #[cfg(test)]
 mod injection_tests;
+pub mod jobs;
+pub mod looks;
 pub mod openclaw;
 #[cfg(test)]
 mod order_tests;
@@ -52,6 +54,8 @@ pub mod procedure;
 #[cfg(test)]
 mod recipe_tests;
 pub mod recipes;
+#[cfg(test)]
+mod sees_tests;
 pub mod supervision;
 #[cfg(test)]
 mod supervision_tests;
@@ -2200,6 +2204,35 @@ pub fn taint_from_record_read(state: &AppState, key_id: &str, tool: &str, result
     }
 }
 
+/// The same for what an agent looked up beside its memories
+/// (agents/looks.rs): words the owner didn't write among it taint the
+/// agent's running tasks, by the labels the lookup came with.
+pub fn taint_from_look(
+    state: &AppState,
+    agent_id: &str,
+    tool: &str,
+    labels: &[hearthloom_core::store::ContentLabel],
+) {
+    let outside = clearance::outside_labels(labels);
+    if outside.is_empty() {
+        return;
+    }
+    for task in state
+        .store
+        .running_agent_tasks(agent_id)
+        .unwrap_or_default()
+    {
+        for label in &outside {
+            let why = label.what.clone().unwrap_or_else(|| label.describe());
+            let _ = state.store.taint_agent_task(&task, &why, Some(label));
+            let _ =
+                state
+                    .store
+                    .add_agent_task_input(&task, &why, &format!("mcp__hearthloom__{tool}"));
+        }
+    }
+}
+
 /// An agent's key asking Hearthloom (a restricted ask, `http::run_ask`):
 /// when the ask read words the owner didn't write (`why`, Ask's own taint
 /// rule), its answer carries them to the agent, so the agent's running
@@ -3425,8 +3458,9 @@ pub fn keep_after_refusal(state: &AppState, agent: &AgentRow, move_id: &str) -> 
             .unwrap_or(false)
 }
 
-/// The clearance, charter and stop a move carries: as stored here, each
-/// with its own stamp (`clearance_at`, `charter_at`, `stop_at`), so the
+/// The clearance, charter, stop and what it may see beside its memory
+/// (`sees`, v86) a move carries: as stored here, each with its own stamp
+/// (`clearance_at`, `charter_at`, `stop_at`, `sees_at`), so the
 /// receiver settles them by the same last-writer-wins as the agents leg — a
 /// change the owner makes after the move, on either node, still wins
 /// everywhere. The stop travels too (v80): a stopped agent moved before the
@@ -3447,9 +3481,14 @@ fn carried_governance(state: &AppState, agent_id: &str) -> Result<Value> {
         Some((raw, at)) => (json!(raw), json!(at)),
         None => (Value::Null, Value::Null),
     };
+    let (sees, sees_at) = match state.store.agent_sees_stored(agent_id) {
+        Ok(Some((raw, at))) => (json!(raw), json!(at)),
+        _ => (Value::Null, Value::Null),
+    };
     Ok(json!({"clearance": clearance, "clearance_at": clearance_at,
               "charter": charter, "charter_at": charter_at,
-              "stop": stop, "stop_at": stop_at}))
+              "stop": stop, "stop_at": stop_at,
+              "sees": sees, "sees_at": sees_at}))
 }
 
 /// A stored text a bundle carries (`key`), with its stamp (`key_at`; one
@@ -3548,6 +3587,11 @@ fn install(state: &AppState, bundle: &Value, agent: AgentRow) -> Result<AgentRow
         state
             .store
             .agent_charter_adopt(&actor, &agent.id, &raw, &at)?;
+    }
+    // what it may see beside its memory (v86): one an older node's bundle
+    // doesn't carry stays undecided, so off
+    if let Some((raw, at)) = carried(bundle, "sees") {
+        state.store.agent_sees_adopt(&actor, &agent.id, &raw, &at)?;
     }
     // and its stop (v80), by the stop's own rule (a tie to the stop): a
     // stopped agent lands stopped — its key refused at the door, nothing of

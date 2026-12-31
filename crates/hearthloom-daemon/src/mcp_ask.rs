@@ -42,7 +42,8 @@ pub fn definitions(state: &AppState, auth: &AuthInfo) -> Vec<Value> {
         "name": NAME,
         "description": "Ask a question about what this record holds; Hearthloom looks it up \
             and answers in prose with the memories it rests on. Reads only what this \
-            connection may read. Pass `thread` (from an earlier answer) to ask a follow-up \
+            connection may read, says so when the answer needs something that is switched \
+            off, and starts nothing. Pass `thread` (from an earlier answer) to ask a follow-up \
             in the same conversation. Takes up to about 45 seconds.",
         "inputSchema": {
             "type": "object",
@@ -130,9 +131,13 @@ pub async fn call(
         .filter_map(Value::as_str)
         .map(|id| {
             // read under this request's scope, as everything it was shown
-            let title = state.store.episode(id).ok().flatten().map(|e| {
-                hearthloom_core::store::shown_title(&e.source, &e.kind, &e.title).to_string()
-            });
+            let title = match access.filter(|_| crate::agents::looks::by_id(id).is_some()) {
+                // what a live lookup of this ask showed
+                Some(access) => crate::agents::looks::title_of(state, access, id),
+                None => state.store.episode(id).ok().flatten().map(|e| {
+                    hearthloom_core::store::shown_title(&e.source, &e.kind, &e.title).to_string()
+                }),
+            };
             json!({"id": id, "title": title})
         })
         .collect();
@@ -149,7 +154,7 @@ pub async fn call(
         .unwrap_or_default()
         .to_string();
     if let Some(list) = structured["citations"].as_array().filter(|l| !l.is_empty()) {
-        text.push_str("\n\nMemories cited:");
+        text.push_str("\n\nIt rests on:");
         for c in list {
             text.push_str(&format!(
                 "\n- {} {}",

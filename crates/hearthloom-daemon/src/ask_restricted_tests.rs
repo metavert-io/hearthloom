@@ -303,8 +303,13 @@ async fn test_a_restricted_ask_shows_the_model_only_what_the_key_may_read() {
         assert!(!seen.is_empty());
         for (system, prompt) in &seen {
             assert_eq!(
-                system, RESTRICTED_SYSTEM_PROMPT,
-                "a fixed, byte-stable prompt"
+                system, &seen[0].0,
+                "byte-stable: nothing in it changes between rounds"
+            );
+            assert!(system.starts_with(RESTRICTED_SYSTEM_PROMPT));
+            assert!(
+                system.contains("can't see") && system.contains("agents and their jobs"),
+                "says what it can't see: {system}"
             );
             assert!(!system.contains(BRAIN_MARK) && !system.contains("Episode inventory"));
             assert!(!prompt.contains("kayak"), "another compartment: {prompt}");
@@ -515,6 +520,7 @@ fn test_the_backstop_refuses_what_the_access_does_not_admit() {
         let access = KeyAccess {
             agent,
             reads: KeyReads::Within(filter.clone()),
+            live: Default::default(),
         };
         let refused = crate::agents::clearance::refused_reads(
             &w.state,
@@ -529,6 +535,7 @@ fn test_the_backstop_refuses_what_the_access_does_not_admit() {
     let refused = KeyAccess {
         agent: None,
         reads: KeyReads::Refused("no".into()),
+        live: Default::default(),
     };
     assert!(crate::agents::clearance::refused_reads(
         &w.state,
@@ -556,6 +563,7 @@ fn test_a_replay_checks_what_each_lookup_returned_by_id() {
     let access = KeyAccess {
         agent: Some("ag_quill".into()),
         reads: KeyReads::Within(filter),
+        live: Default::default(),
     };
     let step = |shown: Value| json!({"kind": "tool", "tool": "search", "failed": false, "result_full": "", "shown": shown});
     let readable = |transcript: Value| {
@@ -818,7 +826,7 @@ async fn test_the_mcp_ask_tool_is_only_for_keys_that_may_ask() {
         .script
         .seen_since(from)
         .iter()
-        .all(|(system, _)| system == RESTRICTED_SYSTEM_PROMPT));
+        .all(|(system, _)| system.starts_with(RESTRICTED_SYSTEM_PROMPT)));
     // a follow-up in its own thread
     w.script
         .queue(&[json!({"answer": "On the first.", "citations": []})]);

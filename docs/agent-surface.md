@@ -26,7 +26,7 @@ destructive or open-world. Clients act on these (ChatGPT asks before any
 call not marked read-only). `initialize` returns `instructions`: for an
 agent's key, its agent's name, its role when its charter has one, what it
 may read (its memory level and compartments by name, never what they
-hold) and that what it writes waits for the owner; for the owner and
+hold), what else it can look up and what it can't see, and that what it writes waits for the owner; for the owner and
 other keys, the general guidance. They never change from call to call for
 the same key and clearance. Every result carries `structuredContent`
 beside the JSON text (`search` and `fetch` declare an `outputSchema`).
@@ -38,9 +38,33 @@ Search and fetch results carry `url` (`<base>/#/episode/<id>`) when
 `HEARTHLOOM_DASHBOARD_URL` is an https address; opening it needs the
 owner's sign-in.
 
+**Live kinds of data.** An agent's key, a connected app's included, can also
+look up things as they are now, when the owner has switched them on for it:
+
+| `in` | what it finds | ids for `fetch` |
+|---|---|---|
+| `notes` | live notes | `nt_…` |
+| `tasks` | to-dos and goals | `tk_…`, `in_…` |
+| `agents` | the owner's agents, and where each job stands and why | `at_…` |
+| `origin` | sources read where they are kept | `or:…` |
+| `usage` | AI usage and estimated cost by month | |
+
+`search {in, query}` finds them (an empty query lists the newest) and `fetch
+{id}` opens one; `in` offers only the kinds that are on, and a `note` says how
+fresh the answer is. A kind that is off is refused with where the owner turns
+it on. Agents are off, status only, or status and reports. The key's
+compartments and every content label hold inside each kind, the vault is in
+none, raw SQL isn't offered, and nothing here starts or changes anything. The
+same switches apply to `ask` and to the owner's preview.
+
 …plus one fixed **coordination set** (schema v79, see "Coordination"
 below) that only an agent's own key ever sees: `inbox`, `send`, `board`.
 Modes are parameters, never more tools.
+
+`propose_memory` with kind `assignment` (entries: `request`, optional `agent`
+and `done_when`) asks the owner to give work to one of their agents. It always
+waits for them, whatever that agent may do by itself, and the answer doesn't
+say whether there is such an agent.
 
 `propose_memory` is the only mutation of the record an agent can express,
 and it lands in a quarantine queue a human resolves on the Tend page
@@ -126,8 +150,11 @@ never delegates to it, and it can't be moved to another node. It keeps
 what every agent has — a clearance (what it reads), a charter, a stop
 switch — and one key bound to it that reaches only `/mcp` (not even
 `/health`). The key reads memory, may propose memories only if the owner
-allowed it, and may carry the Ask grant with a daily cap; it sees only the
-to-dos you gave it, and no notes or capture.
+allowed it, and may carry the Ask grant with a daily cap. Beside memories it
+sees the kinds of data you switched on (`GET`/`POST /v1/agents/sees`,
+`GET /v1/agents/sees/preview`; owner, and the vault open to change or
+preview): "everything but the vault" starts with all of them on. A connection
+made before a kind existed has it off until you say yes on its card.
 
 **Two ways in.**
 

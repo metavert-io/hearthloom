@@ -20,6 +20,7 @@ mod publish;
 mod recipes;
 mod registry;
 mod repair;
+mod sees;
 mod supervision;
 mod tools;
 
@@ -644,6 +645,16 @@ enum ConnectionsCmd {
     List,
     /// One connected app, and how to set it up.
     Show { agent: String },
+    /// What it can see beside its memories, and switch it: --on
+    /// notes,agents --off usage. Changing it needs the vault unlocked.
+    Sees {
+        agent: String,
+        #[command(flatten)]
+        switches: sees::Switches,
+    },
+    /// The newest few things of each kind it would get now (needs the vault
+    /// unlocked; nothing in the vault is in it).
+    Preview { agent: String },
     /// Connect an app: makes its agent and its key (printed once) — or,
     /// for an app that signs in with OAuth (ChatGPT; Claude by default on a
     /// node with a public https address), its OAuth client (the secret
@@ -653,15 +664,20 @@ enum ConnectionsCmd {
         /// chatgpt | claude | claude_code | codex | other
         #[arg(long)]
         client: String,
-        /// What it may read: none | everything_but_health (work, personal,
-        /// family — the suggestion for a general assistant) | all
-        /// (everything but the vault) | compartments (with --compartments).
+        /// What it can see: all (everything but the vault) |
+        /// everything_but_health (the same but health — the suggestion for
+        /// a general assistant) | compartments (with --compartments) | none.
+        /// The last two turn on no notes, tasks, agents, sources or usage:
+        /// name them with --on. The first two turn on all: --off leaves
+        /// some out.
         #[arg(long, default_value = "everything_but_health")]
         reach: String,
         /// area:<area>,source:<name>,project:<Project name> (implies
         /// --reach compartments).
         #[arg(long)]
         compartments: Option<String>,
+        #[command(flatten)]
+        switches: sees::Switches,
         /// What it is for (its charter's role).
         #[arg(long)]
         role: Option<String>,
@@ -670,7 +686,8 @@ enum ConnectionsCmd {
         ask: bool,
         #[arg(long)]
         asks_per_day: Option<u32>,
-        /// Let it propose memories (each waits for your yes on Tend).
+        /// Let it propose memories, and work for your agents (each waits
+        /// for your yes on Tend).
         #[arg(long)]
         may_propose: bool,
         /// How it signs in: oauth | key (left out: ChatGPT and, where OAuth
@@ -1047,6 +1064,17 @@ enum AgentsCmd {
         #[arg(long)]
         boards: Option<String>,
     },
+    /// What an agent can see beside its memories (notes, tasks, other
+    /// agents, sources read in place, AI usage), and switch it: --on
+    /// notes,agents --off usage. Changing it needs the vault unlocked.
+    Sees {
+        agent: String,
+        #[command(flatten)]
+        switches: sees::Switches,
+    },
+    /// The newest few things of each kind an agent would get now (needs the
+    /// vault unlocked).
+    Preview { agent: String },
     /// What each agent is for: role, strengths, a monthly budget, the
     /// commands that count as reading (Claude Code), and whether Ask may
     /// use it. With no agent, lists every agent's. Needs the vault
@@ -1657,8 +1685,10 @@ enum PeerCmd {
 enum QuarantineCmd {
     /// List pending proposals.
     List,
-    /// Accept a proposal (it becomes an agent-trust episode).
+    /// Accept a proposal: saves it as a memory (nothing runs).
     Accept { id: String },
+    /// Make its words a to-do on your Desk, to do or to give to an agent.
+    Todo { id: String },
     /// Reject a proposal.
     Reject { id: String },
 }
@@ -2328,6 +2358,10 @@ async fn main() -> Result<()> {
                 QuarantineCmd::List => {
                     let result = client.get("/v1/quarantine", &[]).await?;
                     let pending = result["pending"].as_array().cloned().unwrap_or_default();
+                    if as_json {
+                        println!("{result}");
+                        return Ok(());
+                    }
                     if pending.is_empty() {
                         println!("no pending proposals.");
                     }
@@ -2346,22 +2380,32 @@ async fn main() -> Result<()> {
                     }
                 }
                 ref resolved @ (QuarantineCmd::Accept { ref id }
+                | QuarantineCmd::Todo { ref id }
                 | QuarantineCmd::Reject { ref id }) => {
-                    let accept = matches!(resolved, QuarantineCmd::Accept { .. });
+                    let (resolution, done) = match resolved {
+                        QuarantineCmd::Accept { .. } => ("accept", "saved; nothing will run"),
+                        QuarantineCmd::Todo { .. } => ("todo", "added to your to-dos"),
+                        _ => ("reject", "rejected"),
+                    };
                     let result = client
                         .post(
                             &format!("/v1/quarantine/{id}"),
                             &json!({
                                 "actor": "human:cli",
-                                "resolution": if accept { "accept" } else { "reject" },
+                                "resolution": resolution,
                             }),
                         )
                         .await?;
-                    match result["episode_id"].as_str() {
-                        Some(episode_id) => {
-                            println!("accepted → episode {episode_id}")
-                        }
-                        None => println!("{}ed", if accept { "accept" } else { "reject" }),
+                    if as_json {
+                        println!("{result}");
+                        return Ok(());
+                    }
+                    match result["episode_id"]
+                        .as_str()
+                        .or_else(|| result["task_id"].as_str())
+                    {
+                        Some(id) => println!("{done} ({id})"),
+                        None => println!("{done}"),
                     }
                 }
             }
@@ -2690,11 +2734,14 @@ async fn main() -> Result<()> {
             let op = match command.unwrap_or(ConnectionsCmd::List) {
                 ConnectionsCmd::List => connections::Op::List,
                 ConnectionsCmd::Show { agent } => connections::Op::Show(agent),
+                ConnectionsCmd::Sees { agent, switches } => connections::Op::Sees(agent, switches),
+                ConnectionsCmd::Preview { agent } => connections::Op::Preview(agent),
                 ConnectionsCmd::Add {
                     name,
                     client,
                     reach,
                     compartments,
+                    switches,
                     role,
                     ask,
                     asks_per_day,
@@ -2717,6 +2764,7 @@ async fn main() -> Result<()> {
                         role,
                         reach,
                         compartments,
+                        sees: switches.change()?,
                         ask,
                         asks_per_day,
                         may_propose,
@@ -2922,6 +2970,18 @@ async fn main() -> Result<()> {
             };
             let client = Client::with_url(home, url.clone())?;
             accounts::run(&client, op, as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Sees { agent, switches },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            sees::run(&client, &agent, &switches, as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Preview { agent },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            sees::preview(&client, &agent, as_json).await?;
         }
         Cmd::Agents {
             command:

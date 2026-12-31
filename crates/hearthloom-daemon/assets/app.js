@@ -3,6 +3,7 @@
 
 import { containDialog } from "/assets/dialogs.js";
 import { loadError, zoneHead } from "/assets/supervision.js";
+import { openGive } from "/assets/handoff.js";
 import { handOver, openLinks, openExternal } from "/assets/ember-shell.js";
 import {
   NEW_BOARD, agentChecker, planBoardChoice, planClean, planSteps, planText, postPlan,
@@ -2928,14 +2929,17 @@ async function renderTend() {
   const decided = quarantine.resolved || [];
   // Where an accepted memory landed, so a past decision is traceable.
   const landedIn = (p) => p.status === "rejected" ? "rejected"
+    : p.status === "todo" ? "→ made a to-do"
     : p.kind === "topic_page" ? "→ saved to Notes" : "→ saved to Memories";
-  // How accepting it would land, as the server decides it (http.rs
-  // resolve_quarantine): never as the owner's own words.
-  const proposalLanding = (p) => {
-    const c = (p.content && typeof p.content === "object") ? p.content : {};
-    if (p.kind === "topic_page" && p.actor === "agent:consolidation") return "lands as a topic page in Notes";
-    if (c.promoted_from && c.source) return `lands as ${c.source} (promoted) · agent trust`;
-    return "lands as a memory · agent trust";
+  // What accepting does, as the server decides it (http.rs resolve_quarantine):
+  // never as the owner's own words, and never as work.
+  const acceptSays = (p) => p.kind === "assignment"
+    ? "Asks for work. Nothing runs unless you give it to an agent."
+    : p.kind === "topic_page" && p.actor === "agent:consolidation" ? "Saves a page in Notes. Nothing will run."
+      : "Saves a memory. Nothing will run.";
+  const proposalWords = (p) => {
+    const c = p.content;
+    return c && typeof c === "object" ? (c.text || c.description || c.request || c.content || c.body || "") : String(c ?? "");
   };
   const decidedText = (p) => {
     const c = p.content;
@@ -2947,12 +2951,17 @@ async function renderTend() {
     ${proposals.length ? "" : `<p class="meta">Agents have proposed nothing.</p>`}
     ${proposals.map((p) => `
       <div class="card tend-card" data-proposal="${esc(p.id)}">
-        <span class="kind">${esc(p.kind)} · from ${esc(p.actor)} · ${esc(proposalLanding(p))}</span>
-        <div class="md">${md(typeof p.content === "object" ? (p.content.text || JSON.stringify(p.content)) : String(p.content))}</div>
+        <span class="kind">${esc(p.kind === "assignment" ? "work for an agent" : p.kind)} · from ${esc(p.actor)}</span>
+        <div class="md">${md(proposalWords(p) || JSON.stringify(p.content))}</div>
+        ${p.kind === "assignment" && p.content?.agent ? `<p class="meta">It suggests ${esc(p.content.agent)}.</p>` : ""}
+        <p class="meta">${esc(acceptSays(p))}</p>
         <div class="tend-actions">
-          <button class="btn" data-act="accept">accept into the brain</button>
-          <button class="btn" data-act="reject">reject</button>
+          ${p.kind === "assignment" ? "" : `<button class="btn" data-act="accept">Save</button>`}
+          ${p.reads_like_work && proposalWords(p) ? `<button class="btn${p.kind === "assignment" ? "" : " btn-quiet"}" data-give-proposal="${esc(p.id)}">Give this to an agent…</button>
+          <button class="btn btn-quiet" data-act="todo">Add to my to-dos</button>` : ""}
+          <button class="btn btn-quiet" data-act="reject">Reject</button>
         </div>
+        <p class="meta proposal-note" role="alert" hidden></p>
       </div>`).join("")}
     ${decided.length ? `
       <details style="margin-top:var(--s3)">
@@ -2965,15 +2974,34 @@ async function renderTend() {
           </div>`).join("")}
       </details>` : ""}`;
   quarantineEl.querySelectorAll(".tend-card").forEach((card) => {
-    card.querySelectorAll("button").forEach((button) => {
+    const decide = (resolution) => apiPost(`/v1/quarantine/${card.dataset.proposal}`,
+      { actor: "human:dashboard", resolution });
+    card.querySelectorAll("[data-act]").forEach((button) => {
       button.onclick = async () => {
         button.disabled = true;
-        await apiPost(`/v1/quarantine/${card.dataset.proposal}`,
-          { actor: "human:dashboard", resolution: button.dataset.act });
+        try { await decide(button.dataset.act); } catch (err) {
+          const said = card.querySelector(".proposal-note");
+          said.hidden = false;
+          said.textContent = err.message;
+          button.disabled = false;
+          return;
+        }
         answered(card);
         refreshChips();
       };
     });
+    const give = card.querySelector("[data-give-proposal]");
+    if (give) give.onclick = async () => {
+      const p = proposals.find((x) => x.id === give.dataset.giveProposal);
+      const named = String(p.content?.agent || "").toLowerCase();
+      const to = named && ((await api("/v1/tasks/handoffs").catch(() => null))?.agents || [])
+        .find((a) => a.name.toLowerCase() === named)?.id;
+      // the to-do is made only when the owner gives it: closing the dialog leaves the proposal waiting
+      const task = { kind: "plain", description: proposalWords(p), done_when: p.content?.done_when || "",
+        make: async () => (await decide("todo")).task_id };
+      await openGive(task, { api, apiPost, to: to || "" });
+      if (task.id) { answered(card); refreshChips(); }
+    };
   });
 
   /* — the record lint: report-only findings; a human closes each one — */

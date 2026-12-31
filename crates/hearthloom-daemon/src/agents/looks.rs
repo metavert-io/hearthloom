@@ -1,0 +1,1111 @@
+//! WHAT AN AGENT OR A CONNECTED APP LOOKS UP BESIDE ITS MEMORIES: the live
+//! notes, tasks and goals, agents and their jobs, sources read in place, and
+//! AI usage — each a kind of data the owner turned on for it (core
+//! `store/sees.rs`, THE ONE TABLE).
+//!
+//! ONE LOOKUP FOR EVERY WAY IN: its Ask (`rlm.rs`, the restricted handles),
+//! its direct MCP reads (`mcp.rs`, `search`/`fetch`) and the owner's preview
+//! of a connection all call `look`, under the same access — so what the
+//! preview shows is what the connection gets, and a kind can't be off for
+//! one and on for another. It READS ONLY: nothing here starts, approves,
+//! stops, counts or marks anything.
+//!
+//! - A kind that is off refuses (`Refused::Off`) before anything is read,
+//!   saying where the owner turns it on; the way in records it for the card
+//!   (`note_refused`), node-local, never what was asked.
+//! - The vault never shows, whoever's is open: a row marked private is left
+//!   out by the request's own read scope (its viewer never unlocks) and a
+//!   job born of a vault-open ask is never listed.
+//! - COMPARTMENTS APPLY INSIDE EACH KIND (`Live::areas`): notes, tasks and
+//!   goals by their life area; a job's words by the area of the to-do it
+//!   came from or of its report, and by every content label it carries
+//!   (`flow_check`); a source only when it is named. What has no area this
+//!   build can tell is not shown.
+//! - Another agent's messages, its brief, its approvals' contents and what
+//!   it may do are shown by no look.
+//! - Raw SQL and a source's numbers (`vquery`) are not looks.
+
+use std::collections::BTreeMap;
+
+use anyhow::{anyhow, Result};
+use hearthloom_core::store::{
+    and_list, flow_check, kinds_seen, seen_kind, Actor, Channel, Clearance, CompartmentFilter,
+    ContentLabel, KindSeen, MemoryLevel, ReadScope, Sees, VirtualSourceDef,
+};
+use serde_json::{json, Value};
+
+use super::clearance::{KeyAccess, KeyReads};
+use super::coordinator::line;
+use super::jobs::{self, Job};
+use super::orders::Hosts;
+use crate::AppState;
+
+/// What a request by an agent's key sees beside its memories: resolved with
+/// its access, once per request (`clearance::key_access`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Live {
+    pub sees: Sees,
+    pub clearance: Clearance,
+    /// The life areas its notes, tasks and goals keep to (None = every one
+    /// but the vault).
+    pub areas: Option<CompartmentFilter>,
+}
+
+/// One lookup: its handle, the kind of data it reads, and how it is called.
+pub struct Look {
+    pub handle: &'static str,
+    pub kind: &'static str,
+    pub usage: &'static str,
+}
+
+/// EVERY LOOKUP, with its kind. A handle that isn't here isn't run.
+pub const LOOKS: &[Look] = &[
+    Look {
+        handle: "notes",
+        kind: "notes",
+        usage: "notes {query} the person's notes as they are now: id | changed | title | start; \
+                notes {id} one whole note (nt_…)",
+    },
+    Look {
+        handle: "tasks",
+        kind: "tasks",
+        usage: "tasks {query?, status?: open|backlog|done} their to-dos and goals as they are \
+                now; tasks {id} one (tk_… or in_…)",
+    },
+    Look {
+        handle: "agents",
+        kind: "agents",
+        usage: "agents {} which agents they have, where each runs and what it is on",
+    },
+    Look {
+        handle: "jobs",
+        kind: "agents",
+        usage: "jobs {agent?, state?: going|waiting|finished|failed} what agents were given and \
+                where each job stands, newest first; jobs {id} one job's history (at_…)",
+    },
+    Look {
+        handle: "origin",
+        kind: "origin",
+        usage: "origin {} the mail archives, files and accounts read where they are kept; \
+                origin {query, source?} searches them; origin {id} opens one result (or:…)",
+    },
+    Look {
+        handle: "usage",
+        kind: "usage",
+        usage: "usage {month?: YYYY-MM} what AI work used and roughly cost that month",
+    },
+];
+
+/// The lookup with this name.
+pub fn by_handle(handle: &str) -> Option<&'static Look> {
+    LOOKS.iter().find(|l| l.handle == handle)
+}
+
+/// EVERYTHING OF ONE KIND that a query finds (what `search {in}` runs): each
+/// of the kind's lookups, their answers together.
+pub fn look_in(
+    state: &AppState,
+    access: &KeyAccess,
+    kind: &str,
+    query: &str,
+) -> std::result::Result<Found, Refused> {
+    let mut all: Option<Found> = None;
+    // jobs before the agents that have them
+    for l in LOOKS.iter().rev().filter(|l| l.kind == kind) {
+        let found = look(state, access, l.handle, &json!({"query": query}))?;
+        match &mut all {
+            None => all = Some(found),
+            Some(all) => {
+                all.items.extend(found.items);
+                all.labels.extend(found.labels);
+                all.said.extend(found.said);
+            }
+        }
+    }
+    all.ok_or_else(|| Refused::Failed(anyhow!("there is nothing to search in {kind:?}")))
+}
+
+/// The lookup an id belongs to.
+pub fn by_id(id: &str) -> Option<&'static Look> {
+    let handle = match id.split_once(['_', ':'])?.0 {
+        "nt" => "notes",
+        "tk" | "in" => "tasks",
+        "at" => "jobs",
+        "or" => "origin",
+        _ => return None,
+    };
+    by_handle(handle)
+}
+
+/// One thing a lookup found.
+#[derive(Debug, Clone, Default)]
+pub struct Item {
+    pub id: String,
+    pub title: String,
+    pub text: String,
+    pub at: Option<String>,
+}
+
+/// What a lookup gives back.
+#[derive(Debug, Clone, Default)]
+pub struct Found {
+    pub kind: &'static str,
+    pub items: Vec<Item>,
+    /// How fresh it is, and what isn't in it.
+    pub note: String,
+    /// What was read, for the taint and the brief of whoever reads it.
+    pub labels: Vec<ContentLabel>,
+    /// The jobs whose own words were shown.
+    pub said: Vec<String>,
+}
+
+/// Why a lookup gave nothing.
+#[derive(Debug)]
+pub enum Refused {
+    /// The kind is off for this reader.
+    Off(&'static str),
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Refused {
+    fn from(err: anyhow::Error) -> Self {
+        Refused::Failed(err)
+    }
+}
+
+impl Live {
+    /// Every kind as this reader has it.
+    pub fn kinds(&self) -> Vec<KindSeen> {
+        kinds_seen(&self.clearance, &self.sees)
+    }
+
+    /// Is this kind on for it (memories and health by its clearance)?
+    pub fn on(&self, kind: &str) -> bool {
+        self.kinds()
+            .iter()
+            .any(|k| k.id == kind && k.level != "off")
+    }
+}
+
+/// The title of one thing by its id, as this reader sees it now.
+pub fn title_of(state: &AppState, access: &KeyAccess, id: &str) -> Option<String> {
+    let l = by_id(id)?;
+    look(state, access, l.handle, &json!({"id": id}))
+        .ok()?
+        .items
+        .into_iter()
+        .next()
+        .map(|i| i.title)
+}
+
+/// The life areas the kinds without a source or a Project keep to: the
+/// clearance's own filter, or — for one cleared for no memory — every area
+/// but health, which is a kind of its own and off with it.
+pub fn areas_of(clearance: &Clearance, reads: &KeyReads) -> Option<CompartmentFilter> {
+    match (clearance.memory, reads) {
+        (_, KeyReads::Refused(_)) => Some(CompartmentFilter::default()),
+        (MemoryLevel::None, _) => Some(CompartmentFilter::areas_only(
+            &hearthloom_core::store::areas_but_health(),
+        )),
+        (_, KeyReads::Unlimited) => None,
+        (_, KeyReads::Within(filter)) => Some(filter.clone()),
+    }
+}
+
+/// Where the owner turns kinds on, for this agent.
+pub fn where_to_turn_on(state: &AppState, agent: &str) -> &'static str {
+    let app = state
+        .store
+        .agent(agent)
+        .ok()
+        .flatten()
+        .is_some_and(|a| super::is_connected_app(&a));
+    if app {
+        "in Hearthloom, under Agents → Connected apps"
+    } else {
+        "in Hearthloom, on this agent's page under Agents"
+    }
+}
+
+/// What is said when these kinds are off.
+pub fn off_words(state: &AppState, access: &KeyAccess, kinds: &[&str]) -> String {
+    let names: Vec<&str> = kinds
+        .iter()
+        .filter_map(|k| seen_kind(k))
+        .map(|k| k.name)
+        .collect();
+    let agent = access.agent.as_deref().unwrap_or("");
+    let why = access
+        .live
+        .kinds()
+        .iter()
+        .find(|k| kinds.contains(&k.id))
+        .and_then(|k| k.why);
+    match why {
+        Some(why) => format!("This connection can't see {}: {why}", and_list(&names)),
+        None => format!(
+            "This connection can't see {}: that is switched off. The owner can turn it on {}.",
+            and_list(&names),
+            where_to_turn_on(state, agent)
+        ),
+    }
+}
+
+/* ————— what was refused ————— */
+
+const REFUSED_KEY: &str = "agents.sees.refused.";
+
+/// Remember that this agent wanted a kind that is off (how often, and when
+/// last) — for its card. This node only; never what it asked.
+pub fn note_refused(state: &AppState, agent: &str, kinds: &[&str]) {
+    if kinds.is_empty() {
+        return;
+    }
+    let key = format!("{REFUSED_KEY}{agent}");
+    let mut held = refused_raw(state, agent);
+    for kind in kinds.iter().filter(|k| seen_kind(k).is_some()) {
+        let count = held
+            .get(*kind)
+            .and_then(|r| r["count"].as_u64())
+            .unwrap_or(0);
+        held.insert(
+            kind.to_string(),
+            json!({"count": count + 1, "at": hearthloom_core::time::now_utc()}),
+        );
+    }
+    let _ = state
+        .store
+        .set_consolidation_state(&key, &json!(held).to_string());
+}
+
+fn refused_raw(state: &AppState, agent: &str) -> BTreeMap<String, Value> {
+    state
+        .store
+        .consolidation_state(&format!("{REFUSED_KEY}{agent}"))
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+/// What an agent wanted and didn't get, of the kinds still off.
+pub fn refused_lately(state: &AppState, agent: &str, seen: &[KindSeen]) -> Vec<Value> {
+    refused_raw(state, agent)
+        .into_iter()
+        .filter_map(|(kind, r)| {
+            let k = seen.iter().find(|k| k.id == kind && k.level == "off")?;
+            Some(json!({"kind": k.id, "name": k.name, "count": r["count"], "at": r["at"]}))
+        })
+        .collect()
+}
+
+/// THE KEY'S OTHER ROAD to notes and tasks: an agent's own key can read
+/// those routes (never a connected app's). A kind the owner turned OFF is
+/// refused there too; one never decided reads as it always did.
+pub fn route_refused(
+    state: &AppState,
+    access: &KeyAccess,
+    method: &str,
+    path: &str,
+) -> Option<String> {
+    let under = |prefix: &str| path == prefix || path.starts_with(&format!("{prefix}/"));
+    let kind = if under("/v1/notes") {
+        "notes"
+    } else if under("/v1/tasks") {
+        "tasks"
+    } else {
+        return None;
+    };
+    let agent = access.agent.as_deref()?;
+    if !method.eq_ignore_ascii_case("GET")
+        || !access.live.sees.decided(kind)
+        || access.live.sees.on(kind)
+    {
+        return None;
+    }
+    note_refused(state, agent, &[kind]);
+    Some(off_words(state, access, &[kind]))
+}
+
+/// The kinds an agent's key still reads by that road though never decided:
+/// its page says so beside the question.
+fn through_its_key(state: &AppState, agent: &str, sees: &Sees) -> Vec<&'static str> {
+    let grants = state
+        .store
+        .agent(agent)
+        .ok()
+        .flatten()
+        .and_then(|a| a.key_id)
+        .and_then(|key| state.store.api_key(&key).ok().flatten())
+        .and_then(|key| key.grants);
+    let Some(grants) = grants.filter(|g| !g.mcp_only) else {
+        return Vec::new();
+    };
+    [
+        ("notes", grants.notes.can_read()),
+        ("tasks", grants.tasks.can_read()),
+    ]
+    .into_iter()
+    .filter(|(kind, can)| *can && !sees.decided(kind))
+    .map(|(kind, _)| kind)
+    .collect()
+}
+
+/* ————— what the owner's screens show ————— */
+
+/// What an agent can see, for the owner: every kind with its level and its
+/// switch, the label, and what was asked for and refused.
+pub fn sees_json(state: &AppState, agent: &str) -> Value {
+    let clearance = state.store.agent_clearance(agent).unwrap_or_default();
+    let sees = state.store.agent_sees(agent).unwrap_or(Sees::nothing());
+    let seen = kinds_seen(&clearance, &sees);
+    let kinds: Vec<Value> = seen
+        .iter()
+        .map(|k| {
+            let mut out = json!(k);
+            out["levels"] = json!(seen_kind(k.id).map(|t| t.levels));
+            out
+        })
+        .collect();
+    json!({
+        "label": hearthloom_core::store::sees_label(&clearance, &sees),
+        "kinds": kinds,
+        "undecided": sees.undecided().iter().map(|k| json!({"id": k.id, "name": k.name}))
+            .collect::<Vec<_>>(),
+        "through_its_key": through_its_key(state, agent, &sees),
+        "refused": refused_lately(state, agent, &seen),
+    })
+}
+
+/// Save the owner's change (the caller has checked the owner and the
+/// vault). Turning the last kind off for an agent of no memory takes its
+/// key away, as clearing it for none does.
+pub fn set_sees(state: &AppState, agent: &str, changes: &Sees, actor: &Actor) -> Result<Sees> {
+    let stored = state.store.agent_sees_set(actor, agent, changes)?;
+    super::clearance::enforce(state);
+    crate::bus::touch(state, "operational.changed");
+    Ok(stored)
+}
+
+/// SEE WHAT THIS CONNECTION SEES: for each kind, the newest few things it
+/// would get now — by the same lookups, under the same access its key reads
+/// under. The caller has checked the owner and the vault; the vault stays
+/// shut inside.
+pub fn preview(state: &AppState, agent: &str) -> Value {
+    let access = super::clearance::access_for_agent(state, agent);
+    let scope = match &access.reads {
+        KeyReads::Refused(why) => return json!({"refused": why, "kinds": []}),
+        KeyReads::Unlimited => None,
+        KeyReads::Within(filter) => Some(filter.clone()),
+    };
+    let _as_the_agent = ReadScope::with_compartments(&format!("agent:{agent}"), scope)
+        .not_the_owner()
+        .without_saved(&access.live.sees, Some(agent))
+        .enter();
+    let kinds: Vec<Value> = access
+        .live
+        .kinds()
+        .iter()
+        // health is among the memories
+        .filter(|k| k.id != "health")
+        .map(|k| {
+            let mut out = json!({"id": k.id, "name": k.name, "level": k.level, "items": []});
+            if k.level == "off" {
+                out["note"] = json!(k.why.unwrap_or("Off"));
+                return out;
+            }
+            let found = if k.by_clearance {
+                newest_memories(state, &access)
+            } else {
+                look_in(state, &access, k.id, "")
+            };
+            match found {
+                Ok(found) => {
+                    out["items"] = json!(found
+                        .items
+                        .iter()
+                        .take(5)
+                        .map(|i| json!({"id": i.id, "title": i.title, "at": i.at}))
+                        .collect::<Vec<_>>());
+                    out["note"] = json!(found.note);
+                }
+                Err(Refused::Failed(err)) => out["note"] = json!(format!("{err:#}")),
+                Err(Refused::Off(_)) => out["note"] = json!("Off"),
+            }
+            out
+        })
+        .collect();
+    json!({"kinds": kinds})
+}
+
+/// The newest memories a reader may see, checked again as each of its reads
+/// is.
+fn newest_memories(state: &AppState, access: &KeyAccess) -> std::result::Result<Found, Refused> {
+    let mut rows = state.store.recent_episodes(5)?;
+    let ids: Vec<String> = rows.iter().map(|e| e.id.clone()).collect();
+    let out = super::clearance::refused_reads(state, access, &ids, &[])
+        .map_err(|why| Refused::Failed(anyhow!(why)))?;
+    rows.retain(|e| !out.contains(&e.id));
+    Ok(Found {
+        kind: "memories",
+        items: rows
+            .into_iter()
+            .map(|e| Item {
+                title: line(
+                    hearthloom_core::store::shown_title(&e.source, &e.kind, &e.title),
+                    120,
+                ),
+                id: e.id,
+                at: e.event_time,
+                ..Default::default()
+            })
+            .collect(),
+        ..Default::default()
+    })
+}
+
+/* ————— the lookups ————— */
+
+fn arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args[key].as_str().map(str::trim).filter(|v| !v.is_empty())
+}
+
+/// RUN ONE LOOKUP under `access`, in the request's read scope. Off refuses
+/// before anything is read; an unknown handle is refused too.
+pub fn look(
+    state: &AppState,
+    access: &KeyAccess,
+    handle: &str,
+    args: &Value,
+) -> std::result::Result<Found, Refused> {
+    let look = by_handle(handle)
+        .ok_or_else(|| Refused::Failed(anyhow!("there is no lookup {handle:?}")))?;
+    if let KeyReads::Refused(why) = &access.reads {
+        return Err(Refused::Failed(anyhow!("{why}")));
+    }
+    if access.agent.is_none() || !access.live.on(look.kind) {
+        return Err(Refused::Off(look.kind));
+    }
+    // the rows that carry only a life area keep to this reader's areas
+    let _areas = hearthloom_core::store::capture_read_scope()
+        .within(access.live.areas.clone())
+        .not_the_owner()
+        .enter();
+    let mut found = match handle {
+        "notes" => notes(state, access, args),
+        "tasks" => tasks(state, access, args),
+        "agents" => agents(state, args),
+        "jobs" => jobs_of(state, access, args),
+        "origin" => origin(state, access, args),
+        "usage" => usage(state, args),
+        _ => Err(anyhow!("there is no lookup {handle:?}")),
+    }?;
+    found.kind = look.kind;
+    Ok(found)
+}
+
+/// Who the flow check reads for, over rows that carry only a life area.
+fn reader_of_areas(access: &KeyAccess) -> hearthloom_core::store::ResolvedClearance {
+    super::clearance::resolved_for_key(
+        access.agent.as_deref().unwrap_or("key"),
+        &match &access.live.areas {
+            None => KeyReads::Unlimited,
+            Some(filter) => KeyReads::Within(filter.clone()),
+        },
+    )
+}
+
+fn notes(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
+    let rows = match (arg(args, "id"), arg(args, "query")) {
+        (Some(id), _) => match state.store.note_uncounted(&state.home, id)? {
+            Some((row, body)) => vec![(row, body)],
+            None => vec![],
+        },
+        (None, query) => {
+            let rows = match query {
+                Some(query) => state.store.search_notes_any(query, 20)?,
+                None => state.store.list_notes(None, 20)?,
+            };
+            rows.into_iter()
+                .map(|row| {
+                    let body = state.home.read_note(&row.path).unwrap_or_default();
+                    (row, body)
+                })
+                .collect()
+        }
+    };
+    let whole = arg(args, "id").is_some();
+    let mut found = Found {
+        note: jobs::freshness(state, access.live.on("agents")),
+        ..Default::default()
+    };
+    let reader = reader_of_areas(access);
+    for (row, body) in rows {
+        if row.kind != "note" || row.status == "deleted" {
+            continue;
+        }
+        // the backstop: its label, read again, for this reader
+        let labels = state.store.note_labels(std::slice::from_ref(&row.id))?;
+        if labels.is_empty() || flow_check(&labels, &reader, Channel::Read).is_err() {
+            continue;
+        }
+        found.labels.extend(labels);
+        found.items.push(Item {
+            id: row.id,
+            title: line(&row.title, 120),
+            text: if whole { body } else { line(&body, 240) },
+            at: row.updated_at,
+        });
+    }
+    if whole && found.items.is_empty() {
+        return Err(anyhow!("no note with that id"));
+    }
+    Ok(found)
+}
+
+/// May this reader see a row of this life area?
+fn in_areas(access: &KeyAccess, area: Option<&str>) -> bool {
+    match (&access.live.areas, area) {
+        (_, Some("private")) => false,
+        (None, _) => true,
+        (Some(filter), Some(area)) => filter.admits_area(area),
+        (Some(_), None) => false,
+    }
+}
+
+fn tasks(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
+    let mut found = Found {
+        note: jobs::freshness(state, access.live.on("agents")),
+        ..Default::default()
+    };
+    let id = arg(args, "id");
+    let status = arg(args, "status");
+    if let Some(s) = status.filter(|s| !["open", "backlog", "done"].contains(s)) {
+        return Err(anyhow!("status is open, backlog or done (not {s:?})"));
+    }
+    // any of the words, those with the most first
+    let words = words_in(args);
+    let hits = |text: &str| hits(&words, text);
+    let goals: Vec<_> = state
+        .store
+        .list_intents()?
+        .into_iter()
+        .filter(|g| in_areas(access, g.sphere.as_deref()))
+        .collect();
+    let rows = match id {
+        Some(id) if id.starts_with("in_") => vec![],
+        Some(id) => state.store.task(id)?.into_iter().collect(),
+        None => state.store.list_tasks(status, 300)?,
+    };
+    // whom a to-do was given to shows only to one that sees agents
+    let given = access.live.on("agents").then(|| jobs::agents_by_id(state));
+    let mut ranked: Vec<(usize, Item)> = Vec::new();
+    for t in rows {
+        if !in_areas(access, Some(&t.scope)) {
+            continue;
+        }
+        let score = hits(&t.description);
+        if !words.is_empty() && score == 0 {
+            continue;
+        }
+        let mut says = vec![match t.status.as_str() {
+            "done" => format!("done {}", t.completed_at.as_deref().unwrap_or("")),
+            other => other.to_string(),
+        }];
+        if let Some(due) = &t.remind_at {
+            says.push(format!("due {due}"));
+        }
+        if !t.tags.is_empty() {
+            says.push(format!("tags {}", line(&t.tags.join(", "), 120)));
+        }
+        if let Some(goal) = goals.iter().find(|g| Some(&g.id) == t.goal_id.as_ref()) {
+            says.push(format!("for the goal {}", line(&goal.name, 80)));
+        }
+        if let Some(agents) = &given {
+            if let Some(kept) = state.store.task_handoff(&t.id)? {
+                let to = kept["to"].as_str().unwrap_or("");
+                let name = agents.get(to).map(|(a, _)| line(&a.name, 60));
+                says.push(match (name, kept["job"].as_str()) {
+                    (_, Some(job)) => format!("given to an agent (job {job})"),
+                    (Some(name), None) => format!("given to {name}"),
+                    (None, None) => "given to Ask".into(),
+                });
+            }
+        }
+        let mut text = says.join("; ");
+        if id.is_some() {
+            if let Some(payload) = &t.payload {
+                text.push_str(&format!("\n{payload}"));
+            }
+            text.push_str(&format!("\nadded {}", t.created_at));
+        }
+        ranked.push((
+            score,
+            Item {
+                id: t.id,
+                title: line(&t.description, if id.is_some() { 2000 } else { 160 }),
+                text,
+                at: t.completed_at.or(Some(t.updated_at)),
+            },
+        ));
+    }
+    if status.is_none() {
+        for g in goals {
+            let score = hits(&format!(
+                "{} {}",
+                g.name,
+                g.description.as_deref().unwrap_or("")
+            ));
+            let wanted = match id {
+                Some(id) => g.id == id,
+                None => words.is_empty() || score > 0,
+            };
+            if wanted {
+                ranked.push((
+                    score,
+                    Item {
+                        id: g.id,
+                        title: format!("Goal: {}", line(&g.name, 160)),
+                        text: format!(
+                            "{}{}{}",
+                            g.status,
+                            g.target_date
+                                .map(|d| format!("; by {d}"))
+                                .unwrap_or_default(),
+                            g.description
+                                .map(|d| format!(
+                                    "; {}",
+                                    line(&d, if id.is_some() { 2000 } else { 160 })
+                                ))
+                                .unwrap_or_default()
+                        ),
+                        at: Some(g.created_at),
+                    },
+                ));
+            }
+        }
+    }
+    ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    let total = ranked.len();
+    found.items = ranked.into_iter().take(40).map(|(_, i)| i).collect();
+    if total > found.items.len() {
+        found
+            .note
+            .push_str(&format!(" The first {} of {total}.", found.items.len()));
+    }
+    if id.is_some() && found.items.is_empty() {
+        return Err(anyhow!("no task or goal with that id"));
+    }
+    Ok(found)
+}
+
+/// The words of a query, to match any of.
+fn words_in(args: &Value) -> Vec<String> {
+    arg(args, "query")
+        .map(|q| q.split_whitespace().map(str::to_lowercase).collect())
+        .unwrap_or_default()
+}
+
+fn hits(words: &[String], text: &str) -> usize {
+    let low = text.to_lowercase();
+    words.iter().filter(|w| low.contains(w.as_str())).count()
+}
+
+/// Which agents there are, where each runs and what it is on.
+fn agents(state: &AppState, args: &Value) -> Result<Found> {
+    let words = words_in(args);
+    let hosts = Hosts::default();
+    let mut found = Found {
+        note: jobs::freshness(state, true),
+        ..Default::default()
+    };
+    for (agent, _) in super::all_agents(state) {
+        if !words.is_empty() && hits(&words, &agent.name) == 0 {
+            continue;
+        }
+        let open = state.store.agent_open_tasks(&agent.id, false, 0)?;
+        let mut says = vec![format!(
+            "{}, {}",
+            super::harness(&agent.harness).map_or(agent.harness.as_str(), |h| h.label),
+            super::coordinator::where_it_runs(state, &hosts.of(state, &agent.id))
+        )];
+        if state.store.agent_stopped(&agent.id) {
+            says.push("stopped by the owner".into());
+        } else if !agent.enabled {
+            says.push("switched off".into());
+        } else if super::is_connected_app(&agent) {
+            says.push("an app that connects by itself".into());
+        } else {
+            says.push(format!(
+                "{} running, {} waiting",
+                open.running.len(),
+                open.waiting_total
+            ));
+        }
+        found.items.push(Item {
+            title: line(&agent.name, 60),
+            id: agent.id,
+            text: says.join("; "),
+            at: None,
+        });
+    }
+    Ok(found)
+}
+
+/// The life area a job belongs to, as far as anything says: that of the
+/// to-do it came from, else of the memory its report is kept in.
+struct Areas {
+    todos: BTreeMap<String, String>,
+}
+
+impl Areas {
+    fn read(state: &AppState) -> Result<Self> {
+        // read past the reader's scope: only the area is used, to decide
+        let mut handed = state.store.task_handoffs(false, true, 500)?;
+        handed.extend(state.store.task_handoffs(false, false, 500)?);
+        Ok(Areas {
+            todos: handed
+                .into_iter()
+                .filter_map(|k| Some((k.handoff["job"].as_str()?.to_string(), k.scope)))
+                .collect(),
+        })
+    }
+}
+
+/// What of a job's words this reader may be shown: (what it was asked, what
+/// it reported). Its own always.
+fn job_words(
+    state: &AppState,
+    access: &KeyAccess,
+    areas: &Areas,
+    job: &Job,
+) -> Result<(bool, bool)> {
+    let task = &job.task;
+    if task.sensitive {
+        return Ok((false, false));
+    }
+    if task.agent_id.is_some() && task.agent_id == access.agent {
+        return Ok((true, true));
+    }
+    let report = state.store.agent_task_report(&task.id)?;
+    let area = match areas.todos.get(&task.id) {
+        Some(area) => Some(area.clone()),
+        None => match &report {
+            Some(r) => state
+                .store
+                .episode_labels(std::slice::from_ref(&r.episode_id))?
+                .into_iter()
+                .find_map(|l| l.area),
+            None => None,
+        },
+    };
+    let request = in_areas(access, area.as_deref())
+        // what a program or another agent asked isn't the owner's words
+        && flows(state, access, &task.taint_labels)?;
+    let labels: Vec<ContentLabel> = task
+        .taint_labels
+        .iter()
+        .chain(&task.output_labels)
+        .chain(task.brief_labels.iter().filter(|l| l.kind != "ask"))
+        .cloned()
+        .collect();
+    let reports =
+        access.live.sees.reaches("agents", "reports") && request && flows(state, access, &labels)?;
+    Ok((request, reports))
+}
+
+/// Do these labels, read again now, pass for what this key may read?
+fn flows(state: &AppState, access: &KeyAccess, labels: &[ContentLabel]) -> Result<bool> {
+    let now = state.store.labels_read_again(labels)?;
+    let reader =
+        super::clearance::resolved_for_key(access.agent.as_deref().unwrap_or("key"), &access.reads);
+    Ok(flow_check(&now, &reader, Channel::Read).is_ok())
+}
+
+fn jobs_of(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
+    let hosts = Hosts::default();
+    let agents = jobs::agents_by_id(state);
+    let areas = Areas::read(state)?;
+    let mut found = Found {
+        note: jobs::freshness(state, true),
+        ..Default::default()
+    };
+    const MOST: usize = 25;
+    let one = arg(args, "id");
+    let words = words_in(args);
+    let listed = match one {
+        Some(id) => {
+            let task = state
+                .store
+                .agent_task(id)?
+                .filter(|t| !t.sensitive)
+                .ok_or_else(|| anyhow!("no job with that id"))?;
+            vec![Job::of(state, &hosts, &agents, task)?]
+        }
+        // with words to find, every job it looks back over; else the newest
+        None => {
+            let most = if words.is_empty() {
+                MOST
+            } else {
+                jobs::LOOK_BACK
+            };
+            jobs::narrowed(state, &hosts, &agents, args, false, most)?
+        }
+    };
+    let mut ranked: Vec<(usize, Item)> = Vec::new();
+    for job in listed {
+        let (request, report) = job_words(state, access, &areas, &job)?;
+        let title = if request {
+            line(&job.task.request, if one.is_some() { 1200 } else { 160 })
+        } else {
+            "(what it was asked isn't shown to this connection)".into()
+        };
+        let mut text = job.head(state, report);
+        let score = hits(&words, &format!("{title} {text}"));
+        if !words.is_empty() && score == 0 {
+            continue;
+        }
+        if one.is_some() {
+            for step in job.history() {
+                text.push_str(&format!("\n{step}"));
+            }
+            let said = job.task.result.as_deref().or(job.task.error.as_deref());
+            match said {
+                Some(said) if report => {
+                    text.push_str(&format!(
+                        "\nWhat {} said (its words, not checked):\n{said}",
+                        job.agent_name()
+                    ));
+                    found.said.push(job.task.id.clone());
+                    found.labels.extend(job.task.taint_labels.iter().cloned());
+                    let agent = job.task.agent_id.as_deref().unwrap_or("");
+                    let clearance = state.store.agent_clearance(agent).unwrap_or_default();
+                    found.labels.push(ContentLabel::agent_wrote(
+                        agent,
+                        &job.agent_name(),
+                        &clearance,
+                    ));
+                }
+                Some(_) => text.push_str("\nIt left a report this connection isn't shown."),
+                None => {}
+            }
+        }
+        if request {
+            // words that weren't the owner's came with it
+            found.labels.extend(job.task.taint_labels.iter().cloned());
+        }
+        ranked.push((
+            score,
+            Item {
+                id: job.task.id.clone(),
+                title,
+                text,
+                at: job.finished.clone().or(Some(job.task.created_at.clone())),
+            },
+        ));
+    }
+    ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    found.items = ranked.into_iter().take(MOST).map(|(_, i)| i).collect();
+    found.labels.dedup();
+    Ok(found)
+}
+
+/// The sources this reader may search: every one that is on, or — under
+/// compartments — those they name.
+fn sources(state: &AppState, access: &KeyAccess) -> Result<Vec<VirtualSourceDef>> {
+    let named = match &access.reads {
+        KeyReads::Within(filter) => Some(filter.common_labels()),
+        _ => None,
+    };
+    let health = access.live.on("health");
+    Ok(state
+        .store
+        .list_virtual_sources()?
+        .into_iter()
+        .filter(crate::virtual_source::is_enabled)
+        .filter(|def| health || def.adapter != "apple-health")
+        .filter(|def| {
+            named
+                .as_ref()
+                .is_none_or(|n| n.contains(&format!("source:{}", def.name)))
+        })
+        .collect())
+}
+
+/// Sources read in place. The vault is shut whatever the viewer
+/// (`search_with`, `fetch_with`: locked), so an item the owner's rules or
+/// its own memory mark private isn't found.
+fn origin(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
+    let sources = sources(state, access)?;
+    let mut found = Found::default();
+    let read = |name: &str| ContentLabel::read_in_place(name, true);
+    if let Some(id) = arg(args, "id") {
+        let (name, path) = id
+            .strip_prefix("or:")
+            .and_then(|rest| rest.split_once(':'))
+            .ok_or_else(|| anyhow!("no item with that id"))?;
+        let def = sources
+            .iter()
+            .find(|d| d.name == name)
+            .ok_or_else(|| anyhow!("no item with that id"))?;
+        let text = crate::virtual_source::fetch_with(state, def, path, None, true)?;
+        found.labels.push(read(name));
+        found.items.push(Item {
+            id: id.to_string(),
+            title: line(path, 160),
+            text,
+            at: None,
+        });
+        return Ok(found);
+    }
+    let elsewhere = crate::lookups::archives_elsewhere(state).len();
+    if elsewhere > 0 && matches!(access.reads, KeyReads::Unlimited) {
+        found.note = format!(
+            "{elsewhere} more {} kept on another of the owner's computers and can't be \
+             searched through this connection.",
+            if elsewhere == 1 { "is" } else { "are" }
+        );
+    }
+    let Some(query) = arg(args, "query") else {
+        found.items = sources
+            .iter()
+            .map(|d| Item {
+                id: format!("or:{}", d.name),
+                title: d.name.clone(),
+                text: d.adapter.clone(),
+                at: None,
+            })
+            .collect();
+        return Ok(found);
+    };
+    let wanted: Vec<&VirtualSourceDef> = match arg(args, "source") {
+        Some(name) => vec![sources
+            .iter()
+            .find(|d| d.name == name)
+            .ok_or_else(|| anyhow!("this connection has no source {name:?}"))?],
+        None => sources.iter().take(6).collect(),
+    };
+    for def in wanted {
+        match crate::virtual_source::search_with(state, def, query, 8, true) {
+            Ok(hits) => {
+                if !hits.is_empty() {
+                    found.labels.push(read(&def.name));
+                }
+                found.items.extend(hits.into_iter().map(|h| Item {
+                    id: format!("or:{}:{}", def.name, h.path),
+                    title: line(&h.path, 160),
+                    text: line(&h.snippet, 300),
+                    at: None,
+                }));
+            }
+            // its own error can quote the source: only that it failed
+            Err(_) => found
+                .note
+                .push_str(&format!(" {} couldn't be searched just now.", def.name)),
+        }
+    }
+    Ok(found)
+}
+
+fn usage(state: &AppState, args: &Value) -> Result<Found> {
+    let day = match arg(args, "month") {
+        Some(month) => chrono::NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d")
+            .map_err(|_| anyhow!("month is YYYY-MM"))?,
+        None => chrono::Utc::now().date_naive(),
+    };
+    let (from, to) = crate::budget::month_bounds(day);
+    // by what the work was for: tokens, and what those with a known price cost
+    let mut by: BTreeMap<String, (i64, f64, bool)> = BTreeMap::new();
+    for (purpose, model, used) in state.store.llm_usage_shareable(&from, &to)? {
+        let row = by.entry(purpose).or_insert((0, 0.0, true));
+        row.0 += used.input_tokens
+            + used.output_tokens
+            + used.cache_creation_tokens
+            + used.cache_read_tokens;
+        match crate::http::priced(&state.home, &model) {
+            Some(p) => row.1 += hearthloom_core::provider::usage_cost_usd(&p, &used),
+            None => row.2 = false,
+        }
+    }
+    let month = day.format("%Y-%m").to_string();
+    let total: f64 = by.values().map(|(_, cost, _)| cost).sum();
+    Ok(Found {
+        note:
+            "Costs are estimates from list prices. Anything asked with the vault open is left out."
+                .into(),
+        items: std::iter::once(Item {
+            id: format!("usage:{month}"),
+            title: format!("AI usage in {month}"),
+            text: format!("about ${total:.2} in all"),
+            at: None,
+        })
+        .chain(
+            by.into_iter()
+                .map(|(purpose, (tokens, cost, priced))| Item {
+                    id: format!("usage:{month}:{purpose}"),
+                    title: line(&purpose, 60),
+                    text: format!(
+                        "{tokens} tokens, about ${cost:.2}{}",
+                        if priced {
+                            ""
+                        } else {
+                            " (not all of it has a known price)"
+                        }
+                    ),
+                    at: None,
+                }),
+        )
+        .collect(),
+        ..Default::default()
+    })
+}
+
+/* ————— replaying what was looked up ————— */
+
+/// What one lookup showed, kept on its step of the trace: the kind, the ids
+/// and the jobs whose words were shown — never their content.
+pub fn shown_json(found: &Found) -> Value {
+    json!({
+        "kind": found.kind,
+        "ids": found.items.iter().map(|i| &i.id).collect::<Vec<_>>(),
+        "said": found.said,
+    })
+}
+
+/// May what an earlier lookup showed be shown to this request still? The
+/// kind must be on now and every id still found by the same lookup. What
+/// was read in place can't be checked again. Fails closed.
+pub fn still_shown(state: &AppState, access: &KeyAccess, shown: &Value) -> bool {
+    let Some(kind) = shown["kind"].as_str() else {
+        return false;
+    };
+    if !access.live.on(kind) {
+        return false;
+    }
+    let (Some(ids), Some(said)) = (shown["ids"].as_array(), shown["said"].as_array()) else {
+        return false;
+    };
+    if kind == "usage" {
+        return true;
+    }
+    if kind == "origin" {
+        return ids.is_empty();
+    }
+    ids.iter().all(|id| {
+        let Some(id) = id.as_str() else { return false };
+        // an agent's name and state: with the kind
+        if id.starts_with("ag_") {
+            return true;
+        }
+        let Some(by) = by_id(id).filter(|l| l.kind == kind) else {
+            return false;
+        };
+        look(state, access, by.handle, &json!({"id": id})).is_ok_and(|now| {
+            let words_hidden = now
+                .items
+                .iter()
+                .any(|i| i.title.starts_with("(what it was asked isn't shown"));
+            !words_hidden && (!said.iter().any(|s| s == id) || now.said.iter().any(|s| s == id))
+        })
+    })
+}

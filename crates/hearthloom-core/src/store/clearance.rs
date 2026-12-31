@@ -266,7 +266,7 @@ impl Clearance {
     /// Agents page and the CLI say it the same way).
     pub fn describe(&self) -> String {
         match self.memory {
-            MemoryLevel::All => "reads your whole record except what's in the vault".to_string(),
+            MemoryLevel::All => "reads every memory except what's in the vault".to_string(),
             MemoryLevel::Compartments => format!(
                 "reads only {} — never the vault",
                 if self.compartments.is_empty() {
@@ -276,7 +276,7 @@ impl Clearance {
                 }
             ),
             MemoryLevel::None => {
-                "reads nothing of your record; its tasks carry only your own words".to_string()
+                "reads no memories; its tasks carry only your own words".to_string()
             }
         }
     }
@@ -1072,23 +1072,25 @@ impl Store {
     }
 
     /// Is this agent's stored clearance one that this build can read and
-    /// that clears it for none of the record? False for no clearance stored
+    /// that clears it for none of the record — no memory, and no other kind
+    /// of data turned on (`sees.rs`)? False for no clearance stored
     /// and for one that can't be read — reads refuse both anyway
     /// (`agent_clearance` reads them as none), but nothing that can't be
     /// undone, like taking its key away, rests on what isn't stored.
     pub fn agent_cleared_for_none(&self, agent_id: &str) -> Result<bool> {
         let conn = self.lock();
-        let raw: Option<String> = conn
+        let (raw, sees): (Option<String>, Option<String>) = conn
             .query_row(
-                "SELECT clearance FROM governance WHERE id = ?1",
+                "SELECT clearance, sees FROM governance WHERE id = ?1",
                 [agent_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
-            .flatten();
-        Ok(raw
+            .unwrap_or_default();
+        let none = raw
             .and_then(|raw| Clearance::read_stored(&raw))
-            .is_some_and(|c| c.memory == MemoryLevel::None))
+            .is_some_and(|c| c.memory == MemoryLevel::None);
+        Ok(none && !sees.is_some_and(|raw| super::Sees::from_stored(&raw).any()))
     }
 
     /// Whether a clearance was ever stored for this agent (false = it

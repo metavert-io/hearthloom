@@ -660,7 +660,7 @@ async fn test_redirects_per_kind_and_never_to_a_bad_one() {
     );
     let html = text(response).await;
     assert!(html.contains("ChatGPT") && html.contains("Pocket assistant"));
-    assert!(html.contains("chatgpt.com") && html.contains("Every memory except the vault"));
+    assert!(html.contains("chatgpt.com") && html.contains("Everything but the vault, except"));
     assert!(!html.contains("<script"));
 }
 
@@ -1538,5 +1538,5 @@ async fn test_a_chatgpt_connection_with_ask_asks_restricted() {
     assert!(!seen.is_empty());
     assert!(seen
         .iter()
-        .all(|(system, _)| system == crate::rlm::RESTRICTED_SYSTEM_PROMPT));
+        .all(|(system, _)| system.starts_with(crate::rlm::RESTRICTED_SYSTEM_PROMPT)));
 }

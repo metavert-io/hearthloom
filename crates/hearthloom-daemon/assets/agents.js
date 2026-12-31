@@ -10,6 +10,7 @@
 
 import { decisions, decisionLine, ownerChecks, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { connectionsSection, wireConnections } from "/assets/connections.js";
+import { seesSection, wireSees } from "/assets/sees.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -35,7 +36,7 @@ const MODE_LABEL = { auto: "do it", ask: "ask me first", never: "never" };
 // What an agent may read of your record (its clearance — v74). Said
 // plainly: the vault never reaches any agent, whatever is chosen here.
 export const MEMORY_LEVEL = {
-  all: ["all memories", "Every memory but the vault's. Its key reads them, and Ask may tell it what it found. It can't see your other agents, live notes or goals, and of your tasks only the ones you give it."],
+  all: ["all memories", "Every memory but the vault's. Its key reads them, and Ask may tell it what it found."],
   compartments: ["only what I choose", "Only the life areas, sources and Projects (with the repos you put under them) ticked below — never the vault. A task Ask hands it carries only what those allow, checked again when the task starts; anything more is cut back to your own words."],
   none: ["nothing", "None of your record: it gets no key, and a task Ask hands it carries only your own words. It still works under the rules below. Every new agent starts here."],
 };
@@ -458,7 +459,7 @@ function paint() {
   body.querySelectorAll("[data-load-error]").forEach((el) => loadError(el, el.dataset.loadError, load));
   body.querySelectorAll("[data-agent-tab]").forEach((el) => { el.hidden = el.dataset.agentTab !== tab; });
   wire(body);
-  if (part === "connections" && !d.locked && !failed("connected apps")) wireConnections(body, { apiPost, confirmDanger,
+  if (part === "connections" && !d.locked && !failed("connected apps")) wireConnections(body, { api, apiPost, confirmDanger,
     list: d.connections, reload: (fetch) => fetch ? load() : paint() });
   wireRecipes(body);
   if (d.tools) wireTools(body);
@@ -1304,10 +1305,11 @@ function clearanceSection(entry) {
       </div>
       ${level("none")}
       ${c.says ? `<p class="meta">Now it ${esc(c.says)}${c.set ? "." : " (nothing chosen yet — where every new agent starts)."}</p>` : ""}
+      ${seesSection(c.sees, entry.agent.id, "agent")}
       ${c.memory === "none" ? `<details class="meta agent-starts-none"><summary>How to raise it</summary>${esc(STARTS_WITH_NONE)}</details>` : ""}
       <div class="searchbar" style="flex-wrap:wrap">
         <button class="btn btn-quiet agent-clearance-save">save what it can read</button>
-        <button class="btn btn-quiet agent-mint" ${c.memory === "none" ? "disabled" : ""}>${entry.has_key ? "replace its key" : "give it its key"}</button>
+        <button class="btn btn-quiet agent-mint" ${c.memory === "none" && !(c.sees?.kinds || []).some((k) => !k.by_clearance && k.level !== "off") ? "disabled" : ""}>${entry.has_key ? "replace its key" : "give it its key"}</button>
       </div>`;
 }
 
@@ -1642,6 +1644,7 @@ function wire(body) {
         card.querySelector(".agent-comps").hidden = radio.value !== "compartments" || !radio.checked;
       };
     });
+    wireSees(card, { api, apiPost, changed: () => load() });
     card.querySelector(".agent-clearance-save").onclick = async () => {
       const memory = card.querySelector(".agent-memory:checked")?.value || "none";
       const known = new Set([...card.querySelectorAll(".agent-comp")].map((b) => b.value));

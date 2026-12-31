@@ -60,6 +60,7 @@ mod repair;
 mod resolve;
 mod retire;
 mod search;
+mod sees;
 mod self_model;
 mod sharing;
 mod supervision;
@@ -159,7 +160,7 @@ pub use photo::{
 pub use plugins::{Contribution, ContributionIn, PluginRow};
 pub use privacy::{rules_match_text, PrivacyRule, PrivateMemory};
 pub use provenance::{others_words, trust_for, Hop, Origin, OTHERS_WORDS_SOURCES};
-pub use quarantine::{outside_proposal, QuarantineEntry, PROPOSAL_KINDS};
+pub use quarantine::{outside_proposal, reads_like_work, QuarantineEntry, PROPOSAL_KINDS};
 pub use raw_sql::{RawSqlClass, RAW_SQL_CLASSES, SQLITE_TABLES};
 pub use recall::DayView;
 pub use relationships::{DirectoryRow, RelationshipRow, RELATIONSHIP_KINDS};
@@ -172,6 +173,10 @@ pub use retire::{
     base_ref, RetireCounts, RetirementRow, RewriteJob, RETIRED_PREFIX, SUMMARY_KINDS,
 };
 pub use search::SearchHit;
+pub use sees::{
+    and_list, areas_but_health, kinds_seen, seen_kind, sees_label, switched_kinds, KindSeen,
+    SeenKind, SeenLevel, Sees, TableKind, SEEN_KINDS, TABLE_KINDS,
+};
 pub use self_model::{Proposition, PROPOSITION_KINDS, SPHERES};
 pub use sharing::{EffectiveGrant, DEFAULT_FRIEND, SHAREABLE_KINDS, SHARE_CLASSES};
 pub use supervision::{
@@ -268,11 +273,72 @@ thread_local! {
     /// board reaches an agent only through the board (`board_check`).
     /// Set only through `ReadScope::enter`.
     static BOARDS_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// SQL that leaves out the saved copies of the kinds the owner turned
+    /// off for this reader (`sees.rs`), for `Store::episode_guard`. Set only
+    /// through `ReadScope::enter`.
+    static SAVED_HIDDEN: std::cell::RefCell<Option<std::sync::Arc<SavedHidden>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The memories a reader doesn't see because the owner turned their kind
+/// off (`Sees::saved_hidden`): those of these sources, except the reports
+/// `agent` wrote itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedHidden {
+    sources: Vec<&'static str>,
+    agent: Option<String>,
+}
+
+impl SavedHidden {
+    /// SQL tail for an episode row aliased `alias` ("" = none).
+    fn episode_sql(&self, alias: &str) -> String {
+        let p = if alias.is_empty() {
+            String::new()
+        } else {
+            format!("{alias}.")
+        };
+        let list = self
+            .sources
+            .iter()
+            .map(|s| format!("'{s}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        match &self.agent {
+            Some(agent) if self.sources.contains(&"agent") => format!(
+                " AND ({p}source NOT IN ({list}) OR ({p}source = 'agent' AND {p}id IN (\
+                 SELECT o.episode_id FROM episode_origin o JOIN agent_tasks t ON t.id = o.task \
+                 WHERE t.agent_id = '{agent}')))"
+            ),
+            _ => format!(" AND {p}source NOT IN ({list})"),
+        }
+    }
+
+    /// Its twin in Rust, for the checks after a read.
+    pub fn hides(&self, label: &ContentLabel) -> bool {
+        label.kind == "episode"
+            && label
+                .source
+                .as_deref()
+                .is_some_and(|s| self.sources.contains(&s))
+            && !(label.source.as_deref() == Some("agent")
+                && self.agent.is_some()
+                && label.report_of == self.agent)
+    }
 }
 
 /// Are boards left out of the note reads on this thread?
 pub(crate) fn boards_hidden() -> bool {
     BOARDS_HIDDEN.with(|b| b.get())
+}
+
+/// What `episode_guard` adds for `SAVED_HIDDEN` ("" when nothing is).
+pub(crate) fn saved_hidden_sql(alias: &str) -> String {
+    SAVED_HIDDEN.with(|h| {
+        h.borrow()
+            .as_ref()
+            .map(|h| h.episode_sql(alias))
+            .unwrap_or_default()
+    })
 }
 
 /// Do reads on this thread serve a key that ISN'T the owner's (the mark
@@ -337,6 +403,8 @@ pub struct ReadScope {
     compartments: Option<std::sync::Arc<CompartmentFilter>>,
     /// A request by a key that isn't the owner's: no boards in note reads.
     boards_hidden: bool,
+    /// The saved copies of what the owner turned off for this reader.
+    saved_hidden: Option<std::sync::Arc<SavedHidden>>,
 }
 
 /// The read scope in force on this thread.
@@ -345,6 +413,7 @@ pub fn capture_read_scope() -> ReadScope {
         viewer: VIEWER.with(|v| v.borrow().clone()),
         compartments: compartments::current_compartments(),
         boards_hidden: boards_hidden(),
+        saved_hidden: SAVED_HIDDEN.with(|h| h.borrow().clone()),
     }
 }
 
@@ -362,7 +431,23 @@ impl ReadScope {
             viewer: Some(viewer.to_string()),
             compartments: filter.map(std::sync::Arc::new),
             boards_hidden: false,
+            saved_hidden: None,
         }
+    }
+
+    /// The same scope without the saved copies of what the owner turned off
+    /// for `agent` (`Sees::saved_hidden`), its own reports kept.
+    pub fn without_saved(mut self, sees: &Sees, agent: Option<&str>) -> Self {
+        self.saved_hidden = sees.hides_saved(agent).map(std::sync::Arc::new);
+        self
+    }
+
+    /// The same scope with this compartment filter in place of its own —
+    /// for the kinds of data that carry only a life area, read for an agent
+    /// cleared for no memory (daemon `agents/looks.rs`).
+    pub fn within(mut self, filter: Option<CompartmentFilter>) -> Self {
+        self.compartments = filter.map(std::sync::Arc::new);
+        self
     }
 
     /// The same scope for a request by a key that ISN'T the owner's: note
@@ -377,10 +462,12 @@ impl ReadScope {
         let viewer = VIEWER.with(|v| std::mem::replace(&mut *v.borrow_mut(), self.viewer.clone()));
         let compartments = compartments::swap_compartments(self.compartments.clone());
         let boards_hidden = BOARDS_HIDDEN.with(|b| b.replace(self.boards_hidden));
+        let saved_hidden = SAVED_HIDDEN.with(|h| h.replace(self.saved_hidden.clone()));
         ReadScopeGuard {
             viewer: Some(viewer),
             compartments: Some(compartments),
             boards_hidden: Some(boards_hidden),
+            saved_hidden: Some(saved_hidden),
         }
     }
 }
@@ -390,6 +477,7 @@ pub struct ReadScopeGuard {
     viewer: Option<Option<String>>,
     compartments: Option<Option<std::sync::Arc<CompartmentFilter>>>,
     boards_hidden: Option<bool>,
+    saved_hidden: Option<Option<std::sync::Arc<SavedHidden>>>,
 }
 
 impl Drop for ReadScopeGuard {
@@ -403,10 +491,13 @@ impl Drop for ReadScopeGuard {
         if let Some(hidden) = self.boards_hidden.take() {
             BOARDS_HIDDEN.with(|b| b.set(hidden));
         }
+        if let Some(saved) = self.saved_hidden.take() {
+            SAVED_HIDDEN.with(|h| *h.borrow_mut() = saved);
+        }
     }
 }
 
-const SCHEMA_VERSION: i64 = 85;
+const SCHEMA_VERSION: i64 = 86;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3223,6 +3314,19 @@ impl Store {
             // id), when, and the ask and agent task it became. NULL = never
             // given. Synced and journaled with the task's row.
             add_missing_columns(&conn, &[("tasks", "handoff", "TEXT")])?;
+        }
+        if version < 86 {
+            // v86: what an agent or connected app can see beside its memory
+            // (store/sees.rs). `governance.sees` — JSON, kind → level —
+            // under its own stamp, `sees_at`. NULL = never decided: every
+            // kind off, as it was, until the owner says yes.
+            add_missing_columns(
+                &conn,
+                &[
+                    ("governance", "sees", "TEXT"),
+                    ("governance", "sees_at", "TEXT"),
+                ],
+            )?;
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
