@@ -6,7 +6,7 @@
 //
 // Lazy-loaded like atlas/pulse; helpers passed in from app.js.
 
-import { decisions, changed, stuckLine, preview, loadError, zoneHead } from "/assets/supervision.js";
+import { decisions, changed, ownFinished, stuckLine, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { buildNoteEditor, attachMentionTypeahead, MENTION_RE } from "/assets/notes.js";
 import { handOver, openLinks } from "/assets/ember-shell.js";
 import {
@@ -1329,12 +1329,15 @@ async function paintMail(host) {
    each order's state, last run and next run. ————— */
 async function paintSupervisor(host) {
   if (!host) return;
-  let d;
-  try { d = await api("/v1/agents/digest"); } catch { loadError(host, "agent updates", () => paintSupervisor(host)); return; }
+  let d, given;
+  try { [d, given] = await Promise.all([api("/v1/agents/digest"), loadHandoffs(api).catch(() => null)]); } catch { loadError(host, "agent updates", () => paintSupervisor(host)); return; }
   const c = d.counts || {};
-  const total = (c.moved || 0) + (c.stuck || 0) + (c.needs_you || 0);
+  // agents' own tasks: a line per agent, never one per task (the digest leaves their runs out)
+  const ownLines = given?.own_finished || [];
+  const movedAll = (c.moved || 0) + ownLines.length;
+  const total = movedAll + (c.stuck || 0) + (c.needs_you || 0);
   // what connected apps finished has no run, so the digest doesn't have it
-  const byApps = ((await loadHandoffs(api).catch(() => null))?.finished || []).filter((f) => !f.job);
+  const byApps = (given?.finished || []).filter((f) => !f.job);
   if (!host.isConnected) return;
   host.hidden = false;
   if (!total && !(d.stopped || []).length && !byApps.length) { host.innerHTML = `<p class="meta">Nothing new from your agents.</p>`; return; }
@@ -1375,17 +1378,19 @@ async function paintSupervisor(host) {
   // and "I've looked" acknowledges just that page — the next look shows
   // what came after it
   const movedItems = d.moved || [];
+  const movedRows = [...movedItems.map(moved),
+    ...ownLines.map((l) => `<b>${esc(l.agent)}</b> — agents' own tasks: ${esc(ownFinished(l))}`)];
   const movedLater = Math.max(0, (c.moved || 0) - movedItems.length);
-  const movedGroup = movedItems.length ? `
+  const movedGroup = movedRows.length ? `
     <div class="digest-group"><div class="meta"><b>moved</b>${movedLater
       ? ` <span class="meta">— the ${movedItems.length} oldest; ${movedLater} more after these</span>` : ""}</div>
-      ${movedItems.map((i) => `<div class="meta digest-item">${moved(i)}</div>`).join("")}
+      ${movedRows.map((r) => `<div class="meta digest-item">${r}</div>`).join("")}
     </div>` : "";
   host.innerHTML = `
     <h2 class="section-title">Your agents
       <a class="meta desk-panel-link" href="#/agents">on the Agents page →</a></h2>
     <div class="digest-counts">
-      <span class="meta digest-count"><b>${c.moved || 0}</b> moved since ${esc(when(d.since))} UTC</span>
+      <span class="meta digest-count"><b>${movedAll}</b> moved since ${esc(when(d.since))} UTC</span>
       <span class="meta digest-count"><b>${c.stuck || 0}</b> stuck</span>
       <span class="meta digest-count"><b>${c.needs_you || 0}</b> need you</span>
     </div>
@@ -1395,7 +1400,7 @@ async function paintSupervisor(host) {
     ${movedGroup}
     ${group("finished by connected apps", byApps, (f) => `<b>${esc(f.agent)}</b> says it's done: ${esc(f.description)}${
       f.result ? ` — ${esc(f.result)}` : ""}`, byApps.length)}
-    ${movedItems.length ? `<div class="tend-actions"><button class="btn btn-quiet desk-digest-seen">${movedLater
+    ${movedRows.length ? `<div class="tend-actions"><button class="btn btn-quiet desk-digest-seen">${movedLater
       ? "I've looked — show the next" : "I've looked"}</button></div>` : ""}`;
   const seen = host.querySelector(".desk-digest-seen");
   if (seen) seen.onclick = async () => {
@@ -1690,7 +1695,7 @@ async function mountHome(container) {
   const desc = get("capture-text");
   const kind = get("capture-kind");
   attachMentionTypeahead(desc);
-  let finished = [], latest = null;
+  let finished = [], ownLines = [], latest = null;
   // who a new task is for: always you to begin with, so a quick note never goes to an agent by accident
   const whoFor = (given) => {
     const select = get("capture-for"), now = select.value;
@@ -1702,7 +1707,7 @@ async function mountHome(container) {
   const drawUpdates = () => {
     const host = get("home-updates");
     if (!latest || !host.isConnected) return;
-    host.innerHTML = changed(latest, finished);
+    host.innerHTML = changed(latest, finished, ownLines);
     host.querySelectorAll("[data-reopen]").forEach((b) => { b.onclick = async () => {
       b.disabled = true;
       try {
@@ -1732,6 +1737,7 @@ async function mountHome(container) {
       wireTabs(host, tasks);
       whoFor(given);
       finished = given?.finished || [];
+      ownLines = given?.own_finished || [];
       drawUpdates();
       wireHandoffs(host, d.tasks || [], given, { api, apiPost, moved: () => { tasks(); digest(); } });
       host.querySelectorAll("[data-done]").forEach((b) => { b.onclick = async () => {

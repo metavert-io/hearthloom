@@ -90,6 +90,33 @@ pub struct TaskRow {
     pub linked_note: Option<String>,
 }
 
+/// A plain, one-time to-do in these exact words: no #tag of theirs means
+/// anything. For words the owner didn't write but took as theirs
+/// (own_tasks.rs), inside the caller's transaction.
+pub(super) fn insert_plain_task(
+    conn: &rusqlite::Connection,
+    actor: &Actor,
+    words: &str,
+    scope: &str,
+) -> Result<String> {
+    let id = ids::task_id();
+    conn.execute(
+        "INSERT INTO tasks (id, kind, description, tags, frequency, scope, created_at, updated_at)
+         VALUES (?1, 'plain', ?2, '[]', 'one-time', ?3, ?4, ?4)",
+        rusqlite::params![id, words, scope, now_utc()],
+    )?;
+    index_task_mentions(conn, &id, words)?;
+    record_mutation(
+        conn,
+        actor,
+        "task_added",
+        &format!("task_added:{id}"),
+        &json!({"id": id, "kind": "plain", "description": words, "tags": []}),
+    )?;
+    super::journal_row(conn, actor, "task", "tasks", &id, "create")?;
+    Ok(id)
+}
+
 /// A to-do that was handed over, with what its row keeps of it
 /// (`tasks.handoff`, v85).
 #[derive(Debug, Clone)]

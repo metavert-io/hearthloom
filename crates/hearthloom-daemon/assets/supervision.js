@@ -86,13 +86,18 @@ export function stuckLine(digest) {
 
 const HOW = { said: "says it's done", checked: "finished, checked", you: "finished, you confirmed" };
 
-// `finished`: to-dos agents closed (handoff.js), each once, in place of its run.
-export function changed(digest, finished = [], limit = 3) {
+/// What one agent finished of agents' own tasks: one line, however many.
+export const ownFinished = (l) => [l.done ? `finished ${l.done}` : "", l.not_done ? `couldn't finish ${l.not_done}` : ""]
+  .filter(Boolean).join(", ");
+
+// `finished`: to-dos agents closed (handoff.js), each once, in place of its run. `lines`: agents' own
+// tasks, a line per agent (the digest leaves their runs out).
+export function changed(digest, finished = [], lines = [], limit = 3) {
   const closed = finished.filter((f) => !digest.since || f.at > digest.since);
   const jobs = new Set(closed.map((f) => f.job).filter(Boolean));
   const items = [...closed.map((f) => ({ ...f, kind: "todo" })),
-    ...(digest.moved || []).filter((i) => !jobs.has(i.task))].slice(0, limit);
-  const total = Number(digest.counts?.moved || 0) + closed.filter((f) => !f.job).length;
+    ...(digest.moved || []).filter((i) => !jobs.has(i.task)), ...lines.map((l) => ({ ...l, kind: "own" }))].slice(0, limit);
+  const total = Number(digest.counts?.moved || 0) + lines.length + closed.filter((f) => !f.job).length;
   const row = (i) => i.kind === "thread"
     ? ["Thread settled", "", i.summary?.title || (i.between || []).join(" and ")]
     : [i.agent, i.status === "failed" ? "couldn't finish" : "finished", i.report?.title || i.request];
@@ -105,6 +110,10 @@ export function changed(digest, finished = [], limit = 3) {
           <span class="state-ok">${HOW[i.how] || "finished"}</span></span><span>${esc(preview(i.description, 120))}${
           i.result ? ` <span class="meta">${esc(preview(i.result, 160))}</span>` : ""}</span></a>
           <button class="btn btn-quiet" data-reopen="${esc(i.id)}" aria-label="Reopen: ${esc(preview(i.description, 80))}">Reopen</button></li>`;
+      }
+      if (i.kind === "own") {
+        return `<li><a class="update-row" href="#/agents/${esc(encodeURIComponent(i.agent_id))}"><span class="meta">${
+          esc(preview(i.agent, 40))}</span><span>Agents' own tasks: ${esc(ownFinished(i))}</span></a></li>`;
       }
       const [who, state, text] = row(i);
       return `<li><a class="update-row" href="${esc(i.link?.startsWith("#/agents")

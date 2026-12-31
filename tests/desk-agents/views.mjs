@@ -89,6 +89,20 @@ assert.equal((closed.match(/data-reopen/g) || []).length, 1, "each finished to-d
 assert.doesNotMatch(closed, /same work/);
 assert.match(closed, /says it's done/);
 assert.match(closed, /zone-count">1</);
+// agents' own tasks: a line per agent beside what the digest counts, in the badge and on the updates page alike
+const ownLine = {agent: "<Hand>", agent_id: "ag_1", done: 2, not_done: 1};
+const ranToo = {...digest, since: "2026-01-01", moved: [{task: "at_3", agent: "Eye", request: "its own run"}], counts: {moved: 4}};
+const lined = summaries.changed(ranToo, [], [ownLine]);
+assert.match(lined, /its own run[\s\S]*&lt;Hand&gt;[\s\S]*finished 2, couldn&#39;t finish 1/);
+assert.match(lined, /zone-count">5</);
+const updatesPage = source("desk.js").match(/^async function paintSupervisor[\s\S]*?^}$/m)[0];
+const paintUpdates = new Function("api", "loadHandoffs", "esc", "ownFinished", `${updatesPage}\nreturn paintSupervisor;`)(
+  async () => ranToo, async () => ({own_finished: [ownLine], finished: []}),
+  (s) => String(s ?? "").replaceAll("<", "&lt;").replaceAll(">", "&gt;"), () => "finished 2");
+const updatesHost = {isConnected: true, innerHTML: "", querySelector: () => null};
+await paintUpdates(updatesHost);
+assert.match(updatesHost.innerHTML, /<b>5<\/b> moved since/);
+assert.match(updatesHost.innerHTML, /its own run[\s\S]*&lt;Hand&gt;/);
 assert.match(updates, /zone-count">300</);
 assert.doesNotMatch(updates, /seen/);
 console.log("Summary bounds, exact totals, routes, escaping and decline-only approvals passed.");
@@ -132,6 +146,14 @@ assert.deepEqual([parts.mine.length, parts.agents.length], [1, 1]);
 assert.match(handoff.workTabs(parts, "mine"), /data-tab="mine" aria-pressed="true"[\s\S]*With agents <span class="zone-count">2</);
 assert.match(handoff.otherRow({what: "<x>", from: "schedule", state: "done", agent: "Hand"}), /&lt;x&gt;[\s\S]*on a schedule/);
 assert.match(handoff.ownRow({between: ["A", "B"], messages: 1, about: null}), /A and B[\s\S]*1 message</);
+// tasks agents made: whose, for whom, and the owner's two answers
+const made = {id: "ao_1", by: "Hand", by_id: "ag_1", for: "Hand", for_id: "ag_1", kind: "note", state: "to_do", what: "<x>", done_when: "", steps: []};
+assert.match(handoff.ownRow(made), /&lt;x&gt;[\s\S]*Hand, for itself[\s\S]*Not started[\s\S]*data-do="take-back"[\s\S]*data-do="dismiss"/);
+assert.match(handoff.ownRow({...made, kind: "proposal", for: "the owner"}), /Hand, for you[\s\S]*Suggested[\s\S]*Add to my list/);
+const askedOf = handoff.ownRow({...made, kind: "asked", for: "Eye", for_id: "ag_2", state: "needs_you", job: "at_1", what: "y".repeat(300), done_when: "<z>"});
+assert.match(askedOf, /Hand, for Eye[\s\S]*<details[\s\S]*Done when: &lt;z&gt;[\s\S]*#\/agents\/decisions">Eye needs you[\s\S]*title="Stop"/);
+const owned = handoff.groups([{id: "a"}], {tasks: {}, own_tasks: [made], own: [{}]});
+assert.deepEqual([owned.mine.length, owned.agents.length + owned.other.length, owned.own.length], [1, 0, 2]);
 assert.match(row({state: "answered", ask_id: "ask_1"}), /data-ask="ask_1"/);
 assert.match(row({state: "reopened", side: "me", agent: null}), />Reopened</);
 assert.equal(summaries.stuckLine({counts: {stuck: 0}, stopped: []}), "");

@@ -48,6 +48,9 @@ pub mod openclaw;
 #[cfg(test)]
 mod order_tests;
 pub mod orders;
+pub mod own_tasks;
+#[cfg(test)]
+mod own_tasks_tests;
 pub mod procedure;
 #[cfg(test)]
 mod recipe_tests;
@@ -2000,15 +2003,17 @@ pub fn decide_approval(
     Ok(approval)
 }
 
+/// End a task that hasn't ended, and deny the approvals waiting on it. `by`:
+/// who did.
 pub fn cancel(state: &AppState, task_id: &str, by: &str) -> Result<AgentTaskRow> {
-    let task = state.store.set_agent_task_status(
-        &Actor::new(by),
-        task_id,
-        "cancelled",
-        None,
-        Some("cancelled by you"),
-        None,
-    )?;
+    let why = match by.split_once(':') {
+        Some(("agent", name)) => format!("withdrawn by the agent {name}"),
+        Some(("system", _)) => "cancelled by Hearthloom".to_string(),
+        _ => "cancelled by you".to_string(),
+    };
+    let task = state
+        .store
+        .cancel_agent_task(&Actor::new(by), task_id, &why)?;
     revoke_tokens(task_id);
     Ok(task)
 }
@@ -2634,6 +2639,8 @@ fn record_outcome(
     let title = match &order {
         // a standing order's failure is escalated (orders.rs), once a day
         Some(_) if !ok => None,
+        // agents' work for each other is on the Desk, a line per agent
+        None if own_tasks::asked_by(task).is_some() => None,
         Some(o) => Some(format!(
             "{} ran the standing order \"{}\"",
             agent.name,
@@ -2688,6 +2695,11 @@ pub(crate) async fn run_one_for_test(state: AppState, agent: AgentRow, task: Age
 async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let actor = Actor::new(format!("agent:{}", agent.name));
     let node = node_name(&state);
+    // an agent's task that ended (here or on another node) before its run
+    // began never starts
+    if own_tasks::stop_ended(&state, Some(&task.id)) > 0 {
+        return;
+    }
     // its charter's budget used, with "pause new tasks" on: it waits (the
     // owner raises the budget, or the month turns)
     if let Some(waiting) = crate::budget::agent_paused(&state, &agent) {
@@ -2736,6 +2748,16 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     } else {
         None
     };
+    // work another agent asked for goes only while both may still have it
+    if let Err(why) = own_tasks::may_still_go(&state, &agent, &task) {
+        let why = format!("{} can't be given this now: {why}", agent.name);
+        let _ =
+            state
+                .store
+                .set_agent_task_status(&actor, &task.id, "refused", None, Some(&why), None);
+        crate::bus::touch(&state, "operational.changed");
+        return;
+    }
     // THE FLOW CHECK AT DISPATCH: what the brief carries, read again, must
     // pass the agent's clearance as it is NOW — every start, a restart too
     let task = clearance::brief_at_dispatch(&state, &agent, &task);
@@ -2971,6 +2993,7 @@ pub fn report(state: &AppState, task_id: &str, ok: bool, text: &str) -> Result<A
     }
     chain::catch_up(state);
     handoff::settle(state);
+    own_tasks::settle(state);
     Ok(task)
 }
 
@@ -3042,6 +3065,7 @@ fn runner_turn(state: &AppState, announced: &mut std::time::Instant) {
     chain::catch_up(state);
     // a to-do of the owner's an agent finished is closed on the Desk
     handoff::settle(state);
+    own_tasks::settle(state);
     // standing orders: fire what is due here, escalate what waits
     // (off the runtime, at most every 20 seconds, one at a time)
     orders::tick_soon(state);

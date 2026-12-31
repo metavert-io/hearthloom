@@ -110,8 +110,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v85**: v85 a to-do handed to an agent (`tasks.handoff`, JSON — see
-  "The to-do list is where agents are asked for work"), v84 the node's OAuth server for MCP clients
+  **currently v86**: v86 the tasks agents make (`agent_todos`, never rows of
+  `tasks`), v85 a to-do handed to an agent (`tasks.handoff`, JSON) — see for both
+  "The to-do list is where agents are asked for work", v84 the node's OAuth server for MCP clients
   (`oauth_clients` — a pre-registered confidential client per connection:
   its secret's SHA-256, its kind chatgpt|claude|local|other, which fixes
   its redirect addresses (core `oauth.rs::redirect_allowed`, exact
@@ -931,10 +932,10 @@ docs/agent-surface.md; keep all of them true when a mode changes.
 
 | | the owner | a key with tasks access | an agent's key |
 |---|---|---|---|
-| MCP `tasks` modes | list, get, add, done, give, take_back | list, get; with write add, done | list, get, start, done, not_done |
-| sees | everything | whether an agent has a to-do, never which | only what the owner gave it |
-| CLI | `task add/list/show/give/take-back/done/reopen`, each with `--json` | | |
-| HTTP | `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`, `/take-back`, `/complete`, `/uncomplete` (hand-over routes: owner only) | `/v1/tasks` | |
+| MCP `tasks` modes | list, get, add, done, give, take_back | list, get; with write add, done | list, get, add, start, done, not_done |
+| sees | everything | whether an agent has a to-do, never which | what the owner gave it, and tasks agents made that it made or was given |
+| CLI | `task add/list/show/give/take-back/dismiss/done/reopen`, each with `--json` | | |
+| HTTP | `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`, `/take-back`, `/dismiss`, `/complete`, `/uncomplete` (hand-over routes, and any on an `ao_` id: owner only) | `/v1/tasks` | |
 
 Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`, bar core
 `uncomplete_task`, which marks a reopened one let go of;
@@ -960,8 +961,47 @@ Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`, bar core
   or a connected app, and doesn't change the dialog's default.
 - A CONNECTED APP can be given a to-do though Hearthloom never runs it: it
   waits until the app calls `tasks`. Never a private one, never a file check.
-- Agents can't add to-dos or give each other work yet. When they can, it is
-  capped and lands in Agents' own.
+
+TASKS AGENTS MAKE (v86; `agents/own_tasks.rs` is the only writer; core
+`store/own_tasks.rs` the table `agent_todos` and the caps). MCP `tasks`
+mode `add` with an agent's key; ids start `ao_`:
+- A TABLE OF ITS OWN: everything that reads `tasks` (keys with a grant,
+  friends' shares, nodes not upgraded yet) shows it as the owner's list.
+  Never put an agent's row in `tasks`; only `owner_takes` does, on the
+  owner's click.
+- They show in Agents' own alone and raise no badge, notification or
+  question of their own (an approval still waits in "Needs your decision").
+  What agents finished is ONE LINE PER AGENT in "Since you last looked"
+  (`own_finished`); their runs are never in the digest (`RUNS_FINISHED`).
+- FOR ITSELF: a note; it never starts a run. FOR `owner`: a proposal, theirs
+  only when taken. FOR ANOTHER AGENT: a real agent task through
+  `dispatch_held`, and only if the maker's talk list names the other and the
+  other's clearance holds what the words carry (`may_go`, asked again by
+  `may_still_go` right before the run). Tainted from the start, so it waits
+  for the owner by default; from a connected app it ALWAYS waits, the taint
+  switch off or not. Never to Ask, never to a connected app, never from a
+  run born of the vault.
+- THE WORDS ARE NEVER THE OWNER'S. They stay out of `request` (which titles
+  the report), reach a model only fenced (`words_for_model`), and `list`
+  leaves them out; opening one taints the reader.
+- CAPS, in the transaction that makes one: `OPEN_TODOS` open and
+  `TODOS_A_DAY` in 24 hours per maker, `TODO_DEPTH` deep. A refusal names
+  the cap it met.
+- WHO SEES ONE (`seen_by`, the only door to `list`, `get`, `start`, `done`):
+  its maker, and the agent it is for once its work may go (approved, or the
+  rules let it), then under that agent's own clearance. One born of the vault
+  shows only to a run born of it, and a result from such a run puts the row
+  there. A maker always reads its own note back; it still taints the run.
+- Its maker, the agent it is for, or the owner ends it, no one else. The
+  maker may only withdraw one that hasn't begun ("stopped", whatever it
+  says), and learns how it ended, never what was said. `start`, `done` and
+  `not_done` go through `decide_write`, as `add` does.
+- ENDED STAYS ENDED: across sync an ended copy beats an open one whatever the
+  stamps (`meet_in`), and `stop_ended` cancels its agent task, before a run
+  too. Every cancel goes through `cancel_agent_task`, which denies the
+  approvals waiting on the task in the same transaction.
+- THE OWNER'S TASK AND THE END are one transaction (`agent_todo_take`), and
+  an agent's words are never read for #tags.
 
 ## Materialized vs virtualized sources (architectural direction)
 

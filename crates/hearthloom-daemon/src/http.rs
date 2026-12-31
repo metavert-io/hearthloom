@@ -492,6 +492,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/tasks/deleted", get(tasks_deleted))
         .route("/v1/tasks/handoffs", get(task_handoffs))
         .route("/v1/tasks/{id}/take-back", post(task_take_back))
+        .route("/v1/tasks/{id}/dismiss", post(task_dismiss))
         .route("/v1/tasks/{id}/give", post(task_give))
         .route("/v1/tasks/{id}/complete", post(task_complete))
         .route("/v1/tasks/{id}/uncomplete", post(task_uncomplete))
@@ -19251,11 +19252,45 @@ async fn task_take_back(
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     require_owner(&auth, "take work back from your agents")?;
+    if hearthloom_core::store::is_agent_todo(&id) {
+        // one an agent made becomes the owner's, on their list
+        let task = crate::scoped::spawn_blocking(move || {
+            crate::agents::own_tasks::owner_takes(&state, &id)
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+        return Ok(Json(json!({"taken_back": true, "task_id": task})));
+    }
     crate::scoped::spawn_blocking(move || crate::agents::handoff::take_back(&state, &id))
         .await
         .map_err(anyhow::Error::from)?
         .map_err(|e| bad_request(format!("{e:#}")))?;
     Ok(Json(json!({"taken_back": true})))
+}
+
+/// End a task an agent made. Owner only.
+async fn end_agents_task(
+    state: AppState,
+    auth: &AuthInfo,
+    id: String,
+    how: &'static str,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(auth, "end your agents' tasks")?;
+    crate::scoped::spawn_blocking(move || crate::agents::own_tasks::owner_closes(&state, &id, how))
+        .await
+        .map_err(anyhow::Error::from)?
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    Ok(Json(json!({"ended": how})))
+}
+
+/// Dismiss a task an agent made; work under way on it is stopped.
+async fn task_dismiss(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    end_agents_task(state, &auth, id, "stopped").await
 }
 
 impl TaskGiveBody {
@@ -19334,6 +19369,9 @@ async fn task_complete(
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
         return Err(bad_request("actor is required on every write"));
+    }
+    if hearthloom_core::store::is_agent_todo(&id) {
+        return end_agents_task(state, &auth, id, "done").await;
     }
     let task_before = state.store.task(&id)?;
     let outcome = state.store.complete_task(
