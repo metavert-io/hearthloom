@@ -6,7 +6,54 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
-## Unreleased
+## 0.5.105 — 2026-12-31
+
+### Added
+- **The to-do list is where you ask agents for work.** The agent mark on a
+  task, or For beside Add, opens a dialog: edit what to do, pick an agent or
+  "Let AI Choose the Agent", and say what done means and who decides it. Your
+  last choice is the default on every device. The list has three parts: Mine, With agents
+  and Agents' own. A task an agent finishes leaves the list and shows under
+  "Since you last looked" with Reopen, saying whether the agent says it's done
+  or it was checked; one it couldn't finish comes back to Mine. Tasks can be
+  taken back, and given to a connected app, which sees them when it next
+  looks. The agent's own rules and approvals apply as to any other work.
+  Schema v85: `tasks.handoff`.
+- **The same list for other programs.** An MCP tool, `tasks`, whose modes
+  depend on the caller; giving work through it always waits for your OK. From
+  the shell: `hearthloom task list|show|give|take-back|done|reopen`, all with
+  `--json`.
+
+### Changed
+- Desk, Agents and Tend group like with like: one panel, mark and colour per
+  idea, the same on all three, with decisions the most prominent. Tend folds
+  a question with nothing waiting to one line and fits a phone.
+- Agents is for setup, rules and history, with one row per agent; what they are
+  working on is on the Desk. Overview,
+  Results, Access & rules and Setup have linkable routes, alongside Schedules,
+  Messages, History, Recipes & tools, Connected apps, rules and adding an agent.
+  Decisions page through approvals and held messages, link waiting boards and
+  keep every unanswered owner check. Approval pages filter private items before
+  counting or limiting.
+- Desk shows quick capture, up to three decisions (with the exact total), five tasks, three projects, three updates and three recent notes.
+  Full inventories, goals, mail, shared work and ember widgets have named links.
+- The Desk due badge counts only open tasks due today or overdue. Undated
+  tasks stay in the list after due work; #today already assigns a date.
+- Procedure approval shows exact-commit changes one file at a time, whole
+  files on first approval, with unseen characters revealed and explicit
+  warnings for files not shown. The read route has the approval's owner and
+  vault gate. Clipped action inputs can only be declined, including through
+  the API.
+- The access choices for connected apps and agents say what they cover: memories
+  only, not agents and their jobs, live notes or goals, and of your tasks only those you give them. Connected apps
+  and their Ask are told the same, so an old note about an agent is no longer
+  taken for its current state.
+- The Desk says when agent work is stuck or an agent is stopped.
+- A paused schedule no longer shows a next run. Approvals name the agent that
+  asks and say how long a scrolling input is.
+- Desk and Agents use readable errors with Retry, reflowing layouts, larger
+  phone controls and semantic headings. Shared dialogs contain focus and
+  return it when closed; notification load failures are visible.
 
 ## 0.5.104 — 2026-12-30
 

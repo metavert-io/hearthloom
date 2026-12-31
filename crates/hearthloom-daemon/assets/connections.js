@@ -16,9 +16,9 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
 // each preset said in one plain sentence (all are ordinary clearances)
 export const REACH = {
   everything_but_health: ["everything except health",
-    "Work, personal and family memories — not health, never the vault. The suggestion for ChatGPT or Claude as a general assistant."],
+    "Your work, personal and family memories. Not health, never the vault. Suggested for ChatGPT or Claude as a general assistant."],
   compartments: ["only what I choose", "Only the life areas, sources and Projects you tick below."],
-  all: ["everything but the vault", "Your whole record except what's in the vault."],
+  all: ["all memories but the vault", "Every memory, health included, except what's in the vault."],
   none: ["nothing yet", "None of your record: it gets no key until you raise what it can read."],
 };
 
@@ -97,7 +97,9 @@ function form(list, choices) {
       (ChatGPT, Claude on the web) can't sign in here: give it one (HEARTHLOOM_DASHBOARD_URL, https), or connect
       them to a node that has one.</p>`}
     <p class="meta" id="conn-client-hint">${esc(CLIENT_HINT.chatgpt)}</p>
-    <div class="meta" style="margin-top:var(--s2)"><b>What it can read of your record</b></div>
+    <div class="meta" style="margin-top:var(--s2)"><b>Which memories it can read</b></div>
+    <p class="meta">Memories only: no choice here lets it see your agents and their jobs, live notes, Desk tasks, goals,
+      or sources Hearthloom looks up where they live.</p>
     ${reach("everything_but_health")}${reach("compartments")}
     <div class="conn-comps" hidden>${chooser(choices)}</div>
     ${reach("all")}${reach("none")}

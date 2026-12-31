@@ -197,6 +197,12 @@ pub async fn asset(Path(name): Path<String>) -> Response {
         "peering.js" => (include_bytes!("../assets/peering.js"), "text/javascript"),
         "network.js" => (include_bytes!("../assets/network.js"), "text/javascript"),
         "monitor.js" => (include_bytes!("../assets/monitor.js"), "text/javascript"),
+        "dialogs.js" => (include_bytes!("../assets/dialogs.js"), "text/javascript"),
+        "handoff.js" => (include_bytes!("../assets/handoff.js"), "text/javascript"),
+        "supervision.js" => (
+            include_bytes!("../assets/supervision.js"),
+            "text/javascript",
+        ),
         "agents.js" => (include_bytes!("../assets/agents.js"), "text/javascript"),
         "connections.js" => (
             include_bytes!("../assets/connections.js"),
@@ -786,6 +792,11 @@ mod tests {
     #[test]
     fn test_a_plan_makes_its_new_board_once() {
         node_script("tests/plan/post.mjs");
+    }
+
+    #[test]
+    fn test_desk_and_agents_keep_bounded_summaries_and_complete_consent() {
+        node_script("tests/desk-agents/views.mjs");
     }
 
     /// Run a script under tests/ in Node; it fails the test by exiting

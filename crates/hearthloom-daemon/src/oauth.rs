@@ -662,7 +662,8 @@ fn describe_connection(state: &AppState, client: &OAuthClientRow) -> (String, St
         }
         Some(id) => match state.store.agent_clearance(id) {
             Ok(c) if matches!(c.memory, MemoryLevel::All) => {
-                "Everything in your record except the vault.".to_string()
+                "Every memory except the vault. Not your agents and their jobs, live notes or goals, and of your tasks only the ones you give it."
+                    .to_string()
             }
             Ok(c)
                 if matches!(c.memory, MemoryLevel::Compartments) && !c.compartments.is_empty() =>

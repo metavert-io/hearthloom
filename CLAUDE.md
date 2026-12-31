@@ -110,7 +110,8 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v84**: v84 the node's OAuth server for MCP clients
+  **currently v85**: v85 a to-do handed to an agent (`tasks.handoff`, JSON — see
+  "The to-do list is where agents are asked for work"), v84 the node's OAuth server for MCP clients
   (`oauth_clients` — a pre-registered confidential client per connection:
   its secret's SHA-256, its kind chatgpt|claude|local|other, which fixes
   its redirect addresses (core `oauth.rs::redirect_allowed`, exact
@@ -589,7 +590,8 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   propose_memory — each with annotations, `instructions` in `initialize`,
   `structuredContent` on every result —
   plus the fixed coordination set inbox, send, board, which only an
-  agent's key sees, as its clearance allows; see COORDINATION);
+  agent's key sees, as its clearance allows; see COORDINATION; and `tasks`,
+  the to-do list: "The to-do list is where agents are asked for work");
   consolidation loop (source refresh ≤1/20h, location backfill,
   embeddings backfill, intents, daily LLM digest, scope classification,
   entity extraction, monthly CHAPTER headings — kind=chapter episodes,
@@ -809,6 +811,19 @@ snapshot into the record); completing a form-template task with
 note_on_complete offers a prefilled linked note — the task→research→
 note loop; @ in task fields uses the shared pick-to-link typeahead from
 notes.js — descriptions render @[Name] as mention links),
+The Desk landing view is bounded: capture, 3 decisions (exact remainder),
+5 next tasks, 3 projects, 2 updates, 3 note links. Full tasks at `#/desk/tasks`
+keep completion, checklists, workouts, forms, filters and recovery; named
+Desk links open projects, goals, updates, mail, shared work and ember widgets.
+`open_tasks_today` / stats `tasks_due` count only dated open tasks due today
+or overdue (`#today` assigns a date); undated tasks follow due work.
+Agents opens with decisions and one roster. `#/agents/decisions` pages through
+action approvals and held messages; the existing owner-only list APIs accept
+an offset. Approval privacy filtering precedes the page limit and count. Its `#/agents/<id>` routes have
+Work, Results, Access & rules and Setup; separate named routes hold schedules,
+messages, runs, recipes/tools, connected apps, global rules and adding agents.
+`supervision.js` renders bounded summaries without deciding or marking them
+seen. `dialogs.js` contains dialog focus and returns it on close.
 **Relationships** (relationships.js — evidence-tiered directory
 you/inner/active/drifting with everyone/people/orgs chips (?type= gives
 orgs their OWN tiers — people's citation volumes crowd them out of
@@ -904,6 +919,49 @@ step numbers are computed, don't hardcode).
   companion `.foo[hidden]{display:none}` rule. Badge counts
   `review_pending + quarantine_pending + propositions_pending +
   opportunities_pending` (NOT intents).
+
+## The to-do list is where agents are asked for work (v85)
+
+The Desk's Next actions, `hearthloom task` and the MCP `tasks` tool are ONE
+list. The owner asks for work there and it stays until it is done. Before
+adding another place to ask for or watch agent work, use this one. How to
+find it from outside: the tool's own description and `initialize`'s
+instructions (MCP), `hearthloom task --help`, docs/cli.md and
+docs/agent-surface.md; keep all of them true when a mode changes.
+
+| | the owner | a key with tasks access | an agent's key |
+|---|---|---|---|
+| MCP `tasks` modes | list, get, add, done, give, take_back | list, get; with write add, done | list, get, start, done, not_done |
+| sees | everything | whether an agent has a to-do, never which | only what the owner gave it |
+| CLI | `task add/list/show/give/take-back/done/reopen`, each with `--json` | | |
+| HTTP | `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`, `/take-back`, `/complete`, `/uncomplete` (hand-over routes: owner only) | `/v1/tasks` | |
+
+Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`, bar core
+`uncomplete_task`, which marks a reopened one let go of;
+`mcp_tasks.rs` the tool; `assets/handoff.js` the rows, tabs and dialog):
+- THREE PARTS, by whose turn it is: Mine, With agents, Agents' own. One row
+  per request: agents' talk about a to-do shows inside its row (`steps`), a
+  standing order's runs are one row, and agents never add rows to Mine.
+- Whatever needs the owner comes back to Mine (failed, refused, NOT DONE, a
+  check to answer). An approval stays in "Needs your decision".
+- A RUN THAT ENDED IS NOT WORK DONE. Every brief ends by asking for DONE or
+  NOT DONE; NOT DONE returns the to-do. `done.decides` says whose word closes
+  it: `agent` (shown as "says it's done", never "checked"), `file`, `me`.
+  An answer that begins with neither closes nothing: the owner looks.
+- The owner's tick ends it: an agent still at it is stopped (`ticked`). What
+  Ask chose counts only for the hand-over it was asked for (`turn`); come
+  too late, it is stopped.
+- ONE NODE CLOSES IT, the one it was given on, on its runner's tick
+  (`settle`). The memory it leaves names the agent and carries agent trust
+  unless the owner confirmed it. What the owner reopens stays open.
+- The agent's rules, approvals and daily limit apply as to any task. `give`
+  over MCP is tainted and held (`hand_over_held`): it ALWAYS waits for the
+  owner's OK, the taint rule off or not, never goes to Ask
+  or a connected app, and doesn't change the dialog's default.
+- A CONNECTED APP can be given a to-do though Hearthloom never runs it: it
+  waits until the app calls `tasks`. Never a private one, never a file check.
+- Agents can't add to-dos or give each other work yet. When they can, it is
+  capped and lands in Agents' own.
 
 ## Materialized vs virtualized sources (architectural direction)
 
@@ -1502,7 +1560,9 @@ the design log 2026-07-14.
   input, never the JSON — a cut used to lose the input AND the reason),
   and the API's `input_shown` / `brief` / `request` / `summary` reveal
   every unseen character (`unseen::reveal`, ⟦U+…⟧, counted in `hidden`).
-  Never show the owner a clipped or raw version of what they approve. Per-tool governance
+  A stored `input_chars` marker means the input is incomplete: the page offers
+  Decline only, and `Store::decide_approval` refuses approval under the same
+  store lock as the decision. Never approve a clipped or raw representation. Per-tool governance
   (`agents/mod.rs::tool_permission`, the Hermes hook, `/mcp/governance`)
   goes through the same `decide`. Never add a path where Ask, an
   agent, or a harness acts without going through `decide`. Default policy
@@ -2069,8 +2129,15 @@ the design log 2026-07-14.
   changes nothing that runs, so nothing guards the working tree; a commit
   that can't be read refuses the run (`UNAVAILABLE_PREFIX`, escalation
   `commit`) until the owner approves one (`orders::approve`: a commit id
-  holding the script as an executable; `diff_summary` shows files and line
-  counts, never content). Its process starts
+  holding the script as an executable; `diff_summary` keeps the CLI's file and line counts). The dashboard reads
+  `GET /v1/orders/{id}/procedure?commit=<full-id>&file=<index>` behind the
+  same owner + vault gate as approval, on the scoped blocking pool.
+  `procedure::review` compares committed trees and reads bounded blobs with
+  the same confined, deadline-limited git calls, never working-tree files;
+  first approval shows whole files, later approvals show per-file diffs.
+  Content and filenames use `unseen::reveal`. Binary, oversized, submodule
+  and unreadable content is named as not shown, alongside unopened files
+  on the approval control and confirmation. Approval submits that exact id. Its process starts
   `.env_clear().envs(child_env::inherited())` + only the envelope's run
   secrets, in its run folder (`HEARTHLOOM_WORKDIR` names the working
   folder, writable), with a temp folder of its own, a time limit that
@@ -2363,7 +2430,9 @@ the design log 2026-07-14.
   peer took it reach that peer whatever the stamps (`set_task_checks`
   stamps the task forward, and the agents leg fills checks a node holds
   none of); two answers in one second settle by the whole answer
-  (`answer_key`); an answer is read and written in one transaction. `owner` checks only the owner
+  (`answer_key`); an answer is read and written in one transaction. The checks list keeps every finished task with an unanswered owner check
+  alongside recent results, filtering sensitive tasks before either selection.
+  `owner` checks only the owner
   answers (`checks::answer`, a finished task, once). A run's own report
   NEVER answers a check. Its notifications use origin `system:checks`,
   which is in `RAISED_BY_RUNS_ORIGINS` (no trigger may name it — a run
@@ -3755,7 +3824,8 @@ the design log 2026-07-14.
 - BRAIN.md regeneration must stay byte-stable for unchanged store contents
   (≤200 lines / ≤25KB); the self-model section renders the latest stored
   consolidation digest, never fresh LLM output.
-- MCP keeps FIVE MEMORY TOOLS PLUS ONE FIXED COORDINATION SET (v79):
+- MCP keeps FIVE MEMORY TOOLS PLUS ONE FIXED COORDINATION SET (v79) PLUS
+  `tasks` (v85) and, for a key with the grant, `ask`:
   search, fetch, traverse, recall, propose_memory, and inbox, send, board
   (every tool has a row in `mcp.rs::annotations`, every record read is in
   `MEMORY_READS`, which the key gates, the backstop and the taint rule

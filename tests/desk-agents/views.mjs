@@ -1,0 +1,208 @@
+// Offline rendering checks: no browser, Hearthloom node, socket or external dependency.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../crates/hearthloom-daemon/assets");
+const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
+  .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
+const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
+const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
+const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
+const context = { ...summaries, connectionsSection: () => "", wireConnections() {},
+  location: { hash: "#/agents" }, CSS: { escape: (s) => s } };
+// Give the renderer its DOM host without adding a production test export.
+const render = new Function(...Object.keys(context), "argumentsTarget", `${source("agents.js")}
+  return {approvalRows, rosterCard, agentCard, paint, mount,
+    state: (d, p = "") => { data = d; routePath = p; view = argumentsTarget; ui.openAgent = p.split("/")[0]; }};`)(...Object.values(context), target);
+const count = (html) => (html.match(/<(?:button|input|select|textarea|a|summary)\b/g) || []).length;
+const words = (html) => html.replace(/<[^>]*>/g, " ").trim().split(/\s+/).length;
+const roster = ["Marketing lead", "Research assistant", "Code helper"].map((name, i) => ({
+  id: `ag_${i}`, name, harness: "claude_code", harness_label: "Claude Code", enabled: true,
+  host: { live: true, node: "Demo", knows_stop: true }, charter: {}, running: [], queued: [],
+  orders: [{ name: ["Weekly marketing plan", "Morning reading list", "Dependency check"][i], enabled: false, state: "paused" }],
+}));
+const data = { errors: [], locked: false, roster: { agents: roster }, digest: { counts: { needs_you: 0 }, needs_you: [] },
+  checks: [], catalog: [], agents: [], elsewhere: [], tasks: [], classes: [], presets: [], policy: { modes: {} },
+  recipes: [], contributions: [], tools: {}, connections: {}, orders: [], boards: [], held_messages: [] };
+render.state(data);
+render.paint();
+assert.equal((body.innerHTML.match(/data-roster=/g) || []).length, 3);
+assert.equal((body.innerHTML.match(/roster-stop/g) || []).length, 3);
+assert.equal((body.innerHTML.match(/data-agent=/g) || []).length, 0);
+assert.match(body.innerHTML, /host connected/);
+assert.match(body.innerHTML, /Schedules paused/);
+assert.doesNotMatch(body.innerHTML, /No role set/);
+const asked = [];
+await render.mount(target, {api: async (url) => {
+  asked.push(url);
+  if (url === "/v1/agents/roster") return {locked: false, agents: roster};
+  if (url === "/v1/agents/digest") return data.digest;
+  if (url === "/v1/agents/checks") return {tasks: []};
+  throw new Error(`Unexpected overview request: ${url}`);
+}});
+assert.ok(!asked.includes("/v1/agents"), "overview doesn't load configuration");
+const overviewHTML = target.innerHTML.replace(/<div id="agents-body">[\s\S]*$/, body.innerHTML);
+assert.ok(words(overviewHTML) <= 350);
+assert.ok(count(overviewHTML) <= 24);
+console.log(`Demo-shaped Agents: ${words(overviewHTML)} words, ${count(overviewHTML)} controls.`);
+for (const route of ["decisions", "decisions/25/50", "schedules", "messages", "runs", "recipes", "connections", "rules", "add", "ag_0/work", "ag_0/results"]) {
+  render.state(data, route);
+  assert.doesNotThrow(() => render.paint(), route);
+}
+render.state({...data, approvals_next: 50, messages_next: 75}, "decisions/25/50");
+render.paint();
+assert.match(body.innerHTML, /#\/agents\/decisions\/50\/50/);
+assert.match(body.innerHTML, /#\/agents\/decisions\/25\/75/);
+assert.match(body.innerHTML, /Previous approvals/);
+const clipped = render.approvalRows([{ id: "a", input_clipped: 200000, input_shown: [{field: "command", text: "<script>bad()</script>"}] }]);
+assert.doesNotMatch(clipped, /data-yes="1"/);
+assert.match(clipped, /data-yes="0"/);
+assert.match(clipped, /incomplete/);
+assert.match(clipped, /&lt;script&gt;/);
+const whole = render.approvalRows([{ id: "a", input_shown: [{field: "command", text: "x⟦U+200B⟧"}] }]);
+assert.match(whole, /data-yes="1"/);
+assert.match(whole, /<mark class="unseen">/);
+assert.match(render.approvalRows([{ id: "a", agent_id: "ag_0", input_shown: [] }]), /Marketing lead: Allow this action/);
+assert.match(render.approvalRows([{ id: "a", input_shown: [{field: "c", text: "l\n".repeat(40)}] }]), /41 lines/);
+const checks = [{ id: "t", agent: "Tester", status: "done", checks: { checks: [
+  {index: 0, check: {kind: "owner", question: "Ready?"}, answered: false},
+  {index: 1, check: {kind: "owner", question: "Already answered"}, answered: true},
+  {index: 2, check: {kind: "file", path: "a"}, answered: false},
+] } }];
+assert.equal(summaries.ownerChecks(checks).length, 1);
+assert.equal(summaries.ownerChecks([{...checks[0], status: "running"}]).length, 0);
+const digest = {counts: {needs_you: 110, moved: 300}, needs_you: Array.from({length: 30}, (_, i) =>
+  ({kind: "approval", id: String(i), agent: "Agent", what: "act", summary: "<unsafe>"})),
+  moved: Array.from({length: 30}, () => ({agent: "Agent", request: "A result", status: "done", link: "#/agents"}))};
+const decisions = summaries.decisions(digest, checks);
+assert.equal((decisions.match(/<li>/g) || []).length, 3);
+assert.match(decisions, /zone-count">111</);
+assert.doesNotMatch(decisions, /data-yes/);
+assert.match(decisions, /&lt;unsafe&gt;/);
+const updates = summaries.changed(digest);
+assert.equal((updates.match(/<li>/g) || []).length, 3);
+const closed = summaries.changed({...digest, since: "2026-01-01", moved: [{task: "at_1", request: "same work"}], counts: {moved: 1}},
+  [{id: "f1", description: "<x>", agent: "Hand", how: "said", at: "2026-01-02", job: "at_1"}, {id: "f0", at: "2025-12-01"}]);
+assert.equal((closed.match(/data-reopen/g) || []).length, 1, "each finished to-do once, only the new ones");
+assert.doesNotMatch(closed, /same work/);
+assert.match(closed, /says it's done/);
+assert.match(closed, /zone-count">1</);
+assert.match(updates, /zone-count">300</);
+assert.doesNotMatch(updates, /seen/);
+console.log("Summary bounds, exact totals, routes, escaping and decline-only approvals passed.");
+
+const elements = new Map();
+const element = (key) => {
+  if (!elements.has(key)) elements.set(key, {innerHTML: "", value: "", hidden: false, isConnected: true,
+    querySelector: (q) => element(`${key} ${q}`), querySelectorAll: () => [],
+    addEventListener() {}, setAttribute() {}, focus() {}, classList: {add() {}} });
+  return elements.get(key);
+};
+const home = {innerHTML: "", classList: {add() {}}, querySelector: (q) => element(q)};
+const handoff = new Function("containDialog", "agentMark", `${source("handoff.js")}\nreturn {EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark);
+const deskContext = {...summaries, changed: summaries.changed, window: {}, location: {hash: "#/desk"},
+  sessionStorage: {getItem: () => null}, attachMentionTypeahead() {}, buildNoteEditor() {}, handOver() {}, openLinks() {}, containDialog() {}, ...handoff, MENTION_RE: /never/g};
+const desk = new Function(...Object.keys(deskContext), `${source("desk.js")}\nreturn {mount};`)(...Object.values(deskContext));
+const fixtures = {
+  "/v1/tasks?status=open&limit=500": {tasks: Array.from({length: 15}, (_, i) => ({id: `t${i}`, kind: "plain", description: `Task ${i}`}))},
+  "/v1/projects": {projects: Array.from({length: 12}, (_, i) => ({id: `p${i}`, name: `Project ${i}`}))},
+  "/v1/notes?limit=3": {notes: Array.from({length: 12}, (_, i) => ({id: `n${i}`, title: `Note ${i}`}))},
+  "/v1/agents/digest": digest,
+  "/v1/agents/checks": {tasks: checks},
+  "/v1/tasks/handoffs": {agents: [], ask: {}, last: null, tasks: {t0: {side: "agent", state: "waiting", agent: "App", pull: true}},
+    other: [{id: "o", what: "Weekly <b>", from: "schedule", state: "done", side: "agent", agent: "Hand", agent_id: "ag_1", steps: []}],
+    own: [{thread: "th", between: ["Hand", "Eye"], messages: 2, about: "a draft"}],
+    finished: [{id: "f1", description: "Closed <one>", agent: "Hand", agent_id: "ag_1", how: "said", at: "2026-01-01T00:00:00Z", job: "at_1"}]},
+};
+// where a handed-over to-do stands, and when it can be given (again)
+const row = (h, task = {}) => handoff.handoffControls({id: "t", kind: "plain", description: "<b>", ...task}, {tasks: h ? {t: h} : {}});
+assert.match(row(null), /data-give="t"/);
+assert.match(row(null), /&lt;b&gt;/);
+assert.equal(row(null, {kind: "workout"}), "");
+assert.doesNotMatch(row({state: "running", agent: "Hand", agent_id: "ag_1"}), /data-give/);
+assert.match(row({state: "needs_you", agent: "<i>", agent_id: "ag_1"}), /#\/agents\/decisions">&lt;i&gt; needs you/);
+assert.match(row({state: "not_done", side: "me", agent: "Hand", agent_id: "ag_1"}), /says it&#39;s not done[\s\S]*data-give/);
+assert.doesNotMatch(row({state: "done", side: "agent", agent: "Hand", agent_id: "ag_1"}), /data-give|data-back/);
+assert.match(row({state: "running", side: "agent", agent: "Hand", agent_id: "ag_1"}), /data-back="t"/);
+assert.doesNotMatch(row({state: "taken_back", side: "me"}), /zone-tag|data-back/);
+const parts = handoff.groups([{id: "a"}, {id: "b"}], {tasks: {b: {side: "agent"}}, other: [{}], own: []});
+assert.deepEqual([parts.mine.length, parts.agents.length], [1, 1]);
+assert.match(handoff.workTabs(parts, "mine"), /data-tab="mine" aria-pressed="true"[\s\S]*With agents <span class="zone-count">2</);
+assert.match(handoff.otherRow({what: "<x>", from: "schedule", state: "done", agent: "Hand"}), /&lt;x&gt;[\s\S]*on a schedule/);
+assert.match(handoff.ownRow({between: ["A", "B"], messages: 1, about: null}), /A and B[\s\S]*1 message</);
+assert.match(row({state: "answered", ask_id: "ask_1"}), /data-ask="ask_1"/);
+assert.match(row({state: "reopened", side: "me", agent: null}), />Reopened</);
+assert.equal(summaries.stuckLine({counts: {stuck: 0}, stopped: []}), "");
+assert.match(summaries.stuckLine({counts: {stuck: 1}, stopped: ["<b>"]}), /desk\/updates[\s\S]*1 piece of agent work stuck · &lt;b&gt; stopped/);
+await desk.mount(home, {api: async (url) => {assert.ok(fixtures[url], url); return fixtures[url];}});
+for (const [id, bound] of [["tasks", 5], ["projects", 3], ["notes", 3], ["decisions", 3], ["updates", 3]]) {
+  assert.equal((element(`#home-${id}`).innerHTML.match(/<li[ >]/g) || []).length, bound, id);
+}
+assert.doesNotMatch(element("#home-tasks").innerHTML, /due |today/i);
+assert.match(element("#home-tasks").innerHTML, /Mine <span class="zone-count">14<[\s\S]*With agents <span class="zone-count">2<[\s\S]*own <span class="zone-count">1</);
+assert.doesNotMatch(element("#home-tasks").innerHTML, /Task 0</, "what an agent has isn't under Mine");
+assert.equal((element("#home-tasks").innerHTML.match(/data-done=/g) || []).length, 5, "tasks can be ticked off on the Desk");
+function snapshotHome() {
+  let homeHTML = home.innerHTML.replace(/<div id="capture-fields"[\s\S]*?<p id="capture-status"/, '<p id="capture-status"');
+for (const id of ["tasks", "projects", "notes", "decisions", "updates"]) {
+  homeHTML = homeHTML.replace(new RegExp(`(<(?:div|section) id="home-${id}"[^>]*>)[\\s\\S]*?(</(?:div|section)>)`), `$1${element(`#home-${id}`).innerHTML}$2`);
+}
+  return homeHTML;
+}
+const homeHTML = snapshotHome();
+assert.ok(count(homeHTML) <= 46, count(homeHTML)); // five tick a task off, five give one to an agent, three part the list
+console.log(`Desk with every summary filled: ${count(homeHTML)} controls.`);
+const demoFixtures = {...fixtures, "/v1/agents/digest": {counts: {needs_you: 0, moved: 0}, needs_you: [], moved: []},
+  "/v1/agents/checks": {tasks: []}};
+await desk.mount(home, {api: async (url) => demoFixtures[url]});
+assert.ok(count(snapshotHome()) <= 42, count(snapshotHome()));
+console.log(`Demo-shaped Desk: ${count(snapshotHome())} controls.`);
+await desk.mount(home, {api: async (url) => {if (url.includes("/tasks?")) throw new Error("offline"); return fixtures[url];}});
+assert.match(element("#home-tasks").innerHTML, /Couldn't load tasks/);
+assert.match(element("#home-tasks").innerHTML, /Retry/);
+assert.doesNotMatch(element("#home-tasks").innerHTML, /No open tasks/);
+console.log("Desk bounds, undated labels and failed-load state passed.");
+
+const listeners = new Map();
+const documentMock = {body: {}, activeElement: null,
+  addEventListener: (name, fn) => listeners.set(name, fn),
+  removeEventListener: (name) => listeners.delete(name), querySelector: () => null};
+const control = () => ({isConnected: true, disabled: false, closest: () => null,
+  getClientRects: () => [1], focus() {documentMock.activeElement = this;}});
+const opener = control(), first = control(), last = control();
+const inDialog = new Map();
+const dialog = {hidden: false, isConnected: true, setAttribute() {},
+  addEventListener: (type, fn) => inDialog.set(type, fn), removeEventListener: (type) => inDialog.delete(type), querySelectorAll: () => [first, last],
+  contains: (el) => [first, last].includes(el), focus() {documentMock.activeElement = this;}};
+const observers = [];
+class Observer {
+  constructor(fn) {this.fire = fn; observers.push(this);}
+  observe() {} disconnect() {}
+}
+const containDialog = new Function("document", "MutationObserver", `${source("dialogs.js")}\nreturn containDialog;`)(documentMock, Observer);
+opener.focus();
+containDialog(dialog, () => {dialog.hidden = true;}, "Test dialog");
+await Promise.resolve();
+assert.equal(documentMock.activeElement, first);
+const key = (key, shiftKey = false) => {
+  let prevented = false;
+  listeners.get("keydown")({key, shiftKey, preventDefault() {prevented = true;}, stopImmediatePropagation() {}});
+  return prevented;
+};
+// Escape inside the dialog is the field's first: one it handled leaves the dialog open
+listeners.get("keydown")({key: "Escape", target: first, preventDefault() {}, stopImmediatePropagation() {}});
+inDialog.get("keydown")({key: "Escape", target: first, defaultPrevented: true, preventDefault() {}, stopImmediatePropagation() {}});
+assert.equal(dialog.hidden, false);
+last.focus();
+assert.ok(key("Tab"));
+assert.equal(documentMock.activeElement, first);
+assert.ok(key("Tab", true));
+assert.equal(documentMock.activeElement, last);
+assert.ok(key("Escape"));
+observers[0].fire();
+assert.equal(documentMock.activeElement, opener);
+assert.equal(listeners.size, 0);
+console.log("Dialog Tab containment, Escape and focus return passed.");
+process.exit(0); // the Desk keeps looking while an agent has a task

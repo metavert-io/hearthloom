@@ -63,7 +63,7 @@ fn segment(raw: &str) -> String {
 fn reach_words(c: &Value) -> String {
     match s(c, "reach") {
         "none" => "none of your record".into(),
-        "all" => "everything but the vault".into(),
+        "all" => "all memories but the vault".into(),
         "everything_but_health" => "everything except health (work, personal, family)".into(),
         _ => {
             let list: Vec<&str> = c["compartments"]
@@ -299,7 +299,7 @@ mod tests {
                        "ask": false, "may_propose": true, "revoked": false, "stopped": true});
         let l = line(&c);
         assert!(
-            l.contains("STOPPED") && l.contains("everything but the vault"),
+            l.contains("STOPPED") && l.contains("all memories but the vault"),
             "{l}"
         );
         assert!(l.contains("never"));

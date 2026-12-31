@@ -677,15 +677,28 @@ impl Store {
         held: bool,
         limit: usize,
     ) -> Result<Vec<MessageRow>> {
+        self.messages_window(party_of, held, limit, 0)
+    }
+
+    pub fn messages_window(
+        &self,
+        party_of: Option<&str>,
+        held: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<MessageRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT {MESSAGE_COLS} FROM agent_messages
              WHERE status != 'trimmed' {}
                AND (?1 IS NULL OR sender = ?1 OR sender = 'agent:' || ?1 OR recipient = ?1)
-             ORDER BY sent_at DESC, id DESC LIMIT ?2",
+             ORDER BY sent_at DESC, id DESC LIMIT ?2 OFFSET ?3",
             if held { "AND status = 'held'" } else { "" }
         ))?;
-        let rows = stmt.query_map(rusqlite::params![party_of, limit as i64], row_to_message)?;
+        let rows = stmt.query_map(
+            rusqlite::params![party_of, limit as i64, offset as i64],
+            row_to_message,
+        )?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(Into::into)
     }
@@ -2114,6 +2127,36 @@ mod tests {
             status: "sent".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_held_messages_can_be_read_a_page_at_a_time() {
+        let store = Store::open_in_memory().unwrap();
+        for (body, status) in [("a", "held"), ("b", "sent"), ("c", "held")] {
+            let mut input = message("agent:ag_one", "ag_two", body);
+            input.status = status.into();
+            let row = store.message_record(&owner(), &input).unwrap();
+            store
+                .lock()
+                .execute(
+                    "UPDATE agent_messages SET sent_at = ?2 WHERE id = ?1",
+                    rusqlite::params![row.id, body],
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.messages_window(None, true, 1, 0).unwrap()[0].body,
+            "c"
+        );
+        assert_eq!(
+            store.messages_window(None, true, 1, 1).unwrap()[0].body,
+            "a"
+        );
+        assert!(store.messages_window(None, true, 1, 2).unwrap().is_empty());
+        assert!(store
+            .messages_window(Some("ag_other"), true, 5, 0)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

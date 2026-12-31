@@ -38,6 +38,9 @@ mod contribution_tests;
 pub mod coordination;
 pub mod coordinator;
 pub mod envelope;
+pub mod handoff;
+#[cfg(test)]
+mod handoff_tests;
 pub mod hermes;
 #[cfg(test)]
 mod injection_tests;
@@ -1661,7 +1664,20 @@ pub(crate) fn hand_over(
     task: &AgentTaskRow,
     sensitive: bool,
 ) -> Result<Value> {
-    dispatch(state, actor, agent, task, sensitive)?;
+    hand_over_held(state, actor, agent, task, sensitive, None)
+}
+
+/// `hand_over`, where `hold` (why, if anything) makes it wait for the owner's
+/// OK whatever the agent's rules and the taint rule would let start.
+pub(crate) fn hand_over_held(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    sensitive: bool,
+    hold: Option<&str>,
+) -> Result<Value> {
+    dispatch_held(state, actor, agent, task, sensitive, hold)?;
     let task = state
         .store
         .agent_task(&task.id)?
@@ -1798,6 +1814,17 @@ pub(crate) fn dispatch(
     task: &AgentTaskRow,
     sensitive: bool,
 ) -> Result<()> {
+    dispatch_held(state, actor, agent, task, sensitive, None)
+}
+
+fn dispatch_held(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    sensitive: bool,
+    hold: Option<&str>,
+) -> Result<()> {
     let request = task.request.as_str();
     let tainted = task.tainted.as_deref();
     // A STOPPED AGENT IS HANDED NOTHING (v80, supervision.rs) — before any
@@ -1851,6 +1878,9 @@ pub(crate) fn dispatch(
             "the daily limit of {} agent tasks is reached",
             policy.tasks_per_day
         ));
+    }
+    if let (Decision::Auto, Some(why)) = (&decision, hold) {
+        decision = Decision::Ask(why.to_string());
     }
     let summary = format!(
         "{} → {}",
@@ -2940,6 +2970,7 @@ pub fn report(state: &AppState, task_id: &str, ok: bool, text: &str) -> Result<A
         orders::after_run(state, &agent, &task, ok, None, &episode);
     }
     chain::catch_up(state);
+    handoff::settle(state);
     Ok(task)
 }
 
@@ -3009,6 +3040,8 @@ fn runner_turn(state: &AppState, announced: &mut std::time::Instant) {
     // a fetch that finished (here, or elsewhere and synced) hands its
     // output on to the task waiting for it
     chain::catch_up(state);
+    // a to-do of the owner's an agent finished is closed on the Desk
+    handoff::settle(state);
     // standing orders: fire what is due here, escalate what waits
     // (off the runtime, at most every 20 seconds, one at a time)
     orders::tick_soon(state);

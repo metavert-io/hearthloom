@@ -1,6 +1,8 @@
 // Hearthloom dashboard — hash-routed, dependency-free (three.js is the
 // one vendored library, loaded only on the constellation view).
 
+import { containDialog } from "/assets/dialogs.js";
+import { loadError, zoneHead } from "/assets/supervision.js";
 import { handOver, openLinks, openExternal } from "/assets/ember-shell.js";
 import {
   NEW_BOARD, agentChecker, planBoardChoice, planClean, planSteps, planText, postPlan,
@@ -688,11 +690,13 @@ function confirmDanger({ title, body, action, input }) {
     const ok = confirmOverlay.querySelector("#confirm-ok");
     const cancel = confirmOverlay.querySelector("#confirm-cancel");
     ok.textContent = action;
+    const releaseFocus = containDialog(confirmOverlay, () => done(false), title);
     confirmOverlay.hidden = false;
     (input ? field : cancel).focus();
     const done = (raw) => {
       const answer = raw && input ? (field.value.trim() || null) : raw;
       confirmOverlay.hidden = true;
+      releaseFocus();
       ok.removeEventListener("click", onOk);
       cancel.removeEventListener("click", onCancel);
       document.removeEventListener("keydown", onKey);
@@ -1105,11 +1109,12 @@ function setNav(name) {
 async function route() {
   // The Desk is home — the dominant surface, Jon's first go-to.
   const hash = location.hash || "#/desk";
-  const [, page, ...rest] = hash.split("/");
+  const [, rawPage, ...rest] = hash.split("/");
+  const page = (rawPage || "desk").split("#")[0];
   const arg = decodeURIComponent(rest.join("/") || "");
   view.className = "view";
   try {
-    if (page === "desk") return renderDesk();
+    if (page === "desk") return await renderDesk();
     if (page === "today") return renderDay(localToday());
     // The date comes from the URL: only YYYY-MM-DD reaches the Day view.
     if (page === "day") return renderDay(/^\d{4}-\d{2}-\d{2}$/.test(arg) ? arg : localToday());
@@ -1123,7 +1128,11 @@ async function route() {
     if (page === "biography") return renderBiography();
     if (page === "pulse") return renderPulse();
     if (page === "loom") return renderLoom();
-    if (page === "notes") return renderNotes();
+    if (page === "notes") {
+      await renderNotes();
+      if (arg) await window.__openNoteById?.(arg);
+      return;
+    }
     if (page === "relationships") return renderRelationships();
     if (page === "orrery") return renderOrrery();
     if (page === "analytics") return renderAnalytics();
@@ -1133,7 +1142,7 @@ async function route() {
     if (page === "network") return renderNetwork();
     if (page === "monitor") return renderMonitor();
     if (page === "spend") return renderSpend();
-    if (page === "agents") return renderAgents();
+    if (page === "agents") return await renderAgents();
     if (page === "about") return renderAbout();
     if (page === "settings") return renderSettings();
     if (page === "tend") return renderTend();
@@ -1141,9 +1150,10 @@ async function route() {
     if (page === "welcome") return renderWelcome();
     if (page === "upgrade") return renderUpgrade();
     if (page === "plugin") return renderPluginPage(arg);
-    return renderDesk();
+    return await renderDesk();
   } catch (err) {
-    view.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
+    if (page === "desk" || page === "agents") loadError(view, page === "desk" ? "Desk" : "agents", route);
+    else view.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
 }
 window.addEventListener("hashchange", route);
@@ -2136,11 +2146,8 @@ async function openPersonModal(name) {
     </div>`;
   document.body.appendChild(overlay);
   const close = () => overlay.remove();
+  containDialog(overlay, close, "Project or person details");
   overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
-  const onKey = (e) => {
-    if (e.key === "Escape") { close(); document.removeEventListener("keydown", onKey); }
-  };
-  document.addEventListener("keydown", onKey);
 
   const [dossier, rel, notes, tasks, conns, friendsData] = await Promise.allSettled([
     api(`/v1/entity/${encodeURIComponent(name)}`),
@@ -2150,9 +2157,9 @@ async function openPersonModal(name) {
     api(`/v1/connections?name=${encodeURIComponent(name)}`),
     api("/v1/friends"),
   ]).then((r) => r.map((x) => (x.status === "fulfilled" ? x.value : null)));
+  if (!overlay.isConnected || overlay.hidden) return;
   if (!dossier) {
-    overlay.querySelector(".person-card").innerHTML =
-      `<p class="meta">no dossier for ${esc(name)}</p>`;
+    loadError(overlay.querySelector(".person-card"), "project or person details", () => openPersonModal(name));
     return;
   }
   const entity = dossier.entity;
@@ -2163,6 +2170,11 @@ async function openPersonModal(name) {
   const projDetail = isProject
     ? await api(`/v1/projects/${encodeURIComponent(entity.id)}/detail`).catch(() => null)
     : null;
+  if (!overlay.isConnected || overlay.hidden) return;
+  if (isProject && !projDetail) {
+    loadError(overlay.querySelector(".person-card"), "project details", () => openPersonModal(name));
+    return;
+  }
   // a friend connection bound to this Person → the connected-brain chip
   const brainLink = (friendsData?.friends || []).find(
     (f) => f.entity && (f.entity === entity.id || f.entity === entity.name));
@@ -2210,23 +2222,23 @@ async function openPersonModal(name) {
     ${isProject ? `
     ${repoUrls.length ? `
     <div class="pm-section">
-      <div class="pm-section-title">is it yours?</div>
+      <h3 class="pm-section-title">is it yours?</h3>
       ${repoUrls.map((_, i) => `<div class="owned-repo" data-i="${i}"></div>`).join("")}
     </div>` : ""}
     <div class="pm-section">
-      <div class="pm-section-title">description</div>
+      <h3 class="pm-section-title">description</h3>
       ${projDetail?.primary_note
         ? `<button class="goal-note-open" id="pm-primary-open" data-note="${esc(projDetail.primary_note.id)}">✎ ${esc(projDetail.primary_note.title)}</button>
            ${projDetail.primary_note.excerpt ? `<div class="meta" style="margin-top:4px">${esc(projDetail.primary_note.excerpt)}${projDetail.primary_note.excerpt.length >= 240 ? "…" : ""}</div>` : ""}`
         : `<button class="btn btn-quiet" id="pm-primary-new">+ project note</button>`}
     </div>
     <div class="pm-section">
-      <div class="pm-section-title">repos in this project ${projDetail?.repos?.length ? `<span class="statchip">${projDetail.repos.length}</span>` : ""}</div>
+      <h3 class="pm-section-title">repos in this project ${projDetail?.repos?.length ? `<span class="statchip">${projDetail.repos.length}</span>` : ""}</h3>
       <div id="pm-repos">
         ${(projDetail?.repos || []).map((r) => `
           <div class="pm-task"><a class="mention no-modal" href="#/constellation/${encodeURIComponent(r.name)}">${esc(r.name)}</a>
             <button class="btn btn-quiet pm-detach" data-child="${esc(r.name)}" title="remove from this project">×</button></div>`).join("")
-          || `<p class="meta" style="color:var(--ink-faint)">no repos yet — compose one below.</p>`}
+          || `<p class="meta" style="color:var(--ink-mute)">no repos yet — compose one below.</p>`}
       </div>
       <div class="searchbar" style="margin-top:var(--s2); position:relative">
         <input id="pm-attach" placeholder="include a GitHub repo — name or URL…" autocomplete="off">
@@ -2234,7 +2246,7 @@ async function openPersonModal(name) {
       </div>
     </div>
     <div class="pm-section">
-      <div class="pm-section-title">goals it advances ${projDetail?.goals?.length ? `<span class="statchip">${projDetail.goals.length}</span>` : ""}</div>
+      <h3 class="pm-section-title">goals it advances ${projDetail?.goals?.length ? `<span class="statchip">${projDetail.goals.length}</span>` : ""}</h3>
       <div class="rel-chips" id="pm-proj-goals">
         ${(projDetail?.goals || []).map((gn) => `<span class="task-tag project-chip" data-goal="${esc(gn)}">⭑ ${esc(gn)}
           <button class="goal-proj-rm pm-goal-rm" data-goal="${esc(gn)}" title="unlink">×</button></span>`).join("")}
@@ -2242,7 +2254,7 @@ async function openPersonModal(name) {
       </div>
     </div>` : `
     <div class="pm-section">
-      <div class="pm-section-title">relationship</div>
+      <h3 class="pm-section-title">relationship</h3>
       <div class="rel-chips" id="pm-rel">
         ${(conns?.connections || []).map((c) => `<span class="task-tag plain-tag"
           title="from the ${esc(c.network)} connections list — a claim, not evidence">${esc(c.network)}
@@ -2265,16 +2277,16 @@ async function openPersonModal(name) {
         <div class="md">${md(rel.brief.body.split("\ndrawn from:")[0])}</div></div>` : ""}
     </div>`}
     <div class="pm-section">
-      <div class="pm-section-title">tasks mentioning them ${tasks?.tasks?.length ? `<span class="statchip">${tasks.tasks.length}</span>` : ""}</div>
-      ${taskRows || `<p class="meta" style="color:var(--ink-faint)">none open — @${esc(entity.name)} in a task links it here.</p>`}
+      <h3 class="pm-section-title">tasks mentioning them ${tasks?.tasks?.length ? `<span class="statchip">${tasks.tasks.length}</span>` : ""}</h3>
+      ${!tasks ? `<div data-person-error="tasks"></div>` : taskRows || `<p class="meta" style="color:var(--ink-mute)">none open — @${esc(entity.name)} in a task links it here.</p>`}
     </div>
     <div class="pm-section">
-      <div class="pm-section-title">notes mentioning them ${notes?.notes?.length ? `<span class="statchip">${notes.notes.length}</span>` : ""}
-        <button class="btn btn-quiet" id="pm-note-new">+ note</button></div>
-      ${noteRows || `<p class="meta" style="color:var(--ink-faint)">none yet — @${esc(entity.name)} in a note links it here.</p>`}
+      <h3 class="pm-section-title">notes mentioning them ${notes?.notes?.length ? `<span class="statchip">${notes.notes.length}</span>` : ""}
+        <button class="btn btn-quiet" id="pm-note-new">+ note</button></h3>
+      ${!notes ? `<div data-person-error="notes"></div>` : noteRows || `<p class="meta" style="color:var(--ink-mute)">none yet — @${esc(entity.name)} in a note links it here.</p>`}
     </div>
     <div class="pm-section">
-      <div class="pm-section-title">recent evidence <span class="statchip">${dossier.episode_count}</span></div>
+      <h3 class="pm-section-title">recent evidence <span class="statchip">${dossier.episode_count}</span></h3>
       ${recent || `<p class="meta">none</p>`}
     </div>
     <div class="pm-foot">
@@ -2282,6 +2294,13 @@ async function openPersonModal(name) {
       <a class="no-modal" href="#/constellation/${encodeURIComponent(entity.name)}">constellation ✦</a>
     </div>`;
 
+  overlay.querySelectorAll("[data-person-error]").forEach((el) =>
+    loadError(el, el.dataset.personError, () => openPersonModal(name)));
+  if (!rel || !conns || !friendsData) {
+    const error = document.createElement("div");
+    overlay.querySelector(".pm-head").after(error);
+    loadError(error, "relationships and sharing", () => openPersonModal(name));
+  }
   overlay.querySelector("#pm-close").onclick = close;
   wireOwnedRepos(overlay, repoUrls);
   // — sharing (v46): abbreviated two-way summary for a connected brain,
@@ -2718,29 +2737,48 @@ async function renderTend() {
     <h1 class="pagehead">Tend the fire</h1>
     <p class="subhead">Everything the brain wants a human yes/no on. This is the only
       gardening Hearthloom will ever ask of you.</p>
-    <div id="tend-trips"></div>
-    <div id="tend-reviews"></div>
-    <div id="tend-quarantine"></div>
-    <div id="tend-lint"></div>
-    <div id="tend-selfmodel"></div>
-    <div id="tend-opportunities"></div>
-    <div id="tend-intents"></div>`;
+    <h2 class="tend-group">Questions for you</h2>
+    <div class="tend-zones">
+    <section id="tend-trips" class="zone zone-decide" hidden></section>
+    <section id="tend-reviews" class="zone zone-people"></section>
+    <section id="tend-quarantine" class="zone zone-notes"></section>
+    <section id="tend-lint" class="zone zone-tasks"></section>
+    <section id="tend-opportunities" class="zone zone-projects"></section>
+    </div>
+    <h2 class="tend-group">What you've told Hearthloom</h2>
+    <div class="zones zones-even">
+    <section id="tend-selfmodel" class="zone zone-people"></section>
+    <section id="tend-intents" class="zone zone-watch"></section>
+    </div>`;
+  view.classList.add("tend-view");
+  const zonesEl = view.querySelector(".tend-zones");
+  // An empty question folds to one quiet line below the ones that need an answer.
+  const settle = (el, waiting) => el.classList.toggle("is-clear", !waiting);
+  // The last answer in a zone redraws the page, so no count outlives its cards.
+  const answered = (card) => {
+    const zone = card.closest(".zone");
+    card.remove();
+    if (zone && !zone.querySelector(":scope > .tend-card")) renderTend();
+  };
 
   const [reviews, quarantine, intents, selfmodel, opportunities, lint] = await Promise.all([
     api("/v1/reviews"), api("/v1/quarantine"), api("/v1/intents"),
     api("/v1/selfmodel"), api("/v1/opportunities"),
     api("/v1/lint").catch(() => ({ findings: [] })),
   ]);
+  if (!zonesEl.isConnected) return; // left, or redrawn, while it loaded
 
   // "Were you in the car?" — a car's drive the evidence couldn't settle
   // (v60). Yes/no only; the car's settings decide who drove.
   const tripsEl = document.getElementById("tend-trips");
   const paintTrips = async () => {
     const res = await api("/v1/trips/questions").catch(() => ({ pending: [] }));
+    if (!tripsEl.isConnected) return;
     const qs = res.pending || [];
+    tripsEl.hidden = !qs.length;
     if (!qs.length) { tripsEl.innerHTML = ""; return; }
     tripsEl.innerHTML = `
-      <div class="section-title">were you in the car? <span class="statchip">${qs.length}</span></div>
+      ${zoneHead("decide", "Were you in the car?", { count: qs.length })}
       ${qs.map((q) => `
         <div class="card tend-card" data-trip="${esc(q.key)}">
           <p>${esc(q.summary)}</p>
@@ -2757,7 +2795,7 @@ async function renderTend() {
         try {
           await apiPost(`/v1/trips/questions/${encodeURIComponent(card.dataset.trip)}`, { answer: btn.dataset.ans });
           card.remove();
-          if (!tripsEl.querySelector("[data-trip]")) tripsEl.innerHTML = "";
+          if (!tripsEl.querySelector("[data-trip]")) { tripsEl.innerHTML = ""; tripsEl.hidden = true; }
         } catch (e) {
           card.querySelectorAll("button").forEach((b) => { b.disabled = false; });
           card.insertAdjacentHTML("beforeend", `<p class="meta">${esc(e.message)}</p>`);
@@ -2810,15 +2848,15 @@ async function renderTend() {
   const paintReviews = () => {
     const filtered = allPending.filter(matchesQuery);
     const pending = filtered.slice(0, 12);
-    reviewsEl.innerHTML = `
-    <div class="section-title">same or different? <span class="statchip">${allPending.length}</span>
+    settle(reviewsEl, allPending.length);
+    reviewsEl.innerHTML = `${zoneHead("people", "Same or different?", { count: allPending.length })}
       ${allPending.length ? `<button class="btn btn-quiet" id="tend-retriage"
         title="auto-clear pairs that just share a first name (conflicting surnames)"
-        style="float:right">tidy the queue</button>` : ""}</div>
+        >tidy the queue</button>` : ""}
     ${allPending.length ? `<div class="searchbar" style="margin-bottom:var(--s2)">
       <input id="tend-q" placeholder="search the whole queue — names, emails…"
         value="${esc(tendQuery)}"></div>` : ""}
-    ${allPending.length ? "" : `<p class="meta" style="color:var(--ink-faint)">no identity questions.</p>`}
+    ${allPending.length ? "" : `<p class="meta">No identity questions.</p>`}
     ${tendQuery && !filtered.length ? `<p class="meta" style="color:var(--ink-faint)">nothing in the queue matches "${esc(tendQuery)}".</p>` : ""}
     ${filtered.length > pending.length
       ? `<p class="meta" style="color:var(--ink-faint)">showing ${pending.length} of ${filtered.length} — the rest surface as you answer.</p>` : ""}
@@ -2862,7 +2900,8 @@ async function renderTend() {
           await apiPost(`/v1/reviews/${card.dataset.review}`,
             { actor: "human:dashboard", resolution: button.dataset.act });
           if (parked && button.dataset.act === "reopen") renderTend();
-          else card.remove();
+          else if (parked) card.remove();
+          else answered(card);
           refreshChips();
         };
       });
@@ -2903,10 +2942,9 @@ async function renderTend() {
     const t = (c && typeof c === "object") ? (c.title || c.text || "") : String(c ?? "");
     return String(t).replace(/\s+/g, " ").slice(0, 90);
   };
-  quarantineEl.innerHTML = `
-    <div class="section-title" style="margin-top:var(--s6)">proposed memories
-      <span class="statchip">${proposals.length}</span></div>
-    ${proposals.length ? "" : `<p class="meta" style="color:var(--ink-faint)">agents have proposed nothing.</p>`}
+  settle(quarantineEl, proposals.length);
+  quarantineEl.innerHTML = `${zoneHead("notes", "Proposed memories", { count: proposals.length })}
+    ${proposals.length ? "" : `<p class="meta">Agents have proposed nothing.</p>`}
     ${proposals.map((p) => `
       <div class="card tend-card" data-proposal="${esc(p.id)}">
         <span class="kind">${esc(p.kind)} · from ${esc(p.actor)} · ${esc(proposalLanding(p))}</span>
@@ -2932,7 +2970,7 @@ async function renderTend() {
         button.disabled = true;
         await apiPost(`/v1/quarantine/${card.dataset.proposal}`,
           { actor: "human:dashboard", resolution: button.dataset.act });
-        card.remove();
+        answered(card);
         refreshChips();
       };
     });
@@ -2947,10 +2985,9 @@ async function renderTend() {
     orphan: "orphans",
     gap: "coverage gap",
   };
-  lintEl.innerHTML = `
-    <div class="section-title" style="margin-top:var(--s6)">the record lint
-      ${findings.length ? `<span class="statchip">${findings.length}</span>` : ""}</div>
-    ${findings.length ? "" : `<p class="meta" style="color:var(--ink-faint)">nothing flagged — the sweep runs weekly (☰ → Settings).</p>`}
+  settle(lintEl, findings.length);
+  lintEl.innerHTML = `${zoneHead("tasks", "The record lint", { count: findings.length })}
+    ${findings.length ? "" : `<p class="meta">Nothing flagged — the sweep runs weekly (☰ → Settings).</p>`}
     ${findings.map((f) => `
       <div class="card tend-card" data-lint="${esc(f.id)}">
         <span class="kind">${esc(LINT_LABEL[f.kind] || f.kind)} · ${esc(f.created_at.slice(0, 10))}</span>
@@ -2967,7 +3004,7 @@ async function renderTend() {
         button.disabled = true;
         await apiPost(`/v1/lint/${card.dataset.lint}/resolve`,
           { actor: "human:dashboard", resolution: button.dataset.act });
-        card.remove();
+        answered(card);
         refreshChips();
       };
     });
@@ -2978,9 +3015,10 @@ async function renderTend() {
   const props = selfmodel.propositions || [];
   const proposed = props.filter((p) => p.status === "proposed");
   const confirmed = props.filter((p) => p.status === "confirmed");
+  // A guess about you is a question; it joins the others until it's answered.
+  if (proposed.length) zonesEl.append(selfmodelEl);
   selfmodelEl.innerHTML = `
-    <div class="section-title" style="margin-top:var(--s6)">who you are
-      ${proposed.length ? `<span class="statchip">${proposed.length} proposed</span>` : ""}</div>
+    ${zoneHead("people", "Who you are", { count: proposed.length ? `${proposed.length} proposed` : 0 })}
     ${proposed.map((p) => `
       <div class="card tend-card" data-prop="${esc(p.id)}">
         <span class="kind">${esc(p.sphere)} · ${esc(p.kind)} · ${p.origin === "inferred"
@@ -3016,7 +3054,7 @@ async function renderTend() {
         const edited = card.querySelector(".prop-text")?.textContent.trim();
         if (button.dataset.act === "confirm" && edited) body.text = edited;
         await apiPost(`/v1/selfmodel/${card.dataset.prop}/resolve`, body);
-        card.remove();
+        answered(card);
         refreshChips();
       };
     });
@@ -3036,10 +3074,9 @@ async function renderTend() {
   /* — opportunities: seeking × new episodes — */
   const oppsEl = document.getElementById("tend-opportunities");
   const opps = opportunities.opportunities || [];
-  oppsEl.innerHTML = `
-    <div class="section-title" style="margin-top:var(--s6)">opportunities
-      ${opps.length ? `<span class="statchip">${opps.length}</span>` : ""}</div>
-    ${opps.length ? "" : `<p class="meta" style="color:var(--ink-faint)">nothing matches what you're seeking — declare a “seeking” above to start the watch.</p>`}
+  settle(oppsEl, opps.length);
+  oppsEl.innerHTML = `${zoneHead("projects", "Opportunities", { count: opps.length })}
+    ${opps.length ? "" : `<p class="meta">Nothing matches what you're seeking. Declare a “seeking” under Who you are to start the watch.</p>`}
     ${opps.map((o) => `
       <div class="card tend-card" data-opp="${esc(o.id)}">
         <span class="kind">seeking: ${esc(o.seeking_text)}</span>
@@ -3057,7 +3094,7 @@ async function renderTend() {
         button.disabled = true;
         await apiPost(`/v1/opportunities/${card.dataset.opp}/resolve`,
           { actor: "human:dashboard", action: button.dataset.act });
-        card.remove();
+        answered(card);
         refreshChips();
       };
     });
@@ -3066,14 +3103,14 @@ async function renderTend() {
   const intentsEl = document.getElementById("tend-intents");
   const paintIntents = (list) => {
     intentsEl.innerHTML = `
-      <div class="section-title" style="margin-top:var(--s6)">standing watches</div>
+      ${zoneHead("watch", "Standing watches", { count: list.length })}
       <div class="searchbar">
         <input id="intent-name" placeholder="name (e.g. fusion-news)" style="flex:0.6">
         <input id="intent-query" placeholder="watch for… (FTS query)">
         <button class="btn" id="intent-add">watch</button>
       </div>
       ${list.map((intent) => `
-        <div class="card tend-card">
+        <div class="card tend-card watch-row">
           <div class="tend-pair"><b>${esc(intent.name)}</b>
             <span class="mono meta">${esc(intent.query)}</span>
             ${intent.unseen_matches ? `<span class="statchip" style="color:var(--accent)">${intent.unseen_matches} new</span>` : ""}
@@ -3564,6 +3601,11 @@ function paintVault(status) {
   // Every route to a lock change lands here (this button, the Privacy
   // card, the 30s poll that notices the timed relock).
   if (flipped) askVaultChanged().catch(() => {});
+  if (flipped && status.locked) {
+    document.querySelectorAll(".note-overlay").forEach((el) => { el.hidden = true; });
+    document.querySelectorAll(".give-card").forEach((el) => { el.parentElement.remove(); });
+    if (!confirmOverlay.hidden) confirmOverlay.querySelector("#confirm-cancel").click();
+  }
   if (status.locked) {
     vaultButton.textContent = "🔒";
     vaultButton.title = "the vault is locked — private is invisible everywhere. click to unlock for 15 minutes";
@@ -3577,7 +3619,14 @@ function paintVault(status) {
 }
 async function refreshVault() {
   try {
-    paintVault(await api("/v1/vault"));
+    const status = await api("/v1/vault");
+    const flipped = vaultLocked !== status.locked;
+    paintVault(status);
+    if (flipped && /^#\/(desk|agents)(?:[\/#]|$)/.test(location.hash || "#/desk")) {
+      bodyCache.clear();
+      refreshChips();
+      route();
+    }
   } catch { /* daemon warming up */ }
 }
 vaultButton.onclick = async () => {
@@ -4477,6 +4526,13 @@ document.getElementById("ask-open").onclick = () => {
   if (!askBusy && !askThread.length && !askLog.querySelector(".ask-q")) askShowHint();
   askInput.focus();
 };
+// A to-do Ask replied to instead of handing on (handoff.js): its conversation, ready to carry on.
+window.addEventListener("hearthloom-open-ask", async (e) => {
+  askPanel.classList.add("open");
+  askHistoryLoad(true);
+  if (!askBusy && !await askOpenConversation(e.detail)) toast("That conversation is private or gone. Unlock the vault to read it.");
+  askInput.focus();
+});
 document.getElementById("ask-close").onclick = () => askPanel.classList.remove("open");
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") askPanel.classList.remove("open");
@@ -5228,7 +5284,8 @@ async function refreshNotifBadge() {
     notifBadge.textContent = n > 99 ? "99+" : n;
     notifBell.classList.toggle("notif-critical",
       (d.notifications || []).some((x) => x.severity === "critical" && !x.read_at && !x.dismissed_at));
-  } catch { /* daemon warming up */ }
+    notifBell.title = "Notifications";
+  } catch { notifBell.title = "Couldn't load notifications. Open to retry."; }
 }
 function notifRow(n) {
   const when = (n.ts || "").slice(0, 16).replace("T", " ");
@@ -5247,9 +5304,15 @@ function notifRow(n) {
 async function openNotifPanel() {
   const existing = document.getElementById("notif-panel");
   if (existing) { existing.remove(); return; }
-  const d = await api("/v1/notifications").catch(() => ({ notifications: [] }));
+  let d, failed = false;
+  try { d = await api("/v1/notifications"); } catch { failed = true; }
   const panel = document.createElement("div");
   panel.id = "notif-panel";
+  if (failed) {
+    document.body.appendChild(panel);
+    loadError(panel, "notifications", () => { panel.remove(); openNotifPanel(); });
+    return;
+  }
   panel.innerHTML = `
     <div class="task-row" style="justify-content:space-between">
       <b>Notifications</b>

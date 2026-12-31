@@ -734,6 +734,7 @@ fn run_moved(
     Moved {
         item: json!({
             "kind": "run",
+            "task": task.id,
             "agent": name_of(task.agent_id.as_deref()),
             "status": task.status,
             "at": run.finished_at.as_deref().unwrap_or(&run.moved_at),
@@ -1197,7 +1198,7 @@ pub fn digest(state: &AppState) -> Result<Value> {
             "writer": entry.writer_name,
             "target": entry.target,
             "id": entry.id,
-            "link": "#/agents",
+            "link": format!("#/notes/{}", board.id),
         }));
     }
     let held = state.store.messages_held(LISTED)?;

@@ -271,8 +271,8 @@ impl Store {
         Ok(())
     }
 
-    /// The most recent tasks that carry checks, newest first: the Agents
-    /// page's list of what waits for the owner's answer and what failed.
+    /// Recent checks plus every finished task awaiting an owner answer.
+    /// An older unanswered decision must not disappear behind recent runs.
     /// A task asked with the vault open shows only while the viewer's is.
     pub fn tasks_with_checks(&self, limit: usize) -> Result<Vec<String>> {
         let sensitive_ok = self.private_visible();
@@ -280,7 +280,15 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id FROM agent_tasks
              WHERE checks IS NOT NULL AND checks != '[]' AND (?2 OR sensitive = 0)
-             ORDER BY COALESCE(finished_at, updated_at) DESC LIMIT ?1",
+             AND (id IN (SELECT id FROM agent_tasks
+                         WHERE checks IS NOT NULL AND checks != '[]' AND (?2 OR sensitive = 0)
+                         ORDER BY COALESCE(finished_at, updated_at) DESC LIMIT ?1)
+                  OR (status = 'done' AND EXISTS (
+                      SELECT 1 FROM json_each(agent_tasks.checks) c
+                      WHERE json_extract(c.value, '$.kind') = 'owner'
+                        AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(agent_tasks.check_results, '[]')) r
+                                        WHERE json_extract(r.value, '$.index') = c.key))))
+             ORDER BY COALESCE(finished_at, updated_at) DESC",
         )?;
         let rows = stmt.query_map(params![limit as i64, sensitive_ok], |r| r.get(0))?;
         Ok(rows.collect::<std::result::Result<Vec<String>, _>>()?)
@@ -318,6 +326,44 @@ mod tests {
             at: at.into(),
             by: "owner".into(),
         }
+    }
+
+    #[test]
+    fn test_old_owner_questions_stay_visible_without_revealing_private_tasks() {
+        let store = Store::open_in_memory().unwrap();
+        for (id, sensitive, at, results) in [
+            ("old", 0, "2020-01-01T00:00:00Z", "[]"),
+            ("private", 1, "2020-01-01T00:00:00Z", "[]"),
+            (
+                "answered",
+                0,
+                "2020-01-01T00:00:00Z",
+                "[{\"index\":0,\"passed\":true}]",
+            ),
+            (
+                "recent",
+                0,
+                "2026-12-30T00:00:00Z",
+                "[{\"index\":0,\"passed\":true}]",
+            ),
+        ] {
+            store
+                .lock()
+                .execute(
+                    "INSERT INTO agent_tasks (id, request, brief, status, sensitive, created_at,
+                 updated_at, finished_at, checks, check_results)
+                 VALUES (?1, 'question', 'brief', 'done', ?2, ?3, ?3, ?3,
+                 '[{\"kind\":\"owner\",\"question\":\"Accept?\"}]', ?4)",
+                    params![id, sensitive, at, results],
+                )
+                .unwrap();
+        }
+        assert_eq!(store.tasks_with_checks(1).unwrap(), vec!["recent", "old"]);
+        store.vault_unlock(5);
+        assert!(store
+            .tasks_with_checks(1)
+            .unwrap()
+            .contains(&"private".to_string()));
     }
 
     #[test]

@@ -853,12 +853,28 @@ hearthloom sync --now --full # non-incremental pass
 
 The hybrid peer sync loop, on demand.
 
-### `task` — tasks from the shell
+### `task` — the to-do list from the shell
 
 ```
 hearthloom task add "call the accountant #today"
 hearthloom task add "weekly review #daily @[Jane Smith]"
+hearthloom task list                       # Mine, With agents, Agents' own
+hearthloom task list --with-agents         # one part: --mine, --with-agents, --agents-own
+hearthloom task show ID                    # who has it, how it stands, what was said
+hearthloom task give ID --to Researcher --done-when "three sources, one page"
+hearthloom task give ID --ask              # let AI choose the agent
+hearthloom task give ID --to Coder --decides file --done-when report.md
+hearthloom task take-back ID               # stops a run under way
+hearthloom task done ID
+hearthloom task reopen ID
 ```
+
+The same list as the Desk's Next actions and the MCP `tasks` tool
+([agent-surface.md](agent-surface.md)). `give` without `--to` or `--ask`
+goes where the last one went, and the agent's own rules still apply, so it
+may wait for your OK. `--decides` says whose word closes the task: `agent`
+(the default), `me` (you're asked to check it) or `file` (the file named in
+`--done-when` is there). Every command takes `--json`.
 
 Quick capture to the Desk; `#tags` (`#urgent`, `#today`, `#daily`,
 template names) and `@[mentions]` work exactly as they do there.

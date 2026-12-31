@@ -90,6 +90,25 @@ pub struct TaskRow {
     pub linked_note: Option<String>,
 }
 
+/// A to-do that was handed over, with what its row keeps of it
+/// (`tasks.handoff`, v85).
+#[derive(Debug, Clone)]
+pub struct HandedOver {
+    pub id: String,
+    pub description: String,
+    pub status: String,
+    pub scope: String,
+    pub handoff: Value,
+}
+
+/// Who did a to-do the owner handed over, as its memory says it.
+#[derive(Debug, Clone)]
+pub struct DoneBy {
+    pub line: String,
+    /// The owner said it is done (not only the agent, or a file check).
+    pub owner_confirmed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskTemplate {
     pub id: String,
@@ -440,6 +459,8 @@ impl Store {
         } else {
             sql.push_str(
                 " ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'backlog' THEN 1 ELSE 2 END,
+                  CASE WHEN remind_at IS NOT NULL
+                            AND substr(remind_at, 1, 10) <= date('now', 'localtime') THEN 0 ELSE 1 END,
                   CASE WHEN tags LIKE '%\"urgent\"%' THEN 0
                        WHEN tags LIKE '%\"important\"%' THEN 1 ELSE 2 END,
                   COALESCE(remind_at, '9999') , created_at DESC LIMIT ",
@@ -693,6 +714,93 @@ impl Store {
         Ok(())
     }
 
+    /// Keep what became of a to-do the owner handed over (v85): who it was
+    /// given to, when, and the ask and agent task it became.
+    pub fn set_task_handoff(&self, actor: &Actor, id: &str, handoff: &Value) -> Result<()> {
+        let conn = self.lock();
+        let now = now_utc();
+        let changed = conn.execute(
+            "UPDATE tasks SET handoff = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![handoff.to_string(), now, id],
+        )?;
+        if changed == 0 {
+            return Err(anyhow!("no such task: {id}"));
+        }
+        record_mutation(
+            &conn,
+            actor,
+            "task_handed_over",
+            &format!("task_handed_over:{id}:{now}"),
+            &json!({"id": id, "handoff": handoff}),
+        )?;
+        super::journal_row(&conn, actor, "task", "tasks", id, "update")?;
+        Ok(())
+    }
+
+    /// What a to-do's row keeps of its hand-over (None = never given).
+    pub fn task_handoff(&self, id: &str) -> Result<Option<Value>> {
+        let conn = self.lock();
+        let kept: Option<Option<String>> = conn
+            .query_row("SELECT handoff FROM tasks WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(kept.flatten().and_then(|h| serde_json::from_str(&h).ok()))
+    }
+
+    /// To-dos that were handed over, the latest hand-over first. `guarded`:
+    /// as the viewer may see them (the vault, a key's areas); without it
+    /// every one, for Hearthloom's own upkeep and for telling an agent what
+    /// the owner gave it. `open`: those not finished, else the finished ones,
+    /// the last finished first.
+    pub fn task_handoffs(
+        &self,
+        guarded: bool,
+        open: bool,
+        limit: usize,
+    ) -> Result<Vec<HandedOver>> {
+        let guard = if guarded {
+            self.scope_guard("scope")
+        } else {
+            String::new()
+        };
+        let (which, order) = if open {
+            (
+                "status IN ('open', 'backlog')",
+                "json_extract(handoff, '$.at')",
+            )
+        } else {
+            ("status = 'done'", "completed_at")
+        };
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, description, status, scope, handoff FROM tasks
+             WHERE handoff IS NOT NULL{guard} AND {which}
+             ORDER BY {order} DESC LIMIT {limit}"
+        ))?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                HandedOver {
+                    id: r.get(0)?,
+                    description: r.get(1)?,
+                    status: r.get(2)?,
+                    scope: r.get(3)?,
+                    handoff: Value::Null,
+                },
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (mut kept, handoff) = row?;
+            if let Ok(handoff) = serde_json::from_str(&handoff) {
+                kept.handoff = handoff;
+                out.push(kept);
+            }
+        }
+        Ok(out)
+    }
+
     /// Complete a task: mint the episode (kind task_done, or workout with
     /// derived metric_points + Apple Health reconciliation), spawn the
     /// next occurrence for recurring tasks, report whether to offer a
@@ -703,6 +811,20 @@ impl Store {
         home: &Home,
         id: &str,
         final_payload: Option<&Value>,
+    ) -> Result<CompletionOutcome> {
+        self.complete_task_by(actor, home, id, final_payload, None)
+    }
+
+    /// `complete_task` for a to-do an agent did (v85): `done_by` says who and
+    /// on whose word, in the memory it leaves, which is then filed as an
+    /// agent's (`owner_confirmed` false) and never as the owner's own.
+    pub fn complete_task_by(
+        &self,
+        actor: &Actor,
+        home: &Home,
+        id: &str,
+        final_payload: Option<&Value>,
+        done_by: Option<DoneBy>,
     ) -> Result<CompletionOutcome> {
         let now = now_utc();
         // Phase 1 under the lock: flip status, gather what the mint needs.
@@ -763,7 +885,14 @@ impl Store {
         } else {
             "task_done"
         };
-        let body = render_completion_body(&task, template.as_ref());
+        let mut body = render_completion_body(&task, template.as_ref());
+        if let Some(by) = &done_by {
+            body.push_str(&format!("done by: {}\n", by.line));
+        }
+        let trust = match &done_by {
+            Some(by) if !by.owner_confirmed => "agent",
+            _ => "self",
+        };
         let draft = crate::ingest::EpisodeDraft {
             source: "desk".into(),
             source_ref: format!("{episode_kind}:{id}:{now}"),
@@ -775,7 +904,7 @@ impl Store {
                 tz_offset_minutes: None,
                 uncertainty: crate::time::TimeUncertainty::Minute,
             },
-            trust: "self".into(),
+            trust: trust.into(),
             scope: Some(task.scope.clone()),
             entities: vec![],
             edges: vec![],
@@ -874,11 +1003,16 @@ impl Store {
     /// completion minted stays in the record (episodes are append-only) —
     /// the history honestly shows it was finished, then reopened. Only the
     /// operational task state flips back; recurrence spawns are left alone.
+    /// A to-do an agent had is let go of (`handoff.closed`), whoever finished
+    /// it, so the run it was given to never closes it again.
     pub fn uncomplete_task(&self, actor: &Actor, id: &str) -> Result<()> {
         let conn = self.lock();
         let now = now_utc();
         let changed = conn.execute(
-            "UPDATE tasks SET status = 'open', completed_at = NULL, updated_at = ?1
+            "UPDATE tasks SET status = 'open', completed_at = NULL, updated_at = ?1,
+               handoff = CASE WHEN json_extract(handoff, '$.closed') IS NULL
+                 THEN json_set(handoff, '$.closed', json_object('at', ?1, 'how', 'owner'))
+                 ELSE handoff END
              WHERE id = ?2 AND status = 'done'",
             rusqlite::params![now, id],
         )?;
@@ -1042,8 +1176,8 @@ impl Store {
         Ok(minted)
     }
 
-    /// Open tasks that belong to today: due today, overdue, or carrying
-    /// no reminder at all (an unreminded open task IS today's desk).
+    /// Open tasks due today or overdue. #today sets a reminder when added;
+    /// undated work stays in the list but never contributes to this count.
     /// Vault-guarded — the nav badge must not count private tasks while
     /// locked.
     pub fn open_tasks_today(&self) -> Result<i64> {
@@ -1053,8 +1187,8 @@ impl Store {
             &format!(
                 "SELECT COUNT(*) FROM tasks
                  WHERE status = 'open'{guard}
-                   AND (remind_at IS NULL
-                        OR substr(remind_at, 1, 10) <= date('now', 'localtime'))"
+                   AND remind_at IS NOT NULL
+                   AND substr(remind_at, 1, 10) <= date('now', 'localtime')"
             ),
             [],
             |row| row.get(0),
@@ -1236,6 +1370,72 @@ mod tests {
         home.init().unwrap();
         let store = Store::open_in_memory().unwrap();
         (tmp, home, store)
+    }
+
+    #[test]
+    fn test_today_counts_only_due_open_tasks_and_orders_them_before_undated() {
+        let (_tmp, _home, store) = setup();
+        let today = chrono::Local::now()
+            .format("%Y-%m-%dT12:00:00Z")
+            .to_string();
+        for (id, status, due, tags, scope) in [
+            ("undated", "open", None, "[\"urgent\"]", "personal"),
+            ("due", "open", Some(today.as_str()), "[]", "personal"),
+            (
+                "late",
+                "open",
+                Some("2000-01-01T12:00:00Z"),
+                "[]",
+                "personal",
+            ),
+            (
+                "future",
+                "open",
+                Some("2999-01-01T12:00:00Z"),
+                "[]",
+                "personal",
+            ),
+            ("done", "done", Some(today.as_str()), "[]", "personal"),
+            ("backlog", "backlog", Some(today.as_str()), "[]", "personal"),
+            ("private", "open", Some(today.as_str()), "[]", "private"),
+        ] {
+            store
+                .lock()
+                .execute(
+                    "INSERT INTO tasks (id, kind, description, status, remind_at, tags, scope,
+                 frequency, created_at, updated_at) VALUES (?1, 'plain', ?1, ?2, ?3, ?4, ?5,
+                 'one-time', datetime('now'), datetime('now'))",
+                    rusqlite::params![id, status, due, tags, scope],
+                )
+                .unwrap();
+        }
+        assert_eq!(store.open_tasks_today().unwrap(), 2);
+        let tasks = store.list_tasks(Some("open"), 20).unwrap();
+        assert_eq!(tasks[0].id, "late");
+        assert_eq!(tasks[1].id, "due");
+        let tagged = store
+            .add_task(
+                &actor(),
+                "plain",
+                "Do this #today",
+                None,
+                None,
+                "one-time",
+                "personal",
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        assert!(store
+            .list_tasks(Some("open"), 20)
+            .unwrap()
+            .iter()
+            .find(|t| t.id == tagged)
+            .unwrap()
+            .remind_at
+            .is_some());
+        assert_eq!(store.open_tasks_today().unwrap(), 3);
     }
 
     #[test]
