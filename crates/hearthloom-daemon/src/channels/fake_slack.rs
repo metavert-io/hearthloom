@@ -242,7 +242,7 @@ async fn method(
         .get("content-type")
         .is_some_and(|t| t.as_bytes().starts_with(b"application/json"))
     {
-        serde_json::from_str(&body).unwrap_or_default()
+        Json::from_bytes(body.as_bytes()).map_or(Value::Null, |Json(args)| args)
     } else {
         let form = reqwest::Url::parse(&format!("http://form/?{body}")).unwrap();
         let form: BTreeMap<String, String> = form.query_pairs().into_owned().collect();
