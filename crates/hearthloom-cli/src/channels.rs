@@ -431,8 +431,13 @@ mod tests {
             let Some(rest) = line.strip_prefix("hearthloom channels ") else {
                 continue;
             };
-            let words = rest.split('#').next().unwrap_or("").split_whitespace();
-            let parsed = Line::try_parse_from(["channels"].into_iter().chain(words));
+            let words = rest.split('#').next().unwrap_or("").trim();
+            // the list, by itself
+            if words.is_empty() {
+                continue;
+            }
+            let words = ["channels"].into_iter().chain(words.split_whitespace());
+            let parsed = Line::try_parse_from(words);
             let Cmd::Set { change, .. } = parsed.unwrap_or_else(|e| panic!("{line}: {e}")).cmd
             else {
                 continue;

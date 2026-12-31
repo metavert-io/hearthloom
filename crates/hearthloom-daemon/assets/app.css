@@ -2551,7 +2551,7 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .chan-group label { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; margin-right: var(--s3); }
 .chan-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); min-height: 44px; color: var(--ink); }
 .chan-row > span:first-child { min-width: 7em; font-weight: 600; }
-.chan-agents > summary, .chan-more > summary { min-height: 44px; align-content: center; cursor: pointer; }
+.chan-agents > summary, .chan-more > summary { min-height: 44px; padding: var(--s2) 0; align-content: center; cursor: pointer; }
 .chan-agent { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px var(--s3); min-height: 48px; padding: 4px 0; border-top: 1px solid var(--line); }
 .chan-agent label { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; }
 .chan [hidden] { display: none; }

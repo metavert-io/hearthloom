@@ -1730,7 +1730,7 @@ async fn exchange_rows(
                 .to_string();
             if let Ok(res) = client
                 .post(format!("{url}/v1/sync/{path}"))
-                .bearer_auth(&key)
+                .bearer_auth(key)
                 .json(&batch)
                 .send()
                 .await
@@ -1748,7 +1748,7 @@ async fn exchange_rows(
             .unwrap_or_default();
         if let Ok(res) = client
             .get(format!("{url}/v1/sync/{path}?since={since_pull}"))
-            .bearer_auth(&key)
+            .bearer_auth(key)
             .send()
             .await
         {
