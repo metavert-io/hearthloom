@@ -3354,7 +3354,8 @@ impl Store {
                      created_at TEXT NOT NULL,
                      started_at TEXT,
                      closed_at TEXT,
-                     updated_at TEXT NOT NULL
+                     updated_at TEXT NOT NULL,
+                     moved_at TEXT
                  );
                  CREATE INDEX IF NOT EXISTS idx_agent_todos_creator
                      ON agent_todos(creator, created_at);
@@ -3362,6 +3363,8 @@ impl Store {
                      ON agent_todos(status, closed_at);
                  CREATE INDEX IF NOT EXISTS idx_agent_todos_job ON agent_todos(job);",
             )?;
+            // `moved_at`: when THIS node saw it end (node-local)
+            conn.execute_batch(own_tasks::MOVED_AT_DDL)?;
         }
         if version < 87 {
             // v87: what an agent or connected app can see beside its memory

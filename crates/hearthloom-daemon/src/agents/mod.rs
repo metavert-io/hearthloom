@@ -721,6 +721,8 @@ pub fn publish_self(state: &AppState) {
         // keeps the owner's stop switch: refuses a stopped agent's key and
         // starts nothing of it (v80, supervision.rs `STOP_ROLE`)
         "agent_stop": true,
+        // keeps what an agent sees beside its memories (v87, `SEES_ROLE`)
+        "agent_sees": true,
         // keeps a task's acceptance checks and runs its file checks when a
         // run ends (v82, checks.rs `CHECKS_ROLE`)
         "agent_checks": true,
@@ -791,6 +793,12 @@ pub const CHECKS_ROLE: &str = "agent_checks";
 /// and when it later upgrades, its migration would keep that for every
 /// agent it hosts — so an agent is never moved to one.
 pub const MEMORY_OPT_IN_ROLE: &str = "agent_memory_opt_in";
+
+/// The roles flag a node publishes when it keeps what an agent sees beside
+/// its memories (v87, looks.rs): set for an agent it hosts, and moved with
+/// one. An older build drops it — what the owner closed would be open
+/// there, by the roads the agent always had — so neither is handed to it.
+pub const SEES_ROLE: &str = "agent_sees";
 
 /// A node not seen for this long doesn't hold up what needs every node
 /// (repair.rs uses the same span).
@@ -956,7 +964,8 @@ pub fn host_announces(state: &AppState, agent_id: &str, role: &str) -> bool {
 /// whole record, and keep that on its later upgrade. A node the list
 /// doesn't hold, or that sent no id (an older build), doesn't. Nor one
 /// that doesn't keep the owner's stop switch (`supervision::STOP_ROLE`,
-/// v80): it would run the agent while it is stopped.
+/// v80): it would run the agent while it is stopped. Nor one that doesn't
+/// keep what the owner lets it see (`SEES_ROLE`, v87).
 pub fn move_refusal(
     state: &AppState,
     agent: &AgentRow,
@@ -967,9 +976,21 @@ pub fn move_refusal(
         Some(node)
             if node_announces(state, node, CHARTERS_ROLE)
                 && node_announces(state, node, MEMORY_OPT_IN_ROLE)
-                && node_announces(state, node, supervision::STOP_ROLE) =>
+                && node_announces(state, node, supervision::STOP_ROLE)
+                && node_announces(state, node, SEES_ROLE) =>
         {
             None
+        }
+        Some(node)
+            if node_announces(state, node, CHARTERS_ROLE)
+                && node_announces(state, node, MEMORY_OPT_IN_ROLE)
+                && node_announces(state, node, supervision::STOP_ROLE) =>
+        {
+            Some(format!(
+                "{to_name} runs a Hearthloom too old to keep what you let {} see beside its \
+                 memories — update it, let the nodes sync, then move the agent",
+                agent.name
+            ))
         }
         Some(node)
             if node_announces(state, node, CHARTERS_ROLE)
@@ -2010,15 +2031,17 @@ pub fn decide_approval(
     Ok(approval)
 }
 
+/// End a task that hasn't ended, and deny the approvals waiting on it. `by`:
+/// who did.
 pub fn cancel(state: &AppState, task_id: &str, by: &str) -> Result<AgentTaskRow> {
-    let task = state.store.set_agent_task_status(
-        &Actor::new(by),
-        task_id,
-        "cancelled",
-        None,
-        Some("cancelled by you"),
-        None,
-    )?;
+    let why = match by.split_once(':') {
+        Some(("agent", name)) => format!("withdrawn by the agent {name}"),
+        Some(("system", _)) => "cancelled by Hearthloom".to_string(),
+        _ => "cancelled by you".to_string(),
+    };
+    let task = state
+        .store
+        .cancel_agent_task(&Actor::new(by), task_id, &why)?;
     revoke_tokens(task_id);
     Ok(task)
 }
@@ -2729,6 +2752,11 @@ pub(crate) async fn run_one_for_test(state: AppState, agent: AgentRow, task: Age
 async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let actor = Actor::new(format!("agent:{}", agent.name));
     let node = node_name(&state);
+    // an agent's task that ended (here or on another node) before its run
+    // began never starts
+    if own_tasks::stop_ended(&state, Some(&task.id)) > 0 {
+        return;
+    }
     // its charter's budget used, with "pause new tasks" on: it waits (the
     // owner raises the budget, or the month turns)
     if let Some(waiting) = crate::budget::agent_paused(&state, &agent) {

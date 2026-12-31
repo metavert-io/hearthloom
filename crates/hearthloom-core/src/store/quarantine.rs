@@ -234,35 +234,35 @@ impl Store {
     /// MAKE A PROPOSAL'S WORDS A TO-DO of the owner's (status `todo`): the
     /// way work an agent proposed becomes work — on the Desk, theirs, until
     /// they give it out. Returns the to-do's id. The words are the
-    /// proposer's, so their hashtags set nothing (no repeats, no reminder).
+    /// proposer's, exactly, with what "done" means after them (as when the
+    /// owner takes a task an agent made); no #tag of theirs sets anything.
+    /// The decision and the to-do are one transaction.
     pub fn proposal_to_todo(&self, actor: &Actor, id: &str) -> Result<String> {
         let entry = self
             .quarantine_entry(id)?
             .filter(|e| e.status == "pending")
             .ok_or_else(|| anyhow!("no pending quarantine entry {id}"))?;
-        let mut words: String = words_of(&entry.content).replace('#', "");
-        if let Some((at, _)) = words.char_indices().nth(4000) {
-            words.truncate(at);
-        }
-        if words.trim().is_empty() {
+        let clipped = |text: &str, most: usize| -> String {
+            text.trim().chars().take(most).collect::<String>()
+        };
+        let mut words = clipped(&words_of(&entry.content), 4000);
+        if words.is_empty() {
             return Err(anyhow!("this proposal says nothing to do"));
         }
-        self.decide_quarantine(actor, id, "todo")?;
-        self.add_task(
-            actor,
-            "plain",
-            &words,
-            None,
-            None,
-            "one-time",
-            "personal",
-            None,
-            None,
-            &[],
-        )
+        let when = clipped(entry.content["done_when"].as_str().unwrap_or(""), 300);
+        if !when.is_empty() {
+            words.push_str(&format!(" (done when: {when})"));
+        }
+        let mut conn = self.lock();
+        let conn = conn.transaction()?;
+        decide_in(&conn, actor, id, "todo")?;
+        let task = super::tasks::insert_plain_task(&conn, actor, &words, "personal")?;
+        conn.commit()?;
+        Ok(task)
     }
 
-    fn quarantine_entry(&self, id: &str) -> Result<Option<QuarantineEntry>> {
+    /// One entry by its id, whatever was decided.
+    pub fn quarantine_entry(&self, id: &str) -> Result<Option<QuarantineEntry>> {
         Ok(self
             .lock()
             .query_row(
@@ -286,29 +286,43 @@ impl Store {
     }
 
     /// Accept or reject a quarantined proposal (the human gate — Phase 1
-    /// promotes accepted entries into episodes).
+    /// promotes accepted entries into episodes). A request for work is never
+    /// accepted: it is no memory (`proposal_to_todo`).
     pub fn resolve_quarantine(&self, actor: &Actor, id: &str, accept: bool) -> Result<()> {
+        if accept
+            && self
+                .quarantine_entry(id)?
+                .is_some_and(|e| e.kind == "assignment")
+        {
+            return Err(anyhow!(
+                "this asks for work to be done, so there is no memory to save: make it a to-do \
+                 (and give it to an agent), or reject it"
+            ));
+        }
         self.decide_quarantine(actor, id, if accept { "accepted" } else { "rejected" })
     }
 
     fn decide_quarantine(&self, actor: &Actor, id: &str, status: &str) -> Result<()> {
-        let conn = self.lock();
-        let changed = conn.execute(
-            "UPDATE quarantine SET status = ?1 WHERE id = ?2 AND status = 'pending'",
-            [status, id],
-        )?;
-        if changed == 0 {
-            return Err(anyhow!("no pending quarantine entry {id}"));
-        }
-        record_mutation(
-            &conn,
-            actor,
-            "quarantine_resolved",
-            &format!("quarantine_resolved:{id}"),
-            &json!({"id": id, "status": status}),
-        )?;
-        Ok(())
+        decide_in(&self.lock(), actor, id, status)
     }
+}
+
+fn decide_in(conn: &rusqlite::Connection, actor: &Actor, id: &str, status: &str) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE quarantine SET status = ?1 WHERE id = ?2 AND status = 'pending'",
+        [status, id],
+    )?;
+    if changed == 0 {
+        return Err(anyhow!("no pending quarantine entry {id}"));
+    }
+    record_mutation(
+        conn,
+        actor,
+        "quarantine_resolved",
+        &format!("quarantine_resolved:{id}"),
+        &json!({"id": id, "status": status}),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -418,6 +432,52 @@ mod tests {
         // one with no words stays pending
         assert!(store.proposal_to_todo(&owner, &ids[1]).is_err());
         assert_eq!(store.quarantine_pending(5).unwrap().len(), 1);
+    }
+
+    /// What "done" means goes with the to-do, whose words stay as they were:
+    /// no `#` of theirs is lost, and none is read as a tag.
+    #[test]
+    fn test_a_to_do_keeps_the_proposals_done_when_and_its_words() {
+        let store = Store::open_in_memory().unwrap();
+        let ids = store
+            .propose_memories(
+                &Actor::new("agent:key:Planner"),
+                &[
+                    json!({"kind": "assignment", "done_when": "the C# port builds #daily",
+                         "text": "Fix issue #7 (https://example.com/a#part)\n#weekly #x tidy"}),
+                ],
+            )
+            .unwrap();
+        let task = store
+            .proposal_to_todo(&Actor::new("human:dashboard"), &ids[0])
+            .unwrap();
+        let task = store.task(&task).unwrap().unwrap();
+        assert_eq!(
+            task.description,
+            "Fix issue #7 (https://example.com/a#part)\n#weekly #x tidy \
+             (done when: the C# port builds #daily)"
+        );
+        assert!(task.tags.is_empty(), "{:?}", task.tags);
+        assert_eq!(task.frequency, "one-time");
+    }
+
+    /// An `assignment` is never accepted, however many wait before it.
+    #[test]
+    fn test_a_request_for_work_is_never_accepted_as_a_memory() {
+        let store = Store::open_in_memory().unwrap();
+        let many: Vec<JsonValue> = (0..1001)
+            .map(|n| json!({"kind": "memory", "text": format!("note {n}")}))
+            .collect();
+        let agent = Actor::new("agent:key:Planner");
+        store.propose_memories(&agent, &many).unwrap();
+        let ids = store
+            .propose_memories(&agent, &[json!({"kind": "assignment", "text": "Prune it"})])
+            .unwrap();
+        let owner = Actor::new("human:dashboard");
+        assert!(store.resolve_quarantine(&owner, &ids[0], true).is_err());
+        let entry = store.quarantine_entry(&ids[0]).unwrap().unwrap();
+        assert_eq!(entry.status, "pending", "it still waits");
+        store.resolve_quarantine(&owner, &ids[0], false).unwrap();
     }
 
     #[test]

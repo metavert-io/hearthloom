@@ -15,29 +15,44 @@ export function seesSwitches(kinds, at, scope) {
     const now = at[k.id] || "off";
     return `<label class="sees-row" for="${id}"><span><b>${esc(k.name[0].toUpperCase() + k.name.slice(1))}</b>
       <small>${esc(k.what)}${k.why ? `. Shows nothing yet: ${esc(k.why)}` : ""}</small></span>
-      <select id="${id}" data-sees="${esc(k.id)}">${k.levels.map((l) =>
+      <select id="${id}" data-sees="${esc(k.id)}" data-was="${esc(now)}">${k.levels.map((l) =>
         `<option value="${esc(l.id)}" ${l.id === now ? "selected" : ""}>${esc(l.label)}</option>`).join("")}</select></label>`;
   }).join("")}</div>`;
 }
 
-/// What the switches under `host` say.
-export const chosenSees = (host) => Object.fromEntries([...host.querySelectorAll("[data-sees]")]
-  .map((s) => [s.dataset.sees, s.value]));
+/// The switches under `host` the owner moved, and where to. The rest are left out: a kind never
+/// decided stays undecided (the card asks), and an "off" is recorded only when they turn one off.
+export const changedSees = (host) => Object.fromEntries([...host.querySelectorAll("[data-sees]")]
+  .filter((s) => s.value !== s.dataset.was).map((s) => [s.dataset.sees, s.value]));
+
+/// Is anything on by the switches under `host`, as they stand now (or `was`: as saved)?
+export const anySees = (host, was = false) => [...host.querySelectorAll("[data-sees]")]
+  .some((s) => (was ? s.dataset.was : s.value) !== "off");
 
 /// Put the switches under `host` where a preset puts them.
 export function setSees(host, levels) {
-  host.querySelectorAll("[data-sees]").forEach((s) => { s.value = levels?.[s.dataset.sees] || "off"; });
+  host.querySelectorAll("[data-sees]").forEach((s) => {
+    s.value = s.dataset.was = levels?.[s.dataset.sees] || "off";
+  });
 }
+
+/// Asked before a save that leaves nothing on: it ends the key.
+export const endsItsKey = (name) => ({
+  title: `Leave ${name} nothing to see?`,
+  body: "With no memories and nothing else turned on, its key stops working at once. To let it back in you give it a new one.",
+  action: "end its access",
+});
 
 /// Everything about one agent or app. `what` names it ("connection" or "agent"); `label` false where
 /// the page has said it already.
-export function seesSection(sees, id, what = "connection", label = true) {
+export function seesSection(sees, id, what = "connection", label = true, name = "") {
   if (!sees) return "";
   const ask = (sees.undecided || []).map((k) => k.name);
   const refused = sees.refused || [];
   const open = sees.through_its_key || [];
   const nameOf = (kind) => sees.kinds.find((k) => k.id === kind)?.name || kind;
-  return `<div class="sees" data-sees-of="${esc(id)}" data-undecided="${esc((sees.undecided || []).map((k) => k.id).join(" "))}">
+  return `<div class="sees" data-sees-of="${esc(id)}" data-undecided="${esc((sees.undecided || []).map((k) => k.id).join(" "))}"
+    data-name="${esc(name)}" data-memories="${sees.kinds.some((k) => k.by_clearance && k.level !== "off") ? "1" : ""}">
     ${label ? `<p class="sees-label"><b>Can see:</b> ${esc(sees.label)}</p>` : ""}
     ${ask.length ? `<div class="sees-ask" role="group" aria-label="What it can't see">
       <span>This ${what} can't see: ${esc(ask.join(", "))}.</span>
@@ -57,8 +72,9 @@ const previewRow = (k) => `<div class="sees-kind"><b>${esc(k.name[0].toUpperCase
   ${k.items.length ? `<ul>${k.items.map((i) => `<li>${esc(i.title)}${i.at ? ` <span class="meta">${esc(String(i.at).slice(0, 10))}</span>` : ""}</li>`).join("")}</ul>`
     : `<p class="meta">${k.level === "off" ? esc(k.note || "Off") : "Nothing there now"}</p>`}</div>`;
 
-/// Wire every section under `host`. `changed(id)` runs after a save.
-export function wireSees(host, { api, apiPost, changed }) {
+/// Wire every section under `host`. `changed(id)` runs after a save. `save(el, button)`, where the page
+/// has more to save with the switches, takes the place of the section's own Save.
+export function wireSees(host, { api, apiPost, confirmDanger, changed, save: together }) {
   host.querySelectorAll("[data-sees-of]").forEach((el) => {
     const id = el.dataset.seesOf;
     const said = el.querySelector(".sees-note");
@@ -78,7 +94,13 @@ export function wireSees(host, { api, apiPost, changed }) {
     const off = el.querySelector(".sees-off");
     if (off) off.onclick = () => save(off, Object.fromEntries(asked().map((k) => [k, "off"])));
     const button = el.querySelector(".sees-save");
-    button.onclick = () => save(button, chosenSees(el));
+    button.onclick = together ? () => together(el, button) : async () => {
+      const moved = changedSees(el);
+      if (!Object.keys(moved).length) { fail({ message: "Nothing changed." }); return; }
+      if (!el.dataset.memories && anySees(el, true) && !anySees(el)
+        && !(await confirmDanger(endsItsKey(el.dataset.name || "it")))) return;
+      save(button, moved);
+    };
     const look = el.querySelector(".sees-preview");
     look.ontoggle = async () => {
       if (!look.open) return;

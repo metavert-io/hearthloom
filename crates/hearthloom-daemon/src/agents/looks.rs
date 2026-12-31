@@ -130,9 +130,13 @@ pub fn look_in(
         match &mut all {
             None => all = Some(found),
             Some(all) => {
+                let (before, more) = (all.items.len(), found.items.len());
                 all.items.extend(found.items);
                 all.labels.extend(found.labels);
                 all.said.extend(found.said);
+                all.asked.extend(found.asked);
+                all.more |= found.more;
+                all.total = all.total.max(before) + found.total.max(more);
             }
         }
     }
@@ -172,6 +176,28 @@ pub struct Found {
     pub labels: Vec<ContentLabel>,
     /// The jobs whose own words were shown.
     pub said: Vec<String>,
+    /// The jobs whose request was shown.
+    pub asked: Vec<String>,
+    /// How many there were, when it gives fewer (0: it gives them all).
+    pub total: usize,
+    /// There were more than it counted.
+    pub more: bool,
+}
+
+impl Found {
+    /// ITS NOTE, FOR A READER GIVEN THE FIRST `shown`: how fresh it is, what
+    /// wasn't searched, and — whenever anything was left out — how many of
+    /// how many these are. Every way in says it with this.
+    pub fn says(&self, shown: usize) -> String {
+        let total = self.total.max(self.items.len());
+        let mut note = self.note.trim().to_string();
+        if shown < total && !self.more {
+            note.push_str(&format!(" These are the first {shown} of {total}."));
+        } else if self.more {
+            note.push_str(&format!(" These are the first {shown}; there may be more."));
+        }
+        note.trim().to_string()
+    }
 }
 
 /// Why a lookup gave nothing.
@@ -179,8 +205,15 @@ pub struct Found {
 pub enum Refused {
     /// The kind is off for this reader.
     Off(&'static str),
+    /// A source read in place gave nothing. Its own error can quote it, so
+    /// only `UNREAD` is ever said; the source, to taint what read it.
+    Unread(Box<ContentLabel>),
     Failed(anyhow::Error),
 }
+
+/// What is said when something kept in a source couldn't be opened — the
+/// same whatever the source answered.
+pub const UNREAD: &str = "That couldn't be opened: it isn't there, or its source isn't answering.";
 
 impl From<anyhow::Error> for Refused {
     fn from(err: anyhow::Error) -> Self {
@@ -202,8 +235,55 @@ impl Live {
     }
 }
 
-/// The title of one thing by its id, as this reader sees it now.
-pub fn title_of(state: &AppState, access: &KeyAccess, id: &str) -> Option<String> {
+/// The longest a look may take: a source read in place can stop answering.
+#[cfg(not(test))]
+pub const LOOK_TIME: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(test)]
+pub const LOOK_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// RUN A LOOK OFF THE ASYNC RUNTIME, in the request's read scope and for at
+/// most `limit`: a mount or a mail server that hangs costs one thread of
+/// the blocking pool, never a worker every request needs. None: it took
+/// longer, or died.
+pub async fn aside<R: Send + 'static>(
+    limit: std::time::Duration,
+    run: impl FnOnce() -> R + Send + 'static,
+) -> Option<R> {
+    let deadline = std::time::Instant::now() + limit;
+    let job = crate::scoped::spawn_blocking(move || {
+        let _deadline = hearthloom_core::store::enter_query_deadline(deadline);
+        run()
+    });
+    tokio::time::timeout(limit, job).await.ok()?.ok()
+}
+
+/// The titles of what an answer cites that a look showed, as this reader
+/// sees each now: those read in time (`aside`), the rest left out.
+pub async fn titles_of(
+    state: &AppState,
+    access: &KeyAccess,
+    ids: Vec<String>,
+) -> BTreeMap<String, String> {
+    let titles = std::sync::Arc::new(std::sync::Mutex::new(BTreeMap::new()));
+    if ids.is_empty() {
+        return BTreeMap::new();
+    }
+    let (state, access, into) = (state.clone(), access.clone(), titles.clone());
+    aside(LOOK_TIME / 3, move || {
+        for id in ids {
+            if let Some(title) = title_of(&state, &access, &id) {
+                into.lock().unwrap().insert(id, title);
+            }
+        }
+    })
+    .await;
+    let titles = titles.lock().unwrap();
+    titles.clone()
+}
+
+/// The title of one thing by its id, as this reader sees it now. Reads
+/// sources: only off the runtime (`titles_of`).
+fn title_of(state: &AppState, access: &KeyAccess, id: &str) -> Option<String> {
     let l = by_id(id)?;
     look(state, access, l.handle, &json!({"id": id}))
         .ok()?
@@ -445,6 +525,7 @@ pub fn preview(state: &AppState, agent: &str) -> Value {
                     out["note"] = json!(found.note);
                 }
                 Err(Refused::Failed(err)) => out["note"] = json!(format!("{err:#}")),
+                Err(Refused::Unread(_)) => out["note"] = json!(UNREAD),
                 Err(Refused::Off(_)) => out["note"] = json!("Off"),
             }
             out
@@ -507,15 +588,15 @@ pub fn look(
         .not_the_owner()
         .enter();
     let mut found = match handle {
-        "notes" => notes(state, access, args),
-        "tasks" => tasks(state, access, args),
-        "agents" => agents(state, args),
-        "jobs" => jobs_of(state, access, args),
-        "messages" => messages(state, access, args),
-        "origin" => origin(state, access, args),
-        "usage" => usage(state, args),
-        _ => Err(anyhow!("there is no lookup {handle:?}")),
-    }?;
+        "notes" => notes(state, access, args)?,
+        "tasks" => tasks(state, access, args)?,
+        "agents" => agents(state, args)?,
+        "jobs" => jobs_of(state, access, args)?,
+        "messages" => messages(state, access, args)?,
+        "origin" => origin(state, access, args)?,
+        "usage" => usage(state, args)?,
+        _ => return Err(anyhow!("there is no lookup {handle:?}").into()),
+    };
     found.kind = look.kind;
     Ok(found)
 }
@@ -532,6 +613,8 @@ fn reader_of_areas(access: &KeyAccess) -> hearthloom_core::store::ResolvedCleara
 }
 
 fn notes(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
+    const MOST: usize = 20;
+    let mut more = false;
     let rows = match (arg(args, "id"), arg(args, "query")) {
         (Some(id), _) => match state.store.note_uncounted(&state.home, id)? {
             Some((row, body)) => vec![(row, body)],
@@ -539,10 +622,12 @@ fn notes(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
         },
         (None, query) => {
             let rows = match query {
-                Some(query) => state.store.search_notes_any(query, 20)?,
-                None => state.store.list_notes(None, 20)?,
+                Some(query) => state.store.search_notes_any(query, MOST + 1)?,
+                None => state.store.list_notes(None, MOST + 1)?,
             };
+            more = rows.len() > MOST;
             rows.into_iter()
+                .take(MOST)
                 .map(|row| {
                     let body = state.home.read_note(&row.path).unwrap_or_default();
                     (row, body)
@@ -553,6 +638,7 @@ fn notes(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
     let whole = arg(args, "id").is_some();
     let mut found = Found {
         note: jobs::freshness(state, access.live.on("agents")),
+        more,
         ..Default::default()
     };
     let reader = reader_of_areas(access);
@@ -594,6 +680,9 @@ fn tasks(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
         note: jobs::freshness(state, access.live.on("agents")),
         ..Default::default()
     };
+    /// The most to-dos one look goes through, and the most it gives.
+    const READ: usize = 300;
+    const MOST: usize = 40;
     let id = arg(args, "id");
     let status = arg(args, "status");
     if let Some(s) = status.filter(|s| !["open", "backlog", "done"].contains(s)) {
@@ -610,13 +699,20 @@ fn tasks(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
         .collect();
     let rows = match id {
         Some(id) if id.starts_with("in_") => vec![],
-        Some(id) => state.store.task(id)?.into_iter().collect(),
-        None => state.store.list_tasks(status, 300)?,
+        // one the owner put away or deleted isn't listed, so isn't opened
+        Some(id) => state
+            .store
+            .task(id)?
+            .into_iter()
+            .filter(|t| !["archived", "deleted"].contains(&t.status.as_str()))
+            .collect(),
+        None => state.store.list_tasks(status, READ + 1)?,
     };
+    found.more = rows.len() > READ;
     // whom a to-do was given to shows only to one that sees agents
     let given = access.live.on("agents").then(|| jobs::agents_by_id(state));
     let mut ranked: Vec<(usize, Item)> = Vec::new();
-    for t in rows {
+    for t in rows.into_iter().take(READ) {
         if !in_areas(access, Some(&t.scope)) {
             continue;
         }
@@ -702,13 +798,8 @@ fn tasks(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
         }
     }
     ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    let total = ranked.len();
-    found.items = ranked.into_iter().take(40).map(|(_, i)| i).collect();
-    if total > found.items.len() {
-        found
-            .note
-            .push_str(&format!(" The first {} of {total}.", found.items.len()));
-    }
+    found.total = ranked.len();
+    found.items = ranked.into_iter().take(MOST).map(|(_, i)| i).collect();
     if id.is_some() && found.items.is_empty() {
         return Err(anyhow!("no task or goal with that id"));
     }
@@ -768,8 +859,7 @@ fn agents(state: &AppState, args: &Value) -> Result<Found> {
     Ok(found)
 }
 
-/// The life area a job belongs to, as far as anything says: that of the
-/// to-do it came from, else of the memory its report is kept in.
+/// The life area of the to-do a job came from, when it came from one.
 struct Areas {
     todos: BTreeMap<String, String>,
 }
@@ -789,7 +879,13 @@ impl Areas {
 }
 
 /// What of a job's words this reader may be shown: (what it was asked, what
-/// it reported). Its own always.
+/// it said). DECIDED FROM THE REPORT AS IT IS NOW, before any of it is used
+/// — its area, Projects and the vault, whatever is switched off
+/// (`agent_task_report_labels`): one in the vault, taken away or outside
+/// this reader's compartments shows nothing the run said, and never reads
+/// as one that isn't there. An agent's own jobs are no exception: its own
+/// report passes when its filter holds it (`with_own_reports`: a run started
+/// under the clearance it has now).
 fn job_words(
     state: &AppState,
     access: &KeyAccess,
@@ -800,24 +896,30 @@ fn job_words(
     if task.sensitive {
         return Ok((false, false));
     }
-    if task.agent_id.is_some() && task.agent_id == access.agent {
-        return Ok((true, true));
-    }
-    let report = state.store.agent_task_report(&task.id)?;
-    let area = match areas.todos.get(&task.id) {
-        Some(area) => Some(area.clone()),
-        None => match &report {
-            Some(r) => state
-                .store
-                .episode_labels(std::slice::from_ref(&r.episode_id))?
-                .into_iter()
-                .find_map(|l| l.area),
-            None => None,
-        },
+    let report = state.store.agent_task_report_labels(&task.id)?;
+    // None: no report was filed
+    let admitted = report.as_ref().map(|labels| {
+        // an agent of no memory has the areas its other kinds keep to
+        let reader = match access.live.clearance.memory {
+            MemoryLevel::None => reader_of_areas(access),
+            _ => super::clearance::resolved_for_key(
+                access.agent.as_deref().unwrap_or("key"),
+                &access.reads,
+            ),
+        };
+        !labels.is_empty() && flow_check(labels, &reader, Channel::Read).is_ok()
+    });
+    let vaulted = report
+        .iter()
+        .flatten()
+        .any(|l| l.area.as_deref() == Some("private"));
+    let area = match (areas.todos.get(&task.id), admitted) {
+        (Some(area), _) => !vaulted && in_areas(access, Some(area)),
+        (None, Some(admitted)) => admitted,
+        (None, None) => in_areas(access, None),
     };
-    let request = in_areas(access, area.as_deref())
-        // what a program or another agent asked isn't the owner's words
-        && flows(state, access, &task.taint_labels)?;
+    // what a program or another agent asked isn't the owner's words
+    let request = area && flows(state, access, &task.taint_labels)?;
     let labels: Vec<ContentLabel> = task
         .taint_labels
         .iter()
@@ -825,9 +927,11 @@ fn job_words(
         .chain(task.brief_labels.iter().filter(|l| l.kind != "ask"))
         .cloned()
         .collect();
-    let reports =
-        access.live.sees.reaches("agents", "reports") && request && flows(state, access, &labels)?;
-    Ok((request, reports))
+    let said = admitted == Some(true)
+        && access.live.sees.reaches("agents", "reports")
+        && request
+        && flows(state, access, &labels)?;
+    Ok((request, said))
 }
 
 /// Do these labels, read again now, pass for what this key may read?
@@ -849,14 +953,14 @@ fn jobs_of(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> 
     const MOST: usize = 25;
     let one = arg(args, "id");
     let words = words_in(args);
-    let listed = match one {
+    let (listed, more) = match one {
         Some(id) => {
             let task = state
                 .store
                 .agent_task(id)?
                 .filter(|t| !t.sensitive)
                 .ok_or_else(|| anyhow!("no job with that id"))?;
-            vec![Job::of(state, &hosts, &agents, task)?]
+            (vec![Job::of(state, &hosts, &agents, task)?], false)
         }
         // with words to find, every job it looks back over; else the newest
         None => {
@@ -868,6 +972,7 @@ fn jobs_of(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> 
             jobs::narrowed(state, &hosts, &agents, args, false, most)?
         }
     };
+    found.more = more;
     let mut ranked: Vec<(usize, Item)> = Vec::new();
     for job in listed {
         let (request, report) = job_words(state, access, &areas, &job)?;
@@ -876,7 +981,14 @@ fn jobs_of(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> 
         } else {
             "(what it was asked isn't shown to this connection)".into()
         };
-        let mut text = job.head(state, report);
+        let mut text = job.head(
+            state,
+            if report {
+                jobs::Reader::ItsWords
+            } else {
+                jobs::Reader::Status
+            },
+        );
         let score = hits(&words, &format!("{title} {text}"));
         if !words.is_empty() && score == 0 {
             continue;
@@ -902,11 +1014,15 @@ fn jobs_of(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> 
                         &clearance,
                     ));
                 }
-                Some(_) => text.push_str("\nIt left a report this connection isn't shown."),
-                None => {}
+                // Hearthloom's own reasons are in the first line
+                Some(_) if ["done", "failed"].contains(&job.task.status.as_str()) => {
+                    text.push_str("\nWhat it said isn't shown to this connection.")
+                }
+                _ => {}
             }
         }
         if request {
+            found.asked.push(job.task.id.clone());
             // words that weren't the owner's came with it
             found.labels.extend(job.task.taint_labels.iter().cloned());
         }
@@ -921,6 +1037,7 @@ fn jobs_of(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> 
         ));
     }
     ranked.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    found.total = ranked.len();
     found.items = ranked.into_iter().take(MOST).map(|(_, i)| i).collect();
     found.labels.dedup();
     Ok(found)
@@ -1043,7 +1160,11 @@ fn sources(state: &AppState, access: &KeyAccess) -> Result<Vec<VirtualSourceDef>
 /// Sources read in place. The vault is shut whatever the viewer
 /// (`search_with`, `fetch_with`: locked), so an item the owner's rules or
 /// its own memory mark private isn't found.
-fn origin(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
+fn origin(
+    state: &AppState,
+    access: &KeyAccess,
+    args: &Value,
+) -> std::result::Result<Found, Refused> {
     let sources = sources(state, access)?;
     let mut found = Found::default();
     let read = |name: &str| ContentLabel::read_in_place(name, true);
@@ -1056,7 +1177,10 @@ fn origin(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
             .iter()
             .find(|d| d.name == name)
             .ok_or_else(|| anyhow!("no item with that id"))?;
-        let text = crate::virtual_source::fetch_with(state, def, path, None, true)?;
+        #[cfg(test)]
+        stall(name);
+        let text = crate::virtual_source::fetch_with(state, def, path, None, true)
+            .map_err(|_| Refused::Unread(Box::new(read(name))))?;
         found.labels.push(read(name));
         found.items.push(Item {
             id: id.to_string(),
@@ -1091,13 +1215,48 @@ fn origin(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
             .iter()
             .find(|d| d.name == name)
             .ok_or_else(|| anyhow!("this connection has no source {name:?}"))?],
-        None => sources.iter().take(6).collect(),
+        None => sources.iter().collect(),
     };
+    search_in_place(state, &wanted, query, LOOK_TIME / 2, &mut found);
+    Ok(found)
+}
+
+/// A source that hangs, for a test.
+#[cfg(test)]
+fn stall(name: &str) {
+    if name == "stalls" {
+        std::thread::sleep(LOOK_TIME + std::time::Duration::from_secs(3));
+    }
+}
+
+/// Search these sources one after the other, for at most `time` in all:
+/// one that failed, and each it had no time left for, is named in the note.
+pub(super) fn search_in_place(
+    state: &AppState,
+    wanted: &[&VirtualSourceDef],
+    query: &str,
+    time: std::time::Duration,
+    found: &mut Found,
+) {
+    /// The most from one source.
+    const EACH: usize = 8;
+    let started = std::time::Instant::now();
+    let mut skipped: Vec<&str> = Vec::new();
     for def in wanted {
-        match crate::virtual_source::search_with(state, def, query, 8, true) {
-            Ok(hits) => {
+        if started.elapsed() >= time {
+            skipped.push(&def.name);
+            continue;
+        }
+        #[cfg(test)]
+        stall(&def.name);
+        match crate::virtual_source::search_with(state, def, query, EACH + 1, true) {
+            Ok(mut hits) => {
+                found.more |= hits.len() > EACH;
+                hits.truncate(EACH);
                 if !hits.is_empty() {
-                    found.labels.push(read(&def.name));
+                    found
+                        .labels
+                        .push(ContentLabel::read_in_place(&def.name, true));
                 }
                 found.items.extend(hits.into_iter().map(|h| Item {
                     id: format!("or:{}:{}", def.name, h.path),
@@ -1112,7 +1271,12 @@ fn origin(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
                 .push_str(&format!(" {} couldn't be searched just now.", def.name)),
         }
     }
-    Ok(found)
+    if !skipped.is_empty() {
+        found.note.push_str(&format!(
+            " Not searched, for lack of time: {}.",
+            skipped.join(", ")
+        ));
+    }
 }
 
 fn usage(state: &AppState, args: &Value) -> Result<Found> {
@@ -1170,13 +1334,15 @@ fn usage(state: &AppState, args: &Value) -> Result<Found> {
 
 /* ————— replaying what was looked up ————— */
 
-/// What one lookup showed, kept on its step of the trace: the kind, the ids
-/// and the jobs whose words were shown — never their content.
+/// What one lookup showed, kept on its step of the trace: the kind, the ids,
+/// the jobs whose words were shown (what they said, what they were asked) —
+/// never their content.
 pub fn shown_json(found: &Found) -> Value {
     json!({
         "kind": found.kind,
         "ids": found.items.iter().map(|i| &i.id).collect::<Vec<_>>(),
         "said": found.said,
+        "asked": found.asked,
     })
 }
 
@@ -1190,7 +1356,11 @@ pub fn still_shown(state: &AppState, access: &KeyAccess, shown: &Value) -> bool 
     if !access.live.on(kind) {
         return false;
     }
-    let (Some(ids), Some(said)) = (shown["ids"].as_array(), shown["said"].as_array()) else {
+    let (Some(ids), Some(said), Some(asked)) = (
+        shown["ids"].as_array(),
+        shown["said"].as_array(),
+        shown["asked"].as_array(),
+    ) else {
         return false;
     };
     if kind == "usage" {
@@ -1209,11 +1379,12 @@ pub fn still_shown(state: &AppState, access: &KeyAccess, shown: &Value) -> bool 
             return false;
         };
         look(state, access, by.handle, &json!({"id": id})).is_ok_and(|now| {
-            let words_hidden = now
-                .items
-                .iter()
-                .any(|i| i.title.starts_with("(what it was asked isn't shown"));
-            !words_hidden && (!said.iter().any(|s| s == id) || now.said.iter().any(|s| s == id))
+            // a job's words that were shown must be shown still; those that
+            // weren't are no loss
+            let still = |then: &[Value], now: &[String]| {
+                !then.iter().any(|s| s == id) || now.iter().any(|s| s == id)
+            };
+            still(said, &now.said) && still(asked, &now.asked)
         })
     })
 }

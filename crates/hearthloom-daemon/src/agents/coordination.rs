@@ -82,6 +82,9 @@ pub(super) fn reader_for(
     let mut reader = state.store.resolve_clearance(agent_id)?;
     match reads {
         KeyReads::Refused(why) => return Err(anyhow!("{why}")),
+        // no memory stays no memory, whatever else the owner turned on for
+        // it (its key then reads, but no record: `clearance::key_access`)
+        KeyReads::Within(_) if reader.clearance.memory == MemoryLevel::None => {}
         KeyReads::Unlimited => {}
         KeyReads::Within(filter) => {
             reader.clearance.memory = MemoryLevel::Compartments;
@@ -489,8 +492,23 @@ pub(super) fn carry_boards(
 /// ran: what the task read then can be more than the clearance now admits,
 /// and nothing records how much). Then the clearance it wrote under is not
 /// known, which no compartment-limited reader takes (`written_within`).
+///
+/// AN AGENT OF NO MEMORY that the owner let see notes, tasks or jobs writes
+/// under the life areas those keep to (`looks::areas_of`): only a reader
+/// cleared for them all takes its words. So does one they were turned off
+/// for since — what it read before isn't recorded.
 pub(super) fn words_label(state: &AppState, agent: &AgentRow) -> Result<ContentLabel> {
-    let clearance = state.store.agent_clearance(&agent.id)?;
+    let mut clearance = state.store.agent_clearance(&agent.id)?;
+    if clearance.memory == MemoryLevel::None {
+        let sees = state.store.agent_sees(&agent.id)?;
+        if ["notes", "tasks", "agents", "origin"]
+            .iter()
+            .any(|kind| sees.decided(kind))
+        {
+            clearance.memory = MemoryLevel::Compartments;
+            clearance.compartments = hearthloom_core::store::areas_but_health();
+        }
+    }
     let mut label = ContentLabel::agent_wrote(&agent.id, &agent.name, &clearance);
     if !state
         .store

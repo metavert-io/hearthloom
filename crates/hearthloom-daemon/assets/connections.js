@@ -10,7 +10,7 @@
 //
 // Talks to /v1/agents/connections*; the server enforces all of it.
 
-import { chosenSees, seesSection, seesSwitches, setSees, wireSees } from "/assets/sees.js";
+import { anySees, changedSees, endsItsKey, seesSection, seesSwitches, setSees, wireSees } from "/assets/sees.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -175,7 +175,6 @@ const chosenMemory = (card) => {
 /** Wire the section: `helpers` = {api, apiPost, confirmDanger, reload, list};
     reload(true) reads again from the server, reload(false) only repaints. */
 export function wireConnections(body, { api, apiPost, confirmDanger, reload, list }) {
-  wireSees(body, { api, apiPost, changed: () => reload(true) });
   const note = (el, text) => { if (el) { el.hidden = false; el.textContent = text; } };
   const open = body.querySelector("#conn-open");
   if (open) open.onclick = () => { state.open = true; reload(false); };
@@ -235,7 +234,7 @@ export function wireConnections(body, { api, apiPost, confirmDanger, reload, lis
       role: body.querySelector("#conn-role").value.trim() || null,
       reach,
       compartments,
-      sees: chosenSees(formCard),
+      sees: changedSees(formCard),
       ask: body.querySelector("#conn-ask").checked,
       asks_per_day: asks > 0 ? asks : null,
       may_propose: body.querySelector("#conn-propose").checked,
@@ -254,29 +253,39 @@ export function wireConnections(body, { api, apiPost, confirmDanger, reload, lis
     }
     reload(true);
   };
+  // both Saves on a card save the memories and the switches in one request: its key is judged by both
+  const saveCard = async (card, button) => {
+    const id = card.dataset.connection;
+    const c = (list?.connections || []).find((x) => x.id === id) || {};
+    const say = (text) => note(card.querySelector(".conn-note"), text);
+    const { reach, compartments } = chosenMemory(card);
+    const known = new Set([...card.querySelectorAll(".conn-comp")].map((b) => b.value));
+    const held = c.clearance || {};
+    const named = reach === "everything_but_health" ? list.but_health
+      : reach === "compartments" ? compartments.concat((held.compartments || []).filter((l) => !known.has(l))) : [];
+    if (reach === "compartments" && !named.length) { say("Tick at least one area, source or Project."); return; }
+    const sees = changedSees(card);
+    const sameMemory = reach === c.reach
+      && (reach !== "compartments" || [...named].sort().join() === [...(held.compartments || [])].sort().join());
+    if (sameMemory && !Object.keys(sees).length) { say("Nothing changed."); return; }
+    const had = c.reach !== "none" || anySees(card, true);
+    if (had && !c.revoked && reach === "none" && !anySees(card) && !(await confirmDanger(endsItsKey(c.name)))) return;
+    button.disabled = true;
+    try {
+      if (sameMemory) await apiPost("/v1/agents/sees", { id, sees });
+      else await apiPost("/v1/agents/clearance", { id, sees, clearance: {
+        memory: reach === "all" ? "all" : reach === "none" ? "none" : "compartments", compartments: named,
+        talk: held.talk || [], boards: held.boards || [] } });
+    } catch (err) { button.disabled = false; say(err.message); return; }
+    reload(true);
+  };
+  wireSees(body, { api, apiPost, confirmDanger, changed: () => reload(true),
+    save: (el, button) => saveCard(el.closest("[data-connection]"), button) });
   body.querySelectorAll("[data-connection]").forEach((card) => {
     const id = card.dataset.connection;
     const c = (list?.connections || []).find((x) => x.id === id) || {};
     const cardNote = card.querySelector(".conn-note");
-    card.querySelector(".conn-memory-save").onclick = async (e) => {
-      const { reach, compartments } = chosenMemory(card);
-      const known = new Set([...card.querySelectorAll(".conn-comp")].map((b) => b.value));
-      const held = c.clearance || {};
-      const named = reach === "everything_but_health" ? list.but_health
-        : reach === "compartments" ? compartments.concat((held.compartments || []).filter((l) => !known.has(l))) : [];
-      if (reach === "compartments" && !named.length) {
-        note(cardNote, "Tick at least one area, source or Project.");
-        return;
-      }
-      e.currentTarget.disabled = true;
-      const button = e.currentTarget;
-      try {
-        await apiPost("/v1/agents/clearance", { id, clearance: {
-          memory: reach === "all" ? "all" : reach === "none" ? "none" : "compartments", compartments: named,
-          talk: held.talk || [], boards: held.boards || [] } });
-      } catch (err) { button.disabled = false; note(cardNote, err.message); return; }
-      reload(true);
-    };
+    card.querySelector(".conn-memory-save").onclick = (e) => saveCard(card, e.currentTarget);
     const revoke = card.querySelector(".conn-revoke");
     if (revoke) revoke.onclick = async () => {
       const ok = await confirmDanger({

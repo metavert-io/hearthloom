@@ -718,11 +718,18 @@ async fn test_a_task_an_agent_made_never_steers_whom_it_is_for() {
     assert!(!task.request.contains(MARK), "{}", task.request);
     assert_fenced(&task.brief, &["message"], "<message>", "</message>");
 
+    // nothing of it reaches the reader until the owner lets the work go
+    let get = json!({"mode": "get", "id": id});
+    assert!(mcp(&state, &w.reader_key, "tasks", get.clone())
+        .await
+        .is_err());
+    let ask = pending(&state, job, "dispatch").unwrap();
+    super::decide_approval(&state, ask["id"].as_str().unwrap(), true, "human:test").unwrap();
     let list = mcp(&state, &w.reader_key, "tasks", json!({}))
         .await
         .unwrap();
+    assert!(list.to_string().contains(id), "{list}");
     assert!(!list.to_string().contains(MARK), "a list carries no text");
-    let get = json!({"mode": "get", "id": id});
     let read = mcp(&state, &w.reader_key, "tasks", get.clone())
         .await
         .unwrap();

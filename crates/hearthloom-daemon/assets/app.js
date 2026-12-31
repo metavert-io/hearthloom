@@ -2953,6 +2953,7 @@ async function renderTend() {
       <div class="card tend-card" data-proposal="${esc(p.id)}">
         <span class="kind">${esc(p.kind === "assignment" ? "work for an agent" : p.kind)} · from ${esc(p.actor)}</span>
         <div class="md">${md(proposalWords(p) || JSON.stringify(p.content))}</div>
+        ${p.kind === "assignment" && p.content?.done_when ? `<p class="meta">Done when: ${esc(p.content.done_when)}</p>` : ""}
         ${p.kind === "assignment" && p.content?.agent ? `<p class="meta">It suggests ${esc(p.content.agent)}.</p>` : ""}
         <p class="meta">${esc(acceptSays(p))}</p>
         <div class="tend-actions">

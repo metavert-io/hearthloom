@@ -35,6 +35,64 @@ const OWN_WORDS: &[&str] = &[
     "no result arrived in time",
 ];
 
+/// WHY A JOB WAITS OR WAS REFUSED, IN FIXED WORDS: what Hearthloom wrote on
+/// it, by a phrase in it. What it wrote can name an account, a budget in
+/// dollars, a folder or another agent, so only the owner reads it whole
+/// (`Reader::Owner`); one matched by no phrase is not explained to anyone
+/// else.
+const REASONS: &[(&str, &str)] = &[
+    (
+        "has used its monthly budget",
+        "its agent has reached the budget the owner set for it",
+    ),
+    (
+        "no Claude account is turned on",
+        "no AI account is set up for its agent",
+    ),
+    (
+        "account is at its limit",
+        "its AI account is at its limit for now",
+    ),
+    (
+        "reached its usage limit",
+        "its AI account is at its limit for now",
+    ),
+    (
+        "for nodes to upgrade",
+        "another of the owner's computers needs a newer Hearthloom first",
+    ),
+    (
+        "fetch task to finish",
+        "it waits for another job to bring back what it needs",
+    ),
+    (
+        "the procedure's approved commit can't be run",
+        "the script the owner approved can't be read",
+    ),
+    ("is stopped", "its agent is stopped"),
+    (
+        "can't be given this now",
+        "its agent may no longer be given it",
+    ),
+    ("is a connected app", "a connected app is given no work"),
+    (
+        "your agent settings don't allow",
+        "the owner's rules don't allow it",
+    ),
+];
+
+/// Who reads where a job stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reader {
+    /// The owner: Hearthloom's reasons as it wrote them.
+    Owner,
+    /// One that may read what this job said: a guess is made from it
+    /// (never quoted).
+    ItsWords,
+    /// Any other: fixed words only.
+    Status,
+}
+
 /// What an agent's failure usually comes to, by a word in it. Only ever
 /// said as likely.
 const LIKELY: &[(&[&str], &str)] = &[
@@ -91,10 +149,10 @@ pub struct Stands {
     pub likely: bool,
 }
 
-/// The jobs one look reads, newest first, with the agents and nodes they
-/// are on. `sensitive`: include jobs born of a vault-open ask.
-pub fn all(state: &AppState, sensitive: bool) -> Result<Vec<AgentTaskRow>> {
-    state.store.agent_tasks(LOOK_BACK, sensitive)
+/// The jobs one look reads, newest first, and one more when there are older
+/// ones. `sensitive`: include jobs born of a vault-open ask.
+fn all(state: &AppState, sensitive: bool) -> Result<Vec<AgentTaskRow>> {
+    state.store.agent_tasks(LOOK_BACK + 1, sensitive)
 }
 
 /// Every agent by id, one look for a whole listing.
@@ -137,9 +195,19 @@ impl Job {
         self.approvals.iter().find(|a| a["status"] == "pending")
     }
 
-    /// WHERE IT STANDS. `words`: may what the run said of its own failure be
-    /// read for a guess (never quoted here).
-    pub fn stands(&self, words: bool) -> Stands {
+    /// Why Hearthloom held or refused it, as this reader may read it.
+    fn reason(raw: &str, reader: Reader) -> Option<String> {
+        if reader == Reader::Owner {
+            return Some(super::coordinator::line(raw, 200));
+        }
+        REASONS
+            .iter()
+            .find(|(phrase, _)| raw.contains(phrase))
+            .map(|(_, says)| says.to_string())
+    }
+
+    /// WHERE IT STANDS, as this reader may be told it.
+    pub fn stands(&self, reader: Reader) -> Stands {
         let known = |state, says: &str, why: Option<String>| Stands {
             state,
             says: says.into(),
@@ -158,7 +226,7 @@ impl Job {
             .error
             .as_deref()
             .and_then(|e| e.strip_prefix("waiting: "))
-            .map(|e| super::coordinator::line(e, 200));
+            .map(|e| Self::reason(e, reader));
         let away = match &self.host {
             Host::Elsewhere {
                 node, alive: false, ..
@@ -187,7 +255,9 @@ impl Job {
                 "not started",
                 Some("its agent is stopped".into()),
             ),
-            "proposed" | "queued" if held.is_some() => known("waiting", "not started", held),
+            "proposed" | "queued" if held.is_some() => {
+                known("waiting", "not started", held.flatten())
+            }
             "proposed" if task.agent_id.is_none() => known(
                 "waiting",
                 "not started",
@@ -236,13 +306,10 @@ impl Job {
                 (_, Some(_)) => known("finished", "finished, and its checks passed", None),
                 (_, None) => known("finished", "finished", None),
             },
-            // a refusal is always Hearthloom's own words
             "refused" => known(
                 "failed",
                 "refused: it never ran",
-                task.error
-                    .as_deref()
-                    .map(|e| super::coordinator::line(e, 200)),
+                task.error.as_deref().and_then(|e| Self::reason(e, reader)),
             ),
             "cancelled" => known(
                 "failed",
@@ -261,7 +328,7 @@ impl Job {
                 match LIKELY
                     .iter()
                     .find(|(words, _)| words.iter().any(|w| low.contains(w)))
-                    .filter(|_| words)
+                    .filter(|_| reader != Reader::Status)
                 {
                     Some((_, why)) => likely("failed", "failed", (*why).into()),
                     None => known("failed", "failed", None),
@@ -317,8 +384,8 @@ impl Job {
 
     /// The first line: which agent, where it runs, where the job stands and
     /// why.
-    pub fn head(&self, state: &AppState, words: bool) -> String {
-        let stands = self.stands(words);
+    pub fn head(&self, state: &AppState, reader: Reader) -> String {
+        let stands = self.stands(reader);
         let why = match (&stands.why, stands.likely) {
             (Some(why), true) => format!(" (likely: {why})"),
             (Some(why), false) => format!(" ({why})"),
@@ -393,7 +460,7 @@ pub fn for_owner(state: &AppState, args: &Value) -> Result<String> {
     let show = |job: &Job, whole: bool| -> Vec<String> {
         let mut lines = vec![format!(
             "- {} | \"{}\"",
-            job.head(state, true),
+            job.head(state, Reader::Owner),
             super::coordinator::line(&job.task.request, if whole { 1200 } else { 120 })
         )];
         if let Ok(Some(report)) = state.store.agent_task_report(&job.task.id) {
@@ -415,17 +482,24 @@ pub fn for_owner(state: &AppState, args: &Value) -> Result<String> {
         lines.extend(show(&job, true));
         return Ok(lines.join("\n"));
     }
-    let listed = narrowed(state, &hosts, &agents, args, open, 15)?;
+    let (listed, more) = narrowed(state, &hosts, &agents, args, open, 15)?;
     let mut lines = vec![freshness(state, true)];
     if listed.is_empty() {
         lines.push("no job matches".into());
     }
     lines.extend(listed.iter().flat_map(|j| show(j, false)));
+    if more {
+        lines.push(format!(
+            "(the newest {}; there are older ones)",
+            listed.len()
+        ));
+    }
     Ok(lines.join("\n"))
 }
 
 /// The newest jobs `args` asks for (`agent`: a name or id, `state`: one of
-/// `STATES`), at most `most`.
+/// `STATES`), at most `most` — and whether there may be more: another that
+/// fits, or jobs older than it goes through (`LOOK_BACK`).
 pub fn narrowed(
     state: &AppState,
     hosts: &Hosts,
@@ -433,7 +507,7 @@ pub fn narrowed(
     args: &Value,
     sensitive: bool,
     most: usize,
-) -> Result<Vec<Job>> {
+) -> Result<(Vec<Job>, bool)> {
     let text = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty());
     let wanted = text("state");
     if let Some(w) = wanted.filter(|w| !STATES.contains(w)) {
@@ -441,10 +515,10 @@ pub fn narrowed(
     }
     let named = text("agent").map(str::to_lowercase);
     let mut out = Vec::new();
-    for task in all(state, sensitive)? {
-        if out.len() >= most {
-            break;
-        }
+    let mut tasks = all(state, sensitive)?;
+    let mut more = tasks.len() > LOOK_BACK;
+    tasks.truncate(LOOK_BACK);
+    for task in tasks {
         if let Some(named) = &named {
             let id = task.agent_id.as_deref().unwrap_or("");
             let name = agents.get(id).map(|(a, _)| a.name.to_lowercase());
@@ -453,9 +527,13 @@ pub fn narrowed(
             }
         }
         let job = Job::of(state, hosts, agents, task)?;
-        if wanted.is_none_or(|w| job.stands(false).state == w) {
+        if wanted.is_none_or(|w| job.stands(Reader::Status).state == w) {
+            if out.len() >= most {
+                more = true;
+                break;
+            }
             out.push(job);
         }
     }
-    Ok(out)
+    Ok((out, more))
 }

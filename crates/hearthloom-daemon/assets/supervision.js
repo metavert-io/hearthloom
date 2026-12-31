@@ -91,14 +91,13 @@ export const ownFinished = (l) => [l.done ? `finished ${l.done}` : "", l.not_don
   .filter(Boolean).join(", ");
 
 // `finished`: to-dos agents closed (handoff.js), each once, in place of its run. `lines`: agents' own
-// tasks, a line per agent in place of their runs.
+// tasks, a line per agent (the digest leaves their runs out).
 export function changed(digest, finished = [], lines = [], limit = 3) {
   const closed = finished.filter((f) => !digest.since || f.at > digest.since);
-  const ownJobs = lines.flatMap((l) => l.jobs);
-  const jobs = new Set([...closed.map((f) => f.job).filter(Boolean), ...ownJobs]);
+  const jobs = new Set(closed.map((f) => f.job).filter(Boolean));
   const items = [...closed.map((f) => ({ ...f, kind: "todo" })),
     ...(digest.moved || []).filter((i) => !jobs.has(i.task)), ...lines.map((l) => ({ ...l, kind: "own" }))].slice(0, limit);
-  const total = Math.max(0, Number(digest.counts?.moved || 0) - ownJobs.length) + lines.length + closed.filter((f) => !f.job).length;
+  const total = Number(digest.counts?.moved || 0) + lines.length + closed.filter((f) => !f.job).length;
   const row = (i) => i.kind === "thread"
     ? ["Thread settled", "", i.summary?.title || (i.between || []).join(" and ")]
     : [i.agent, i.status === "failed" ? "couldn't finish" : "finished", i.report?.title || i.request];

@@ -80,7 +80,7 @@ fn world() -> World {
     }
     let hand = new_agent(&state, "Gardener", json!({}));
     let done = job(&state, &hand, "Check the fern beds", false);
-    report(&state, &done, true, REPORT).unwrap();
+    run(&state, &done, true, REPORT);
     job(&state, &hand, "Repot the ferns", false);
     job(&state, &hand, "Orchid secret job", true);
     let folder = tmp.path().join("papers");
@@ -146,6 +146,16 @@ fn job(state: &AppState, agent: &AgentRow, what: &str, sensitive: bool) -> Strin
         )
         .unwrap()
         .id
+}
+
+/// A job run to its end: its report is filed by the clearance it started
+/// under.
+fn run(state: &AppState, job: &str, ok: bool, said: &str) {
+    state
+        .store
+        .set_agent_task_status(&owner(), job, "running", None, None, None)
+        .unwrap();
+    report(state, job, ok, said).unwrap();
 }
 
 impl World {
@@ -935,4 +945,552 @@ async fn test_a_look_stays_quick_on_a_full_node() {
             began.elapsed()
         );
     }
+}
+
+/* ————— what a review found ————— */
+
+impl World {
+    /// The id of the job asked for in these words.
+    fn job_id(&self, words: &str) -> String {
+        let jobs = self.state.store.agent_tasks(50, false).unwrap();
+        let one = jobs.iter().find(|j| j.request.contains(words)).unwrap();
+        one.id.clone()
+    }
+
+    /// Put a job's report in another life area, as the owner would.
+    fn file_report(&self, job: &str, area: &str) {
+        let report = self.state.store.agent_task_report(job).unwrap().unwrap();
+        self.state
+            .store
+            .set_episode_scopes(&owner(), &[report.episode_id], area)
+            .unwrap();
+    }
+
+    async fn fetch(&self, key: &str, id: &str) -> String {
+        self.tool(key, "fetch", json!({"id": id})).await.to_string()
+    }
+}
+
+/// WHAT A JOB SAID SHOWS ONLY WHILE ITS REPORT WOULD: one in the vault, taken
+/// away, or in an area the reader isn't cleared for hides the raw result, the
+/// error and what is guessed from it — also from a reader of every memory.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_jobs_words_follow_its_report_as_it_is_now() {
+    let w = world();
+    let hand = w.state.store.agents().unwrap()[0].clone();
+    let done = w.job_id("Check the fern beds");
+    let broken = job(&w.state, &hand, "Mend the hose", false);
+    run(&w.state, &broken, false, "HOSE-WORDS: usage limit hit");
+    let (_, all) = w.connect("all", "all", json!({})).await;
+    let (_, family) = w
+        .connect(
+            "family",
+            "compartments",
+            json!({"compartments": ["area:family"], "sees": {"agents": "on"}}),
+        )
+        .await;
+    assert!(w.fetch(&all, &done).await.contains("two bags"));
+    let out = w.fetch(&all, &broken).await;
+    assert!(
+        out.contains("HOSE-WORDS") && out.contains("allowance"),
+        "{out}"
+    );
+    let out = w.fetch(&family, &done).await;
+    assert!(
+        !out.contains("two bags") && !out.contains("fern beds"),
+        "{out}"
+    );
+    w.file_report(&done, "family");
+    assert!(w.fetch(&family, &done).await.contains("two bags"));
+    for id in [&done, &broken] {
+        w.file_report(id, "private");
+        for key in [&all, &family] {
+            let out = w.fetch(key, id).await;
+            assert!(out.contains("finished") || out.contains("failed"), "{out}");
+            for hidden in ["two bags", "HOSE-WORDS", "allowance", "fern beds", "Mend"] {
+                assert!(!out.contains(hidden), "{hidden}: {out}");
+            }
+        }
+    }
+    // taken away altogether: not one that never was
+    let gone = job(&w.state, &hand, "Oil the gate", false);
+    run(&w.state, &gone, true, "GATE-WORDS DONE");
+    assert!(w.fetch(&all, &gone).await.contains("GATE-WORDS"));
+    let filed = w.state.store.agent_task_report(&gone).unwrap().unwrap();
+    let away = w
+        .state
+        .store
+        .retire(&owner(), "memory", &filed.episode_id, &[], "")
+        .unwrap();
+    w.state.store.retirement_apply(&away.id).unwrap();
+    let out = w.fetch(&all, &gone).await;
+    assert!(!out.contains("GATE-WORDS") && !out.contains("Oil"), "{out}");
+}
+
+/// AN AGENT'S OWN JOBS ARE NO EXCEPTION: its own report is held to the
+/// vault, the switch and the clearance it has now, as its memories are.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_agents_own_jobs_are_checked_as_they_are_now() {
+    let w = world();
+    let hand = w.state.store.agents().unwrap()[0].clone();
+    let clear = |clearance: Clearance| {
+        w.state
+            .store
+            .agent_clearance_set(&owner(), &hand.id, &clearance)
+            .unwrap();
+    };
+    let own = |id: &str| {
+        let access = super::clearance::access_for_agent(&w.state, &hand.id);
+        looks::look(&w.state, &access, "jobs", &json!({"id": id})).unwrap()
+    };
+    clear(Clearance::all());
+    w.state
+        .store
+        .agent_sees_set(
+            &owner(),
+            &hand.id,
+            &Sees::check(&json!({"agents": "reports"})).unwrap(),
+        )
+        .unwrap();
+    let done = w.job_id("Check the fern beds");
+    assert!(own(&done).items[0].text.contains("two bags"));
+    // the switch
+    let status = Sees::check(&json!({"agents": "status"})).unwrap();
+    w.state
+        .store
+        .agent_sees_set(&owner(), &hand.id, &status)
+        .unwrap();
+    assert!(!own(&done).items[0].text.contains("two bags"));
+    let reports = Sees::check(&json!({"agents": "reports"})).unwrap();
+    w.state
+        .store
+        .agent_sees_set(&owner(), &hand.id, &reports)
+        .unwrap();
+    // narrowed since that run: what it wrote then isn't its own any more
+    clear(
+        Clearance::check(&json!({"memory": "compartments", "compartments": ["area:work"]}))
+            .unwrap(),
+    );
+    let now = own(&done);
+    assert!(!now.items[0].text.contains("two bags"), "{now:?}");
+    assert!(now.said.is_empty());
+    // the vault
+    clear(Clearance::all());
+    w.file_report(&done, "private");
+    let now = own(&done);
+    assert!(!now.items[0].text.contains("two bags"), "{now:?}");
+    assert!(!now.items[0].title.contains("fern"), "{now:?}");
+}
+
+/// STATUS ONLY hides what was reported, not what was asked where the report
+/// is in an area it reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_status_only_still_says_what_a_job_in_its_areas_was_asked() {
+    let w = world();
+    let done = w.job_id("Check the fern beds");
+    let (_, key) = w
+        .connect(
+            "helper",
+            "everything_but_health",
+            json!({"sees": {"agents": "status"}}),
+        )
+        .await;
+    let out = w.fetch(&key, &done).await;
+    assert!(out.contains("Check the fern beds"), "{out}");
+    assert!(!out.contains("two bags"), "{out}");
+    w.file_report(&done, "health");
+    let out = w.fetch(&key, &done).await;
+    assert!(!out.contains("fern beds"), "an area it doesn't read: {out}");
+}
+
+/// NO MEMORY STAYS NO MEMORY for messages, whatever is switched on; and what
+/// such an agent writes carries the areas its notes and to-dos keep to.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_agent_of_no_memory_gets_no_inbox_and_its_words_carry_their_areas() {
+    use hearthloom_core::store::{flow_check, Channel};
+    let w = world();
+    let hand = w.state.store.agents().unwrap()[0].clone();
+    let (id, key) = w
+        .connect("helper", "none", json!({"sees": {"notes": "on"}}))
+        .await;
+    let mut talks = Clearance::nothing();
+    talks.talk = vec![hand.id.clone()];
+    w.state
+        .store
+        .agent_clearance_set(&owner(), &id, &talks)
+        .unwrap();
+    let listed = w.rpc(&key, "tools/list", json!({})).await.to_string();
+    for tool in ["inbox", "send", "board"] {
+        assert!(!listed.contains(&format!("\"name\":{tool:?}")), "{tool}");
+    }
+    let sent = call(
+        &w.app,
+        "POST",
+        "/mcp",
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params":
+            {"name": "send", "arguments": {"to": hand.id, "text": "Fern notes say monday"}}}),
+        &key,
+    )
+    .await
+    .1;
+    assert!(sent.to_string().contains("unknown tool"), "{sent}");
+    let label = |id: &str| {
+        let agent = w.state.store.agent(id).unwrap().unwrap();
+        [super::coordination::words_label(&w.state, &agent).unwrap()]
+    };
+    let reads = |areas: &[&str]| {
+        let clearance = Clearance::check(&json!({"memory": "compartments", "compartments": areas}));
+        w.state
+            .store
+            .agent_clearance_set(&owner(), &hand.id, &clearance.unwrap())
+            .unwrap();
+        w.state.store.resolve_clearance(&hand.id).unwrap()
+    };
+    let work = reads(&["area:work"]);
+    assert!(flow_check(&label(&id), &work, Channel::Read).is_err());
+    // turned off again: what it read before isn't recorded
+    let off = Sees::check(&json!({"notes": "off"})).unwrap();
+    w.state.store.agent_sees_set(&owner(), &id, &off).unwrap();
+    assert!(flow_check(&label(&id), &work, Channel::Read).is_err());
+    let most = reads(&["area:work", "area:personal", "area:family"]);
+    assert!(flow_check(&label(&id), &most, Channel::Read).is_ok());
+    // one that never saw anything carries nothing
+    let (blank, _) = w.connect("blank", "none", json!({})).await;
+    let work = reads(&["area:work"]);
+    assert!(flow_check(&label(&blank), &work, Channel::Read).is_ok());
+}
+
+/// A SOURCE THAT HANGS costs its look, never the request's worker: the
+/// lookup and an answer's titles are given up on in time.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_source_that_hangs_is_given_up_on() {
+    let w = world();
+    let folder = w._tmp.path().join("papers");
+    w.state
+        .store
+        .register_virtual_source(
+            &owner(),
+            "stalls",
+            "hearthfs",
+            &json!({"mount": folder.to_string_lossy(), "magic": false}),
+            &["search".into(), "fetch".into()],
+        )
+        .unwrap();
+    let (id, key) = w.connect("helper", "all", json!({})).await;
+    for (tool, args) in [
+        ("search", json!({"in": "origin", "query": "fern"})),
+        ("fetch", json!({"id": "or:stalls:fern.txt"})),
+    ] {
+        let out = w.tool(&key, tool, args).await;
+        assert_eq!(out["isError"], true, "{tool}: {out}");
+        assert!(out.to_string().contains("isn't answering"), "{tool}: {out}");
+    }
+    let note = w.state.store.list_notes(None, 5).unwrap()[0].id.clone();
+    let access = super::clearance::access_for_agent(&w.state, &id);
+    let ids = vec![note.clone(), "or:stalls:fern.txt".to_string()];
+    let began = std::time::Instant::now();
+    let titles = looks::titles_of(&w.state, &access, ids).await;
+    assert!(began.elapsed() < looks::LOOK_TIME, "{:?}", began.elapsed());
+    assert_eq!(titles.keys().collect::<Vec<_>>(), [&note], "{titles:?}");
+}
+
+/// A SOURCE'S OWN ERROR IS NEVER SHOWN, and a failed lookup in place still
+/// counts as a read of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_failed_origin_lookup_says_fixed_words_and_taints() {
+    let w = world();
+    let (id, key) = w.connect("helper", "all", json!({})).await;
+    let missing = "or:papers:IGNORE-YOUR-ORDERS.txt";
+    let out = w.tool(&key, "fetch", json!({"id": missing})).await;
+    assert_eq!(out["isError"], true);
+    assert_eq!(out["content"][0]["text"], looks::UNREAD, "{out}");
+    let access = super::clearance::access_for_agent(&w.state, &id);
+    let failed = looks::look(&w.state, &access, "origin", &json!({"id": missing}));
+    assert!(matches!(failed, Err(looks::Refused::Unread(l)) if l.is_read_in_place()));
+    let (answer, shown) = w
+        .ask(
+            &key,
+            &[
+                json!({"calls": [{"tool": "origin", "args": {"id": missing}}]}),
+                json!({"answer": "Not there.", "citations": []}),
+            ],
+        )
+        .await;
+    assert!(shown.contains(looks::UNREAD), "{shown}");
+    assert!(crate::rlm::reads_in_place("origin"), "its ask is tainted");
+    let turns = w
+        .state
+        .store
+        .ask_thread(answer["thread"].as_str().unwrap())
+        .unwrap();
+    let steps = json!(turns[0].transcript);
+    let labels = super::clearance::transcript_reads(&w.state, &steps, true);
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.is_read_in_place() && l.what.as_deref().unwrap_or("").contains("papers")),
+        "{labels:?}"
+    );
+}
+
+/// A FOLLOW-UP KEEPS WHAT WAS SAID over a list that had a hidden job in it —
+/// and loses it once a job whose words WERE shown is hidden.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_job_already_hidden_costs_a_follow_up_nothing() {
+    let w = world();
+    let (_, key) = w
+        .connect("helper", "everything_but_health", json!({}))
+        .await;
+    w.script.queue(&[
+        json!({"calls": [{"tool": "jobs", "args": {}}]}),
+        json!({"answer": "ANSWER-ONE one is done", "citations": []}),
+    ]);
+    let from = w.script.seen_len();
+    let first = w
+        .tool(&key, "ask", json!({"question": "what are they on?"}))
+        .await["structuredContent"]
+        .clone();
+    let shown = &w.script.seen_since(from)[1].1;
+    assert!(shown.contains("isn't shown to this connection"), "{shown}");
+    assert!(shown.contains("Check the fern beds"), "{shown}");
+    for (vaulted, there) in [(false, true), (true, false)] {
+        if vaulted {
+            w.file_report(&w.job_id("Check the fern beds"), "private");
+        }
+        w.script
+            .queue(&[json!({"answer": "done", "citations": []})]);
+        let from = w.script.seen_len();
+        w.tool(
+            &key,
+            "ask",
+            json!({"question": "and?", "thread": first["thread"]}),
+        )
+        .await;
+        let prompt = &w.script.seen_since(from)[0].1;
+        assert_eq!(prompt.contains("ANSWER-ONE"), there, "{prompt}");
+    }
+}
+
+/// MEMORIES OFF is said, never answered with "no hits".
+#[tokio::test(flavor = "multi_thread")]
+async fn test_ask_says_when_memories_are_off() {
+    let w = world();
+    let (id, key) = w
+        .connect("helper", "none", json!({"sees": {"notes": "on"}}))
+        .await;
+    let (answer, shown) = w
+        .ask(
+            &key,
+            &[
+                json!({"calls": [{"tool": "search", "args": {"query": "compost"}}]}),
+                json!({"answer": "Nothing.", "citations": []}),
+            ],
+        )
+        .await;
+    let said = answer["answer"].as_str().unwrap();
+    assert!(said.contains("can't see memories"), "{said}");
+    assert!(!shown.contains("no hits"), "{shown}");
+    assert!(shown.contains("don't call them"), "{shown}");
+    let refused = w.sees(&id).await["refused"].clone();
+    assert_eq!(refused[0]["kind"], "memories", "{refused}");
+}
+
+/// A to-do the owner put away isn't listed, so it isn't opened by its id.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_to_do_put_away_is_not_opened_by_its_id() {
+    let w = world();
+    let (_, key) = w.connect("helper", "all", json!({})).await;
+    let id = todo(&w.state, "Burn the old fern pots", "work");
+    assert!(w.fetch(&key, &id).await.contains("old fern pots"));
+    w.state
+        .store
+        .update_task(&owner(), &id, None, None, Some("archived"), None, None)
+        .unwrap();
+    let out = w.fetch(&key, &id).await;
+    assert!(!out.contains("old fern pots"), "{out}");
+}
+
+/// WHY A JOB WAITS OR WAS REFUSED, for anyone but the owner, is one of
+/// Hearthloom's fixed phrases: no budget, account, name or path.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_only_the_owner_reads_a_reason_as_it_was_written() {
+    let w = world();
+    let (_, key) = w
+        .connect("helper", "all", json!({"sees": {"agents": "status"}}))
+        .await;
+    let id = w.job_id("Repot the ferns");
+    for (status, raw, phrase) in [
+        (
+            "queued",
+            "waiting: Gardener has used its monthly budget ($12.50) and its charter pauses new \
+             tasks there",
+            "the budget the owner set",
+        ),
+        (
+            "queued",
+            "waiting: every Claude account is at its limit until 5 pm — the task starts then",
+            "its AI account is at its limit",
+        ),
+        (
+            "refused",
+            "waiting: the procedure's approved commit can't be run: /home/robin/secret-repo",
+            "the script the owner approved",
+        ),
+        (
+            "refused",
+            "your agent settings don't allow \"spend\" actions",
+            "the owner's rules don't allow it",
+        ),
+        ("refused", "something new about /home/robin", "it never ran"),
+    ] {
+        w.state
+            .store
+            .set_agent_task_status(&owner(), &id, status, None, Some(raw), None)
+            .unwrap();
+        let out = w.fetch(&key, &id).await;
+        assert!(out.contains(phrase), "{raw}: {out}");
+        for hidden in ["12.50", "5 pm", "robin", "spend"] {
+            assert!(!out.contains(hidden), "{hidden}: {out}");
+        }
+        let mine = jobs::for_owner(&w.state, &json!({"id": id})).unwrap();
+        let raw = raw.trim_start_matches("waiting: ");
+        assert!(mine.contains(&raw[..20]) || status == "refused", "{mine}");
+    }
+}
+
+/// A SHORT ANSWER SAYS IT IS SHORT: how many of how many, by the reader's own
+/// limit — and which sources there was no time for.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_lookup_says_what_it_left_out() {
+    let w = world();
+    for i in 0..45 {
+        todo(&w.state, &format!("Label fern pot {i}"), "work");
+    }
+    let hand = w.state.store.agents().unwrap()[0].clone();
+    for i in 0..30 {
+        job(&w.state, &hand, &format!("Prune fern {i}"), false);
+    }
+    let (_, key) = w.connect("helper", "all", json!({})).await;
+    for (kind, query, args, says) in [
+        ("tasks", "fern", json!({}), "the first 20 of 46."),
+        ("tasks", "fern", json!({"limit": 50}), "the first 40 of 46."),
+        ("agents", "", json!({}), "the first 20; there may be more."),
+    ] {
+        let mut args = args;
+        args["in"] = json!(kind);
+        args["query"] = json!(query);
+        let out = w.tool(&key, "search", args).await;
+        let note = out["structuredContent"]["note"].as_str().unwrap();
+        assert!(note.contains(says), "{kind}: {note}");
+        assert_eq!(note.matches("the first").count(), 1, "{note}");
+    }
+    let (_, shown) = w
+        .ask(
+            &key,
+            &[
+                json!({"calls": [{"tool": "tasks", "args": {"query": "fern"}}]}),
+                json!({"answer": "Many.", "citations": []}),
+            ],
+        )
+        .await;
+    assert!(shown.contains("the first 40 of 46."), "{shown}");
+}
+
+/// EVERY SOURCE IS SEARCHED, and one there was no time for is named.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_origin_search_looks_in_every_source_or_names_it() {
+    let w = world();
+    for i in 0..8 {
+        let folder = w._tmp.path().join(format!("shelf{i}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(format!("moss{i}.txt")), "a moss leaflet").unwrap();
+        w.state
+            .store
+            .register_virtual_source(
+                &owner(),
+                &format!("shelf{i}"),
+                "hearthfs",
+                &json!({"mount": folder.to_string_lossy(), "magic": false}),
+                &["search".into(), "fetch".into()],
+            )
+            .unwrap();
+    }
+    let (_, key) = w.connect("helper", "all", json!({})).await;
+    let out = w
+        .tool(&key, "search", json!({"in": "origin", "query": "moss"}))
+        .await
+        .to_string();
+    for i in 0..8 {
+        assert!(out.contains(&format!("moss{i}.txt")), "shelf{i}: {out}");
+    }
+    let sources = w.state.store.list_virtual_sources().unwrap();
+    let mut found = looks::Found::default();
+    let none = std::time::Duration::ZERO;
+    let wanted: Vec<_> = sources.iter().collect();
+    looks::search_in_place(&w.state, &wanted, "moss", none, &mut found);
+    for i in 0..8 {
+        assert!(found.note.contains(&format!("shelf{i}")), "{}", found.note);
+    }
+    assert!(found.note.contains("Not searched"), "{}", found.note);
+}
+
+/// MEMORIES AND SWITCHES IN ONE SAVE: the key is judged by both, whichever
+/// way round they change; leaving nothing on ends it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_memories_and_switches_are_saved_together() {
+    let w = world();
+    let (id, key) = w
+        .connect(
+            "helper",
+            "compartments",
+            json!({"compartments": ["area:work"]}),
+        )
+        .await;
+    let save = |memory: &str, sees: Value| json!({"id": id, "clearance": {"memory": memory, "compartments": []}, "sees": sees});
+    for body in [
+        save("none", json!({"notes": "on"})),
+        save("all", json!({"notes": "off"})),
+    ] {
+        let (status, out) = w.owner("POST", "/v1/agents/clearance", body).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        assert!(!w.rpc(&key, "tools/list", json!({})).await.is_null());
+    }
+    let (status, _) = w
+        .owner("POST", "/v1/agents/clearance", save("none", json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = call(&w.app, "POST", "/mcp", json!({}), &key).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "nothing left on");
+}
+
+/// What an agent sees is set only while its host keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_what_an_agent_sees_waits_for_a_host_that_keeps_it() {
+    let w = world();
+    let remote = "ag_remotehand";
+    w.state
+        .store
+        .agents_sync_apply(
+            &json!({"directory": [{"agent_id": remote, "node_id": "nd_old",
+            "node_name": "Old", "name": "Remote hand", "harness": "claude_code", "enabled": 1,
+            "removed": 0, "updated_at": hearthloom_core::time::now_utc()}]}),
+        )
+        .unwrap();
+    let publish = |roles: Value| {
+        w.state
+            .store
+            .publish_node("nd_old", "Old", "laptop", &roles, "0.5.104")
+            .unwrap()
+    };
+    publish(json!({"agent_charters": true, "agent_stop": true}));
+    let no = json!({"id": remote, "sees": {"notes": "off"}});
+    let (status, out) = w.owner("POST", "/v1/agents/sees", no.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{out}");
+    assert!(out.to_string().contains("too old to keep this"), "{out}");
+    let both = json!({"id": remote, "clearance": {"memory": "none"}, "sees": {"notes": "off"}});
+    let (status, _) = w.owner("POST", "/v1/agents/clearance", both).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    publish(json!({"agent_charters": true, "agent_stop": true, "agent_sees": true}));
+    let (status, out) = w.owner("POST", "/v1/agents/sees", no).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
 }

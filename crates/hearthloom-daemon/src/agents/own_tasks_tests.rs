@@ -257,7 +257,6 @@ async fn test_work_for_another_agent_waits_and_carries_whose_words_they_are() {
     assert!(!list.to_string().contains("file"), "no words: {list}");
     let lines = desk(&state)["own_finished"].clone();
     assert_eq!(lines[0]["agent"], "Hand");
-    assert_eq!(lines[0]["jobs"], json!([work.id]));
 
     // a run that ends without saying DONE finished nothing
     let id = made(add(&state, &maker, "Draft another", "", "Hand"));
@@ -436,4 +435,372 @@ async fn test_what_came_of_the_vault_shows_only_with_it_open() {
     assert_eq!(on_desk(&state, &id)["what"], "Book the clinic");
     let task = owner_takes(&state, &id).unwrap();
     assert_eq!(state.store.task(&task).unwrap().unwrap().scope, "private");
+}
+
+/// Any class, tainted or not: nothing asks.
+fn nothing_asks(state: &AppState) {
+    let modes: serde_json::Map<String, Value> = CLASSES
+        .iter()
+        .map(|c| (c.to_string(), json!("auto")))
+        .collect();
+    let policy = json!({"modes": modes, "taint_guard": false});
+    state.store.set_policy(&owner(), "global", &policy).unwrap();
+}
+
+fn approval(state: &AppState, job: &str) -> Value {
+    state.store.task_approvals(job).unwrap()[0].clone()
+}
+
+fn allow(state: &AppState, job: &str) {
+    let ask = approval(state, job)["id"].clone();
+    decide_approval(state, ask.as_str().unwrap(), true, "human:test").unwrap();
+}
+
+/// A run of this agent, under way; `of_vault`: born of the vault.
+fn run_of(state: &AppState, agent: &AgentRow, of_vault: bool) -> String {
+    let run = state
+        .store
+        .create_agent_task(
+            &owner(),
+            None,
+            Some(&agent.id),
+            "r",
+            "b",
+            &[],
+            None,
+            of_vault,
+        )
+        .unwrap();
+    runs(state, &run.id);
+    run.id
+}
+
+fn status(state: &AppState, job: &str) -> String {
+    state.store.agent_task(job).unwrap().unwrap().status
+}
+
+/// UNTIL THE OWNER LETS IT GO, whom it is for sees nothing of it and can do
+/// nothing with it, as with a held message.
+#[tokio::test]
+async fn test_whom_it_is_for_sees_nothing_until_it_may_go() {
+    let (state, _tmp) = state();
+    let (maker, hand) = pair(&state);
+    policy(&state, "global", "auto");
+    let id = made(add(&state, &maker, "Draft the summary", "", "Hand"));
+    let work = job(&state, &id).id;
+    assert_eq!(status(&state, &work), "proposed");
+    let hidden = |id: &str| {
+        assert!(list_for(&state, &hand.id).unwrap().is_empty());
+        let unknown = refused(report(&state, &hand, "ao_none", "done", "x"));
+        for out in [
+            open_one(&state, &access(&hand), &hand, id),
+            report(&state, &hand, id, "start", ""),
+            report(&state, &hand, id, "done", "x"),
+            report(&state, &hand, id, "not_done", "x"),
+        ] {
+            assert_eq!(refused(out).replace(id, "ao_none"), unknown);
+        }
+        assert_eq!(how(&state, id), "open");
+    };
+    hidden(&id);
+    // its maker does see it
+    assert_eq!(list_for(&state, &maker.id).unwrap().len(), 1);
+
+    allow(&state, &work);
+    assert_eq!(list_for(&state, &hand.id).unwrap().len(), 1);
+    // read under its own clearance; the talk list decides only the giving
+    talks(&state, &maker, &[]);
+    let read = open_one(&state, &access(&hand), &hand, &id).unwrap();
+    assert!(read["text"].as_str().unwrap().contains("summary"));
+    report(&state, &hand, &id, "start", "").unwrap();
+    report(&state, &hand, &id, "done", "drafted").unwrap();
+    assert_eq!(how(&state, &id), "done");
+}
+
+/// WHAT CAME OF THE VAULT goes back only to a run that did: not to the same
+/// agent's other runs, nor to one mixed with them.
+#[tokio::test]
+async fn test_a_note_of_the_vault_reaches_only_a_run_of_the_vault() {
+    let (state, _tmp) = state();
+    let (maker, _) = pair(&state);
+    let run = run_of(&state, &maker, true);
+    let id = made(add(&state, &maker, "Book the clinic", "", ""));
+    let sees = || !list_for(&state, &maker.id).unwrap().is_empty();
+    let reads = || open_one(&state, &access(&maker), &maker, &id).is_ok();
+    assert!(sees() && reads());
+    let plain = run_of(&state, &maker, false);
+    assert!(!sees() && !reads(), "mixed");
+    ends(&state, &run, "done", "DONE");
+    assert!(!sees() && !reads(), "an ordinary run");
+    assert!(report(&state, &maker, &id, "done", "").is_err());
+    ends(&state, &plain, "done", "DONE");
+    assert!(!sees() && !reads(), "no run");
+    run_of(&state, &maker, true);
+    assert!(sees() && reads());
+}
+
+/// A RESULT WRITTEN IN A RUN OF THE VAULT puts the whole row there.
+#[tokio::test]
+async fn test_a_result_from_a_run_of_the_vault_stays_in_the_vault() {
+    let (state, _tmp) = state();
+    let (maker, hand) = pair(&state);
+    nothing_asks(&state);
+    let id = made(add(&state, &maker, "Check the calendar", "", "Hand"));
+    run_of(&state, &hand, true);
+    report(&state, &hand, &id, "done", "the clinic at noon").unwrap();
+    assert!(state.store.agent_todo(&id).unwrap().unwrap().sensitive);
+    assert!(!desk(&state).to_string().contains("clinic"));
+    assert!(list_for(&state, &maker.id).unwrap().is_empty());
+    let _me = hearthloom_core::store::enter_viewer("key:own-tasks-result");
+    state.store.vault_unlock(5);
+    assert!(desk(&state).to_string().contains("clinic"));
+}
+
+/// A POLICY OF NEVER refuses starting and ending one, as it does making one;
+/// a policy of asking asks nothing, since none of it starts anything.
+#[tokio::test]
+async fn test_a_policy_of_never_refuses_starting_and_ending_one() {
+    let (state, _tmp) = state();
+    let (maker, _) = pair(&state);
+    policy(&state, &maker.id, "ask");
+    let id = made(add(&state, &maker, "A step", "", ""));
+    report(&state, &maker, &id, "start", "").unwrap();
+    let other = made(add(&state, &maker, "Another", "", ""));
+    policy(&state, &maker.id, "never");
+    for mode in ["start", "done", "not_done"] {
+        assert!(report(&state, &maker, &other, mode, "").is_err(), "{mode}");
+    }
+    let row = state.store.agent_todo(&other).unwrap().unwrap();
+    assert_eq!((row.status.as_str(), row.started_at), ("open", None));
+    policy(&state, &maker.id, "ask");
+    report(&state, &maker, &id, "done", "").unwrap();
+}
+
+/// THE OWNER TAKES ONE WHOSE WORK HAS JUST ENDED: theirs, once, in the
+/// agent's words exactly.
+#[tokio::test]
+async fn test_taking_one_whose_work_just_ended_and_its_tags_stay_words() {
+    let (state, _tmp) = state();
+    let (maker, _) = pair(&state);
+    let id = made(add(
+        &state,
+        &maker,
+        "Call the bank #daily #today",
+        "",
+        "Hand",
+    ));
+    let work = job(&state, &id).id;
+    // it ended, and the runner hasn't come round
+    state
+        .store
+        .set_agent_task_status(&owner(), &work, "failed", None, Some("no"), None)
+        .unwrap();
+    let task = owner_takes(&state, &id).unwrap();
+    assert!(owner_takes(&state, &id).is_err());
+    settle(&state);
+    assert_eq!(how(&state, &id), "taken");
+    assert_eq!(status(&state, &work), "failed");
+    assert_eq!(open_tasks(&state), vec!["Call the bank #daily #today"]);
+    let task = state.store.task(&task).unwrap().unwrap();
+    assert!(task.tags.is_empty(), "{:?}", task.tags);
+    assert_eq!(task.frequency, "one-time");
+}
+
+/// ITS MAKER CAN ONLY TAKE BACK what it asked of someone else: its word that
+/// the work is done counts for nothing.
+#[tokio::test]
+async fn test_its_maker_can_only_take_back_what_is_for_another() {
+    let (state, _tmp) = state();
+    let (maker, _) = pair(&state);
+    for to in ["Hand", "owner"] {
+        for mode in ["done", "not_done"] {
+            let id = made(add(&state, &maker, "Pay the bill", "", to));
+            report(&state, &maker, &id, mode, "paid").unwrap();
+            assert_eq!(how(&state, &id), "stopped", "{to} {mode}");
+        }
+    }
+    assert_eq!(desk(&state)["own_finished"], json!([]));
+}
+
+/// AN AGENT READS ITS OWN NOTE BACK though it drew on the web, which an
+/// agent held to some compartments is otherwise never handed; it still
+/// taints the run. Another's words that drew on it stay refused.
+#[tokio::test]
+async fn test_an_agent_held_to_compartments_reads_its_own_note_back() {
+    let (state, _tmp) = state();
+    let (maker, hand) = pair(&state);
+    let chat = app(&state, "Chat");
+    for agent in [&hand, &chat] {
+        let clearance = json!({"memory": "compartments", "compartments": ["area:work"]});
+        let clearance: Clearance = serde_json::from_value(clearance).unwrap();
+        state
+            .store
+            .agent_clearance_set(&owner(), &agent.id, &clearance)
+            .unwrap();
+    }
+    let web = hearthloom_core::store::ContentLabel::outside("a web page", true);
+    for agent in [&hand, &chat] {
+        let first = (agent.id == hand.id).then(|| {
+            let run = run_of(&state, agent, false);
+            state
+                .store
+                .taint_agent_task(&run, "a web page", Some(&web))
+                .unwrap();
+            run
+        });
+        let id = made(add(&state, agent, "Compare the prices", "", ""));
+        if let Some(run) = first {
+            ends(&state, &run, "done", "DONE");
+            let next = run_of(&state, agent, false);
+            let read = open_one(&state, &access(agent), agent, &id).unwrap();
+            assert!(read["text"].as_str().unwrap().contains("prices"));
+            let next = state.store.agent_task(&next).unwrap().unwrap();
+            assert!(next.tainted.is_some(), "it still taints");
+        } else {
+            open_one(&state, &access(agent), agent, &id).unwrap();
+        }
+    }
+    // the same page behind another agent's words
+    let theirs = run_of(&state, &maker, false);
+    state
+        .store
+        .taint_agent_task(&theirs, "a web page", Some(&web))
+        .unwrap();
+    let why = refused(add(&state, &maker, "Compare them", "", "Hand"));
+    assert!(why.contains("can't be given this"), "{why}");
+}
+
+/// The mirror's page of this node, with one task ended there by the owner.
+fn ended_elsewhere(state: &AppState, id: &str) -> Value {
+    let page = state.store.export_operational(&state.home).unwrap();
+    let mut row = page["agent_todos"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == id)
+        .cloned()
+        .unwrap();
+    row["status"] = json!("stopped");
+    row["closed_by"] = json!("owner");
+    row["closed_at"] = json!("2026-01-01T00:00:00Z");
+    row["updated_at"] = json!("2026-01-01T00:00:00Z");
+    json!({ "agent_todos": [row] })
+}
+
+/// ENDED ON ANOTHER NODE, its work here never starts: cancelled on the
+/// runner's tick, or by the run itself; and only where its agent lives.
+#[tokio::test]
+async fn test_work_of_one_ended_elsewhere_never_starts() {
+    let (state, tmp) = state();
+    let (maker, hand) = pair(&state);
+    nothing_asks(&state);
+    let by_tick = made(add(&state, &maker, "One", "", "Hand"));
+    let by_run = made(add(&state, &maker, "Two", "", "Hand"));
+    let (tick_job, run_job) = (job(&state, &by_tick), job(&state, &by_run));
+    assert_eq!((&*tick_job.status, &*run_job.status), ("queued", "queued"));
+
+    // the owner's other node, where Hand doesn't live, leaves it alone
+    let other = super::order_tests::state_at(&tmp.path().join("other"));
+    let agents = state.store.agents_sync_export("").unwrap();
+    other.store.agents_sync_apply(&agents).unwrap();
+    let ended = ended_elsewhere(&state, &by_tick);
+    other.store.apply_operational(&other.home, &ended).unwrap();
+    assert_eq!(how(&other, &by_tick), "stopped");
+    settle(&other);
+    assert_eq!(status(&other, &tick_job.id), "queued");
+
+    state.store.apply_operational(&state.home, &ended).unwrap();
+    settle(&state);
+    assert_eq!(status(&state, &tick_job.id), "cancelled");
+    let ended = ended_elsewhere(&state, &by_run);
+    state.store.apply_operational(&state.home, &ended).unwrap();
+    run_one_for_test(state.clone(), hand, run_job.clone()).await;
+    let run = state.store.agent_task(&run_job.id).unwrap().unwrap();
+    assert_eq!(run.status, "cancelled");
+    assert_eq!(run.error.as_deref(), Some("cancelled by you"));
+}
+
+/// NEWS IS WHAT THIS NODE HEARD since the owner looked: one that ended
+/// before that on another node, and synced after, is told.
+#[tokio::test]
+async fn test_one_that_ended_elsewhere_before_the_look_is_still_told() {
+    let (state, tmp) = state();
+    let (maker, _) = pair(&state);
+    let id = made(add(&state, &maker, "A step", "", ""));
+    report(&state, &maker, &id, "done", "").unwrap();
+    let mut page = state.store.export_operational(&state.home).unwrap();
+    page["agent_todos"][0]["closed_at"] = json!("2026-01-01T00:00:00Z");
+    let here = super::order_tests::state_at(&tmp.path().join("here"));
+    super::supervision::mark_seen(&here, None).unwrap();
+    here.store.apply_operational(&here.home, &page).unwrap();
+    assert_eq!(desk(&here)["own_finished"][0]["done"], 1);
+}
+
+/// COUNTED ONCE: the runs of tasks agents made are in the line per agent,
+/// never also in what the digest says moved.
+#[tokio::test]
+async fn test_the_digest_leaves_out_the_runs_of_tasks_agents_made() {
+    let (state, _tmp) = state();
+    let (maker, hand) = pair(&state);
+    nothing_asks(&state);
+    for _ in 0..2 {
+        let id = made(add(&state, &maker, "Go on", "", "Hand"));
+        let work = job(&state, &id).id;
+        runs(&state, &work);
+        ends(&state, &work, "done", "DONE");
+    }
+    let plain = run_of(&state, &hand, false);
+    ends(&state, &plain, "done", "DONE");
+    // past the second they ended in, which the digest leaves for later
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let digest = super::supervision::digest(&state).unwrap();
+    assert_eq!(digest["counts"]["moved"], 1, "{digest}");
+    let listed = digest["moved"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["task"], json!(plain));
+    assert_eq!(desk(&state)["own_finished"][0]["done"], 2);
+}
+
+/// EVERY CANCEL settles the approval waiting on the task, whoever cancels,
+/// and says who: the owner, or the agent that took it back.
+#[tokio::test]
+async fn test_a_cancel_denies_its_approval_and_names_who_did() {
+    let (state, _tmp) = state();
+    let (maker, _) = pair(&state);
+    let ask = || {
+        let id = made(add(&state, &maker, "Go on", "", "Hand"));
+        let work = job(&state, &id).id;
+        assert_eq!(approval(&state, &work)["status"], "pending");
+        (id, work)
+    };
+    let error = |work: &str| {
+        let task = state.store.agent_task(work).unwrap().unwrap();
+        assert_eq!(task.status, "cancelled");
+        assert_eq!(approval(&state, work)["status"], "denied");
+        task.error.unwrap()
+    };
+    // any task, from the Agents page
+    let (id, work) = ask();
+    cancel(&state, &work, "human:dashboard").unwrap();
+    assert_eq!(error(&work), "cancelled by you");
+    settle(&state);
+    assert_eq!(how(&state, &id), "stopped");
+    let (id, work) = ask();
+    owner_closes(&state, &id, "stopped").unwrap();
+    assert_eq!(error(&work), "cancelled by you");
+    let (id, work) = ask();
+    report(&state, &maker, &id, "not_done", "").unwrap();
+    assert_eq!(error(&work), "withdrawn by the agent Maker");
+    let journal = state.store.journal_export(0, 10_000).unwrap();
+    let last = journal["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|e| e["entity_id"] == json!(work))
+        .unwrap();
+    assert_eq!(last["actor"], "agent:Maker");
+    // approving it later is refused, and starts nothing
+    let late = approval(&state, &work)["id"].clone();
+    let _ = decide_approval(&state, late.as_str().unwrap(), true, "human:test");
+    assert_eq!(status(&state, &work), "cancelled");
 }
