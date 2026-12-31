@@ -867,7 +867,10 @@ impl Areas {
 /// — its area, Projects and the vault, whatever is switched off
 /// (`agent_task_report_labels`): one in the vault, taken away or outside
 /// this reader's compartments shows nothing the run said, and never reads
-/// as one that isn't there. An agent's own jobs are no exception: its own
+/// as one that isn't there. A to-do's area lets its request through, never
+/// the report by itself: that takes the report's own area AND a writer
+/// cleared for no more than this reader (`run_words_label`), as its
+/// messages do. An agent's own jobs are no exception: its own
 /// report passes when its filter holds it (`with_own_reports`: a run started
 /// under the clearance it has now).
 fn job_words(
@@ -881,18 +884,18 @@ fn job_words(
         return Ok((false, false));
     }
     let report = state.store.agent_task_report_labels(&task.id)?;
+    // an agent of no memory has the areas its other kinds keep to
+    let reader = match access.live.clearance.memory {
+        MemoryLevel::None => reader_of_areas(access),
+        _ => super::clearance::resolved_for_key(
+            access.agent.as_deref().unwrap_or("key"),
+            &access.reads,
+        ),
+    };
     // None: no report was filed
-    let admitted = report.as_ref().map(|labels| {
-        // an agent of no memory has the areas its other kinds keep to
-        let reader = match access.live.clearance.memory {
-            MemoryLevel::None => reader_of_areas(access),
-            _ => super::clearance::resolved_for_key(
-                access.agent.as_deref().unwrap_or("key"),
-                &access.reads,
-            ),
-        };
-        !labels.is_empty() && flow_check(labels, &reader, Channel::Read).is_ok()
-    });
+    let admitted = report
+        .as_ref()
+        .map(|labels| !labels.is_empty() && flow_check(labels, &reader, Channel::Read).is_ok());
     let vaulted = report
         .iter()
         .flatten()
@@ -914,7 +917,15 @@ fn job_words(
     let said = admitted == Some(true)
         && access.live.sees.reaches("agents", "reports")
         && request
-        && flows(state, access, &labels)?;
+        && flows(state, access, &labels)?
+        // written by an agent cleared for no more than this reader: where a
+        // report is filed doesn't say what it quotes
+        && flow_check(
+            &[super::coordination::run_words_label(state, task)?],
+            &reader,
+            Channel::Read,
+        )
+        .is_ok();
     Ok((request, said))
 }
 
@@ -990,13 +1001,9 @@ fn jobs_of(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> 
                     ));
                     found.said.push(job.task.id.clone());
                     found.labels.extend(job.task.taint_labels.iter().cloned());
-                    let agent = job.task.agent_id.as_deref().unwrap_or("");
-                    let clearance = state.store.agent_clearance(agent).unwrap_or_default();
-                    found.labels.push(ContentLabel::agent_wrote(
-                        agent,
-                        &job.agent_name(),
-                        &clearance,
-                    ));
+                    found
+                        .labels
+                        .push(super::coordination::run_words_label(state, &job.task)?);
                 }
                 // Hearthloom's own reasons are in the first line
                 Some(_) if ["done", "failed"].contains(&job.task.status.as_str()) => {

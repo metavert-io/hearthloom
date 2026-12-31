@@ -1052,6 +1052,64 @@ async fn test_a_jobs_words_follow_its_report_as_it_is_now() {
     assert!(!out.contains("GATE-WORDS") && !out.contains("Oil"), "{out}");
 }
 
+/// A TO-DO'S AREA LETS ITS REQUEST THROUGH, NEVER THE REPORT BY ITSELF: that
+/// takes the report's own area and a writer cleared for no more than the
+/// reader when it ran, wherever the report is filed since.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_work_to_do_does_not_carry_a_wider_agents_report() {
+    let w = world();
+    let hand = w.state.store.agents().unwrap()[0].clone();
+    let (_, work) = w
+        .connect(
+            "work",
+            "compartments",
+            json!({"compartments": ["area:work"], "sees": {"agents": "reports"}}),
+        )
+        .await;
+    let given = |what: &str| {
+        let id = todo(&w.state, what, "work");
+        let give = super::handoff::Give {
+            to: &hand.id,
+            request: what,
+            ..Default::default()
+        };
+        let card = super::handoff::give(&w.state, &id, &give).unwrap();
+        let job = card["task"]["id"].as_str().unwrap().to_string();
+        run(&w.state, &job, true, "CLINIC-WORDS on tuesday. DONE");
+        job
+    };
+    let clear = |clearance: Clearance| {
+        w.state
+            .store
+            .agent_clearance_set(&owner(), &hand.id, &clearance)
+            .unwrap();
+    };
+    clear(Clearance::all());
+    let wide = given("Plan the fern week");
+    let out = w.fetch(&work, &wide).await;
+    assert!(out.contains("Plan the fern week"), "the owner's: {out}");
+    assert!(!out.contains("CLINIC-WORDS"), "{out}");
+    // filed under work, it still quotes what its writer could read
+    w.file_report(&wide, "work");
+    let out = w.fetch(&work, &wide).await;
+    assert!(!out.contains("CLINIC-WORDS"), "{out}");
+    // the writer narrowed since: what it could read then isn't known
+    clear(
+        Clearance::check(&json!({"memory": "compartments", "compartments": ["area:work"]}))
+            .unwrap(),
+    );
+    let out = w.fetch(&work, &wide).await;
+    assert!(!out.contains("CLINIC-WORDS"), "{out}");
+    // a run of one cleared for work alone: until its report is filed elsewhere
+    let narrow = given("Plan the moss week");
+    let out = w.fetch(&work, &narrow).await;
+    assert!(out.contains("CLINIC-WORDS"), "{out}");
+    w.file_report(&narrow, "health");
+    let out = w.fetch(&work, &narrow).await;
+    assert!(out.contains("Plan the moss week"), "{out}");
+    assert!(!out.contains("CLINIC-WORDS"), "{out}");
+}
+
 /// AN AGENT'S OWN JOBS ARE NO EXCEPTION: its own report is held to the
 /// vault, the switch and the clearance it has now, as its memories are.
 #[tokio::test(flavor = "multi_thread")]

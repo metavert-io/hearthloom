@@ -40,9 +40,9 @@
 use anyhow::{anyhow, Result};
 use hearthloom_core::store::{
     board_check, decide, flow_check, Actor, AgentRow, AgentTaskRow, BoardEntryRow, BoardRow,
-    Channel, ContentLabel, Decision, EntryView, MemoryLevel, MessageRow, NewBoardEntry, NewMessage,
-    ResolvedClearance, BOARD_PAGE, BOARD_WORDS, ENTRY_CHARS, MESSAGE_CHARS, MESSAGE_KEEP_DAYS,
-    OWNER_WRITER, TALK_OWNER,
+    Channel, Clearance, ContentLabel, Decision, EntryView, MemoryLevel, MessageRow, NewBoardEntry,
+    NewMessage, ResolvedClearance, BOARD_PAGE, BOARD_WORDS, ENTRY_CHARS, MESSAGE_CHARS,
+    MESSAGE_KEEP_DAYS, OWNER_WRITER, TALK_OWNER,
 };
 use serde_json::{json, Value};
 
@@ -498,9 +498,39 @@ pub(super) fn carry_boards(
 /// cleared for them all takes its words. So does one they were turned off
 /// for since — what it read before isn't recorded.
 pub(super) fn words_label(state: &AppState, agent: &AgentRow) -> Result<ContentLabel> {
-    let mut clearance = state.store.agent_clearance(&agent.id)?;
+    let clearance = wrote_under(state, &agent.id, state.store.agent_clearance(&agent.id)?)?;
+    let mut label = ContentLabel::agent_wrote(&agent.id, &agent.name, &clearance);
+    if !state
+        .store
+        .agent_runs_under_its_clearance(&agent.id)
+        .unwrap_or(false)
+    {
+        under_another(&mut label, &agent.name);
+    }
+    Ok(label)
+}
+
+/// WHAT ONE RUN'S WORDS CARRY, read later (its result, its error): as
+/// `words_label`, under the clearance that run STARTED under. Changed since:
+/// not known, which no compartment-limited reader takes.
+pub(super) fn run_words_label(state: &AppState, task: &AgentTaskRow) -> Result<ContentLabel> {
+    let id = task.agent_id.as_deref().unwrap_or("");
+    let name = state.store.agent(id)?.map(|a| a.name).unwrap_or_default();
+    let under = state.store.agent_task_clearance_unchanged(&task.id)?;
+    let known = under.is_some();
+    let clearance = wrote_under(state, id, under.unwrap_or_else(Clearance::nothing))?;
+    let mut label = ContentLabel::agent_wrote(id, &name, &clearance);
+    if !known {
+        under_another(&mut label, &name);
+    }
+    Ok(label)
+}
+
+/// The clearance an agent's words are taken to be written under: its own, or
+/// for one of no memory the areas its other kinds keep to (`words_label`).
+fn wrote_under(state: &AppState, agent: &str, mut clearance: Clearance) -> Result<Clearance> {
     if clearance.memory == MemoryLevel::None {
-        let sees = state.store.agent_sees(&agent.id)?;
+        let sees = state.store.agent_sees(agent)?;
         if ["notes", "tasks", "agents", "origin"]
             .iter()
             .any(|kind| sees.decided(kind))
@@ -509,24 +539,20 @@ pub(super) fn words_label(state: &AppState, agent: &AgentRow) -> Result<ContentL
             clearance.compartments = hearthloom_core::store::areas_but_health();
         }
     }
-    let mut label = ContentLabel::agent_wrote(&agent.id, &agent.name, &clearance);
-    if !state
-        .store
-        .agent_runs_under_its_clearance(&agent.id)
-        .unwrap_or(false)
-    {
-        label.written_under = None;
-        label.what = Some(
-            format!(
-                "what the agent {} wrote in a task started under another clearance",
-                hearthloom_core::one_line(&agent.name)
-            )
-            .chars()
-            .take(160)
-            .collect(),
-        );
-    }
-    Ok(label)
+    Ok(clearance)
+}
+
+fn under_another(label: &mut ContentLabel, name: &str) {
+    label.written_under = None;
+    label.what = Some(
+        format!(
+            "what the agent {} wrote in a task started under another clearance",
+            hearthloom_core::one_line(name)
+        )
+        .chars()
+        .take(160)
+        .collect(),
+    );
 }
 
 /// THE DECISION on one write (class `communicate` or `write_record`):
