@@ -19,6 +19,10 @@ pin release tags, never a branch.
   task list --agents-own`, `show`, `take-back`, `done` and `dismiss`. Schema
   v86: `agent_todos`.
 
+### Fixed
+- Cancelling an agent task also settles the approval that was waiting for it,
+  so it no longer stays under "Needs your decision".
+
 ## 0.5.105 — 2026-12-31
 
 ### Added

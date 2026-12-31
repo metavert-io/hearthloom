@@ -49,8 +49,8 @@ fn days_ago(days: i64) -> String {
         .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-fn listed(state: &AppState) -> Result<Vec<AgentTodoRow>> {
-    state.store.agent_todos(&days_ago(LOOK_BACK_DAYS), 1000)
+fn listed(state: &AppState, since: &str) -> Result<Vec<AgentTodoRow>> {
+    state.store.agent_todos(since, 1000)
 }
 
 fn by_agent(agent: &AgentRow) -> Actor {
@@ -313,13 +313,44 @@ fn stands(state: &AppState, t: &AgentTodoRow) -> Result<Value> {
 
 /* ————— an agent's side ————— */
 
+/// Do all the runs this agent has going come of the vault (and is there one)?
+/// Only then does it see a task that does.
+fn in_the_vault(state: &AppState, agent_id: &str) -> Result<bool> {
+    let running = state.store.running_agent_tasks(agent_id)?;
+    for id in &running {
+        if !state.store.agent_task(id)?.is_some_and(|t| t.sensitive) {
+            return Ok(false);
+        }
+    }
+    Ok(!running.is_empty())
+}
+
+/// MAY THIS AGENT SEE THIS ONE AT ALL? Its maker, and the agent it is for:
+/// that one only once the owner (or its rules) let the work go to it, as a
+/// held message is read only once it is sent. `of_vault`: `in_the_vault` for
+/// this agent.
+fn seen_by(state: &AppState, t: &AgentTodoRow, agent_id: &str, of_vault: bool) -> Result<bool> {
+    if t.sensitive && !of_vault {
+        return Ok(false);
+    }
+    if t.creator == agent_id {
+        return Ok(true);
+    }
+    Ok(t.assignee == agent_id
+        && job_of(state, t)?
+            .is_some_and(|j| matches!(j.status.as_str(), "queued" | "running" | "done")))
+}
+
 /// The open ones this agent made or was given, and how those it gave others
 /// ended lately. Never their words (`open_one`).
 pub fn list_for(state: &AppState, agent_id: &str) -> Result<Vec<Value>> {
     let mut out = Vec::new();
-    for t in listed(state)? {
+    let of_vault = in_the_vault(state, agent_id)?;
+    for t in listed(state, &days_ago(LOOK_BACK_DAYS))? {
         let made = t.creator == agent_id;
-        if !(made || t.assignee == agent_id) || (t.status != "open" && (!made || is_note(&t))) {
+        if !seen_by(state, &t, agent_id, of_vault)?
+            || (t.status != "open" && (!made || is_note(&t)))
+        {
             continue;
         }
         let you = |id: &str, name: &str| if id == agent_id { "you" } else { name }.to_string();
@@ -333,11 +364,11 @@ pub fn list_for(state: &AppState, agent_id: &str) -> Result<Vec<Value>> {
 }
 
 fn mine(state: &AppState, agent: &AgentRow, id: &str) -> Result<AgentTodoRow> {
-    state
-        .store
-        .agent_todo(id)?
-        .filter(|t| t.status == "open" && (t.creator == agent.id || t.assignee == agent.id))
-        .ok_or_else(|| anyhow!("no open task {id} is yours (list shows those that are)"))
+    let of_vault = in_the_vault(state, &agent.id)?;
+    match state.store.agent_todo(id)? {
+        Some(t) if t.status == "open" && seen_by(state, &t, &agent.id, of_vault)? => Ok(t),
+        _ => bail!("no open task {id} is yours (list shows those that are)"),
+    }
 }
 
 /// Read one: checked against what this key reads now, and tainting the
@@ -345,8 +376,19 @@ fn mine(state: &AppState, agent: &AgentRow, id: &str) -> Result<AgentTodoRow> {
 pub fn open_one(state: &AppState, access: &KeyAccess, agent: &AgentRow, id: &str) -> Result<Value> {
     let t = mine(state, agent, id)?;
     let reader = coordination::reader_for(state, &agent.id, &access.reads)?;
-    let labels = coordination::readable(state, &reader, &t.labels, Channel::Read)
+    // its own note comes back to it: that it drew on outside text of no known
+    // area (a web page) taints the reader, below, and refuses nothing. All
+    // else it carries is checked as for any reader
+    let (own_outside, checked): (Vec<_>, Vec<_>) = t.labels.iter().cloned().partition(|l| {
+        is_note(&t)
+            && l.outside
+            && l.area.is_none()
+            && (l.locked || t.sensitive)
+            && !matches!(l.kind.as_str(), AGENT_WORDS | BOARD_WORDS)
+    });
+    let mut labels = coordination::readable(state, &reader, &checked, Channel::Read)
         .map_err(|why| anyhow!("this task can't reach you now: {why}"))?;
+    labels.extend(own_outside);
     let running = state.store.running_agent_tasks(&agent.id)?;
     let own = format!("agent:{}", agent.id);
     let boards: Vec<ContentLabel> = labels
@@ -378,6 +420,15 @@ pub fn report(
         bail!("{} is stopped", agent.name);
     }
     let t = mine(state, agent, id)?;
+    // decided here, not at the harness's prompt too, as `add` is: a policy of
+    // never refuses it, and nothing else is asked (it starts nothing)
+    let (tainted, _, carried) = coordination::writer_taint(state, &agent.id);
+    let class = coordination::BOARD_WRITE_CLASS;
+    if let ("refused", why) =
+        coordination::decide_write(state, agent, class, tainted.as_deref(), "live")
+    {
+        bail!("{}", why.unwrap_or_else(|| "your policy says no".into()));
+    }
     let actor = by_agent(agent);
     let given_to_me = t.assignee == agent.id;
     if mode == "start" {
@@ -395,26 +446,31 @@ pub fn report(
     if !given_to_me && running {
         bail!("{} is working on it", t.assignee_name);
     }
-    // its maker taking back what it asked for is not work that failed
+    // whom it is for says how it went; its maker can only take it back
     let how = match mode {
+        _ if !given_to_me => "stopped",
         "done" => "done",
-        _ if given_to_me => "not_done",
-        _ => "stopped",
+        _ => "not_done",
     };
-    let (_, _, carried) = coordination::writer_taint(state, &agent.id);
+    // said in a run born of the vault, it stays there
+    let mut of_vault = false;
+    for run in state.store.running_agent_tasks(&agent.id)? {
+        of_vault |= state.store.agent_task(&run)?.is_none_or(|t| t.sensitive);
+    }
     let mut labels = vec![coordination::words_label(state, agent)?];
     labels.extend(carried);
     let result = unseen::for_model(result);
-    let closed =
-        state
-            .store
-            .agent_todo_close(&actor, id, how, &agent.id, Some((&result, &labels)))?;
+    let closed = state.store.agent_todo_close(
+        &actor,
+        id,
+        how,
+        &agent.id,
+        Some((&result, &labels, of_vault)),
+    )?;
     if !closed {
         bail!("it has already ended");
     }
-    if !running {
-        drop_job(state, &t)?;
-    }
+    stop_ended(state, t.job.as_deref());
     crate::bus::touch(state, "operational.changed");
     Ok(json!({"id": id, "state": how}))
 }
@@ -426,14 +482,38 @@ fn job_of(state: &AppState, t: &AgentTodoRow) -> Result<Option<AgentTaskRow>> {
     }
 }
 
-/// End the agent task of one that ended, if it hasn't.
-fn drop_job(state: &AppState, t: &AgentTodoRow) -> Result<()> {
-    if let Some(job) = job_of(state, t)? {
-        if matches!(job.status.as_str(), "proposed" | "queued" | "running") {
-            super::cancel(state, &job.id, "human:dashboard")?;
+/// WHAT ENDED IS NOT WORKED ON: cancel the agent task (`job`, or every one)
+/// of each that ended, with the approval waiting on it, as whoever ended it.
+/// Tried again on the runner's tick and before a run, since the end can come
+/// from another node, ahead of the agent task itself; the tick (no `job`)
+/// leaves another node's agents to that node, whose run this one may not
+/// have heard of yet. Returns how many.
+pub fn stop_ended(state: &AppState, job: Option<&str>) -> usize {
+    let ended = match state.store.agent_todos_ended_with_work(job) {
+        Ok(ended) => ended,
+        Err(err) => {
+            tracing::warn!("agents' tasks that ended couldn't be read: {err:#}");
+            return 0;
+        }
+    };
+    let mut stopped = 0;
+    for t in ended {
+        if job.is_none() && !super::hosted_here(state, &t.assignee) {
+            continue;
+        }
+        let by = match t.closed_by.as_deref() {
+            Some(TODO_OWNER) => "human:dashboard".to_string(),
+            Some(id) if id == t.creator => format!("agent:{}", t.creator_name),
+            Some(id) if id == t.assignee => format!("agent:{}", t.assignee_name),
+            _ => "system:handoff".to_string(),
+        };
+        match super::cancel(state, t.job.as_deref().unwrap_or(""), &by) {
+            Ok(_) => stopped += 1,
+            // it ended by itself in between
+            Err(err) => tracing::debug!("an agent's task that ended had no work left: {err:#}"),
         }
     }
-    Ok(())
+    stopped
 }
 
 /* ————— the owner's side ————— */
@@ -467,12 +547,12 @@ pub struct Own {
 }
 
 pub fn view(state: &AppState, threads: &mut HashMap<String, Vec<Value>>) -> Result<Own> {
-    let todos = listed(state)?;
+    let since = super::supervision::last_looked_at(state);
+    let todos = listed(state, &days_ago(LOOK_BACK_DAYS).min(since.clone()))?;
     let mut own = Own {
         jobs: todos.iter().filter_map(|t| t.job.clone()).collect(),
         ..Default::default()
     };
-    let since = super::supervision::last_looked_at(state);
     let mut lines: Vec<(String, Value)> = Vec::new();
     for (t, ok) in todos.iter().zip(shown(state, &todos)) {
         let steps = t.job.as_ref().and_then(|j| threads.remove(j));
@@ -493,7 +573,9 @@ pub fn view(state: &AppState, threads: &mut HashMap<String, Vec<Value>>) -> Resu
             continue;
         }
         own.ended.push(row);
-        let ended = t.closed_at.as_deref().unwrap_or("");
+        // as this node saw it: one that ended elsewhere before the owner
+        // looked here, and synced after, is still news
+        let ended = t.moved_at.as_deref().unwrap_or("");
         let by_an_agent = matches!(
             t.status.as_str(),
             "done" | "not_done" | "failed" | "refused"
@@ -512,7 +594,7 @@ pub fn view(state: &AppState, threads: &mut HashMap<String, Vec<Value>>) -> Resu
                 lines.push((
                     id.clone(),
                     json!({"agent": name, "agent_id": id, "done": 0, "not_done": 0,
-                           "at": ended, "jobs": []}),
+                           "at": ended}),
                 ));
                 lines.len() - 1
             }
@@ -524,9 +606,6 @@ pub fn view(state: &AppState, threads: &mut HashMap<String, Vec<Value>>) -> Resu
             "not_done"
         };
         line[count] = json!(line[count].as_i64().unwrap_or(0) + 1);
-        if let (Some(job), Some(jobs)) = (&t.job, line["jobs"].as_array_mut()) {
-            jobs.push(json!(job));
-        }
     }
     own.finished = lines.into_iter().map(|(_, line)| line).collect();
     Ok(own)
@@ -551,7 +630,7 @@ pub fn owner_closes(state: &AppState, id: &str, how: &str) -> Result<()> {
     {
         bail!("it has already ended");
     }
-    drop_job(state, &t)?;
+    stop_ended(state, t.job.as_deref());
     crate::bus::touch(state, "operational.changed");
     Ok(())
 }
@@ -562,23 +641,16 @@ pub fn owner_takes(state: &AppState, id: &str) -> Result<String> {
     let t = owners_look(state, id)?;
     // shown only with the vault open: it stays in the vault
     let locked = super::supervision::shown_while_locked_one(state, &t.labels) && !t.sensitive;
-    owner_closes(state, id, "taken")?;
     let words = match t.done_when.as_str() {
         "" => t.words.clone(),
         when => format!("{} (done when: {when})", t.words),
     };
-    let task = state.store.add_task(
-        &Actor::new("human:dashboard"),
-        "plain",
-        &words,
-        None,
-        None,
-        "one-time",
-        if locked { "personal" } else { "private" },
-        None,
-        None,
-        &[],
-    )?;
+    let scope = if locked { "personal" } else { "private" };
+    let task = state
+        .store
+        .agent_todo_take(&Actor::new("human:dashboard"), id, &words, scope)?
+        .ok_or_else(|| anyhow!("it has already ended"))?;
+    stop_ended(state, t.job.as_deref());
     crate::bus::touch(state, "operational.changed");
     Ok(task)
 }
@@ -586,7 +658,8 @@ pub fn owner_takes(state: &AppState, id: &str) -> Result<String> {
 /* ————— upkeep ————— */
 
 /// CLOSE WHAT ENDED (the runner's tick): work between agents made on this
-/// node whose agent task is over. Returns how many.
+/// node whose agent task is over; and stop what goes on for one that ended.
+/// Returns how many.
 pub fn settle(state: &AppState) -> usize {
     let me = super::node_id(state);
     let actor = Actor::new("system:handoff");
@@ -623,6 +696,7 @@ pub fn settle(state: &AppState) -> usize {
             Err(err) => tracing::warn!("an agent's task that ended wasn't closed: {err:#}"),
         }
     }
+    closed += stop_ended(state, None);
     if closed > 0 {
         crate::bus::touch(state, "operational.changed");
     }
