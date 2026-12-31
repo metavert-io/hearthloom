@@ -33,6 +33,8 @@ const APP: &str = "app_token";
 /// The most characters one block holds is 3,000.
 const BLOCK_CHARS: usize = 2900;
 const TIMEOUT: Duration = Duration::from_secs(20);
+/// Pages read before giving up on a list that doesn't end.
+const MOST_PAGES: usize = 20;
 /// A socket that says nothing at all this long is dead: Slack pings.
 const SILENCE: Duration = Duration::from_secs(120);
 
@@ -128,6 +130,13 @@ fn fault_of(code: &str) -> Fault {
         }
         _ => Fault::Message(format!("Slack refused it ({code})")),
     }
+}
+
+/// Where the next page begins. Empty: there is none (Slack's own test; the
+/// size of a page says nothing).
+fn next_of(body: &Value) -> String {
+    let next = &body["response_metadata"]["next_cursor"];
+    next.as_str().unwrap_or("").to_string()
 }
 
 /// `&`, `<` and `>` are what Slack's markup is made of.
@@ -485,24 +494,26 @@ impl Slack {
                 people: Vec::new(),
             });
         }
-        // one page is enough: two are allowed
-        let body = self
-            .read(
-                "conversations.members",
-                token,
-                json!({"channel": place, "limit": 100}),
-            )
-            .await?;
-        Ok(Audience {
-            name,
-            private,
-            people: body["members"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|m| m.as_str().map(String::from))
-                .collect(),
-        })
+        // to the end: a page can be short, or empty, with more to come
+        let mut people = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..MOST_PAGES {
+            let args = json!({"channel": place, "limit": 200, "cursor": cursor});
+            let body = self.read("conversations.members", token, args).await?;
+            let page = body["members"].as_array().into_iter().flatten();
+            people.extend(page.filter_map(|m| m.as_str().map(String::from)));
+            cursor = next_of(&body);
+            if cursor.is_empty() {
+                return Ok(Audience {
+                    name,
+                    private,
+                    people,
+                });
+            }
+        }
+        Err(Fault::Place(format!(
+            "Slack didn't say to the end who is in {name}"
+        )))
     }
 
     async fn places_of(&self, token: &str) -> Result<Vec<Place>, Fault> {
@@ -525,10 +536,7 @@ impl Slack {
                     });
                 }
             }
-            cursor = body["response_metadata"]["next_cursor"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
+            cursor = next_of(&body);
             if cursor.is_empty() {
                 break;
             }
@@ -536,8 +544,9 @@ impl Slack {
         Ok(out)
     }
 
-    /// Is the message with this key there already? Only its own thread, or
-    /// the last minutes of the place, are looked through.
+    /// Is the message with this key there already? Its own thread, or the
+    /// place, is looked through from `since` on, to the end: what wasn't
+    /// looked at isn't said to be missing.
     async fn look_for(
         &self,
         token: &str,
@@ -547,8 +556,8 @@ impl Slack {
         since: i64,
     ) -> Result<Option<Receipt>, Fault> {
         let mut cursor = String::new();
-        for _ in 0..5 {
-            let mut args = json!({"channel": place, "oldest": since.to_string(), "limit": 100,
+        for _ in 0..MOST_PAGES {
+            let mut args = json!({"channel": place, "oldest": since.to_string(), "limit": 200,
                 "include_all_metadata": true, "cursor": cursor});
             let method = match root {
                 Some(root) => {
@@ -571,15 +580,14 @@ impl Slack {
                     }));
                 }
             }
-            cursor = body["response_metadata"]["next_cursor"]
-                .as_str()
-                .unwrap_or("")
-                .to_string();
+            cursor = next_of(&body);
             if cursor.is_empty() {
-                break;
+                return Ok(None);
             }
         }
-        Ok(None)
+        Err(Fault::Message(
+            "there is too much in Slack to look for it".into(),
+        ))
     }
 }
 

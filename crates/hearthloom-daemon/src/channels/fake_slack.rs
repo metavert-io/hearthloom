@@ -65,6 +65,11 @@ pub struct World {
     sockets: BTreeMap<usize, UnboundedSender<Value>>,
     /// The tokens are refused.
     pub revoked: bool,
+    /// Methods it refuses, each with its error.
+    pub refuses: BTreeMap<String, String>,
+    /// The most a page holds, whatever limit is asked (0: Slack's own most).
+    /// Slack says a page can be shorter than asked with more to come.
+    pub page: usize,
     clock: u64,
     events: u64,
 }
@@ -191,6 +196,35 @@ fn error(code: &str) -> Response {
     Json(json!({"ok": false, "error": code})).into_response()
 }
 
+/// One page of a list, and where the next begins ("" at the end).
+fn paged(key: &str, all: Vec<Value>, args: &Value, most: usize) -> Response {
+    // a form's numbers are text
+    let number = |k: &str| {
+        let text = args[k].as_str().map(String::from);
+        text.unwrap_or_else(|| args[k].to_string())
+            .parse::<usize>()
+            .ok()
+    };
+    let limit = number("limit").unwrap_or(100).clamp(1, 1000);
+    let limit = if most == 0 { limit } else { limit.min(most) };
+    let cursor = args["cursor"].as_str().unwrap_or("");
+    let Some(from) = (match cursor {
+        "" => Some(0),
+        c => c.strip_prefix("next:").and_then(|n| n.parse().ok()),
+    }) else {
+        return error("invalid_cursor");
+    };
+    let end = (from + limit).min(all.len());
+    let next = match end < all.len() {
+        true => format!("next:{end}"),
+        false => String::new(),
+    };
+    let page = all.get(from..end).unwrap_or_default();
+    Json(json!({"ok": true, key: page, "has_more": !next.is_empty(),
+        "response_metadata": {"next_cursor": next}}))
+    .into_response()
+}
+
 async fn method(
     State(fake): State<Fake>,
     Path(method): Path<String>,
@@ -225,6 +259,9 @@ async fn method(
     if w.revoked {
         return error("token_revoked");
     }
+    if let Some(code) = w.refuses.get(&method) {
+        return error(code);
+    }
     let channel = arg("channel");
     match method.as_str() {
         "auth.test" => {
@@ -244,7 +281,10 @@ async fn method(
             Json(json!({"ok": true, "channel": c})).into_response()
         }
         "conversations.members" => match w.channels.get(&channel) {
-            Some((_, members)) => Json(json!({"ok": true, "members": members})).into_response(),
+            Some((_, members)) => {
+                let all = members.iter().map(|m| json!(m)).collect();
+                paged("members", all, &args, w.page)
+            }
             None => error("channel_not_found"),
         },
         "conversations.list" => {
@@ -253,23 +293,41 @@ async fn method(
                 .iter()
                 .map(|(id, (name, _))| json!({"id": id, "name": name, "is_private": true}))
                 .collect();
-            Json(json!({"ok": true, "channels": list})).into_response()
+            paged("channels", list, &args, w.page)
         }
         "conversations.history" | "conversations.replies" => {
+            if channel != DM && !w.channels.contains_key(&channel) {
+                return error("channel_not_found");
+            }
             let root = arg("ts");
-            let list: Vec<&Value> = w
-                .posts
-                .iter()
-                .filter(|p| p["channel"] == channel.as_str())
-                .filter(|p| {
-                    if method == "conversations.history" {
-                        p["thread_ts"].is_null() || p["reply_broadcast"] == true
-                    } else {
-                        p["ts"] == root.as_str() || p["thread_ts"] == root.as_str()
-                    }
-                })
-                .collect();
-            Json(json!({"ok": true, "messages": list})).into_response()
+            let time = |ts: &str| ts.parse::<f64>().unwrap_or(0.0);
+            // only messages after `oldest`; without it, all
+            let oldest = time(&arg("oldest"));
+            let after = |p: &Value| time(p["ts"].as_str().unwrap_or("")) > oldest;
+            let there = w.posts.iter().filter(|p| p["channel"] == channel.as_str());
+            let list: Vec<Value> = if method == "conversations.history" {
+                // the newest first; a reply only when it was shown there too
+                there
+                    .rev()
+                    .filter(|p| p["thread_ts"].is_null() || p["reply_broadcast"] == true)
+                    .filter(|p| after(p))
+                    .cloned()
+                    .collect()
+            } else {
+                let thread: Vec<Value> = there
+                    .filter(|p| p["ts"] == root.as_str() || p["thread_ts"] == root.as_str())
+                    .cloned()
+                    .collect();
+                if !thread.iter().any(|p| p["ts"] == root.as_str()) {
+                    return error("thread_not_found");
+                }
+                // its first message always, then what is newer
+                let first = |p: &Value| p["ts"] == root.as_str();
+                let mut thread = thread;
+                thread.retain(|p| first(p) || after(p));
+                thread
+            };
+            paged("messages", list, &args, w.page)
         }
         "chat.postMessage" => {
             let fail = w.fails.pop_front();
@@ -291,7 +349,7 @@ async fn method(
                 return error("channel_not_found");
             }
             w.clock += 1;
-            let ts = format!("1700000000.{:06}", w.clock);
+            let ts = format!("{}.{:06}", now(), w.clock);
             let mut kept = args.clone();
             kept["ts"] = json!(ts);
             w.posts.push(kept);
@@ -303,6 +361,10 @@ async fn method(
         }
         _ => error("unknown_method"),
     }
+}
+
+fn now() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs())
 }
 
 /// What it holds.

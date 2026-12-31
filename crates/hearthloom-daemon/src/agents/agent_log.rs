@@ -49,7 +49,8 @@ pub enum Viewer<'a> {
     Reader(&'a KeyAccess),
     /// A messaging channel of the owner's (`channels/`), by what they cleared
     /// it for: a reader that is also told of a line whose words it may not
-    /// have, unless the line is put away.
+    /// have, unless the line is put away, or can still turn out to be (its
+    /// run ended, and the report isn't here yet).
     Channel(&'a KeyAccess),
 }
 
@@ -77,6 +78,7 @@ pub fn shown(state: &AppState, viewer: Viewer, rows: &[AgentLogRow]) -> Result<V
         .zip(standing)
         .map(|(row, stands)| {
             let (about, text) = match &reader {
+                _ if told && !stands.settled => return Ok(None),
                 None if open || stands.owner => (true, true),
                 Some(reader) if stands.others => reader.may_read(row, &stands.labels)?,
                 Some(_) if told && stands.owner => (false, false),

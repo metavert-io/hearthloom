@@ -30,7 +30,7 @@ mod slack;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -45,6 +45,7 @@ use hearthloom_core::store::{
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
 
+use crate::agents::agent_log;
 use crate::AppState;
 
 pub use deliver::run_loop;
@@ -281,6 +282,12 @@ pub(crate) struct Runtime {
     audience: Mutex<HashMap<(String, String), Instant>>,
     /// Channels nothing is sent to until then.
     hold: Mutex<HashMap<String, Instant>>,
+    /// Places of one, the rest of it going on.
+    apart: Mutex<HashMap<(String, String), Instant>>,
+    /// Held while this node's tokens and what the channel says of its host
+    /// are changed, or compared: a clean-up in between would delete the
+    /// tokens just entered.
+    turn: Mutex<()>,
     wake: Notify,
 }
 
@@ -293,6 +300,8 @@ impl Runtime {
             pairing: Default::default(),
             audience: Default::default(),
             hold: Default::default(),
+            apart: Default::default(),
+            turn: Default::default(),
             wake: Notify::new(),
         }
     }
@@ -311,6 +320,7 @@ impl Runtime {
     /// Something changed: look again, now.
     fn poke(&self, id: &str) {
         self.hold.lock().unwrap().remove(id);
+        self.apart.lock().unwrap().retain(|(c, _), _| c != id);
         self.audience.lock().unwrap().retain(|(c, _), _| c != id);
         self.wake.notify_one();
     }
@@ -328,6 +338,22 @@ impl Runtime {
             .lock()
             .unwrap()
             .insert(id.into(), Instant::now() + time);
+    }
+
+    /// One place waits; what goes elsewhere doesn't.
+    fn hold_place(&self, id: &str, place: &str, time: Duration) {
+        let until = Instant::now() + time;
+        let mut all = self.apart.lock().unwrap();
+        all.insert((id.into(), place.into()), until);
+    }
+
+    fn held_places(&self, id: &str) -> HashSet<String> {
+        let mut all = self.apart.lock().unwrap();
+        all.retain(|_, until| *until > Instant::now());
+        all.keys()
+            .filter(|(c, _)| c == id)
+            .map(|(_, place)| place.clone())
+            .collect()
     }
 }
 
@@ -404,9 +430,16 @@ fn tokens_of(state: &AppState, id: &str) -> Option<Tokens> {
     Some(tokens)
 }
 
-/// Forget them: in memory, on disk, and whatever listens with them.
+/// Forget the tokens of a channel this node doesn't send for (any more): in
+/// memory, on disk, and whatever listens with them.
 fn forget_tokens(state: &AppState, id: &str) -> Result<()> {
     let rt = runtime(state);
+    let _turn = rt.turn.lock().unwrap();
+    // as it is now: it may have been connected here since the caller looked
+    let me = here(state);
+    if (state.store.channel(id)?).is_some_and(|c| c.host == me && !c.closed) {
+        return Ok(());
+    }
     rt.pairing.lock().unwrap().remove(id);
     rt.tokens.lock().unwrap().remove(id);
     rt.poke(id);
@@ -480,6 +513,7 @@ pub async fn connect(state: &AppState, id: &str, given: &Value, take_over: bool)
     let st = state.clone();
     let (id, name) = (id.to_string(), crate::agents::node_name(state));
     tokio::task::spawn_blocking(move || -> Result<()> {
+        let _turn = rt.turn.lock().unwrap();
         save_tokens(&st, &id, &tokens)?;
         rt.pairing.lock().unwrap().remove(&id);
         let now = hearthloom_core::time::now_utc();
@@ -766,6 +800,10 @@ fn quiet_until(
 /// `clearance` {memory, compartments} · `senders` "all" | [agent ids] ·
 /// `place` a place's id, or "dm" · `places` {agent id: place's id | null} ·
 /// `quiet` {from, to, tz} | null.
+///
+/// The provider is asked only about a place that is new: one held already is
+/// looked at before each message, so a place that went wrong, or a provider
+/// out of reach, never keeps the owner from showing less.
 pub async fn settings(state: &AppState, id: &str, given: &Value) -> Result<()> {
     let (_, adapter, channel) = known(state, id)?;
     let fields = given
@@ -835,17 +873,26 @@ pub async fn settings(state: &AppState, id: &str, given: &Value) -> Result<()> {
             .person
             .as_deref()
             .ok_or_else(|| anyhow!("pair it first"))?;
-        let tokens = need_tokens(state, adapter.name(), id)?;
         for (of, place) in moves {
+            let held = match &of {
+                Some(agent) => channel.places.get(agent),
+                None => Some(&channel.place),
+            };
+            let place = place.map(|p| if p == "dm" { channel.dm.clone() } else { p });
+            if place.as_deref() == held.map(|p| p.id.as_str()) {
+                continue;
+            }
             let Some(place) = place else {
                 to.push((of, None));
                 continue;
             };
-            let place = if place == "dm" {
-                channel.dm.clone()
-            } else {
-                place
-            };
+            // theirs alone since pairing
+            if place == channel.dm {
+                let name = "direct messages".into();
+                to.push((of, Some(ChannelPlace { id: place, name })));
+                continue;
+            }
+            let tokens = need_tokens(state, adapter.name(), id)?;
             let audience = adapter
                 .audience(&tokens, &place)
                 .await
@@ -989,7 +1036,7 @@ pub async fn test(state: &AppState, id: &str, agent: Option<&str>) -> Result<Val
         .map_err(|f| anyhow!("{}", f.why()))?;
     state
         .store
-        .channel_problem(id, &here(state), None)
+        .channel_works(id, &here(state), &place.id)
         .context("noting that it works")?;
     rt.poke(id);
     Ok(json!({"sent": true, "place": audience.name}))
@@ -1008,7 +1055,9 @@ fn delivery_of(name: &str, row: &OutboxRow, channel: Option<&MessagingChannel>) 
         {
             return Some(format!("quiet hours until {}", until.format("%H:%M")));
         }
-        c.problem.as_ref().map(|p| p.why.clone())
+        let place = &c.place_of(&row.agent).id;
+        let problem = c.problem.as_ref().filter(|p| p.holds(place));
+        problem.map(|p| p.why.clone())
     };
     let (state, label, why) = match row.state.as_str() {
         "sent" => ("sent", format!("Sent to {name}"), None),
@@ -1066,9 +1115,35 @@ pub fn deliveries(
     Ok(out)
 }
 
+/// (waiting, failed in the last day): THE count, of the lines the channel may
+/// be told of now. A line of the vault, or one that can still turn out to be,
+/// is in neither, the owner's vault open or shut.
+fn counts(state: &AppState, c: &MessagingChannel) -> Result<(usize, usize)> {
+    let mut failed = Vec::new();
+    let mut lines = Vec::new();
+    for row in state.store.outbox_open(&c.id)? {
+        let ended = row.state == "failed";
+        if !ended && !c.senders.include(&row.agent) {
+            continue;
+        }
+        if let Some(line) = state.store.agent_log_entry(&row.line)? {
+            failed.push(ended);
+            lines.push(line);
+        }
+    }
+    let access = crate::agents::clearance::access_for_channel(state, &c.id, &c.clearance);
+    let told = agent_log::shown(state, agent_log::Viewer::Channel(&access), &lines)?;
+    let of = |which: bool| {
+        let both = failed.iter().zip(&told);
+        both.filter(|(f, t)| **f == which && t.is_some()).count()
+    };
+    Ok((of(false), of(true)))
+}
+
 fn channel_view(state: &AppState, rt: &Runtime, c: &MessagingChannel, open: bool) -> Result<Value> {
     let mine = c.host == here(state);
-    let (waiting, failed, last_sent) = state.store.outbox_counts(&c.id)?;
+    let (waiting, failed) = counts(state, c)?;
+    let last_sent = state.store.outbox_last_sent(&c.id)?;
     let tokens = !mine || tokens_of(state, &c.id).is_some();
     let quiet_now = c
         .quiet
@@ -1102,6 +1177,16 @@ fn channel_view(state: &AppState, rt: &Runtime, c: &MessagingChannel, open: bool
         MemoryLevel::Compartments if !open => "only what you chose".into(),
         MemoryLevel::Compartments => format!("only {}", c.clearance.compartments.join(", ")),
     };
+    // about one place, while the channel's own goes on
+    let only = c.problem.as_ref().filter(|p| !p.holds(&c.place.id));
+    let only = only.map(|p| {
+        let named = c.places.values().find(|at| p.holds(&at.id));
+        named.map_or("another place", |at| &at.name)
+    });
+    let problem = c
+        .problem
+        .as_ref()
+        .map(|p| json!({"why": p.why, "at": p.at, "only": only}));
     Ok(json!({
         "id": c.id, "status": status, "mine": mine,
         "host": {"id": c.host, "name": c.host_name, "last_seen": last_seen},
@@ -1113,7 +1198,7 @@ fn channel_view(state: &AppState, rt: &Runtime, c: &MessagingChannel, open: bool
         "compartments": open.then_some(&c.clearance.compartments),
         "reads": reads,
         "senders": c.senders, "quiet": c.quiet, "quiet_until": quiet_now,
-        "problem": c.problem, "pairing": pairing,
+        "problem": problem, "pairing": pairing,
         "waiting": waiting, "failed_today": failed, "last_sent": last_sent,
         "gives_up_after_hours": CHANNEL_WAIT_HOURS,
     }))

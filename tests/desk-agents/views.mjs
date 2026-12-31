@@ -10,7 +10,7 @@ const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
 const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
 const sees = new Function(`${source("sees.js")}\nreturn {anySees, changedSees, endsItsKey, seesSection, seesSwitches, setSees, wireSees};`)();
 const told = new Function(`${source("messages.js")}\nreturn {commsSection, logRow, logSection, newestLine, wireComms, wireLog};`)();
-const channels = new Function(`${source("channels.js")}\nreturn {channelCard, chosenIn};`)();
+const channels = new Function(`${source("channels.js")}\nreturn {channelCard, chosenIn, zoneOf};`)();
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
 const context = { ...summaries, seesSection: sees.seesSection, wireSees() {},
@@ -385,7 +385,22 @@ assert.deepEqual([saved.sent.length, saved.said], [0, "Nothing changed."]);
   assert.match(three, /Nothing from your vault is ever sent/);
   assert.doesNotMatch(card({ ...paired, last_sent: "2026-05-01T08:12:00Z" }), /3\. /);
   assert.match(card({ ...paired, problem: { why: "1 other person is in #x" } }), /Not sending: 1 other person/);
+  const partly = card({ ...paired, problem: { why: "1 other person is in #x", only: "#x <i>" } });
+  assert.match(partly, /Partly on<[^]*To your direct messages[^]*Not sending to #x &lt;i&gt;: 1 other person/, "one place, the rest going on");
   assert.match(card({ ...paired, status: "paused" }), /data-do="resume"/);
+  // quiet hours keep the zone they were saved in, and say it; only changed hours are in this browser's
+  const quiet = card({ ...paired, quiet: { from: "22:00", to: "07:00", tz: "Europe/Paris" } });
+  assert.match(quiet, /data-from="22:00" data-to="07:00" data-tz="Europe\/Paris"[^]*Europe\/Paris time/);
+  const hoursForm = (dataset, from, to) => {
+    const parts = { ".conn-reach:checked": { value: "none" }, ".chan-place": { value: "dm" }, ".chan-who": { value: "all" },
+      ".chan-quiet": { checked: true }, ".chan-hours": { dataset }, ".chan-from": { value: from }, ".chan-to": { value: to } };
+    return { querySelector: (s) => parts[s], querySelectorAll: () => [] };
+  };
+  const stored = { from: "22:00", to: "07:00", tz: "Europe/Paris" };
+  const zoneSaved = (...form) => channels.chosenIn(hoursForm(...form), "America/New_York").quiet.tz;
+  assert.equal(zoneSaved(stored, "22:00", "07:00"), "Europe/Paris", "nothing changed: the zone stays");
+  assert.equal(zoneSaved(stored, "23:00", "07:00"), "America/New_York");
+  assert.equal(zoneSaved({}, "22:00", "07:00"), "America/New_York");
   const away = card({ ...paired, mine: false });
   assert.match(away, /Den sends to Hearth\. Change it there/);
   assert.doesNotMatch(away, /<input|data-do="(test|unpair)"/);

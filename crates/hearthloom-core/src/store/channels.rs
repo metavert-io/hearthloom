@@ -36,6 +36,8 @@ use crate::time::now_utc;
 
 /// How long a line may wait to be sent. After it, it is given up.
 pub const CHANNEL_WAIT_HOURS: i64 = 24;
+/// Why a line of an agent taken off the senders isn't sent.
+pub const NOT_ITS: &str = "its agent's messages aren't sent here";
 const NAME_CHARS: usize = 80;
 const WHY_CHARS: usize = 300;
 
@@ -83,6 +85,16 @@ pub struct QuietHours {
 pub struct ChannelProblem {
     pub why: String,
     pub at: String,
+    /// The one place it is about. None: the whole channel.
+    #[serde(default)]
+    pub place: Option<String>,
+}
+
+impl ChannelProblem {
+    /// Does it keep what goes to this place?
+    pub fn holds(&self, place: &str) -> bool {
+        self.place.as_deref().is_none_or(|p| p == place)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,6 +166,10 @@ pub struct OutboxRow {
     pub attempts: i64,
     /// Not before.
     pub next_at: String,
+    /// When it was first sent, as far as this node knows: it is looked for
+    /// from then on, however often that failed since.
+    #[serde(default)]
+    pub tried_at: Option<String>,
     /// Where it went, and the provider's reference to the first message of
     /// its thread there.
     pub place: Option<String>,
@@ -181,8 +197,8 @@ pub enum Sent {
 
 const COLS: &str = "id, provider, workspace, workspace_name, bot, host, host_name, claimed_at, \
      person, dm, place, places, since, paused, closed, clearance, senders, quiet, problem, updated_at";
-const OUT_COLS: &str = "channel, line, agent, thread, state, why, attempts, next_at, place, root, \
-     queued_at, updated_at";
+const OUT_COLS: &str = "channel, line, agent, thread, state, why, attempts, next_at, tried_at, \
+     place, root, queued_at, updated_at";
 
 /// The tables, made only where missing.
 pub(super) const DDL: &str = "CREATE TABLE IF NOT EXISTS channels (
@@ -216,6 +232,7 @@ pub(super) const DDL: &str = "CREATE TABLE IF NOT EXISTS channels (
          why TEXT,
          attempts INTEGER NOT NULL DEFAULT 0,
          next_at TEXT NOT NULL,
+         tried_at TEXT,
          place TEXT,
          root TEXT,
          queued_at TEXT NOT NULL,
@@ -273,10 +290,11 @@ fn row_to_out(r: &rusqlite::Row<'_>) -> rusqlite::Result<OutboxRow> {
         why: r.get(5)?,
         attempts: r.get(6)?,
         next_at: r.get(7)?,
-        place: r.get(8)?,
-        root: r.get(9)?,
-        queued_at: r.get(10)?,
-        updated_at: r.get(11)?,
+        tried_at: r.get(8)?,
+        place: r.get(9)?,
+        root: r.get(10)?,
+        queued_at: r.get(11)?,
+        updated_at: r.get(12)?,
     })
 }
 
@@ -337,7 +355,7 @@ fn put_out(conn: &Connection, r: &OutboxRow) -> Result<()> {
     conn.execute(
         &format!(
             "INSERT OR REPLACE INTO channel_outbox ({OUT_COLS}) VALUES
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
         ),
         rusqlite::params![
             r.channel,
@@ -348,6 +366,7 @@ fn put_out(conn: &Connection, r: &OutboxRow) -> Result<()> {
             r.why.as_deref().map(|w| short(w, WHY_CHARS)),
             r.attempts,
             r.next_at,
+            r.tried_at,
             r.place,
             r.root,
             r.queued_at,
@@ -405,6 +424,7 @@ fn fill(conn: &Connection, c: &MessagingChannel) -> Result<usize> {
                 why: too_late.then(|| "it was more than a day old when it got here".into()),
                 attempts: 0,
                 next_at: now.clone(),
+                tried_at: None,
                 place: None,
                 root: None,
                 queued_at: now.clone(),
@@ -511,6 +531,21 @@ impl Store {
                 rusqlite::params![id, why, now_utc()],
             )?;
         }
+        // what waits of an agent that no longer sends
+        let waiting: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT line, agent FROM channel_outbox
+                 WHERE channel = ?1 AND state IN ('waiting', 'deciding')",
+            )?
+            .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        for (line, _) in waiting.iter().filter(|(_, a)| !next.senders.include(a)) {
+            conn.execute(
+                "UPDATE channel_outbox SET state = 'kept', why = ?3, updated_at = ?4
+                 WHERE channel = ?1 AND line = ?2",
+                [id, line, NOT_ITS, &now_utc()],
+            )?;
+        }
         put_channel(&conn, &next)?;
         self.channel_noted(&conn, actor, &next, what)?;
         conn.commit()?;
@@ -535,20 +570,47 @@ impl Store {
         .map(|_| ())
     }
 
-    /// Why nothing is sent (None: it is). Hearthloom's own finding, so it is
-    /// neither journaled nor recorded as a change.
-    pub fn channel_problem(&self, id: &str, host: &str, why: Option<&str>) -> Result<bool> {
+    /// Why nothing is sent, in the whole channel or to one place.
+    /// Hearthloom's own finding, so it is neither journaled nor recorded as a
+    /// change.
+    pub fn channel_problem(
+        &self,
+        id: &str,
+        host: &str,
+        why: &str,
+        place: Option<&str>,
+    ) -> Result<bool> {
+        self.problem_is(id, host, |_| {
+            Some(ChannelProblem {
+                why: short(why, WHY_CHARS),
+                at: now_utc(),
+                place: place.map(String::from),
+            })
+        })
+    }
+
+    /// Something arrived at this place: what kept it is over. What keeps
+    /// another place isn't.
+    pub fn channel_works(&self, id: &str, host: &str, place: &str) -> Result<bool> {
+        self.problem_is(id, host, |held| held.filter(|p| !p.holds(place)))
+    }
+
+    fn problem_is(
+        &self,
+        id: &str,
+        host: &str,
+        now: impl FnOnce(Option<ChannelProblem>) -> Option<ChannelProblem>,
+    ) -> Result<bool> {
         let conn = self.lock();
         let Some(mut c) = channel_in(&conn, id)?.filter(|c| c.host == host) else {
             return Ok(false);
         };
-        if c.problem.as_ref().map(|p| p.why.as_str()) == why {
+        let next = now(c.problem.clone());
+        let said = |p: &Option<ChannelProblem>| p.clone().map(|p| (p.why, p.place));
+        if said(&c.problem) == said(&next) {
             return Ok(false);
         }
-        c.problem = why.map(|why| ChannelProblem {
-            why: short(why, WHY_CHARS),
-            at: now_utc(),
-        });
+        c.problem = next;
         c.updated_at = stamp_past(&c.updated_at);
         put_channel(&conn, &c)?;
         Ok(true)
@@ -566,28 +628,34 @@ impl Store {
         Ok(made)
     }
 
-    /// The next one due: first what may have been sent already, then the
-    /// oldest line.
-    pub fn outbox_next(&self, id: &str) -> Result<Option<OutboxRow>> {
-        self.lock()
-            .query_row(
-                &format!(
-                    "SELECT {OUT_COLS} FROM channel_outbox o
-                     WHERE channel = ?1 AND state IN ('waiting', 'deciding', 'sending')
-                       AND next_at <= ?2
-                     ORDER BY state = 'sending' DESC,
-                       (SELECT at FROM agent_log WHERE id = o.line),
-                       -- within one second: a run's start, what came in it, its end
-                       (SELECT CASE moment WHEN 'started' THEN 0 WHEN 'finished' THEN 2
-                          WHEN 'didnt_finish' THEN 2 ELSE 1 END
-                        FROM agent_log WHERE id = o.line),
-                       line LIMIT 1"
-                ),
-                [id, &now_utc()],
-                row_to_out,
-            )
-            .optional()
-            .map_err(Into::into)
+    /// The next one due that `held` doesn't name (it asks nothing of the
+    /// store): first what may have been sent already, then the oldest line.
+    pub fn outbox_next(
+        &self,
+        id: &str,
+        held: impl Fn(&OutboxRow) -> bool,
+    ) -> Result<Option<OutboxRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {OUT_COLS} FROM channel_outbox o
+             WHERE channel = ?1 AND state IN ('waiting', 'deciding', 'sending')
+               AND next_at <= ?2
+             ORDER BY state = 'sending' DESC,
+               (SELECT at FROM agent_log WHERE id = o.line),
+               -- within one second: a run's start, what came in it, its end
+               (SELECT CASE moment WHEN 'started' THEN 0 WHEN 'finished' THEN 2
+                  WHEN 'didnt_finish' THEN 2 ELSE 1 END
+                FROM agent_log WHERE id = o.line),
+               line"
+        ))?;
+        let rows = stmt.query_map([id, &now_utc()], row_to_out)?;
+        for row in rows {
+            let row = row?;
+            if !held(&row) {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
     }
 
     /// TAKE A ROW TO SEND IT, right before the request: marked `sending` only
@@ -613,7 +681,7 @@ impl Store {
         let taken = stands
             && conn.execute(
                 "UPDATE channel_outbox SET state = 'sending', attempts = attempts + 1,
-                     place = ?3, updated_at = ?4
+                     tried_at = COALESCE(tried_at, ?4), place = ?3, updated_at = ?4
                  WHERE channel = ?1 AND line = ?2 AND state = ?5",
                 rusqlite::params![row.channel, row.line, place, now_utc(), row.state],
             )? > 0;
@@ -696,17 +764,29 @@ impl Store {
         Ok(out)
     }
 
-    /// (waiting, failed in the last day, when one was last sent). What still
-    /// waits to be decided isn't counted: the owner may not see it either.
-    pub fn outbox_counts(&self, channel: &str) -> Result<(i64, i64, Option<String>)> {
+    /// The rows still open and those that failed in the last day. NEVER TO BE
+    /// COUNTED AS THEY ARE: the vault's lines have rows too. Whoever counts
+    /// them asks what the channel may be told of each (the daemon's
+    /// `channels::counts`).
+    pub fn outbox_open(&self, channel: &str) -> Result<Vec<OutboxRow>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {OUT_COLS} FROM channel_outbox WHERE channel = ?1
+               AND (state IN ('waiting', 'deciding', 'sending')
+                 OR (state = 'failed' AND updated_at >= ?2))"
+        ))?;
+        let rows = stmt.query_map([channel, &at_offset(-24 * 3600)], row_to_out)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// When a line was last sent.
+    pub fn outbox_last_sent(&self, channel: &str) -> Result<Option<String>> {
         self.lock()
             .query_row(
-                "SELECT COUNT(*) FILTER (WHERE state IN ('waiting', 'sending')),
-                        COUNT(*) FILTER (WHERE state = 'failed' AND updated_at >= ?2),
-                        MAX(updated_at) FILTER (WHERE state = 'sent')
-                 FROM channel_outbox WHERE channel = ?1",
-                [channel, &at_offset(-24 * 3600)],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                "SELECT MAX(updated_at) FROM channel_outbox WHERE channel = ?1 AND state = 'sent'",
+                [channel],
+                |r| r.get(0),
             )
             .map_err(Into::into)
     }
@@ -725,7 +805,7 @@ impl Store {
     pub fn channels_since(&self, since: &str, limit: usize) -> Result<Value> {
         let conn = self.lock();
         let (of_channels, of_rows) = since.split_once('|').unwrap_or_default();
-        let mut next = Vec::new();
+        let mut next: Vec<String> = Vec::new();
         for (table, since) in [("channels", of_channels), ("channel_outbox", of_rows)] {
             next.push(super::page_cursor(
                 &conn,
@@ -744,7 +824,13 @@ impl Store {
             .prepare(&format!("SELECT {OUT_COLS} FROM channel_outbox {past}"))?
             .query_map([of_rows, &next[1]], row_to_out)?
             .collect::<std::result::Result<_, _>>()?;
-        Ok(json!({"channels": channels, "outbox": rows, "next": next.join("|")}))
+        // nothing new: the caller's own (never a bare `|`)
+        let next = if next[0] == of_channels && next[1] == of_rows {
+            since.to_string()
+        } else {
+            next.join("|")
+        };
+        Ok(json!({"channels": channels, "outbox": rows, "next": next}))
     }
 
     /// Take a peer's page (one of the owner's own nodes). A channel: the later
@@ -932,7 +1018,7 @@ mod tests {
         let seen = paired(&store, "here");
         let line = tells(&store, "ag_scout", "the page is down");
         store.outbox_fill("chat", "here").unwrap();
-        let row = store.outbox_next("chat").unwrap().unwrap();
+        let row = store.outbox_next("chat", |_| false).unwrap().unwrap();
         let mut other = seen.clone();
         other.person = Some("them".into());
         assert!(!store.outbox_take(&row, &other, "dm").unwrap());
@@ -940,7 +1026,10 @@ mod tests {
         assert!(store.outbox_take(&row, &seen, "dm").unwrap());
         assert!(!store.outbox_take(&row, &seen, "dm").unwrap());
         // what may have been sent comes first at the next look
-        assert_eq!(store.outbox_next("chat").unwrap().unwrap().state, "sending");
+        assert_eq!(
+            store.outbox_next("chat", |_| false).unwrap().unwrap().state,
+            "sending"
+        );
         change(&store, "here", true, Some("paused"), |c| c.paused = true);
         assert_eq!(state_of(&store, &line), "failed");
         let later = Sent::Later {
@@ -978,7 +1067,7 @@ mod tests {
         let after = a.channels_since(next, 100).unwrap();
         assert!(after["channels"].as_array().unwrap().is_empty());
 
-        let row = a.outbox_next("chat").unwrap().unwrap();
+        let row = a.outbox_next("chat", |_| false).unwrap().unwrap();
         a.outbox_take(&row, &seen, "dm").unwrap();
         a.outbox_settle(&row, &Sent::Yes { root: "m1".into() })
             .unwrap();
@@ -1001,6 +1090,43 @@ mod tests {
         // the old host's own late word doesn't take it back
         b.channels_apply(&page).unwrap();
         assert_eq!(b.channel("chat").unwrap().unwrap().host, "b");
+    }
+
+    /// A page with nothing in it gives back the cursor it was asked with, and
+    /// one half can be empty while the other moves.
+    #[test]
+    fn test_a_page_with_nothing_new_leaves_the_cursor() {
+        let (store, _tmp) = test_store();
+        for held in ["", "|", "2026-05-01T08:00:00.000Z|"] {
+            let page = store.channels_since(held, 100).unwrap();
+            assert_eq!(page["next"], held);
+        }
+        paired(&store, "here");
+        let next = store.channels_since("|", 100).unwrap()["next"].clone();
+        let next = next.as_str().unwrap();
+        assert!(next.len() > 1 && next.ends_with('|'), "{next}");
+        assert_eq!(store.channels_since(next, 100).unwrap()["next"], next);
+    }
+
+    /// The time of the first attempt stays, whatever happens to the row after.
+    #[test]
+    fn test_the_first_attempt_is_remembered() {
+        let (store, _tmp) = test_store();
+        let seen = paired(&store, "here");
+        tells(&store, "ag_scout", "the page is down");
+        store.outbox_fill("chat", "here").unwrap();
+        let next = || store.outbox_next("chat", |_| false).unwrap().unwrap();
+        assert_eq!(next().tried_at, None);
+        assert!(store.outbox_take(&next(), &seen, "dm").unwrap());
+        let first = next().tried_at;
+        assert!(first.is_some());
+        wait_a_second();
+        let why = "not taken".to_string();
+        let next_at = first.clone().unwrap();
+        let later = Sent::Later { why, next_at };
+        store.outbox_settle(&next(), &later).unwrap();
+        assert!(store.outbox_take(&next(), &seen, "dm").unwrap());
+        assert_eq!((next().tried_at, next().attempts), (first, 2));
     }
 
     /// Another account: nothing of the pairing or the choices stays.

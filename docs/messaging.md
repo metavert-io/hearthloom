@@ -56,12 +56,17 @@ hearthloom channels test slack
   too.
 - **To your direct messages**, or a private channel with only you and the bot
   in it. Each agent can have a place of its own. Before sending, Hearthloom
-  asks Slack who is there. If anyone else is, it sends nothing and says why.
+  asks Slack who is there. If anyone else is, it sends nothing there and says
+  why; what goes elsewhere is still sent.
 - **As much as you allow.** What it may show has the same choices as an
   agent's access to your memory. Anything else arrives as one line and a link.
   Requests for your OK, and messages between agents, always do. Nothing from
-  your vault is sent, not even that there is something.
-- **Never in your quiet hours.** What comes then waits until they end.
+  your vault is sent or counted, not even that there is something. That a run
+  ended is sent once its report is filed, since only then is it known whether
+  it belongs in your vault.
+- **Never in your quiet hours.** What comes then waits until they end. They
+  stay in the time zone you set them in, which the page shows, until you
+  change them.
 
 The link needs the node's own https address, `HEARTHLOOM_DASHBOARD_URL`, and
 works where you can reach it. Without one, the message says where to look
@@ -79,9 +84,10 @@ wasn't sent and why.
 |---|---|
 | The node is off, or Slack can't be reached | Messages wait up to 24 hours. They are tried again by themselves. |
 | Slack says to slow down | Hearthloom waits as long as Slack asks. |
-| The connection broke while sending | Hearthloom looks in Slack for the message before it sends it again. If Slack can't tell, you may get it twice. |
+| The connection broke while sending | Hearthloom looks in Slack for the message before it sends it again. If Slack doesn't show one that did arrive, you may get it twice. If Slack doesn't let it look, it isn't sent again, and after 24 hours the page says that it isn't known whether it arrived. |
+| One message, or one place, fails | It is tried again on its own. Your other messages go on. |
 | Slack no longer takes the tokens | It stops and says so. Connect again with new ones. |
-| Someone joined the private channel | Nothing is sent there until they leave or you choose another place. |
+| Someone joined the private channel | Nothing is sent there until they leave or you choose another place. You can always change the settings to show less. |
 
 **Pause** sends nothing until you resume; what comes meanwhile stays in
 Hearthloom and isn't sent later. **Unpair** forgets who you are in Slack.

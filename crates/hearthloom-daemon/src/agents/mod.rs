@@ -2749,6 +2749,12 @@ fn record_outcome(
     episode
 }
 
+/// The report of a run that ended, filed on its own, as sync can bring it.
+#[cfg(test)]
+pub(crate) fn file_report(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, text: &str) {
+    record_outcome(state, agent, task, true, text);
+}
+
 /// Let Ask hand this agent work (its charter's switch), for tests whose
 /// agents Ask delegates to.
 #[cfg(test)]

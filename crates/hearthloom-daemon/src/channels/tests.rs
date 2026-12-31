@@ -2,7 +2,7 @@
 //! (fake_slack.rs) and a second provider (mock.rs). No test talks to anyone.
 
 use axum::http::StatusCode;
-use hearthloom_core::store::{AgentIn, AgentRow, LogFilter, Store};
+use hearthloom_core::store::{AgentIn, AgentRow, LogFilter, Sent, Store};
 use tower::ServiceExt;
 
 use super::fake_slack::{app_token, bot_token, made_up, Fail, Fake, BOT_USER, DM, OWNER, TEAM};
@@ -72,6 +72,7 @@ fn runs(state: &AppState, agent: &AgentRow, what: &str, says: &str) -> String {
 /// The whole loop's work, as if every wait were over.
 async fn send(state: &AppState) {
     runtime(state).hold.lock().unwrap().clear();
+    runtime(state).apart.lock().unwrap().clear();
     deliver::tick(state).await.unwrap();
 }
 
@@ -391,9 +392,7 @@ async fn test_what_it_may_not_show_is_a_line_and_the_vaults_nothing() {
         assert_eq!(m.without_link, "Open it in Hearthloom to read it.");
     }
     assert_eq!(sent[1].2.title, "Scout finished");
-    // the owner, with the vault open, is told where it wasn't sent, and
-    // nothing of it was counted while it waited
-    assert_eq!(state.store.outbox_counts("mock").unwrap().0, 0);
+    assert_eq!(counted(&state, "mock"), (0, 0));
 
     // a report of the owner's work, to a channel cleared for another area
     let only = |area: &str| cleared(json!({"memory": "compartments", "compartments": [area]}));
@@ -596,6 +595,447 @@ async fn test_a_message_links_back_and_carries_no_key() {
         m.link.as_ref().unwrap().0,
         format!("https://hearth.example/#/agents/{}/messages", scout.id)
     );
+}
+
+/// What the page counts: waiting, and failed in the last day.
+fn counted(state: &AppState, id: &str) -> (u64, u64) {
+    let all = view(state).unwrap()["channels"].clone();
+    let c = all.as_array().unwrap().iter().find(|c| c["id"] == id);
+    let n = |key: &str| c.unwrap()["channel"][key].as_u64().unwrap();
+    (n("waiting"), n("failed_today"))
+}
+
+fn problem(state: &AppState) -> Value {
+    view(state).unwrap()["channels"][0]["channel"]["problem"].clone()
+}
+
+fn tell(state: &AppState, agent: &AgentRow, text: &str) -> String {
+    crate::agents::agent_log::tell(state, agent, text, "").unwrap();
+    let which = LogFilter {
+        agent: Some(agent.id.clone()),
+        ..Default::default()
+    };
+    let rows = state.store.agent_log(&which, true, 50, 0).unwrap();
+    rows.iter().find(|r| r.text == text).unwrap().id.clone()
+}
+
+/// A line's row, changed as if time had passed (a peer's newer copy).
+fn change_row(state: &AppState, line: &str, change: impl FnOnce(&mut OutboxRow)) {
+    let mut row = the_row(state, line);
+    change(&mut row);
+    let held: chrono::DateTime<chrono::Utc> = row.updated_at.parse().unwrap();
+    let later = held.max(chrono::Utc::now()) + chrono::Duration::seconds(5);
+    row.updated_at = later.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let page = json!({ "outbox": [row] });
+    assert_eq!(state.store.channels_apply(&page).unwrap(), 1);
+}
+
+fn the_row(state: &AppState, line: &str) -> OutboxRow {
+    let all = state.store.outbox_of(&[line.to_string()]).unwrap();
+    all.get(line).expect("no row for it")[0].clone()
+}
+
+fn ago(minutes: i64) -> String {
+    (chrono::Utc::now() - chrono::Duration::minutes(minutes))
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn due(state: &AppState, line: &str) {
+    change_row(state, line, |r| r.next_at = ago(1));
+}
+
+fn texts(mock: &Mock) -> Vec<String> {
+    let sent = mock.sent.lock().unwrap();
+    sent.iter().filter_map(|(_, _, m)| m.text.clone()).collect()
+}
+
+/// A RUN THAT ENDED WAITS FOR ITS REPORT: until it is filed nobody can say
+/// whether it belongs in the vault. Once it is: sent whole, or not at all.
+#[tokio::test]
+async fn test_an_end_waits_until_its_report_is_filed() {
+    let (state, mock, _tmp) = with_mock().await;
+    let scout = new_agent(&state, "Scout");
+    // ended, as the log's leg brings it: the report comes a cycle later
+    let ends = |what: &str, says: &str| {
+        let id = begins(&state, &scout, what, false);
+        let store = &state.store;
+        store
+            .set_agent_task_status(&owner(), &id, "done", Some(says), None, None)
+            .unwrap();
+        id
+    };
+    let plain = ends("count the boats", "DONE. Twelve boats.");
+    let vaults = ends("count the rings", "DONE. Three rings.");
+    send(&state).await;
+    assert!(mock.titles().is_empty(), "{:?}", mock.titles());
+    assert_eq!(counted(&state, "mock"), (0, 0));
+    assert_eq!(*mock.looked.lock().unwrap(), 1, "asked for a line not told");
+
+    for (run, private) in [(&plain, false), (&vaults, true)] {
+        let task = state.store.agent_task(run).unwrap().unwrap();
+        let says = task.result.clone().unwrap();
+        crate::agents::file_report(&state, &scout, &task, &says);
+        if private {
+            let saved = state.store.agent_task_report(run).unwrap().unwrap();
+            state
+                .store
+                .set_episode_scopes(&owner(), &[saved.episode_id], "private")
+                .unwrap();
+        }
+        due(&state, &format!("al_{run}_end"));
+        due(&state, &format!("al_{run}_started"));
+    }
+    send(&state).await;
+    assert_eq!(texts(&mock), ["Twelve boats."]);
+    assert!(!format!("{:?}", mock.sent.lock().unwrap()).contains("rings"));
+}
+
+/// THE VAULT'S LINES ARE NEVER COUNTED, make no problem and are no reason to
+/// ask who reads a place — while they wait, held up or given up, whether the
+/// vault is open or shut. The others beside them are.
+#[tokio::test]
+async fn test_the_vaults_lines_are_in_no_count_problem_or_look() {
+    let (state, mock, _tmp) = with_mock().await;
+    let scout = new_agent(&state, "Scout");
+    let at = |hours: i64| {
+        let then = chrono::Utc::now() + chrono::Duration::hours(hours);
+        then.format("%H:%M").to_string()
+    };
+    let quiet = json!({"quiet": {"from": at(-1), "to": at(1), "tz": "UTC"}});
+    settings(&state, "mock", &quiet).await.unwrap();
+    let secret = begins(&state, &scout, "count the rings", true);
+    crate::agents::report(&state, &secret, true, "DONE. Three rings.").unwrap();
+    let of_the_vault = ["started", "end"].map(|part| format!("al_{secret}_{part}"));
+    let either_way = |expected: (u64, u64), when: &str| {
+        state.store.vault_unlock(5);
+        assert_eq!(counted(&state, "mock"), expected, "{when}, open");
+        state.store.vault_lock();
+        assert_eq!(counted(&state, "mock"), expected, "{when}, shut");
+        state.store.vault_unlock(5);
+    };
+    send(&state).await;
+    either_way((0, 0), "in the quiet hours");
+    let plain = tell(&state, &scout, "the page is down");
+    send(&state).await;
+    either_way((1, 0), "with one beside them");
+
+    // someone else reads the place, and a vault's line comes first
+    settings(&state, "mock", &json!({"quiet": null}))
+        .await
+        .unwrap();
+    change_row(&state, &plain, |r| {
+        r.next_at = "2999-01-01T00:00:00Z".into()
+    });
+    mock.readers.lock().unwrap().push("them".into());
+    let looked = *mock.looked.lock().unwrap();
+    send(&state).await;
+    assert_eq!(*mock.looked.lock().unwrap(), looked);
+    assert!(problem(&state).is_null());
+
+    // a day later: what may be told failed, the vault's is only kept here
+    for line in of_the_vault.iter().chain([&plain]) {
+        change_row(&state, line, |r| {
+            r.queued_at = ago(25 * 60);
+            r.next_at = ago(1);
+        });
+    }
+    send(&state).await;
+    for line in &of_the_vault {
+        assert_eq!(the_row(&state, line).state, "kept");
+    }
+    assert_eq!(the_row(&state, &plain).state, "failed");
+    either_way((0, 1), "given up");
+
+    // one that failed, and went into the vault since
+    let run = runs(&state, &scout, "count the boats", "DONE. Twelve boats.");
+    state.store.outbox_fill("mock", &here(&state)).unwrap();
+    let line = format!("al_{run}_end");
+    let never = Sent::Never("refused".into());
+    let row = the_row(&state, &line);
+    state.store.outbox_settle(&row, &never).unwrap();
+    assert_eq!(counted(&state, "mock").1, 2);
+    let saved = state.store.agent_task_report(&run).unwrap().unwrap();
+    state
+        .store
+        .set_episode_scopes(&owner(), &[saved.episode_id], "private")
+        .unwrap();
+    assert_eq!(counted(&state, "mock").1, 1);
+}
+
+/// An agent taken off the senders holds nobody up: what waited of it stays
+/// here, and the others' goes — also where the change was made elsewhere.
+#[tokio::test]
+async fn test_an_agent_that_no_longer_sends_holds_nobody_up() {
+    let (state, mock, _tmp) = with_mock().await;
+    let (scout, mason) = (new_agent(&state, "Scout"), new_agent(&state, "Mason"));
+    let first = tell(&state, &scout, "from Scout");
+    state.store.outbox_fill("mock", &here(&state)).unwrap();
+    let only = json!({"senders": [mason.id.clone()]});
+    settings(&state, "mock", &only).await.unwrap();
+    assert_eq!(the_row(&state, &first).state, "kept");
+    // one still open, as a copy from a node that had the channel before
+    let second = tell(&state, &scout, "from Scout again");
+    let mut open = the_row(&state, &first);
+    open.line = second.clone();
+    (open.state, open.why) = ("waiting".into(), None);
+    state
+        .store
+        .channels_apply(&json!({ "outbox": [open] }))
+        .unwrap();
+    tell(&state, &mason, "from Mason");
+    send(&state).await;
+    assert_eq!(texts(&mock), ["from Mason"]);
+    assert_eq!(the_row(&state, &second).state, "kept");
+}
+
+/// ONE PLACE THAT FAILS WAITS ALONE, and so does one message: the others go,
+/// and what goes to one place keeps its order.
+#[tokio::test]
+async fn test_what_cant_go_holds_up_nothing_else() {
+    let (state, fake, _tmp) = with_slack().await;
+    let (scout, mason) = (new_agent(&state, "Scout"), new_agent(&state, "Mason"));
+    let to = json!({"places": {scout.id.clone(): "C0SCOUT"}});
+    settings(&state, "slack", &to).await.unwrap();
+    let people = |people: &[&str]| {
+        let people = people.iter().map(|p| p.to_string()).collect();
+        fake.world().channels.get_mut("C0SCOUT").unwrap().1 = people;
+        runtime(&state).audience.lock().unwrap().clear();
+    };
+    let went = || -> Vec<String> {
+        let posts = fake.world().posts.clone();
+        let words = |p: &Value| p["blocks"][1]["text"]["text"].as_str().map(String::from);
+        posts.iter().filter_map(words).collect()
+    };
+    people(&[BOT_USER, OWNER, "U0OTHER"]);
+    let first = tell(&state, &scout, "one from Scout");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tell(&state, &scout, "two from Scout");
+    tell(&state, &mason, "one from Mason");
+    let members = || {
+        let calls = &fake.world().calls;
+        calls
+            .iter()
+            .filter(|c| *c == "conversations.members")
+            .count()
+    };
+    let before = members();
+    // one turn of the loop, no wait skipped
+    deliver::tick(&state).await.unwrap();
+    assert_eq!(went(), ["one from Mason"]);
+    // the page says which place, and that only it waits
+    assert_eq!(problem(&state)["only"], "#scout-reports");
+    assert_eq!(members(), before + 1, "asked for each message");
+    let why = |line: &str| {
+        let row = the_row(&state, line);
+        delivery_of("Slack", &row, Some(&self::row(&state, "slack")))["why"].clone()
+    };
+    assert!(why(&first).to_string().contains("other person"));
+    people(&[BOT_USER, OWNER]);
+    tell(&state, &scout, "three from Scout");
+    send(&state).await;
+    assert_eq!(went()[1], "one from Scout");
+    assert_eq!(went().len(), 4);
+    assert!(problem(&state).is_null());
+
+    // a message Slack keeps failing on: the one after it goes
+    fake.world().posts.clear();
+    fake.world().fails.push_back(Fail::Status(500));
+    let stuck = tell(&state, &mason, "Slack chokes on this");
+    deliver::tick(&state).await.unwrap();
+    change_row(&state, &stuck, |r| {
+        r.attempts = 6;
+        r.next_at = ago(1);
+    });
+    fake.world().fails.push_back(Fail::Status(500));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let next = tell(&state, &mason, "and not on this");
+    send(&state).await;
+    assert_eq!(the_row(&state, &stuck).state, "sending");
+    assert!(the_row(&state, &stuck).next_at > ago(-5), "tried at once");
+    let hold = runtime(&state).hold.lock().unwrap()["slack"];
+    assert!(hold < Instant::now() + Duration::from_secs(11), "all waits");
+    send(&state).await;
+    assert_eq!(the_row(&state, &next).state, "sent");
+    assert_eq!(went(), ["and not on this"]);
+}
+
+/// One that can't be looked for isn't sent again, and holds nobody up; after
+/// a day it says that it isn't known.
+#[tokio::test]
+async fn test_what_cant_be_looked_for_is_never_sent_twice() {
+    let (state, fake, _tmp) = with_slack().await;
+    let scout = new_agent(&state, "Scout");
+    fake.world().fails.push_back(Fail::Swallow);
+    let lost = tell(&state, &scout, "the answer is lost");
+    send(&state).await;
+    due(&state, &lost);
+    for method in ["conversations.history", "conversations.replies"] {
+        let mut world = fake.world();
+        world.refuses.insert(method.into(), "missing_scope".into());
+    }
+    let next = tell(&state, &scout, "the next");
+    send(&state).await;
+    assert_eq!(the_row(&state, &next).state, "sent");
+    assert_eq!(the_row(&state, &lost).state, "sending");
+    assert_eq!(fake.world().posts.len(), 2);
+    change_row(&state, &lost, |r| {
+        r.queued_at = ago(25 * 60);
+        r.next_at = ago(1);
+    });
+    send(&state).await;
+    let row = the_row(&state, &lost);
+    assert_eq!(row.state, "failed");
+    assert!(row.why.unwrap().contains("isn't known"));
+    assert_eq!(fake.world().posts.len(), 2);
+}
+
+/// IT IS LOOKED FOR FROM ITS FIRST ATTEMPT ON, to the last page: looks that
+/// failed in between, for however long, don't move where the search begins.
+#[tokio::test]
+async fn test_a_message_is_looked_for_from_its_first_attempt() {
+    let (state, fake, _tmp) = with_slack().await;
+    let scout = new_agent(&state, "Scout");
+    fake.world().fails.push_back(Fail::Swallow);
+    let lost = tell(&state, &scout, "the answer is lost");
+    send(&state).await;
+    let tried = the_row(&state, &lost).tried_at;
+    assert!(tried.is_some());
+    // Slack out of reach for an hour: every look fails, and is noted
+    let hour = ago(60);
+    {
+        let mut world = fake.world();
+        let then = chrono::DateTime::parse_from_rfc3339(&hour).unwrap();
+        world.posts[0]["ts"] = json!(format!("{}.000001", then.timestamp()));
+        let broken = "internal_error".to_string();
+        world.refuses.insert("conversations.history".into(), broken);
+    }
+    change_row(&state, &lost, |r| {
+        (r.tried_at, r.queued_at) = (Some(hour.clone()), hour.clone());
+        r.next_at = ago(1);
+    });
+    send(&state).await;
+    let row = the_row(&state, &lost);
+    assert_eq!((row.state.as_str(), row.tried_at), ("sending", Some(hour)));
+    // back, with others since, a page at a time
+    fake.world().refuses.clear();
+    for n in 0..4 {
+        tell(&state, &scout, &format!("since then {n}"));
+    }
+    send(&state).await;
+    fake.world().page = 2;
+    assert_eq!(fake.world().posts.len(), 5);
+    due(&state, &lost);
+    send(&state).await;
+    assert_eq!(the_row(&state, &lost).state, "sent");
+    assert_eq!(fake.world().posts.len(), 5, "sent twice");
+}
+
+/// THE READERS ARE READ TO THE END: a short first page proves nothing, and a
+/// list that doesn't end is refused.
+#[tokio::test]
+async fn test_a_reader_on_a_later_page_is_seen() {
+    let (state, fake, _tmp) = with_slack().await;
+    let scout = new_agent(&state, "Scout");
+    let to = |place: &str| json!({"places": {scout.id.clone(): place}});
+    fake.world().page = 2;
+    let no = settings(&state, "slack", &to("C0TEAM")).await.unwrap_err();
+    assert!(no.to_string().contains("1 other person"), "{no}");
+    fake.world().page = 1;
+    settings(&state, "slack", &to("C0SCOUT")).await.unwrap();
+    let many: Vec<String> = [BOT_USER, OWNER]
+        .into_iter()
+        .chain([OWNER; 40])
+        .map(String::from)
+        .collect();
+    fake.world().channels.get_mut("C0TEAM").unwrap().1 = many;
+    let no = settings(&state, "slack", &to("C0TEAM")).await.unwrap_err();
+    assert!(no.to_string().contains("to the end"), "{no}");
+}
+
+/// SHOWING LESS ALWAYS SAVES, whatever became of the places chosen before:
+/// the whole form is sent, and only a new place is asked about.
+#[tokio::test]
+async fn test_showing_less_saves_while_a_place_fails() {
+    let (state, fake, _tmp) = with_slack().await;
+    let scout = new_agent(&state, "Scout");
+    let form = |memory: &str, own: Value| {
+        json!({"clearance": {"memory": memory, "compartments": []}, "place": "dm",
+            "senders": "all", "places": {scout.id.clone(): own}, "quiet": null})
+    };
+    settings(&state, "slack", &form("all", json!("C0SCOUT")))
+        .await
+        .unwrap();
+    let joined = [BOT_USER, OWNER, "U0OTHER"].map(String::from).to_vec();
+    fake.world().channels.get_mut("C0SCOUT").unwrap().1 = joined;
+    settings(&state, "slack", &form("none", json!("C0SCOUT")))
+        .await
+        .unwrap();
+    assert_eq!(row(&state, "slack").clearance.memory, MemoryLevel::None);
+    // Slack out of reach: back to the direct messages, and still less
+    for method in ["conversations.info", "conversations.members"] {
+        let broken = "internal_error".to_string();
+        fake.world().refuses.insert(method.into(), broken);
+    }
+    settings(&state, "slack", &form("all", json!("C0SCOUT")))
+        .await
+        .unwrap();
+    settings(&state, "slack", &form("none", Value::Null))
+        .await
+        .unwrap();
+    settings(&state, "slack", &form("none", json!("dm")))
+        .await
+        .unwrap();
+    assert!(row(&state, "slack").places[&scout.id].id == DM);
+    // a new one is still asked about
+    let new = form("none", json!("C0TEAM"));
+    assert!(settings(&state, "slack", &new).await.is_err());
+}
+
+/// THE TOKENS JUST ENTERED OUTLIVE A CLEAN-UP: while a connection is between
+/// sealing them and claiming the channel, the loop deletes nothing, and it
+/// looks again once it may.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_clean_up_waits_for_a_connection() {
+    let (state, _mock, _tmp) = with_mock().await;
+    act(&state, "mock", "disconnect").unwrap();
+    let file = sealed_path(&state, "mock");
+    let rt = runtime(&state);
+    let given = json!({"key": "mk-invented-2"});
+    let kept = || file.exists() && tokens_of(&state, "mock").is_some();
+
+    // the loop's side: as `connect` stands between its two steps
+    let turn = rt.turn.lock().unwrap();
+    let fields = rt.adapter("mock").unwrap().tokens();
+    let tokens = Tokens::check(fields, &given).unwrap();
+    save_tokens(&state, "mock", &tokens).unwrap();
+    let st = state.clone();
+    let looped = std::thread::spawn(move || {
+        let on = tokio::runtime::Runtime::new().unwrap();
+        on.block_on(deliver::tick(&st)).unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(kept(), "deleted while it was being connected");
+    let mut ours = row(&state, "mock");
+    (ours.closed, ours.claimed_at) = (false, hearthloom_core::time::now_utc());
+    state.store.channel_claim(&owner(), &ours).unwrap();
+    drop(turn);
+    looped.join().unwrap();
+    assert!(kept(), "deleted though it is connected here");
+
+    // and `connect`'s: it takes the same turn
+    act(&state, "mock", "disconnect").unwrap();
+    assert!(!file.exists());
+    let turn = rt.turn.lock().unwrap();
+    let st = state.clone();
+    let connecting = std::thread::spawn(move || {
+        let on = tokio::runtime::Runtime::new().unwrap();
+        on.block_on(connect(&st, "mock", &given, false)).unwrap();
+    });
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!file.exists(), "sealed outside its turn");
+    drop(turn);
+    connecting.join().unwrap();
+    assert!(kept());
 }
 
 /// The routes are the owner's: no other key reaches one, what lets more out

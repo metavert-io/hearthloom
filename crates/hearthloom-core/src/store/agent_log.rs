@@ -725,6 +725,9 @@ pub struct LogStanding {
     /// By anyone else, whose own clearance is asked besides: an agent, a
     /// connection, a restricted Ask, a brief.
     pub others: bool,
+    /// Its run hasn't ended, or its report is here. Until then nobody can say
+    /// where the line belongs: the report can turn out to be the vault's.
+    pub settled: bool,
     /// What they carry: the line's labels and its run's, as the record has
     /// them now.
     pub labels: Vec<ContentLabel>,
@@ -736,6 +739,7 @@ pub struct LogStanding {
 struct Facts {
     owner: bool,
     others: bool,
+    settled: bool,
     labels: Vec<ContentLabel>,
     /// The episodes of its run's report that stand.
     reports: Vec<String>,
@@ -764,6 +768,7 @@ fn facts_of(conn: &Connection, rows: &[AgentLogRow]) -> Result<Vec<Facts>> {
             let mut f = Facts {
                 owner: true,
                 others: true,
+                settled: true,
                 labels: row.labels.clone(),
                 reports: Vec::new(),
             };
@@ -816,7 +821,8 @@ fn run_stands(
         return Ok(false);
     };
     carry(&mut f.labels, &run);
-    let ends = row.id == format!("al_{task}_end") && !row.text.is_empty();
+    let end = row.id == format!("al_{task}_end");
+    let ends = end && !row.text.is_empty();
     if ends && run.preset.as_deref() == Some(PRESET_PROCEDURE) && run.output_labels.is_empty() {
         f.labels.push(ContentLabel::unlabeled(
             "what a procedure brought back (not labelled yet)",
@@ -840,6 +846,9 @@ fn run_stands(
             _ => error == NO_RESULT_WHY,
         };
         f.owner &= !ends || hearthlooms;
+        // the line can be here before its run says it ended
+        let over = end || super::agents::TASK_ENDED.contains(&run.status.as_str());
+        f.settled = !over || hearthlooms;
         return Ok(true);
     }
     for (id, _, private, moved) in filed.into_iter().filter(|(_, stands, ..)| *stands) {
@@ -1100,13 +1109,16 @@ impl Store {
             let mut changed = false;
             for i in 0..facts.len() {
                 let (mut owner, mut others) = (facts[i].owner, facts[i].others);
+                let mut settled = facts[i].settled;
                 for l in facts[i].labels.iter().filter(|l| l.kind == LOG_WORDS) {
                     let of = l.id.as_ref().and_then(|id| held.get(id)).copied().flatten();
                     owner &= of.is_some_and(|of| facts[of].owner);
                     others &= of.is_some_and(|of| facts[of].others);
+                    settled &= of.is_some_and(|of| facts[of].settled);
                 }
-                changed |= (owner, others) != (facts[i].owner, facts[i].others);
-                (facts[i].owner, facts[i].others) = (owner, others);
+                let was = (facts[i].owner, facts[i].others, facts[i].settled);
+                changed |= (owner, others, settled) != was;
+                (facts[i].owner, facts[i].others, facts[i].settled) = (owner, others, settled);
             }
             if !changed {
                 break;
@@ -1119,6 +1131,7 @@ impl Store {
                 Ok(LogStanding {
                     owner: f.owner,
                     others: f.others,
+                    settled: f.settled,
                     labels: f.labels,
                     report: self.episode_labels(&f.reports)?,
                 })

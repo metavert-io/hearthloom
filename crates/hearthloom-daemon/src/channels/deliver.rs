@@ -1,26 +1,29 @@
 //! SENDING what agents told the owner. One loop on the node that hosts a
 //! channel, one message at a time, oldest first, about one a second.
 //!
-//! Right before each: the channel is read again, the hours are asked, the
-//! place's readers (`theirs_alone`), and what this channel may be shown of
-//! the line NOW (`agent_log::shown`, THE decision; nothing is judged here).
-//! Words it may not have go as a line and a link. A line of the vault goes
-//! not at all.
+//! Right before each: the channel is read again, the hours are asked, what
+//! this channel may be shown of the line NOW (`agent_log::shown`, THE
+//! decision; nothing is judged here), and the place's readers
+//! (`theirs_alone`). Words it may not have go as a line and a link. A line of
+//! the vault goes not at all: it is asked about FIRST, so that it is never
+//! the reason for a look at a place, a problem or a failure.
 //!
 //! AT LEAST ONCE. A row is marked `sending` before the request. When the
 //! answer is lost, or the node stops in between, the message is looked for
-//! by its key before it is sent again. Only if the provider doesn't show it
-//! though it arrived could it come twice.
+//! by its key, from its first attempt on, before it is sent again. Only if
+//! the provider doesn't show it though it arrived could it come twice.
 //!
-//! A failure of the provider's holds the whole channel, so messages keep
-//! their order; one the provider refuses fails alone. What couldn't be sent
-//! for `CHANNEL_WAIT_HOURS` is given up, and says why.
+//! WHAT CAN'T GO HOLDS UP NOTHING ELSE. The whole channel waits only for what
+//! is the whole channel's: asked to slow down, or the tokens refused. A place
+//! that fails waits alone, so what goes there keeps its order; a message that
+//! fails, that can't be looked for or that can't be read waits alone too.
+//! What couldn't be sent for `CHANNEL_WAIT_HOURS` is given up, and says why.
 
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use hearthloom_core::store::{
-    AgentLogRow, MessagingChannel, OutboxRow, Sent, CHANNEL_WAIT_HOURS, LOG_NOTE,
+    AgentLogRow, MessagingChannel, OutboxRow, Sent, CHANNEL_WAIT_HOURS, LOG_NOTE, NOT_ITS,
 };
 use hearthloom_core::unseen;
 use sha2::{Digest, Sha256};
@@ -42,6 +45,11 @@ const TRIES: i64 = 10;
 const DECIDE_MINUTES: i64 = 15;
 /// Between looks at what only the owner can put right.
 const LOOK_AGAIN: Duration = Duration::from_secs(300);
+/// Before the next message, when the provider failed on one or at one place.
+const BREATH: Duration = Duration::from_secs(10);
+/// Sent in one go, and looked at: a bound, so that one channel can't keep the
+/// others waiting.
+const AT_ONCE: (usize, usize) = (50, 1000);
 
 pub async fn run_loop(state: AppState) {
     let rt = runtime(&state);
@@ -68,48 +76,60 @@ pub async fn run_loop(state: AppState) {
 /// What to do after a message.
 enum Then {
     Next,
+    /// Nothing was asked of the provider: no need to wait.
+    Again,
     Stop,
     Hold(Duration),
 }
 
 /// Send what is due, in every channel this node hosts.
 pub(super) async fn tick(state: &AppState) -> Result<()> {
+    for c in state.store.channels()? {
+        // one that can't be gone through doesn't end the others' turn
+        if let Err(e) = channel_turn(state, &c).await {
+            tracing::warn!("channel {}: {e:#}", c.id);
+        }
+    }
+    Ok(())
+}
+
+async fn channel_turn(state: &AppState, c: &MessagingChannel) -> Result<()> {
     let rt = runtime(state);
     let me = here(state);
-    for c in state.store.channels()? {
-        if c.host != me || c.closed {
-            // another node took it over: this one must be able to send no more
-            if sealed_path(state, &c.id).exists() {
-                super::forget_tokens(state, &c.id)?;
+    let (st, id) = (state.clone(), c.id.clone());
+    if c.host != me || c.closed {
+        // another node took it over: this one must be able to send no more
+        if sealed_path(state, &c.id).exists() {
+            tokio::task::spawn_blocking(move || super::forget_tokens(&st, &id)).await??;
+        }
+        return Ok(());
+    }
+    let Ok(adapter) = rt.adapter(&c.id) else {
+        return Ok(());
+    };
+    state.store.outbox_fill(&c.id, &me)?;
+    if !c.sends() || rt.held(&c.id) {
+        return Ok(());
+    }
+    let Some(tokens) = tokio::task::spawn_blocking(move || tokens_of(&st, &id)).await? else {
+        let why = "this node no longer has the tokens: connect it again";
+        state.store.channel_problem(&c.id, &me, why, None)?;
+        rt.hold(&c.id, LOOK_AGAIN);
+        return Ok(());
+    };
+    let (mut sent, mut seen) = (0, 0);
+    while sent < AT_ONCE.0 && seen < AT_ONCE.1 {
+        seen += 1;
+        match one(state, &rt, adapter.as_ref(), &tokens, &c.id).await? {
+            Then::Next => {
+                sent += 1;
+                tokio::time::sleep(rt.pace).await;
             }
-            continue;
-        }
-        let Ok(adapter) = rt.adapter(&c.id) else {
-            continue;
-        };
-        state.store.outbox_fill(&c.id, &me)?;
-        if !c.sends() || rt.held(&c.id) {
-            continue;
-        }
-        let (st, id) = (state.clone(), c.id.clone());
-        let Some(tokens) = tokio::task::spawn_blocking(move || tokens_of(&st, &id)).await? else {
-            state.store.channel_problem(
-                &c.id,
-                &me,
-                Some("this node no longer has the tokens: connect it again"),
-            )?;
-            rt.hold(&c.id, LOOK_AGAIN);
-            continue;
-        };
-        // a bound, so that one channel can't keep the others waiting
-        for _ in 0..50 {
-            match one(state, &rt, adapter.as_ref(), &tokens, &c.id).await? {
-                Then::Next => tokio::time::sleep(rt.pace).await,
-                Then::Stop => break,
-                Then::Hold(time) => {
-                    rt.hold(&c.id, time);
-                    break;
-                }
+            Then::Again => {}
+            Then::Stop => break,
+            Then::Hold(time) => {
+                rt.hold(&c.id, time);
+                break;
             }
         }
     }
@@ -132,6 +152,16 @@ fn key_of(row: &OutboxRow) -> String {
     format!("hl_{hex}")
 }
 
+/// How long after this many attempts.
+fn step(row: &OutboxRow) -> Duration {
+    let mut step = BACK_OFF[(row.attempts.max(0) as usize).min(BACK_OFF.len() - 1)];
+    // one that never got as far as being tried
+    if older_than(&row.queued_at, chrono::Duration::minutes(10)) {
+        step = step.max(120);
+    }
+    Duration::from_secs(step)
+}
+
 async fn one(
     state: &AppState,
     rt: &Runtime,
@@ -148,60 +178,57 @@ async fn one(
     if quiet.is_some_and(|q| quiet_until(q, chrono::Utc::now()).is_some()) {
         return Ok(Then::Stop);
     }
-    let Some(row) = store.outbox_next(id)? else {
+    let apart = rt.held_places(id);
+    let held = |r: &OutboxRow| r.state != "sending" && apart.contains(&c.place_of(&r.agent).id);
+    let Some(row) = store.outbox_next(id, held)? else {
         return Ok(Then::Stop);
     };
-    let person = c.person.as_deref().unwrap_or("");
-    let place = c.place_of(&row.agent).id.clone();
     let key = key_of(&row);
     let given_up = older_than(&row.queued_at, chrono::Duration::hours(CHANNEL_WAIT_HOURS));
-
     if row.state == "sending" {
-        // it may have arrived: look for it where it was sent
-        let there = row.place.clone().unwrap_or_default();
-        let root = store.outbox_root(id, &there, &row.thread)?;
-        let since = chrono::DateTime::parse_from_rfc3339(&row.updated_at)
-            .map_or(0, |t| t.timestamp() - 300);
-        return match adapter
-            .find(tokens, &there, root.as_deref(), &key, since)
-            .await
-        {
-            Ok(Some(receipt)) => {
-                store.outbox_settle(&row, &Sent::Yes { root: receipt.root })?;
-                store.channel_problem(id, &me, None)?;
-                Ok(Then::Next)
-            }
-            Ok(None) if row.attempts >= TRIES => {
-                let why = format!("{} failed on it {TRIES} times", adapter.name());
-                store.outbox_settle(&row, &Sent::Never(why))?;
-                Ok(Then::Next)
-            }
-            Ok(None) => {
-                let why = format!("{} didn't take it: trying again", adapter.name());
-                let next_at = after(Duration::ZERO);
-                store.outbox_settle(&row, &Sent::Later { why, next_at })?;
-                Ok(Then::Next)
-            }
-            // it was in a place or a thread that is gone
-            Err(Fault::Thread | Fault::Place(_)) => {
-                let why = "it isn't known whether it arrived".to_string();
-                store.outbox_settle(&row, &Sent::Never(why))?;
-                Ok(Then::Next)
-            }
-            Err(_) if given_up => {
-                let why = "it isn't known whether it arrived".to_string();
-                store.outbox_settle(&row, &Sent::Never(why))?;
-                Ok(Then::Next)
-            }
-            Err(fault) => {
-                let next_at = after(Duration::ZERO);
-                store.outbox_settle(&row, &Sent::Unknown { next_at })?;
-                trouble(state, &c, &row, &fault)
-            }
-        };
+        return look(state, adapter, tokens, &c, &row, &key, given_up).await;
     }
+    if !c.senders.include(&row.agent) {
+        store.outbox_settle(&row, &Sent::Kept(NOT_ITS.into()))?;
+        return Ok(Then::Again);
+    }
+
+    let (st, channel, line) = (state.clone(), c.clone(), row.line.clone());
+    let said = crate::scoped::spawn_blocking(move || say(&st, &channel, &line)).await;
+    let mut message = match said.map_err(anyhow::Error::from).and_then(|said| said) {
+        Ok(Say::This(message)) => *message,
+        Ok(Say::Nothing(why)) => {
+            store.outbox_settle(&row, &Sent::Kept(why.into()))?;
+            return Ok(Then::Again);
+        }
+        Ok(Say::NotYet)
+            if older_than(&row.queued_at, chrono::Duration::minutes(DECIDE_MINUTES)) =>
+        {
+            let why = "it is in your vault, or its report isn't here";
+            store.outbox_settle(&row, &Sent::Kept(why.into()))?;
+            return Ok(Then::Again);
+        }
+        Ok(Say::NotYet) => {
+            let next_at = after(Duration::from_secs(20));
+            store.outbox_settle(&row, &Sent::Deciding { next_at })?;
+            return Ok(Then::Again);
+        }
+        Err(e) => {
+            tracing::warn!("channel {id}: a message couldn't be read: {e:#}");
+            let outcome = match given_up {
+                true => Sent::Kept("what it may show couldn't be told".into()),
+                false => Sent::Deciding {
+                    next_at: after(LOOK_AGAIN),
+                },
+            };
+            store.outbox_settle(&row, &outcome)?;
+            return Ok(Then::Again);
+        }
+    };
+    let place = c.place_of(&row.agent).id.clone();
     if given_up {
-        let why = row.why.clone().or(c.problem.map(|p| p.why));
+        let problem = c.problem.as_ref().filter(|p| p.holds(&place));
+        let why = row.why.clone().or(problem.map(|p| p.why.clone()));
         store.outbox_settle(
             &row,
             &Sent::Never(match why {
@@ -209,13 +236,14 @@ async fn one(
                 None => "it couldn't be sent for a day".into(),
             }),
         )?;
-        return Ok(Then::Next);
+        return Ok(Then::Again);
     }
 
     let known = (id.to_string(), place.clone());
     let fresh = |t: &Instant| t.elapsed() < AUDIENCE_FOR;
     let seen = rt.audience.lock().unwrap().get(&known).is_some_and(fresh);
     if !seen {
+        let person = c.person.as_deref().unwrap_or("");
         let wrong = match adapter.audience(tokens, &place).await {
             Ok(audience) => theirs_alone(&audience, person, &c.bot)
                 .err()
@@ -223,30 +251,13 @@ async fn one(
             Err(fault) => Some(fault),
         };
         if let Some(fault) = wrong {
-            return later(state, &c, &row, &fault);
+            return later(state, rt, &c, &row, &place, &fault);
         }
         rt.audience.lock().unwrap().insert(known, Instant::now());
+        // that took a while: what it may be shown is asked again
+        return Ok(Then::Again);
     }
 
-    let (st, channel, line) = (state.clone(), c.clone(), row.line.clone());
-    let said = crate::scoped::spawn_blocking(move || say(&st, &channel, &line)).await??;
-    let mut message = match said {
-        Say::This(message) => *message,
-        Say::Nothing(why) => {
-            store.outbox_settle(&row, &Sent::Kept(why.into()))?;
-            return Ok(Then::Next);
-        }
-        Say::NotYet if older_than(&row.queued_at, chrono::Duration::minutes(DECIDE_MINUTES)) => {
-            let why = "it is in your vault, or its report isn't here";
-            store.outbox_settle(&row, &Sent::Kept(why.into()))?;
-            return Ok(Then::Next);
-        }
-        Say::NotYet => {
-            let next_at = after(Duration::from_secs(20));
-            store.outbox_settle(&row, &Sent::Deciding { next_at })?;
-            return Ok(Then::Next);
-        }
-    };
     message.key = key;
     if !store.outbox_take(&row, &c, &place)? {
         // something changed since: look at all of it again
@@ -259,12 +270,17 @@ async fn one(
     {
         Ok(receipt) => {
             store.outbox_settle(&row, &Sent::Yes { root: receipt.root })?;
-            store.channel_problem(id, &me, None)?;
+            store.channel_works(id, &me, &place)?;
             crate::bus::touch(state, "operational.changed");
             Ok(Then::Next)
         }
         Err(Fault::Message(why)) => {
             store.outbox_settle(&row, &Sent::Never(why))?;
+            Ok(Then::Next)
+        }
+        // it began none, or that didn't help
+        Err(Fault::Thread) if root.is_none() || row.attempts >= TRIES => {
+            store.outbox_settle(&row, &Sent::Never(Fault::Thread.why()))?;
             Ok(Then::Next)
         }
         Err(Fault::Thread) => {
@@ -276,26 +292,120 @@ async fn one(
         }
         Err(fault @ Fault::Unknown(_)) => {
             // its request may be on its way still
-            let next_at = after(Duration::from_secs(5));
+            let wait = match row.attempts {
+                0 => Duration::from_secs(5),
+                _ => step(&row),
+            };
+            let next_at = after(wait);
             store.outbox_settle(&row, &Sent::Unknown { next_at })?;
-            trouble(state, &c, &row, &fault)
+            if lasting(&row) {
+                tell(state, &c, &fault, Some(&place))?;
+            }
+            Ok(Then::Hold(BREATH.min(wait)))
         }
         Err(fault) => {
             // the audience may be what changed
-            rt.audience.lock().unwrap().clear();
-            later(state, &c, &row, &fault)
+            rt.audience.lock().unwrap().remove(&known);
+            later(state, rt, &c, &row, &place, &fault)
         }
     }
 }
 
-/// Nothing arrived: it waits, and so does the channel.
-fn later(state: &AppState, c: &MessagingChannel, row: &OutboxRow, fault: &Fault) -> Result<Then> {
-    let then = trouble(state, c, row, fault)?;
+/// It may have arrived: look for it where it was sent.
+async fn look(
+    state: &AppState,
+    adapter: &dyn Adapter,
+    tokens: &Tokens,
+    c: &MessagingChannel,
+    row: &OutboxRow,
+    key: &str,
+    given_up: bool,
+) -> Result<Then> {
+    let store = &state.store;
+    let there = row.place.clone().unwrap_or_default();
+    let root = store.outbox_root(&c.id, &there, &row.thread)?;
+    // from the first time it was sent, and a little: the clocks differ
+    let tried = row.tried_at.as_deref().unwrap_or(&row.queued_at);
+    let since =
+        chrono::DateTime::parse_from_rfc3339(tried).map_or(0, |t| (t.timestamp() - 300).max(0));
+    let unknown = || Sent::Never("it isn't known whether it arrived".into());
+    let found = adapter
+        .find(tokens, &there, root.as_deref(), key, since)
+        .await;
+    let (outcome, then) = match found {
+        Ok(Some(receipt)) => {
+            store.channel_works(&c.id, &here(state), &there)?;
+            (Sent::Yes { root: receipt.root }, Then::Next)
+        }
+        Ok(None) if row.attempts >= TRIES => {
+            let why = format!("{} failed on it {TRIES} times", adapter.name());
+            (Sent::Never(why), Then::Next)
+        }
+        Ok(None) => {
+            let why = format!("{} didn't take it: trying again", adapter.name());
+            let next_at = after(Duration::ZERO);
+            (Sent::Later { why, next_at }, Then::Next)
+        }
+        // it was in a place or a thread that is gone
+        Err(Fault::Thread | Fault::Place(_)) => (unknown(), Then::Next),
+        Err(_) if given_up => (unknown(), Then::Next),
+        Err(Fault::Busy(time)) => {
+            let next_at = after(time);
+            (Sent::Unknown { next_at }, Then::Hold(time))
+        }
+        Err(fault @ Fault::Down(_)) => {
+            if lasting(row) {
+                tell(state, c, &fault, None)?;
+            }
+            let next_at = after(step(row));
+            (Sent::Unknown { next_at }, Then::Hold(BREATH))
+        }
+        // it can't be looked for now, so it isn't sent again
+        Err(fault) => {
+            tell(state, c, &fault, Some(&there))?;
+            let next_at = after(LOOK_AGAIN);
+            (Sent::Unknown { next_at }, Then::Next)
+        }
+    };
+    store.outbox_settle(row, &outcome)?;
+    Ok(then)
+}
+
+/// Nothing arrived: it waits, and with it what the fault is about — the whole
+/// channel, or its place.
+fn later(
+    state: &AppState,
+    rt: &Runtime,
+    c: &MessagingChannel,
+    row: &OutboxRow,
+    place: &str,
+    fault: &Fault,
+) -> Result<Then> {
+    let then = match fault {
+        Fault::Busy(time) => Then::Hold(*time),
+        Fault::Account(_) => {
+            tell(state, c, fault, None)?;
+            Then::Hold(LOOK_AGAIN)
+        }
+        Fault::Place(_) => {
+            tell(state, c, fault, Some(place))?;
+            rt.hold_place(&c.id, place, LOOK_AGAIN);
+            Then::Next
+        }
+        _ => {
+            if lasting(row) {
+                let about = (!matches!(fault, Fault::Down(_))).then_some(place);
+                tell(state, c, fault, about)?;
+            }
+            rt.hold_place(&c.id, place, step(row));
+            Then::Hold(BREATH)
+        }
+    };
     state.store.outbox_settle(
         row,
         &Sent::Later {
             why: fault.why(),
-            // the hold is in memory: a restart asks sooner, at worst
+            // the holds are in memory: a restart asks sooner, at worst
             next_at: match fault {
                 Fault::Busy(time) => after(*time),
                 _ => after(Duration::ZERO),
@@ -305,30 +415,19 @@ fn later(state: &AppState, c: &MessagingChannel, row: &OutboxRow, fault: &Fault)
     Ok(then)
 }
 
-/// How long the channel waits after this, and what the owner is told.
-fn trouble(state: &AppState, c: &MessagingChannel, row: &OutboxRow, fault: &Fault) -> Result<Then> {
-    let mut step = BACK_OFF[(row.attempts.max(0) as usize).min(BACK_OFF.len() - 1)];
-    // one that never got as far as being tried
-    if older_than(&row.queued_at, chrono::Duration::minutes(10)) {
-        step = step.max(120);
+/// More than a hiccup?
+fn lasting(row: &OutboxRow) -> bool {
+    row.attempts >= 1 || older_than(&row.queued_at, chrono::Duration::minutes(1))
+}
+
+/// Tell the owner why nothing is sent, there or at all.
+fn tell(state: &AppState, c: &MessagingChannel, fault: &Fault, place: Option<&str>) -> Result<()> {
+    let why = fault.why();
+    if (state.store).channel_problem(&c.id, &here(state), &why, place)? {
+        tracing::warn!("channel {}: {why}", c.id);
+        crate::bus::touch(state, "operational.changed");
     }
-    let lasting = row.attempts >= 1 || older_than(&row.queued_at, chrono::Duration::minutes(1));
-    let (time, tell) = match fault {
-        Fault::Busy(time) => (*time, false),
-        Fault::Place(_) | Fault::Account(_) => (LOOK_AGAIN, true),
-        _ => (Duration::from_secs(step), lasting),
-    };
-    if tell {
-        let me = here(state);
-        if state
-            .store
-            .channel_problem(&c.id, &me, Some(&fault.why()))?
-        {
-            tracing::warn!("channel {}: {}", c.id, fault.why());
-            crate::bus::touch(state, "operational.changed");
-        }
-    }
-    Ok(Then::Hold(time))
+    Ok(())
 }
 
 /* ————— what is said ————— */

@@ -1068,18 +1068,31 @@ sends; the socket is open only while a pairing code is live.
   channel's own clearance (an agent's choices, `none` until the owner picks),
   asked again right before each send. Hidden words: the title and a link. In
   the vault: nothing. Can't be told: it waits, then stays in Hearthloom. Never
-  a check of its own here.
+  a check of its own here. A run that ended is told of only once its report is
+  filed (`LogStanding::settled`). ASKED FIRST: a line that hasn't been through
+  it is no reason for a count, a problem, a failure or a look at who reads a
+  place. The rows can't be counted (`outbox_open`); `channels::counts` is THE
+  count, the same with the vault open or shut.
 - ONLY THE OWNER READS IT: `Adapter::audience` must find the owner and the bot
-  and no one else, asked again before sending (kept `AUDIENCE_FOR`).
+  and no one else, asked again before sending (kept `AUDIENCE_FOR`). It reads
+  the provider's list to its end or refuses. Saving asks only about a place
+  that is new, so showing less always saves.
+- WHAT CAN'T GO HOLDS UP NOTHING ELSE: a place that fails waits alone
+  (`hold_place`), and so does a message; only "slow down" and refused tokens
+  hold the channel. A problem says which place it is about, if one.
 - ONE HOST, the node the tokens were entered on; `mine` guards every write.
   Tokens are in `<home>/channels/<id>.sealed` (`seal_node`): never in the
   database, a log, an error, an export or a sync page. `Tokens` prints as
   nothing; a provider's error text is never passed on. Another node takes over
   only when the owner says so there; the old one then deletes its tokens.
+  Entering and deleting them take turns (`Runtime::turn`), each reading the
+  channel as it is then.
 - THE OUTBOX HOLDS NO WORDS, one row per line and channel, whose id is the
   attempt key. `sending` is written BEFORE the request; a row found in it (a
-  restart, no answer) is looked for in Slack by that key before it is sent
-  again. So: at least once, and twice only when Slack can't tell.
+  restart, no answer) is looked for in Slack by that key, from its first
+  attempt (`tried_at`) to the last page, before it is sent again. So: at least
+  once, and twice only when Slack doesn't show one that arrived; a look Slack
+  refuses never leads to a second send.
 - NO REPLAY: pairing, resuming or changing who sends moves `since`; pause,
   unpair and disconnect drop what waits. Dropped is `kept`, never `failed`.
 - AN AGENT'S WORDS go in `plain_text` blocks only, never as Slack markup, with

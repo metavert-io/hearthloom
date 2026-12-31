@@ -80,21 +80,33 @@ function chooseForm(entry, view, found) {
       <label><input type="checkbox" class="chan-sends" ${!only || only.includes(a.id) ? "checked" : ""} ${only ? "" : "disabled"}> ${esc(a.name)}</label>
       <select class="chan-agent-place" aria-label="Where ${esc(a.name)}'s messages go">${placeOptions(c, placeId(c.places?.[a.id]), found, true)}</select></div>`).join("") || `<p class="meta">No agents yet.</p>`}</details>
     <div class="chan-row"><label><input type="checkbox" class="chan-quiet" ${q ? "checked" : ""}> Quiet hours</label>
-      <span class="chan-hours" ${q ? "" : "hidden"}><input type="time" class="chan-from" aria-label="From" value="${esc(q?.from || "22:00")}"> to
-      <input type="time" class="chan-to" aria-label="To" value="${esc(q?.to || "07:00")}"></span></div>
+      <span class="chan-hours" ${q ? `data-from="${esc(q.from)}" data-to="${esc(q.to)}" data-tz="${esc(q.tz)}"` : "hidden"}><input type="time" class="chan-from" aria-label="From" value="${esc(q?.from || "22:00")}"> to
+      <input type="time" class="chan-to" aria-label="To" value="${esc(q?.to || "07:00")}">
+      <span class="meta chan-zone">${q ? esc(zoneSays(q.tz)) : ""}</span></span></div>
     <button class="btn">Save</button></form>`;
+}
+
+const zoneSays = (tz) => `${String(tz).replace(/_/g, " ")} time`;
+
+/// The zone the hours in the form are in: the one they were saved with, until they are changed. New ones are
+/// in the zone of whoever types them.
+export function zoneOf(form, here) {
+  const { from, to, tz } = form.querySelector(".chan-hours").dataset;
+  const same = form.querySelector(".chan-from").value === from && form.querySelector(".chan-to").value === to;
+  return tz && same ? tz : here;
 }
 
 /// How it is going, in a line or two.
 function standing(entry) {
   const c = entry.channel;
-  if (c.problem) return `<p class="chan-problem" role="alert">Not sending: ${esc(c.problem.why)}</p>`;
+  if (c.problem && !c.problem.only) return `<p class="chan-problem" role="alert">Not sending: ${esc(c.problem.why)}</p>`;
   if (c.status === "paused") return `<p>Paused. New messages stay in Hearthloom and aren't sent later.</p>`;
   const parts = [`To ${c.place.dm ? "your direct messages" : esc(c.place.name)}`];
   if (c.waiting) parts.push(`${c.waiting} waiting${c.quiet_until ? ` until ${esc(c.quiet_until)}` : ""}`);
   if (c.failed_today) parts.push(`<a href="#/agents/messages">${c.failed_today} not sent today</a>`);
   parts.push(c.last_sent ? `last sent ${esc(when(c.last_sent))}` : "nothing sent yet");
-  return `<p>${parts.join(" · ")}</p>`;
+  return `<p>${parts.join(" · ")}</p>`
+    + (c.problem ? `<p class="chan-problem" role="alert">Not sending to ${esc(c.problem.only)}: ${esc(c.problem.why)}</p>` : "");
 }
 
 const STATUS = { no_tokens: "Needs its tokens", connected: "Not paired yet", paused: "Paused", paired: "On" };
@@ -102,7 +114,7 @@ const STATUS = { no_tokens: "Needs its tokens", connected: "Not paired yet", pau
 /// One provider's card. `ui`: {open, code, found, said, take} — what the page keeps between paints.
 export function channelCard(entry, view, ui = {}) {
   const c = entry.channel;
-  const tag = c ? `<span class="zone-tag ${c.problem ? "tag-bad" : c.status === "paired" ? "tag-ok" : ""}">${c.problem ? "Not sending" : STATUS[c.status]}</span>` : "";
+  const tag = c ? `<span class="zone-tag ${c.problem ? "tag-bad" : c.status === "paired" ? "tag-ok" : ""}">${c.problem ? (c.problem.only ? "Partly on" : "Not sending") : STATUS[c.status]}</span>` : "";
   const said = `<p class="chan-said" role="status" ${ui.said ? "" : "hidden"}>${esc(ui.said || "")}</p>`;
   let body;
   if (!c) {
@@ -135,8 +147,8 @@ export function channelCard(entry, view, ui = {}) {
   return `<div class="card chan" data-channel="${esc(entry.id)}"><div class="chan-head"><b>${esc(entry.name)}</b>${tag}</div>${body}${said}</div>`;
 }
 
-/// What the form says, as the server takes it.
-export function chosenIn(form, tz) {
+/// What the form says, as the server takes it. `here`: this browser's time zone.
+export function chosenIn(form, here) {
   const one = (s) => form.querySelector(s);
   const all = (s) => [...form.querySelectorAll(s)];
   const memory = one(".conn-reach:checked").value;
@@ -147,7 +159,7 @@ export function chosenIn(form, tz) {
     place: one(".chan-place").value,
     senders: only ? rows.filter((r) => r.querySelector(".chan-sends").checked).map((r) => r.dataset.agent) : "all",
     places: Object.fromEntries(rows.map((r) => [r.dataset.agent, r.querySelector(".chan-agent-place").value || null])),
-    quiet: one(".chan-quiet").checked ? { from: one(".chan-from").value, to: one(".chan-to").value, tz } : null,
+    quiet: one(".chan-quiet").checked ? { from: one(".chan-from").value, to: one(".chan-to").value, tz: zoneOf(form, here) } : null,
   };
 }
 
@@ -230,7 +242,9 @@ export async function paintChannels(host, { api, apiPost, confirmDanger }) {
     };
     const form = card.querySelector(".chan-choose");
     if (form) {
+      const here = Intl.DateTimeFormat().resolvedOptions().timeZone;
       const fit = () => {
+        form.querySelector(".chan-zone").textContent = zoneSays(zoneOf(form, here));
         const only = form.querySelector(".chan-who").value === "only";
         form.querySelector(".chan-comps").hidden = form.querySelector(".conn-reach:checked").value !== "compartments";
         form.querySelector(".chan-hours").hidden = !form.querySelector(".chan-quiet").checked;
@@ -240,7 +254,7 @@ export async function paintChannels(host, { api, apiPost, confirmDanger }) {
       form.onchange = fit;
       form.onsubmit = (ev) => {
         ev.preventDefault();
-        const chosen = chosenIn(form, Intl.DateTimeFormat().resolvedOptions().timeZone);
+        const chosen = chosenIn(form, here);
         if (chosen.clearance.memory === "compartments" && !chosen.clearance.compartments.length) { say("Tick at least one, or choose No details."); return; }
         run(form.querySelector("button.btn"), "Saving…", async () => {
           const next = await post("settings", chosen);

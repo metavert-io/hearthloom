@@ -99,7 +99,7 @@ pub use browse::{
 pub use cascades::{CascadeContext, CascadeSeed};
 pub use channels::{
     ChannelPlace, ChannelProblem, ChannelSenders, MessagingChannel, OutboxRow, QuietHours, Sent,
-    CHANNEL_WAIT_HOURS,
+    CHANNEL_WAIT_HOURS, NOT_ITS,
 };
 pub use charters::{check_read_command, plain_command_words, read_command_match, Charter};
 pub use checks::{merge_results, CheckResult, TaskChecks};
