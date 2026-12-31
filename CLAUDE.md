@@ -110,7 +110,13 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v84**: v84 the node's OAuth server for MCP clients
+  **currently v85**: v85 a to-do handed to an agent (`tasks.handoff` — JSON
+  `{to, at, ask_id, job, state}`; daemon `agents/handoff.rs`: the owner's
+  words from the dialog become an ordinary agent task through `hand_over`,
+  so its agent's rules decide it; `to` = `ask` runs `http.rs::owner_ask` in
+  the background; the latest `to` is the dialog's default; it never
+  completes the to-do; routes `GET /v1/tasks/handoffs` and
+  `POST /v1/tasks/{id}/give`, owner only), v84 the node's OAuth server for MCP clients
   (`oauth_clients` — a pre-registered confidential client per connection:
   its secret's SHA-256, its kind chatgpt|claude|local|other, which fixes
   its redirect addresses (core `oauth.rs::redirect_allowed`, exact

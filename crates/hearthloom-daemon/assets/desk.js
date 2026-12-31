@@ -9,6 +9,7 @@
 import { decisions, changed, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { buildNoteEditor, attachMentionTypeahead, MENTION_RE } from "/assets/notes.js";
 import { handOver, openLinks } from "/assets/ember-shell.js";
+import { handoffControls, loadHandoffs, wireHandoffs } from "/assets/handoff.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&#39;", "'": "&#39;" }[c]));
@@ -173,6 +174,7 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
   let data;
   try { data = await api("/v1/tasks"); }
   catch { loadError(host, "tasks", () => paintTasks(host, templates, goals, openNoteEditor, opts)); return; }
+  const given = await loadHandoffs(api).catch(() => null);
   let sharingFailed = false;
   try { [myShares, myFriends] = await Promise.all([
     api("/v1/sharing").then((d) => d.shares || []),
@@ -246,6 +248,7 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
                 : ""}
           </div>
         </div>
+        ${handoffControls(task, given)}
         <button class="task-edit-btn" title="edit">✎</button>
       </div>
       <div class="task-detail" hidden></div>
@@ -270,6 +273,8 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
       <div id="task-deleted-list"><div class="meta">…</div></div></details>
     ${total14 ? `<p class="meta" style="margin-top:var(--s3)">${total14} finished in the last two weeks${
       streakOf(completions) >= 2 ? ` · <span class="task-tag">🜂 ${streakOf(completions)}-day streak</span>` : ""}</p>` : ""}`;
+
+  wireHandoffs(host, tasks, given, { api, apiPost });
 
   // The completed drawer: loaded on open — everything finished today, plus
   // up to 10 more recent, newest first. Un-checking a row reopens the task
@@ -1659,13 +1664,15 @@ async function mountHome(container) {
   const tasks = async () => {
     const host = get("home-tasks");
     try {
-      const d = await api("/v1/tasks?status=open&limit=5");
+      const [d, given] = await Promise.all([api("/v1/tasks?status=open&limit=5"), loadHandoffs(api).catch(() => null)]);
       if (!host.isConnected) return;
       host.innerHTML = `<ul class="summary-list">${(d.tasks || []).slice(0, 5).map((t) => `<li class="home-task">
         ${t.kind === "plain" ? `<button class="task-done-btn" data-done="${esc(t.id)}" aria-label="Complete: ${esc(preview(t.description, 80))}">✓</button>` : ""}
         <a href="#/desk/tasks/${encodeURIComponent(t.id)}">${esc(preview(t.description, 110))}</a>
-        ${t.remind_at ? `<span class="zone-tag${/^overdue|today$/.test(dueText(t.remind_at)) ? " tag-now" : ""}">${esc(dueText(t.remind_at))}</span>` : ""}</li>`).join("")}</ul>`
+        ${t.remind_at ? `<span class="zone-tag${/^overdue|today$/.test(dueText(t.remind_at)) ? " tag-now" : ""}">${esc(dueText(t.remind_at))}</span>` : ""}
+        ${handoffControls(t, given)}</li>`).join("")}</ul>`
         + (d.tasks?.length ? "" : `<p class="meta">No open tasks.</p>`);
+      wireHandoffs(host, d.tasks || [], given, { api, apiPost });
       host.querySelectorAll("[data-done]").forEach((b) => { b.onclick = async () => {
         b.disabled = true;
         try {

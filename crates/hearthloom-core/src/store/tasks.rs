@@ -695,6 +695,59 @@ impl Store {
         Ok(())
     }
 
+    /// Keep what became of a to-do the owner handed over (v85): who it was
+    /// given to, when, and the ask and agent task it became.
+    pub fn set_task_handoff(&self, actor: &Actor, id: &str, handoff: &Value) -> Result<()> {
+        let conn = self.lock();
+        let now = now_utc();
+        let changed = conn.execute(
+            "UPDATE tasks SET handoff = ?1, updated_at = ?2 WHERE id = ?3",
+            rusqlite::params![handoff.to_string(), now, id],
+        )?;
+        if changed == 0 {
+            return Err(anyhow!("no such task: {id}"));
+        }
+        record_mutation(
+            &conn,
+            actor,
+            "task_handed_over",
+            &format!("task_handed_over:{id}:{now}"),
+            &json!({"id": id, "handoff": handoff}),
+        )?;
+        super::journal_row(&conn, actor, "task", "tasks", id, "update")?;
+        Ok(())
+    }
+
+    /// What a to-do's row keeps of its hand-over (None = never given).
+    pub fn task_handoff(&self, id: &str) -> Result<Option<Value>> {
+        let conn = self.lock();
+        let kept: Option<Option<String>> = conn
+            .query_row("SELECT handoff FROM tasks WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        Ok(kept.flatten().and_then(|h| serde_json::from_str(&h).ok()))
+    }
+
+    /// Every handed-over to-do, the latest hand-over first.
+    pub fn task_handoffs(&self, limit: usize) -> Result<Vec<(String, Value)>> {
+        let guard = self.scope_guard("scope");
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, handoff FROM tasks WHERE handoff IS NOT NULL{guard}
+             ORDER BY json_extract(handoff, '$.at') DESC LIMIT {limit}"
+        ))?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, handoff) = row?;
+            if let Ok(handoff) = serde_json::from_str(&handoff) {
+                out.push((id, handoff));
+            }
+        }
+        Ok(out)
+    }
+
     /// Complete a task: mint the episode (kind task_done, or workout with
     /// derived metric_points + Apple Health reconciliation), spawn the
     /// next occurrence for recurring tasks, report whether to offer a

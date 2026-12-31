@@ -38,6 +38,9 @@ mod contribution_tests;
 pub mod coordination;
 pub mod coordinator;
 pub mod envelope;
+pub mod handoff;
+#[cfg(test)]
+mod handoff_tests;
 pub mod hermes;
 #[cfg(test)]
 mod injection_tests;

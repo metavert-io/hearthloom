@@ -383,6 +383,24 @@ enum AuthCmd {
 enum TaskCmd {
     /// Add a task — #tags and @[mentions] work like the Desk.
     Add { description: Vec<String> },
+    /// Open tasks with their ids, and which agent has each one you gave away.
+    List,
+    /// Give a task to one of your agents, or let Ask choose. With neither
+    /// --to nor --ask it goes where the last one went. The agent's own rules
+    /// apply, so it may wait for your OK.
+    Give {
+        /// The task's id (`hearthloom task list`).
+        id: String,
+        /// An agent's name or id.
+        #[arg(long, conflicts_with = "ask")]
+        to: Option<String>,
+        /// Let Ask pick the agent.
+        #[arg(long)]
+        ask: bool,
+        /// What to do, in your words (default: the task's text).
+        #[arg(long)]
+        say: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2448,6 +2466,15 @@ async fn main() -> Result<()> {
             TaskCmd::Add { description } => {
                 let client = Client::with_url(home, url.clone())?;
                 ops::task_add(&client, &description.join(" ")).await?;
+            }
+            TaskCmd::List => {
+                let client = Client::with_url(home, url.clone())?;
+                ops::task_list(&client, as_json).await?;
+            }
+            TaskCmd::Give { id, to, ask, say } => {
+                let client = Client::with_url(home, url.clone())?;
+                let to = if ask { Some("ask".to_string()) } else { to };
+                ops::task_give(&client, &id, to, say, as_json).await?;
             }
         },
         Cmd::Note { command } => {

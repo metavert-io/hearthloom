@@ -4525,6 +4525,13 @@ document.getElementById("ask-open").onclick = () => {
   if (!askBusy && !askThread.length && !askLog.querySelector(".ask-q")) askShowHint();
   askInput.focus();
 };
+// A to-do Ask replied to instead of handing on (handoff.js): its conversation, ready to carry on.
+window.addEventListener("hearthloom-open-ask", async (e) => {
+  askPanel.classList.add("open");
+  askHistoryLoad(true);
+  if (!askBusy && !await askOpenConversation(e.detail)) toast("That conversation is private or gone. Unlock the vault to read it.");
+  askInput.focus();
+});
 document.getElementById("ask-close").onclick = () => askPanel.classList.remove("open");
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") askPanel.classList.remove("open");

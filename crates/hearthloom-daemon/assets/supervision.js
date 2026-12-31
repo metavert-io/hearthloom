@@ -43,6 +43,8 @@ const MARKS = {
   watch: `<path d="M2.500 12S6 5.500 12 5.500 21.500 12 21.500 12 18 18.500 12 18.500 2.500 12 2.500 12z"/><circle cx="12" cy="12" r="2.700"/>`,
 };
 
+export const agentMark = `<svg class="zone-mark" viewBox="0 0 24 24" aria-hidden="true">${MARKS.agents}</svg>`;
+
 // The heading of a zone: mark, name, how many, and the way to the rest.
 export function zoneHead(kind, title, { count = 0, href = "", link = "" } = {}) {
   return `<header class="zone-head"><h2 class="section-title"><svg class="zone-mark" viewBox="0 0 24 24" aria-hidden="true">${

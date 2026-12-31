@@ -404,7 +404,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 84;
+const SCHEMA_VERSION: i64 = 85;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3213,6 +3213,14 @@ impl Store {
                  CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client ON oauth_tokens(client_id);
                  CREATE INDEX IF NOT EXISTS idx_oauth_tokens_expires ON oauth_tokens(expires_at);",
             )?;
+        }
+        if version < 85 {
+            // v85: a to-do handed to an agent (store/tasks.rs, daemon
+            // agents/handoff.rs). `tasks.handoff` — JSON `{to, at, ask_id,
+            // job, state}`: who the owner gave it to (`ask` or an agent's
+            // id), when, and the ask and agent task it became. NULL = never
+            // given. Synced and journaled with the task's row.
+            add_missing_columns(&conn, &[("tasks", "handoff", "TEXT")])?;
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

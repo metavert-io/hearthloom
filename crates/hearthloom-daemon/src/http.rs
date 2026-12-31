@@ -490,6 +490,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/tasks", get(tasks_list).post(task_add))
         .route("/v1/tasks/{id}", post(task_update).delete(task_purge))
         .route("/v1/tasks/deleted", get(tasks_deleted))
+        .route("/v1/tasks/handoffs", get(task_handoffs))
+        .route("/v1/tasks/{id}/give", post(task_give))
         .route("/v1/tasks/{id}/complete", post(task_complete))
         .route("/v1/tasks/{id}/uncomplete", post(task_uncomplete))
         .route("/v1/tasks/{id}/restore", post(task_restore))
@@ -18028,6 +18030,146 @@ async fn sync_agents_post(
     Ok(Json(json!({"applied": applied})))
 }
 
+/// What an owner's ask came to, for who started it: its id, the agent task
+/// it handed on (if it did), and whether it finished.
+#[derive(Default)]
+struct AskEnd {
+    ask_id: Option<String>,
+    job: Option<String>,
+    ok: bool,
+}
+
+/// THE OWNER'S ASK, start to finish: run, traced, recorded, and handed to
+/// governance when it delegates. Its events go to `sender` as they happen
+/// (the Ask panel's stream); the Desk's "let Ask choose" reads only how it
+/// ended.
+async fn owner_ask(
+    state: AppState,
+    question: String,
+    thread_ids: Vec<String>,
+    sender: tokio::sync::mpsc::UnboundedSender<Value>,
+) -> AskEnd {
+    let mut end = AskEnd::default();
+    let sender_final = sender.clone();
+    if state.llm.is_none() {
+        // A node with no AI key (an agents box, by design): point to the
+        // nodes that can answer instead of tracing a failed ask.
+        let (message, address) = crate::agents::ask_elsewhere(&state);
+        let _ = sender_final.send(json!({"type": "fail", "message": message,
+            "elsewhere": address, "untraced": true}));
+        return end;
+    }
+    let actor = Actor::new("human:dashboard");
+    let thread = thread_context(&state, &thread_ids);
+    // Every ask is traced start-to-finish (QA/improvement loop).
+    let ask_id = match state
+        .store
+        .ask_start(&actor, &question, thread.root.as_deref())
+    {
+        Ok(id) => id,
+        Err(err) => {
+            let _ = sender_final.send(json!({"type": "fail", "message": err.to_string()}));
+            return end;
+        }
+    };
+    end.ask_id = Some(ask_id.clone());
+    let _ = sender_final.send(json!({"type": "meta", "ask_id": ask_id}));
+    let started = std::time::Instant::now();
+    match crate::rlm::run_query(
+        &state,
+        &ask_id,
+        &question,
+        &actor,
+        &thread.turns,
+        Some(sender),
+    )
+    .await
+    {
+        Ok(outcome) => {
+            end.ok = true;
+            crate::rlm::record_query(&state, &actor, &question, outcome.rounds);
+            let reads = ask_reads_when_needed(
+                &state,
+                &ask_id,
+                &question,
+                &actor.actor,
+                &thread,
+                &json!(outcome.transcript),
+                outcome.tainted.as_deref(),
+                outcome.delegate.is_some(),
+            )
+            .await;
+            if let Some(reason) = &outcome.tainted {
+                let _ = state.store.ask_set_tainted(&ask_id, reason);
+                if let Some(reads) = &reads {
+                    let _ = state
+                        .store
+                        .ask_set_taint_labels(&ask_id, &reads.taint_labels);
+                }
+            }
+            let _ = state.store.ask_finish(
+                &ask_id,
+                Some(&outcome.answer),
+                None,
+                &json!(outcome.citations),
+                &json!(outcome.transcript),
+                outcome.rounds,
+                started.elapsed().as_millis() as i64,
+            );
+            // "Do it": hand the task to governance; its card goes out
+            // BEFORE the answer — the panel closes the stream on
+            // `answer`, and shows the card right under it.
+            if let (Some(delegate), Some(reads)) = (&outcome.delegate, &reads) {
+                match propose_from_ask(
+                    &state,
+                    &ask_id,
+                    &question,
+                    &actor.actor,
+                    delegate,
+                    outcome.tainted.as_deref(),
+                    reads,
+                ) {
+                    Ok(card) => {
+                        end.job = card["task"]["id"].as_str().map(String::from);
+                        let _ = sender_final
+                            .send(json!({"type": "task", "ask_id": ask_id, "card": card}));
+                    }
+                    Err(err) => {
+                        end.ok = false;
+                        let _ = sender_final.send(json!({"type": "fail", "ask_id": ask_id,
+                        "message": format!("couldn't set up the task: {err:#}")}));
+                    }
+                }
+            }
+            let _ = sender_final.send(json!({
+                "type": "answer",
+                "ask_id": ask_id,
+                "answer": outcome.answer,
+                "citations": outcome.citations,
+                "rounds": outcome.rounds,
+                "incomplete": outcome.incomplete,
+            }));
+        }
+        Err(err) => {
+            let message = format!("{err:#}");
+            let _ = state.store.ask_finish(
+                &ask_id,
+                None,
+                Some(&message),
+                &json!([]),
+                &json!([]),
+                0,
+                started.elapsed().as_millis() as i64,
+            );
+            // NB: named "fail", not "error" — "error" collides with
+            // EventSource's built-in connection-error event.
+            let _ =
+                sender_final.send(json!({"type": "fail", "ask_id": ask_id, "message": message}));
+        }
+    }
+    end
+}
+
 /// SSE variant for the dashboard's Ask panel: emits a `round` event per
 /// tool call as the loop runs, `delta` events while the final answer is
 /// written (`answer_reset` withdraws them), then `answer` — the checked,
@@ -18058,122 +18200,9 @@ async fn deep_query_stream(
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect();
-    let state_clone = state.clone();
-    let sender_final = sender.clone();
     crate::scoped::spawn(async move {
-        if state_clone.llm.is_none() {
-            // A node with no AI key (an agents box, by design): point to the
-            // nodes that can answer instead of tracing a failed ask.
-            let (message, address) = crate::agents::ask_elsewhere(&state_clone);
-            let _ = sender_final.send(json!({"type": "fail", "message": message,
-                "elsewhere": address, "untraced": true}));
-            return;
-        }
-        let actor = Actor::new("human:dashboard");
-        let thread = thread_context(&state_clone, &thread_ids);
-        // Every ask is traced start-to-finish (QA/improvement loop).
-        let ask_id = match state_clone
-            .store
-            .ask_start(&actor, &question, thread.root.as_deref())
-        {
-            Ok(id) => id,
-            Err(err) => {
-                let _ = sender_final.send(json!({"type": "fail", "message": err.to_string()}));
-                return;
-            }
-        };
-        let _ = sender_final.send(json!({"type": "meta", "ask_id": ask_id}));
-        let started = std::time::Instant::now();
-        match crate::rlm::run_query(
-            &state_clone,
-            &ask_id,
-            &question,
-            &actor,
-            &thread.turns,
-            Some(sender),
-        )
-        .await
-        {
-            Ok(outcome) => {
-                crate::rlm::record_query(&state_clone, &actor, &question, outcome.rounds);
-                let reads = ask_reads_when_needed(
-                    &state_clone,
-                    &ask_id,
-                    &question,
-                    &actor.actor,
-                    &thread,
-                    &json!(outcome.transcript),
-                    outcome.tainted.as_deref(),
-                    outcome.delegate.is_some(),
-                )
-                .await;
-                if let Some(reason) = &outcome.tainted {
-                    let _ = state_clone.store.ask_set_tainted(&ask_id, reason);
-                    if let Some(reads) = &reads {
-                        let _ = state_clone
-                            .store
-                            .ask_set_taint_labels(&ask_id, &reads.taint_labels);
-                    }
-                }
-                let _ = state_clone.store.ask_finish(
-                    &ask_id,
-                    Some(&outcome.answer),
-                    None,
-                    &json!(outcome.citations),
-                    &json!(outcome.transcript),
-                    outcome.rounds,
-                    started.elapsed().as_millis() as i64,
-                );
-                // "Do it": hand the task to governance; its card goes out
-                // BEFORE the answer — the panel closes the stream on
-                // `answer`, and shows the card right under it.
-                if let (Some(delegate), Some(reads)) = (&outcome.delegate, &reads) {
-                    match propose_from_ask(
-                        &state_clone,
-                        &ask_id,
-                        &question,
-                        &actor.actor,
-                        delegate,
-                        outcome.tainted.as_deref(),
-                        reads,
-                    ) {
-                        Ok(card) => {
-                            let _ = sender_final
-                                .send(json!({"type": "task", "ask_id": ask_id, "card": card}));
-                        }
-                        Err(err) => {
-                            let _ = sender_final.send(json!({"type": "fail", "ask_id": ask_id,
-                            "message": format!("couldn't set up the task: {err:#}")}));
-                        }
-                    }
-                }
-                let _ = sender_final.send(json!({
-                    "type": "answer",
-                    "ask_id": ask_id,
-                    "answer": outcome.answer,
-                    "citations": outcome.citations,
-                    "rounds": outcome.rounds,
-                    "incomplete": outcome.incomplete,
-                }));
-            }
-            Err(err) => {
-                let message = format!("{err:#}");
-                let _ = state_clone.store.ask_finish(
-                    &ask_id,
-                    None,
-                    Some(&message),
-                    &json!([]),
-                    &json!([]),
-                    0,
-                    started.elapsed().as_millis() as i64,
-                );
-                // NB: named "fail", not "error" — "error" collides with
-                // EventSource's built-in connection-error event.
-                let _ = sender_final
-                    .send(json!({"type": "fail", "ask_id": ask_id, "message": message}));
-            }
-        }
         // channel drop closes the stream
+        owner_ask(state, question, thread_ids, sender).await;
     });
 
     let stream = async_stream::stream! {
@@ -19184,6 +19213,63 @@ async fn task_update(
     )?;
     crate::bus::touch(&state, "operational.changed");
     Ok(Json(json!({"id": id})))
+}
+
+/// The agents a to-do can be given to, the owner's last choice, and where
+/// every handed-over to-do stands (agents/handoff.rs). Owner only.
+async fn task_handoffs(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see which agents have your tasks")?;
+    let view = crate::scoped::spawn_blocking(move || crate::agents::handoff::view(&state))
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+struct TaskGiveBody {
+    /// `ask`, an agent's id, or a name only one agent has
+    to: String,
+    /// what the agent is asked to do, as the owner saw and could edit it
+    request: String,
+}
+
+/// Give a to-do to an agent. `ask` answers at once and chooses in the
+/// background: the to-do says how that ended. Owner only.
+async fn task_give(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Json(body): Json<TaskGiveBody>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::agents::handoff;
+    require_owner(&auth, "hand work to your agents")?;
+    if body.to.trim() != handoff::ASK {
+        let st = state.clone();
+        return crate::scoped::spawn_blocking(move || {
+            handoff::give(&st, &id, &body.to, &body.request)
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+        .map(Json)
+        .map_err(|e| bad_request(format!("{e:#}")));
+    }
+    let question = handoff::ask_begins(&state, &id, &body.request)
+        .map_err(|e| bad_request(format!("{e:#}")))?;
+    crate::scoped::spawn(async move {
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let end = owner_ask(state.clone(), question, vec![], sender).await;
+        handoff::ask_ended(
+            &state,
+            &id,
+            end.ask_id.as_deref(),
+            end.job.as_deref(),
+            end.ok,
+        );
+    });
+    Ok(Json(json!({"choosing": true})))
 }
 
 #[derive(Deserialize)]

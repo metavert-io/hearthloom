@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../crates/hearthloom-daemon/assets");
 const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
-const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, ownerChecks, decisionLine, preview, loadError, zoneHead};`)();
+const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
 const context = { ...summaries, connectionsSection: () => "", wireConnections() {},
@@ -95,8 +95,9 @@ const element = (key) => {
   return elements.get(key);
 };
 const home = {innerHTML: "", classList: {add() {}}, querySelector: (q) => element(q)};
+const handoff = new Function("containDialog", "agentMark", `${source("handoff.js")}\nreturn {handoffControls, loadHandoffs, wireHandoffs, openGive};`)(() => {}, summaries.agentMark);
 const deskContext = {...summaries, changed: summaries.changed, window: {}, location: {hash: "#/desk"},
-  sessionStorage: {getItem: () => null}, attachMentionTypeahead() {}, buildNoteEditor() {}, handOver() {}, openLinks() {}, MENTION_RE: /never/g};
+  sessionStorage: {getItem: () => null}, attachMentionTypeahead() {}, buildNoteEditor() {}, handOver() {}, openLinks() {}, containDialog() {}, ...handoff, MENTION_RE: /never/g};
 const desk = new Function(...Object.keys(deskContext), `${source("desk.js")}\nreturn {mount};`)(...Object.values(deskContext));
 const fixtures = {
   "/v1/tasks?status=open&limit=5": {tasks: Array.from({length: 15}, (_, i) => ({id: `t${i}`, kind: "plain", description: `Task ${i}`}))},
@@ -104,7 +105,17 @@ const fixtures = {
   "/v1/notes?limit=3": {notes: Array.from({length: 12}, (_, i) => ({id: `n${i}`, title: `Note ${i}`}))},
   "/v1/agents/digest": digest,
   "/v1/agents/checks": {tasks: checks},
+  "/v1/tasks/handoffs": {agents: [], ask: {}, last: null, tasks: {}},
 };
+// where a handed-over to-do stands, and when it can be given (again)
+const row = (h, task = {}) => handoff.handoffControls({id: "t", kind: "plain", description: "<b>", ...task}, {tasks: h ? {t: h} : {}});
+assert.match(row(null), /data-give="t"/);
+assert.match(row(null), /&lt;b&gt;/);
+assert.equal(row(null, {kind: "workout"}), "");
+assert.doesNotMatch(row({state: "running", agent: "Hand", agent_id: "ag_1"}), /data-give/);
+assert.match(row({state: "needs_you", agent: "<i>", agent_id: "ag_1"}), /#\/agents\/decisions">&lt;i&gt; needs you/);
+assert.match(row({state: "done", agent: "Hand", agent_id: "ag_1"}), /ag_1\/results[\s\S]*data-give/);
+assert.match(row({state: "answered", ask_id: "ask_1"}), /data-ask="ask_1"/);
 await desk.mount(home, {api: async (url) => {assert.ok(fixtures[url], url); return fixtures[url];}});
 for (const [id, bound] of [["tasks", 5], ["projects", 3], ["notes", 3], ["decisions", 3], ["updates", 2]]) {
   assert.equal((element(`#home-${id}`).innerHTML.match(/<li[ >]/g) || []).length, bound, id);
@@ -119,12 +130,12 @@ for (const id of ["tasks", "projects", "notes", "decisions", "updates"]) {
   return homeHTML;
 }
 const homeHTML = snapshotHome();
-assert.ok(count(homeHTML) <= 34, count(homeHTML)) // five of them tick a task off;
+assert.ok(count(homeHTML) <= 39, count(homeHTML)); // five tick a task off, five give one to an agent
 console.log(`Desk with every summary filled: ${count(homeHTML)} controls.`);
 const demoFixtures = {...fixtures, "/v1/agents/digest": {counts: {needs_you: 0, moved: 0}, needs_you: [], moved: []},
   "/v1/agents/checks": {tasks: []}};
 await desk.mount(home, {api: async (url) => demoFixtures[url]});
-assert.ok(count(snapshotHome()) <= 30);
+assert.ok(count(snapshotHome()) <= 35);
 console.log(`Demo-shaped Desk: ${count(snapshotHome())} controls.`);
 await desk.mount(home, {api: async (url) => {if (url.includes("/tasks?")) throw new Error("offline"); return fixtures[url];}});
 assert.match(element("#home-tasks").innerHTML, /Couldn't load tasks/);
