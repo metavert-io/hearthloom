@@ -1423,7 +1423,7 @@ async fn test_only_the_owner_reads_a_reason_as_it_was_written() {
         ),
         (
             "refused",
-            "waiting: the procedure's approved commit can't be run: /home/robin/secret-repo",
+            "waiting: the procedure's approved commit can't be run: /srv/secret-repo",
             "the script the owner approved",
         ),
         (
@@ -1431,7 +1431,11 @@ async fn test_only_the_owner_reads_a_reason_as_it_was_written() {
             "your agent settings don't allow \"spend\" actions",
             "the owner's rules don't allow it",
         ),
-        ("refused", "something new about /home/robin", "it never ran"),
+        (
+            "refused",
+            "something new about /srv/secret-repo",
+            "it never ran",
+        ),
     ] {
         w.state
             .store

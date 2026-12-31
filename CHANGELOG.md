@@ -9,19 +9,6 @@ pin release tags, never a branch.
 ## Unreleased
 
 ### Added
-- **Ask knows where a job stands.** It looks up when agent work was asked for,
-  approved, started and ended, or what it waits for, and tells a known cause
-  from a likely one. Live state beats an old note, and "I can't see that" is
-  no longer "it didn't happen". It says which computer it read and how fresh
-  that is. Ask through a connection stays read only.
-- **See what a connection sees.** Its card, and an agent's page, show the
-  newest few things of each kind it would get now. In the shell:
-  `hearthloom connections sees|preview` and `agents sees|preview`.
-- **From a proposal to work.** A proposal that reads like work can be given to
-  an agent from its card, through the same dialog as any task. A connected app
-  may propose work for one of your agents; it always waits for you, whatever
-  that agent may do by itself. In the shell: `hearthloom quarantine todo`.
-  Schema v87: `governance.sees`.
 - **Messages from your agents**, on Agents → Messages and each agent's page:
   when a run finished, didn't finish or needs you, with the start of its
   report. Hearthloom notes these itself, once each; an agent can add a short
@@ -35,6 +22,23 @@ pin release tags, never a branch.
   reports follow it from the next run; it never allows the agent anything. In
   the shell: `hearthloom agents communicates`. Schema v88: `agent_log`,
   `governance.comms`, `agent_messages.sensitive`, `agent_tasks.report_kept`.
+
+## 0.5.107 — 2026-12-31
+
+### Added
+- **Ask knows where a job stands.** It looks up when agent work was asked for,
+  approved, started and ended, or what it waits for, and tells a known cause
+  from a likely one. Live state beats an old note, and "I can't see that" is
+  no longer "it didn't happen". It says which computer it read and how fresh
+  that is. Ask through a connection stays read only.
+- **See what a connection sees.** Its card, and an agent's page, show the
+  newest few things of each kind it would get now. In the shell:
+  `hearthloom connections sees|preview` and `agents sees|preview`.
+- **From a proposal to work.** A proposal that reads like work can be given to
+  an agent from its card, through the same dialog as any task. A connected app
+  may propose work for one of your agents; it always waits for you, whatever
+  that agent may do by itself. In the shell: `hearthloom quarantine todo`.
+  Schema v87: `governance.sees`.
 
 ### Changed
 - "Everything but the vault" means it. A connected app or agent set to it can
