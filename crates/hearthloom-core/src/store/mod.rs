@@ -14,6 +14,7 @@ mod auth;
 mod brain_fs;
 mod browse;
 mod cascades;
+mod channels;
 mod charters;
 mod checks;
 mod clearance;
@@ -96,6 +97,10 @@ pub use browse::{
     SourceRow, VirtualSourceDef,
 };
 pub use cascades::{CascadeContext, CascadeSeed};
+pub use channels::{
+    ChannelPlace, ChannelProblem, ChannelSenders, MessagingChannel, OutboxRow, QuietHours, Sent,
+    CHANNEL_WAIT_HOURS,
+};
 pub use charters::{check_read_command, plain_command_words, read_command_match, Charter};
 pub use checks::{merge_results, CheckResult, TaskChecks};
 pub use clearance::{
@@ -508,7 +513,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 88;
+const SCHEMA_VERSION: i64 = 89;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3429,6 +3434,22 @@ impl Store {
                     ("agent_tasks", "report_kept", "TEXT"),
                 ],
             )?;
+        }
+        if version < 89 {
+            // v89: messaging channels and what became of each line in them
+            // (store/channels.rs). On a leg of their own, paged by relay
+            // stamps; a node without the tables skips it.
+            conn.execute_batch(channels::DDL)?;
+            for table in ["channels", "channel_outbox"] {
+                let stamped: bool = conn.query_row(
+                    "SELECT COUNT(*) > 0 FROM pragma_table_info(?1) WHERE name = 'synced_at'",
+                    [table],
+                    |r| r.get(0),
+                )?;
+                if !stamped {
+                    conn.execute_batch(&relay_stamp_sql(table, "synced_at", "updated_at", ""))?;
+                }
+            }
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

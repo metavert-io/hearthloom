@@ -20,9 +20,9 @@
 //! (unread, held, answered), and a node not yet upgraded would show each
 //! line there as unread mail.
 //!
-//! `delivery` says where a line went, one entry per channel (`{channel,
-//! state, why?}`; `sent | waiting | failed` are for channels to come). Today
-//! it is always `KEPT_HERE`: nothing here sends anything anywhere.
+//! `delivery` is always `KEPT_HERE`: nothing here sends anything. What a
+//! messaging channel did with a line is in `channel_outbox`
+//! (`store/channels.rs`), and the daemon's view adds it to the line's.
 //!
 //! A LINE IS A COPY: may its words still be read is decided from what they
 //! were copied from as it is NOW, by `Store::agent_log_standing` alone.
