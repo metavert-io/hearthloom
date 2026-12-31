@@ -1,4 +1,4 @@
-//! WHAT AGENTS ASK FOR (v85, `agent_todos`): a task an agent made for
+//! WHAT AGENTS ASK FOR (v86, `agent_todos`): a task an agent made for
 //! itself, for another agent, or to propose to the owner. The daemon's
 //! `agents/own_tasks.rs` decides who may make which; this stores them and
 //! holds the caps.
@@ -395,6 +395,20 @@ mod tests {
 
     fn refused(s: &Store, new: &NewAgentTodo) -> String {
         s.agent_todo_add(&actor(), new).unwrap_err().to_string()
+    }
+
+    /// A file 0.5.105 made (v85) has no such table until it is opened here.
+    #[test]
+    fn test_a_v85_file_gets_the_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let s = Store::open(&path).unwrap();
+        s.lock()
+            .execute_batch("DROP TABLE agent_todos; PRAGMA user_version = 85;")
+            .unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        s.agent_todo_add(&actor(), &note("still works")).unwrap();
     }
 
     #[test]

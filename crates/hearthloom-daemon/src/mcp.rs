@@ -1439,6 +1439,18 @@ mod tests {
         );
         let refused = call(&state, Some(&none), "tasks", json!({})).await;
         assert!(refused.unwrap_err().contains("unknown tool"));
+        // an ordinary key needs `read`, as on `/v1/tasks`: `mcp` alone isn't it
+        for (scopes, sees) in [
+            (&["mcp"][..], None),
+            (&["mcp", "read"][..], Some(json!(["list", "get"]))),
+        ] {
+            let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+            let made =
+                state
+                    .store
+                    .create_api_key_scoped(&owner(), &scopes.join("+"), &scopes, None, None);
+            assert_eq!(modes(Some(made.unwrap().1)).await, sees, "{scopes:?}");
+        }
 
         let add = json!({"mode": "add", "text": "Compare the quotes"});
         assert!(call(&state, Some(&read), "tasks", add.clone())

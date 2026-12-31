@@ -751,11 +751,12 @@ impl Store {
     /// To-dos that were handed over, the latest hand-over first. `guarded`:
     /// as the viewer may see them (the vault, a key's areas); without it
     /// every one, for Hearthloom's own upkeep and for telling an agent what
-    /// the owner gave it. `open_only`: those not finished.
+    /// the owner gave it. `open`: those not finished, else the finished ones,
+    /// the last finished first.
     pub fn task_handoffs(
         &self,
         guarded: bool,
-        open_only: bool,
+        open: bool,
         limit: usize,
     ) -> Result<Vec<HandedOver>> {
         let guard = if guarded {
@@ -763,16 +764,19 @@ impl Store {
         } else {
             String::new()
         };
-        let open = if open_only {
-            " AND status IN ('open', 'backlog')"
+        let (which, order) = if open {
+            (
+                "status IN ('open', 'backlog')",
+                "json_extract(handoff, '$.at')",
+            )
         } else {
-            " AND status NOT IN ('archived', 'deleted')"
+            ("status = 'done'", "completed_at")
         };
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
             "SELECT id, description, status, scope, handoff FROM tasks
-             WHERE handoff IS NOT NULL{guard}{open}
-             ORDER BY json_extract(handoff, '$.at') DESC LIMIT {limit}"
+             WHERE handoff IS NOT NULL{guard} AND {which}
+             ORDER BY {order} DESC LIMIT {limit}"
         ))?;
         let rows = stmt.query_map([], |r| {
             Ok((
@@ -999,11 +1003,16 @@ impl Store {
     /// completion minted stays in the record (episodes are append-only) —
     /// the history honestly shows it was finished, then reopened. Only the
     /// operational task state flips back; recurrence spawns are left alone.
+    /// A to-do an agent had is let go of (`handoff.closed`), whoever finished
+    /// it, so the run it was given to never closes it again.
     pub fn uncomplete_task(&self, actor: &Actor, id: &str) -> Result<()> {
         let conn = self.lock();
         let now = now_utc();
         let changed = conn.execute(
-            "UPDATE tasks SET status = 'open', completed_at = NULL, updated_at = ?1
+            "UPDATE tasks SET status = 'open', completed_at = NULL, updated_at = ?1,
+               handoff = CASE WHEN json_extract(handoff, '$.closed') IS NULL
+                 THEN json_set(handoff, '$.closed', json_object('at', ?1, 'how', 'owner'))
+                 ELSE handoff END
              WHERE id = ?2 AND status = 'done'",
             rusqlite::params![now, id],
         )?;

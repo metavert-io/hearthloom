@@ -72,7 +72,8 @@ caller is only shown the modes it may use:
 - An agent or app calls `list` when it starts. `done` closes the to-do, or
   asks the owner to check it, as they chose; `not_done` with a `result`
   hands it back. An agent Hearthloom runs has finished when its run ends:
-  it begins its final answer with DONE or NOT DONE.
+  it begins its final answer with DONE or NOT DONE. An answer with neither
+  closes nothing: the owner looks at it.
 
 An agent can also make tasks: `add` with `text`, optional `done_when`, and
 `to`:

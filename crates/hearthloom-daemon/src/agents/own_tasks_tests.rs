@@ -1,4 +1,4 @@
-//! Tasks agents make (v85, own_tasks.rs).
+//! Tasks agents make (v86, own_tasks.rs).
 
 use hearthloom_core::store::{AgentIn, Clearance, OPEN_TODOS, TODO_OWNER};
 use serde_json::{json, Value};
@@ -257,6 +257,16 @@ async fn test_work_for_another_agent_waits_and_carries_whose_words_they_are() {
     let lines = desk(&state)["own_finished"].clone();
     assert_eq!(lines[0]["agent"], "Hand");
     assert_eq!(lines[0]["jobs"], json!([work.id]));
+
+    // a run that ends without saying DONE finished nothing
+    let id = made(add(&state, &maker, "Draft another", "", "Hand"));
+    ends(
+        &state,
+        &job(&state, &id).id,
+        "done",
+        "Which file do you mean?",
+    );
+    assert_eq!(how(&state, &id), "not_done");
 }
 
 /// ONLY WHERE THE RULES BETWEEN AGENTS LET IT: a name off the talk list and

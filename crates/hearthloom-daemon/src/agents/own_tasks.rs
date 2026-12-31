@@ -1,4 +1,4 @@
-//! TASKS AGENTS MAKE (v85; core `store/own_tasks.rs` stores them and holds
+//! TASKS AGENTS MAKE (v86; core `store/own_tasks.rs` stores them and holds
 //! the caps). An agent adds one through the MCP `tasks` tool, for itself,
 //! for another agent, or for the owner. They show on the Desk under Agents'
 //! own, never in Mine or With agents, and raise no badge.
@@ -597,10 +597,11 @@ pub fn settle(state: &AppState) -> usize {
         }
         let (how, by) = match job_of(state, &t) {
             Ok(Some(job)) => match job.status.as_str() {
-                "done" if handoff::says_not_done(job.result.as_deref()) => {
-                    ("not_done", t.assignee.as_str())
-                }
-                "done" => ("done", t.assignee.as_str()),
+                // a run that ended without saying DONE isn't work done
+                "done" => match handoff::says(job.result.as_deref()) {
+                    Some(true) => ("done", t.assignee.as_str()),
+                    _ => ("not_done", t.assignee.as_str()),
+                },
                 "failed" => ("failed", "system"),
                 "refused" => ("refused", "system"),
                 "cancelled" => ("stopped", "system"),

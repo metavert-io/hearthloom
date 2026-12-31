@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 
 use super::handoff::{
-    ask_begins, ask_ended, given_to, report, settle, take_back, ticked, view, Give,
+    ask_begins, ask_ended, choosing, given_to, report, settle, take_back, ticked, view, Give,
 };
 use super::order_tests::{new_agent, owner, state};
 use super::*;
@@ -136,22 +136,111 @@ async fn test_what_ask_chose_is_kept_on_the_to_do() {
     let (state, _tmp) = state();
     let hand = new_agent(&state, "Hand", json!({}));
     let id = todo(&state, "Compare the two quotes");
-    ask_ended(&state, &id, Some("ask_1"), None, true);
+    let ask = || {
+        choosing(&state, &id, &plain("ask", "Compare them"))
+            .unwrap()
+            .1
+    };
+    let turn = ask();
+    assert_eq!(stands(&state, &id), ("choosing".into(), "agent".into()));
+    ask_ended(&state, &id, &turn, Some("ask_1"), None, true);
     let now = view(&state).unwrap();
     assert_eq!(now["last"], "ask");
     assert_eq!(now["tasks"][&id]["state"], "answered");
     assert_eq!(now["tasks"][&id]["ask_id"], "ask_1");
-    let card = give(&state, &id, "Hand", "Compare them").unwrap();
-    ask_ended(
-        &state,
-        &id,
-        Some("ask_2"),
-        card["task"]["id"].as_str(),
-        true,
-    );
+    let started = |what: &str| {
+        let made = state
+            .store
+            .create_agent_task(&owner(), None, Some(&hand.id), what, what, &[], None, false)
+            .unwrap();
+        made.id
+    };
+    let turn = ask();
+    let job = started("chosen");
+    ask_ended(&state, &id, &turn, Some("ask_2"), Some(&job), true);
     let now = view(&state).unwrap();
     assert_eq!(now["last"], "ask");
     assert_eq!(now["tasks"][&id]["agent_id"], json!(hand.id));
+    take_back(&state, &id).unwrap();
+
+    // an answer that comes too late changes nothing, and what it started is
+    // stopped: the to-do was given to someone else, or finished, meanwhile
+    let stopped = |job: &str| state.store.agent_task(job).unwrap().unwrap().status == "cancelled";
+    let turn = ask();
+    take_back(&state, &id).unwrap();
+    let card = give(&state, &id, "Hand", "Do it now").unwrap();
+    let late = started("late");
+    ask_ended(&state, &id, &turn, Some("ask_3"), Some(&late), true);
+    assert!(stopped(&late));
+    assert_eq!(
+        view(&state).unwrap()["tasks"][&id]["job"],
+        card["task"]["id"]
+    );
+    take_back(&state, &id).unwrap();
+    let turn = ask();
+    let actor = owner();
+    state
+        .store
+        .complete_task(&actor, &state.home, &id, None)
+        .unwrap();
+    let late = started("later");
+    ask_ended(&state, &id, &turn, Some("ask_4"), Some(&late), true);
+    assert!(stopped(&late));
+}
+
+/// A run that ended without saying DONE did not say it was done: the owner
+/// looks, and nothing closes by itself.
+#[tokio::test]
+async fn test_only_a_run_that_says_done_closes_a_to_do() {
+    let (state, _tmp) = state();
+    new_agent(&state, "Hand", json!({}));
+    for (said, after) in [
+        ("Which file did you mean?", "check"),
+        ("", "check"),
+        ("Status: NOT DONE", "check"),
+        ("Donething", "check"),
+        ("Not done: no access", "not_done"),
+    ] {
+        let id = todo(&state, "Compare the two quotes");
+        let card = give(&state, &id, "Hand", "Compare them").unwrap();
+        ends(&state, card["task"]["id"].as_str().unwrap(), said);
+        assert_eq!(settle(&state), 0, "{said:?}");
+        assert_eq!(stands(&state, &id), (after.into(), "me".into()), "{said:?}");
+    }
+}
+
+/// THE OWNER'S TICK ENDS IT: an agent still at it is stopped, and what the
+/// owner reopens stays open, whoever finished it and whatever the run said.
+#[tokio::test]
+async fn test_a_to_do_the_owner_ticks_off_stops_its_agent_and_reopens_for_good() {
+    let (state, _tmp) = state();
+    new_agent(&state, "Hand", json!({}));
+    let tick = |id: &str| {
+        state
+            .store
+            .complete_task(&owner(), &state.home, id, None)
+            .unwrap();
+        ticked(&state, id);
+    };
+    let id = todo(&state, "Under way");
+    let card = give(&state, &id, "Hand", "Do it").unwrap();
+    tick(&id);
+    let job = card["task"]["id"].as_str().unwrap();
+    let job = state.store.agent_task(job).unwrap().unwrap();
+    assert_eq!(job.status, "cancelled");
+    state.store.uncomplete_task(&owner(), &id).unwrap();
+    assert_eq!(stands(&state, &id), ("reopened".into(), "me".into()));
+
+    let id = todo(&state, "Finished, not closed yet");
+    let card = give(&state, &id, "Hand", "Do it").unwrap();
+    ends(&state, card["task"]["id"].as_str().unwrap(), "DONE");
+    tick(&id);
+    state.store.uncomplete_task(&owner(), &id).unwrap();
+    assert_eq!(settle(&state), 0);
+    assert_eq!(status(&state, &id), "open");
+    // and it can go to an agent again
+    give(&state, &id, "Hand", "Once more").unwrap();
+    assert_eq!(stands(&state, &id).1, "agent");
 }
 
 /// WHAT AN AGENT FINISHED CLOSES ITSELF, on its own word, once; the memory it
@@ -316,6 +405,18 @@ async fn test_a_hand_over_through_mcp_always_waits_for_the_owner() {
     };
     super::handoff::give(&state, &id, &through).unwrap();
     assert_eq!(stands(&state, &id).0, "needs_you");
+    // even with the taint rule off
+    let id = todo(&state, "Send it again");
+    state
+        .store
+        .set_policy(
+            &owner(),
+            &hand.id,
+            &json!({ "modes": modes, "taint_guard": false }),
+        )
+        .unwrap();
+    super::handoff::give(&state, &id, &through).unwrap();
+    assert_eq!(stands(&state, &id).0, "needs_you");
 }
 
 /// Work asked of agents that isn't a to-do has a row of its own; a to-do's
@@ -384,6 +485,11 @@ async fn test_a_connected_app_picks_its_to_dos_up_itself() {
     assert!(report(&state, &chat, &id, "done", "").is_err(), "says what");
     report(&state, &chat, &id, "done", "Here it is").unwrap();
     assert_eq!(status(&state, &id), "done");
+    // what it said can still be read, with the vault open
+    assert!(view(&state).unwrap()["finished"][0]["result"].is_null());
+    state.store.vault_unlock(5);
+    assert_eq!(view(&state).unwrap()["finished"][0]["result"], "Here it is");
+    state.store.vault_lock();
     assert!(report(&state, &chat, &id, "done", "again").is_err());
 
     // the owner judges this one; and it can hand one back

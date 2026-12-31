@@ -1667,7 +1667,20 @@ pub(crate) fn hand_over(
     task: &AgentTaskRow,
     sensitive: bool,
 ) -> Result<Value> {
-    dispatch(state, actor, agent, task, sensitive)?;
+    hand_over_held(state, actor, agent, task, sensitive, None)
+}
+
+/// `hand_over`, where `hold` (why, if anything) makes it wait for the owner's
+/// OK whatever the agent's rules and the taint rule would let start.
+pub(crate) fn hand_over_held(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    sensitive: bool,
+    hold: Option<&str>,
+) -> Result<Value> {
+    dispatch_held(state, actor, agent, task, sensitive, hold)?;
     let task = state
         .store
         .agent_task(&task.id)?
@@ -1807,10 +1820,7 @@ pub(crate) fn dispatch(
     dispatch_held(state, actor, agent, task, sensitive, None)
 }
 
-/// `dispatch`, but what policy would let go at once waits for the owner when
-/// `hold` says why: words nobody has seen (a hand-over through MCP, a
-/// connected app's task for another agent), whatever the taint switch says.
-pub(crate) fn dispatch_held(
+fn dispatch_held(
     state: &AppState,
     actor: &Actor,
     agent: &AgentRow,
@@ -1872,7 +1882,7 @@ pub(crate) fn dispatch_held(
             policy.tasks_per_day
         ));
     }
-    if let Some(why) = hold.filter(|_| decision == Decision::Auto) {
+    if let (Decision::Auto, Some(why)) = (&decision, hold) {
         decision = Decision::Ask(why.to_string());
     }
     let summary = format!(

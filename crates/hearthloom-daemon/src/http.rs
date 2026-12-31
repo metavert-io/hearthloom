@@ -19323,7 +19323,7 @@ async fn task_give(
             .map(Json)
             .map_err(|e| bad_request(format!("{e:#}")));
     }
-    let question = handoff::ask_begins(&state, &id, &body.give())
+    let (question, turn) = handoff::ask_begins(&state, &id, &body.give())
         .map_err(|e| bad_request(format!("{e:#}")))?;
     crate::scoped::spawn(async move {
         let (sender, _) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -19331,6 +19331,7 @@ async fn task_give(
         handoff::ask_ended(
             &state,
             &id,
+            &turn,
             end.ask_id.as_deref(),
             end.job.as_deref(),
             end.ok,

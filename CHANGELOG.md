@@ -9,10 +9,23 @@ pin release tags, never a branch.
 ## Unreleased
 
 ### Added
+- **Agents can make tasks**, for themselves, for each other, or to propose to
+  you (MCP `tasks`, mode `add`). They stay in Agents' own, each saying who made
+  it, for whom and how it stands; you can take, stop or dismiss any. An
+  agent marks its own done, and what they finish is one line per agent under
+  "Since you last looked". Work for another agent follows that agent's rules
+  and waits for your OK by default; asked by a connected app, always. An
+  agent may have 10 open, make 20 a day, and go 2 deep. From the shell: `hearthloom
+  task list --agents-own`, `show`, `take-back`, `done` and `dismiss`. Schema
+  v86: `agent_todos`.
+
+## 0.5.105 — 2026-12-31
+
+### Added
 - **The to-do list is where you ask agents for work.** The agent mark on a
-  task, or For beside Add, opens a dialog: edit what to do, choose an agent or
-  let AI choose the agent, and say what done means and who decides it. Your last choice
-  is the default on every device. The list has three parts: Mine, With agents
+  task, or For beside Add, opens a dialog: edit what to do, pick an agent or
+  "Let AI Choose the Agent", and say what done means and who decides it. Your
+  last choice is the default on every device. The list has three parts: Mine, With agents
   and Agents' own. A task an agent finishes leaves the list and shows under
   "Since you last looked" with Reopen, saying whether the agent says it's done
   or it was checked; one it couldn't finish comes back to Mine. Tasks can be
@@ -23,16 +36,6 @@ pin release tags, never a branch.
   depend on the caller; giving work through it always waits for your OK. From
   the shell: `hearthloom task list|show|give|take-back|done|reopen`, all with
   `--json`.
-
-- **Agents can make tasks**, for themselves, for each other, or to propose to
-  you (MCP `tasks`, mode `add`). They stay in Agents' own, each saying who made
-  it, for whom and how it stands; you can take, stop or dismiss any. An
-  agent marks its own done, and what they finish is one line per agent under
-  "Since you last looked". Work for another agent follows that agent's rules
-  and waits for your OK by default; asked by a connected app, always. An
-  agent may have 10 open, make 20 a day, and go 2 deep. From the shell: `hearthloom
-  task list --agents-own`, `show`, `take-back`, `done` and `dismiss`. Schema
-  v85: `agent_todos`.
 
 ### Changed
 - Desk, Agents and Tend group like with like: one panel, mark and colour per
@@ -58,6 +61,7 @@ pin release tags, never a branch.
   only, not agents and their jobs, live notes or goals, and of your tasks only those you give them. Connected apps
   and their Ask are told the same, so an old note about an agent is no longer
   taken for its current state.
+- The Desk says when agent work is stuck or an agent is stopped.
 - A paused schedule no longer shows a next run. Approvals name the agent that
   asks and say how long a scrolling input is.
 - Desk and Agents use readable errors with Retry, reflowing layouts, larger

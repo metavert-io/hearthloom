@@ -128,7 +128,7 @@ const OPERATIONAL_TABLES: &[&str] = &[
     // theirs, where a whole-file copy would keep one
     "board_entries",
     "tasks",
-    // v85: tasks agents made (store own_tasks.rs), beside the owner's list
+    // v86: tasks agents made (store own_tasks.rs), beside the owner's list
     "agent_todos",
     // v63: what waits on the owner in their mail, and their mail rules
     "mail_threads",

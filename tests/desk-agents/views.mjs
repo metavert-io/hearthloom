@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../crates/hearthloom-daemon/assets");
 const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
-const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
+const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
 const context = { ...summaries, connectionsSection: () => "", wireConnections() {},
@@ -146,6 +146,9 @@ assert.match(askedOf, /Hand, for Eye[\s\S]*<details[\s\S]*Done when: &lt;z&gt;[\
 const owned = handoff.groups([{id: "a"}], {tasks: {}, own_tasks: [made], own: [{}]});
 assert.deepEqual([owned.mine.length, owned.agents.length + owned.other.length, owned.own.length], [1, 0, 2]);
 assert.match(row({state: "answered", ask_id: "ask_1"}), /data-ask="ask_1"/);
+assert.match(row({state: "reopened", side: "me", agent: null}), />Reopened</);
+assert.equal(summaries.stuckLine({counts: {stuck: 0}, stopped: []}), "");
+assert.match(summaries.stuckLine({counts: {stuck: 1}, stopped: ["<b>"]}), /desk\/updates[\s\S]*1 piece of agent work stuck · &lt;b&gt; stopped/);
 await desk.mount(home, {api: async (url) => {assert.ok(fixtures[url], url); return fixtures[url];}});
 for (const [id, bound] of [["tasks", 5], ["projects", 3], ["notes", 3], ["decisions", 3], ["updates", 3]]) {
   assert.equal((element(`#home-${id}`).innerHTML.match(/<li[ >]/g) || []).length, bound, id);
@@ -182,7 +185,9 @@ const documentMock = {body: {}, activeElement: null,
 const control = () => ({isConnected: true, disabled: false, closest: () => null,
   getClientRects: () => [1], focus() {documentMock.activeElement = this;}});
 const opener = control(), first = control(), last = control();
-const dialog = {hidden: false, isConnected: true, setAttribute() {}, querySelectorAll: () => [first, last],
+const inDialog = new Map();
+const dialog = {hidden: false, isConnected: true, setAttribute() {},
+  addEventListener: (type, fn) => inDialog.set(type, fn), removeEventListener: (type) => inDialog.delete(type), querySelectorAll: () => [first, last],
   contains: (el) => [first, last].includes(el), focus() {documentMock.activeElement = this;}};
 const observers = [];
 class Observer {
@@ -199,6 +204,10 @@ const key = (key, shiftKey = false) => {
   listeners.get("keydown")({key, shiftKey, preventDefault() {prevented = true;}, stopImmediatePropagation() {}});
   return prevented;
 };
+// Escape inside the dialog is the field's first: one it handled leaves the dialog open
+listeners.get("keydown")({key: "Escape", target: first, preventDefault() {}, stopImmediatePropagation() {}});
+inDialog.get("keydown")({key: "Escape", target: first, defaultPrevented: true, preventDefault() {}, stopImmediatePropagation() {}});
+assert.equal(dialog.hidden, false);
 last.focus();
 assert.ok(key("Tab"));
 assert.equal(documentMock.activeElement, first);

@@ -411,7 +411,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 85;
+const SCHEMA_VERSION: i64 = 86;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3228,7 +3228,9 @@ impl Store {
             // id), when, and the ask and agent task it became. NULL = never
             // given. Synced and journaled with the task's row.
             add_missing_columns(&conn, &[("tasks", "handoff", "TEXT")])?;
-            // `agent_todos` — a task an agent made (store/own_tasks.rs): who
+        }
+        if version < 86 {
+            // v86: `agent_todos` — a task an agent made (store/own_tasks.rs): who
             // for (itself, another agent, or `owner`: a proposal), its words
             // with the labels they carry, how deep in a chain it is, the
             // agent task it became and how it ended. Never a row of `tasks`,
