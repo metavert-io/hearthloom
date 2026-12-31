@@ -3323,7 +3323,9 @@ the design log 2026-07-14.
   guess from it is used: a report in the vault, taken away or outside the
   reader's compartments shows none, and never reads as one that isn't there.
   An agent's own jobs are no exception (`with_own_reports` alone lets its own
-  through). Why Hearthloom held or refused a job is a fixed phrase to anyone
+  through). Nor is a to-do's area: it lets the request through, never the
+  report, whose writer must also have been cleared for no more than the reader
+  when it ran (`coordination::run_words_label`, as messages carry). Why Hearthloom held or refused a job is a fixed phrase to anyone
   but the owner (`jobs::REASONS`): its own text can name a budget, an account
   or a folder. LOOKS RUN OFF THE RUNTIME WITH A LIMIT (`looks::aside`,
   `LOOK_TIME`), an answer's titles too (`titles_of`): a mount can hang. A

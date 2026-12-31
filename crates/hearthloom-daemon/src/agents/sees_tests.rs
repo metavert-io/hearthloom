@@ -756,6 +756,38 @@ async fn test_a_proposed_assignment_always_waits_for_the_owner() {
     assert_eq!(w.state.store.agent_tasks(50, true).unwrap().len(), jobs + 1);
 }
 
+/// WHAT SAVING STORES is what the card shows (assets/handoff.js
+/// `proposalBody`): the title and the `text`, or, without one, every field.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_saving_a_proposal_stores_its_text_or_every_field() {
+    let w = world();
+    let (_, key) = w.connect("helper", "all", json!({})).await;
+    w.tool(
+        &key,
+        "propose_memory",
+        json!({"entries": [
+            {"kind": "note", "title": "Seats", "text": "Prefers window seats", "extra": "UNSHOWN"},
+            {"kind": "note", "title": "Tea", "body": "Drinks it green", "extra": "and shown"}]}),
+    )
+    .await;
+    let mut kept = Vec::new();
+    for p in w.state.store.quarantine_pending(10).unwrap() {
+        let uri = format!("/v1/quarantine/{}", p.id);
+        let yes = json!({"actor": "human:dashboard", "resolution": "accept"});
+        let (status, out) = w.owner("POST", &uri, yes).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        let id = out["episode_id"].as_str().unwrap();
+        let row = w.state.store.episode(id).unwrap().unwrap();
+        kept.push((row.title, w.state.store.episode_body(id).unwrap().unwrap()));
+    }
+    let saved = |title: &str| &kept.iter().find(|(t, _)| t == title).unwrap().1;
+    assert!(saved("Seats").contains("Prefers window seats"));
+    assert!(!saved("Seats").contains("UNSHOWN"), "{kept:?}");
+    for field in ["Drinks it green", "extra", "and shown"] {
+        assert!(saved("Tea").contains(field), "{kept:?}");
+    }
+}
+
 /// SAVING A MEMORY RUNS NOTHING, however much it reads like work.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_saving_a_proposed_memory_starts_nothing() {
@@ -1025,6 +1057,64 @@ async fn test_a_jobs_words_follow_its_report_as_it_is_now() {
     w.state.store.retirement_apply(&away.id).unwrap();
     let out = w.fetch(&all, &gone).await;
     assert!(!out.contains("GATE-WORDS") && !out.contains("Oil"), "{out}");
+}
+
+/// A TO-DO'S AREA LETS ITS REQUEST THROUGH, NEVER THE REPORT BY ITSELF: that
+/// takes the report's own area and a writer cleared for no more than the
+/// reader when it ran, wherever the report is filed since.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_work_to_do_does_not_carry_a_wider_agents_report() {
+    let w = world();
+    let hand = w.state.store.agents().unwrap()[0].clone();
+    let (_, work) = w
+        .connect(
+            "work",
+            "compartments",
+            json!({"compartments": ["area:work"], "sees": {"agents": "reports"}}),
+        )
+        .await;
+    let given = |what: &str| {
+        let id = todo(&w.state, what, "work");
+        let give = super::handoff::Give {
+            to: &hand.id,
+            request: what,
+            ..Default::default()
+        };
+        let card = super::handoff::give(&w.state, &id, &give).unwrap();
+        let job = card["task"]["id"].as_str().unwrap().to_string();
+        run(&w.state, &job, true, "CLINIC-WORDS on tuesday. DONE");
+        job
+    };
+    let clear = |clearance: Clearance| {
+        w.state
+            .store
+            .agent_clearance_set(&owner(), &hand.id, &clearance)
+            .unwrap();
+    };
+    clear(Clearance::all());
+    let wide = given("Plan the fern week");
+    let out = w.fetch(&work, &wide).await;
+    assert!(out.contains("Plan the fern week"), "the owner's: {out}");
+    assert!(!out.contains("CLINIC-WORDS"), "{out}");
+    // filed under work, it still quotes what its writer could read
+    w.file_report(&wide, "work");
+    let out = w.fetch(&work, &wide).await;
+    assert!(!out.contains("CLINIC-WORDS"), "{out}");
+    // the writer narrowed since: what it could read then isn't known
+    clear(
+        Clearance::check(&json!({"memory": "compartments", "compartments": ["area:work"]}))
+            .unwrap(),
+    );
+    let out = w.fetch(&work, &wide).await;
+    assert!(!out.contains("CLINIC-WORDS"), "{out}");
+    // a run of one cleared for work alone: until its report is filed elsewhere
+    let narrow = given("Plan the moss week");
+    let out = w.fetch(&work, &narrow).await;
+    assert!(out.contains("CLINIC-WORDS"), "{out}");
+    w.file_report(&narrow, "health");
+    let out = w.fetch(&work, &narrow).await;
+    assert!(out.contains("Plan the moss week"), "{out}");
+    assert!(!out.contains("CLINIC-WORDS"), "{out}");
 }
 
 /// AN AGENT'S OWN JOBS ARE NO EXCEPTION: its own report is held to the

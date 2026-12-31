@@ -50,7 +50,8 @@ pin release tags, never a branch.
 - Direct MCP lookups and Ask follow the same switches. When an answer needs
   something that is off, it says so and where to turn it on, and the card
   shows what was asked for.
-- Accepting a proposed memory says "Saves a memory. Nothing will run."
+- Accepting a proposed memory says "Saves a memory. Nothing will run.", and its
+  card shows everything that will be saved.
 - What an agent sees beside its memories can be set, and an agent moved, only
   where that computer's Hearthloom is new enough to keep it.
 - A proposal made into a to-do keeps what "done" means, and its words as they were.

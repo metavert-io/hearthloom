@@ -2398,11 +2398,8 @@ async fn main() -> Result<()> {
                             entry["id"].as_str().unwrap_or("?"),
                             entry["proposed_at"].as_str().unwrap_or(""),
                             entry["actor"].as_str().unwrap_or("?"),
-                            entry["content"]
-                                .to_string()
-                                .chars()
-                                .take(100)
-                                .collect::<String>(),
+                            // all of it: accepting saves what is here
+                            entry["content"],
                         );
                     }
                 }

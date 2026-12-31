@@ -460,6 +460,16 @@ impl ContentLabel {
         }
     }
 
+    /// Written in a run that started under a clearance its agent no longer
+    /// holds: which one isn't known, so no compartment-limited reader takes it.
+    pub fn under_another_clearance(mut self, agent_name: &str) -> Self {
+        self.written_under = None;
+        self.what = Some(clip(&format!(
+            "what the agent {agent_name} wrote in a task started under another clearance"
+        )));
+        self
+    }
+
     /// What a board holds (`BOARD_WORDS`): the board note `id`, named `name`,
     /// of compartment `compartment` and life area `area` — read by an agent
     /// with the vault shut (no board in the vault reaches one). Not outside
@@ -1031,7 +1041,7 @@ fn board_cleared(
 }
 
 /// `Store::agent_task_clearance_unchanged`, inside another operation.
-pub(super) fn task_clearance_unchanged(
+fn task_clearance_unchanged(
     conn: &rusqlite::Connection,
     task_id: &str,
 ) -> Result<Option<Clearance>> {
@@ -1080,7 +1090,7 @@ pub(super) fn task_clearance_unchanged(
 /// under the life areas those keep to (`areas_but_health`): only a reader
 /// cleared for them all takes its words. So does one they were turned off
 /// for since — what it read before isn't recorded.
-pub(super) fn words_under(conn: &rusqlite::Connection, agent_id: &str) -> Result<Clearance> {
+fn words_under(conn: &rusqlite::Connection, agent_id: &str) -> Result<Clearance> {
     let (raw, sees): (Option<String>, Option<String>) = conn
         .query_row(
             "SELECT clearance, sees FROM governance WHERE id = ?1",
@@ -1102,6 +1112,23 @@ pub(super) fn words_under(conn: &rusqlite::Connection, agent_id: &str) -> Result
         clearance.compartments = super::areas_but_health();
     }
     Ok(clearance)
+}
+
+/// A RUN'S OWN WORDS, under the clearance it STARTED under: known only while
+/// its agent still holds that one (or the run never began).
+pub(super) fn run_words(conn: &rusqlite::Connection, task_id: &str) -> Result<ContentLabel> {
+    let (agent, began): (Option<String>, Option<String>) = conn.query_row(
+        "SELECT agent_id, started_at FROM agent_tasks WHERE id = ?1",
+        [task_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let agent = agent.unwrap_or_default();
+    let name = super::agent_log::name_in(conn, &agent)?;
+    let label = ContentLabel::agent_wrote(&agent, &name, &words_under(conn, &agent)?);
+    if began.is_some() && task_clearance_unchanged(conn, task_id)?.is_none() {
+        return Ok(label.under_another_clearance(&name));
+    }
+    Ok(label)
 }
 
 impl Store {
@@ -1134,6 +1161,11 @@ impl Store {
     /// known here. Where a run's report is filed rests on it.
     pub fn agent_task_clearance_unchanged(&self, task_id: &str) -> Result<Option<Clearance>> {
         task_clearance_unchanged(&self.lock(), task_id)
+    }
+
+    /// What a run's words carry of their writer (`run_words`).
+    pub fn agent_run_words_label(&self, task_id: &str) -> Result<ContentLabel> {
+        run_words(&self.lock(), task_id)
     }
 
     /// The clearance an agent's words count as written under (`words_under`).

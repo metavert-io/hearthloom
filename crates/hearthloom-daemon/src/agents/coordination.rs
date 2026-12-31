@@ -496,24 +496,22 @@ pub(super) fn carry_boards(
 /// For an agent of no memory see core `agent_words_under`.
 pub(super) fn words_label(state: &AppState, agent: &AgentRow) -> Result<ContentLabel> {
     let clearance = state.store.agent_words_under(&agent.id)?;
-    let mut label = ContentLabel::agent_wrote(&agent.id, &agent.name, &clearance);
-    if !state
+    let label = ContentLabel::agent_wrote(&agent.id, &agent.name, &clearance);
+    if state
         .store
         .agent_runs_under_its_clearance(&agent.id)
         .unwrap_or(false)
     {
-        label.written_under = None;
-        label.what = Some(
-            format!(
-                "what the agent {} wrote in a task started under another clearance",
-                hearthloom_core::one_line(&agent.name)
-            )
-            .chars()
-            .take(160)
-            .collect(),
-        );
+        return Ok(label);
     }
-    Ok(label)
+    Ok(label.under_another_clearance(&agent.name))
+}
+
+/// WHAT ONE RUN'S WORDS CARRY, read later (its result, its error): as
+/// `words_label`, under the clearance that run STARTED under. Changed since:
+/// not known, which no compartment-limited reader takes.
+pub(super) fn run_words_label(state: &AppState, task: &AgentTaskRow) -> Result<ContentLabel> {
+    state.store.agent_run_words_label(&task.id)
 }
 
 /// THE DECISION on one write (class `communicate` or `write_record`):

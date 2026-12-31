@@ -476,29 +476,31 @@ async fn test_only_a_report_kept_from_agents_shows_with_the_vault_shut() {
         assert_eq!(labels[0].area.as_deref(), Some("private"));
         run
     };
-    runs("count the boats", "DONE. Twelve boats.");
+    // past what a message keeps: only the report says it
+    let tail = |end: &str| format!("DONE. Twelve. {}{end}", "word ".repeat(400));
+    runs("count the boats", &tail("moored at the pier"));
     assert_eq!(page(&state).len(), 1);
     rule("clinic");
-    runs("call them", "DONE. The clinic is open.");
+    let filed = runs("count again", &tail("the clinic is open"));
     assert_eq!(page(&state).len(), 1, "matched as it was filed");
+    assert_ne!(page(&state)[0]["task"], json!(filed));
     // already in the vault, so no sweep marks it
-    rule("boats");
+    rule("moored");
     assert!(page(&state).is_empty(), "matched since");
     state.store.vault_unlock(5);
     assert_eq!(page(&state).len(), 2);
     state.store.vault_lock();
 
     // in the vault with nothing to say why (an older node filed it)
-    let odd = begins(&state, &scout, "odd", true);
-    report(&state, &odd, true, "DONE. Odd.").unwrap();
-    let mut row = state.store.agents_sync_export("").unwrap();
-    row["tasks"]
-        .as_array_mut()
+    let odd = runs("odd", "DONE. Odd.");
+    assert_eq!(page(&state).len(), 1);
+    rusqlite::Connection::open(state.home.db_path())
         .unwrap()
-        .retain(|t| t["id"] == odd.as_str());
-    row["tasks"][0]["sensitive"] = json!(0);
-    row["tasks"][0]["updated_at"] = json!("2100-01-01T00:00:00Z");
-    state.store.agents_sync_apply(&row).unwrap();
+        .execute(
+            "UPDATE agent_tasks SET report_kept = NULL WHERE id = ?1",
+            [&odd],
+        )
+        .unwrap();
     assert!(page(&state).is_empty());
 }
 

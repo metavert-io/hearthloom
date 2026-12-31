@@ -41,9 +41,7 @@ use serde_json::{json, Value};
 
 use super::agents::{row_to_task, TASK_COLS};
 use super::charters::{takes_stamp, valid_stamp};
-use super::clearance::{
-    agent_id_shaped, governance_row_for, task_clearance_unchanged, words_under, LOG_WORDS,
-};
+use super::clearance::{agent_id_shaped, governance_row_for, run_words, LOG_WORDS};
 use super::coordination::MessageRow;
 use super::privacy::{load_rules, rules_match_text, PrivacyRule};
 use super::{
@@ -448,7 +446,7 @@ fn tell(conn: &Connection, actor: &Actor, row: &AgentLogRow) -> Result<bool> {
     Ok(true)
 }
 
-fn name_in(conn: &Connection, agent: &str) -> Result<String> {
+pub(super) fn name_in(conn: &Connection, agent: &str) -> Result<String> {
     let name: Option<String> = conn
         .query_row(
             "SELECT name FROM (SELECT 0 AS n, name FROM agents WHERE id = ?1
@@ -480,20 +478,9 @@ fn todo_in(conn: &Connection, task: &str) -> Result<Option<String>> {
 }
 
 /// What a run's report carries: its agent's words, under the clearance the
-/// run STARTED under — not known, once the agent holds another — and
-/// everything the run was given, read or brought back.
-fn labels_of(conn: &Connection, task: &AgentTaskRow, agent: &str) -> Result<Vec<ContentLabel>> {
-    let mut words =
-        ContentLabel::agent_wrote(agent, &name_in(conn, agent)?, &words_under(conn, agent)?);
-    let began: Option<String> = conn.query_row(
-        "SELECT started_at FROM agent_tasks WHERE id = ?1",
-        [&task.id],
-        |r| r.get(0),
-    )?;
-    if began.is_some() && task_clearance_unchanged(conn, &task.id)?.is_none() {
-        words.written_under = None;
-    }
-    let mut labels = vec![words];
+/// run started under, and everything the run was given, read or brought back.
+fn labels_of(conn: &Connection, task: &AgentTaskRow) -> Result<Vec<ContentLabel>> {
+    let mut labels = vec![run_words(conn, &task.id)?];
     carry(&mut labels, task);
     Ok(labels)
 }
@@ -527,7 +514,7 @@ fn line_of(
         moment: moment.into(),
         about: cut(&one_line(&task.request), ABOUT_CHARS),
         text: String::new(),
-        labels: labels_of(conn, task, agent)?,
+        labels: labels_of(conn, task)?,
         sensitive: task.sensitive,
         delivery: kept_here(),
         thread: task.id.clone(),

@@ -47,6 +47,27 @@ const chipOf = (h) => {
       : `<span class="zone-tag ${tone}"${title}>${esc(text)}</span>`;
 };
 
+/// WHAT SAVING A PROPOSAL STORES, all of it, as its card shows it (http.rs `resolve_quarantine`): its
+/// title and `text`; without a `text`, the whole of what was sent, so every field is shown by its name.
+export function proposalBody(p, md) {
+  const c = p.content;
+  if (!c || typeof c !== "object") return `<div class="md">${md(String(c ?? ""))}</div>`;
+  const said = (v) => typeof v === "string" ? v : JSON.stringify(v);
+  if (p.kind === "assignment") { // never saved: a to-do takes its words and what done means
+    const words = [c.text, c.description, c.request, c.content, c.body].find((v) => typeof v === "string") || "";
+    return `<div class="md">${md(words || JSON.stringify(c))}</div>
+      ${c.done_when ? `<p class="meta">Done when: ${esc(said(c.done_when))}</p>` : ""}
+      ${c.agent ? `<p class="meta">It suggests ${esc(said(c.agent))}.</p>` : ""}`;
+  }
+  if (typeof c.text === "string") {
+    const title = typeof c.title === "string" && !c.text.startsWith(c.title) ? c.title : "";
+    return `${title ? `<p><b>${esc(title)}</b></p>` : ""}<div class="md">${md(c.text)}</div>
+      ${p.reads_like_work && c.done_when ? `<p class="meta">Done when: ${esc(said(c.done_when))}</p>` : ""}`;
+  }
+  return Object.entries(c).filter(([k, v]) => k !== "kind" || v !== p.kind)
+    .map(([k, v]) => `<p><span class="meta">${esc(k)}:</span> ${esc(said(v))}</p>`).join("");
+}
+
 /// The hand-over controls of one to-do's row: where it stands, the button that gives it, and, while
 /// an agent has it, the one that takes it back.
 export function handoffControls(task, data) {

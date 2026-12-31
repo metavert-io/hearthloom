@@ -20,7 +20,7 @@ export const REACH = {
   everything_but_health: ["Everything but the vault and your health", "Your work, personal and family life."],
   all: ["Everything but the vault", "Your health too."],
   compartments: ["Only what I choose", "Only the life areas, sources and Projects you tick."],
-  none: ["No memories", "Only what you switch on below. With nothing on, it gets no key yet."],
+  none: ["No memories", "Only what you switch on. With nothing on, it gets no key yet."],
 };
 
 const CLIENT_HINT = {
