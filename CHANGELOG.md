@@ -6,7 +6,7 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
-## Unreleased
+## 0.5.106 — 2026-12-31
 
 ### Added
 - **Agents can make tasks**, for themselves, for each other, or to propose to
