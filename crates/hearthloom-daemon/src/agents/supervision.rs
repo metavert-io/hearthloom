@@ -941,14 +941,15 @@ pub(crate) fn shown_while_locked(
     if fresh.len() != all.len() {
         return vec![false; labels.len()];
     }
-    let mut fresh = fresh.into_iter();
+    // each entry is judged by its own labels, all of them passed over even
+    // when the first already hides it
+    let mut rest = fresh.as_slice();
     labels
         .iter()
         .map(|carried| {
-            fresh
-                .by_ref()
-                .take(carried.len())
-                .fold(true, |shown, l| shown && l.open_while_locked())
+            let (own, after) = rest.split_at(carried.len());
+            rest = after;
+            own.iter().all(|l| l.open_while_locked())
         })
         .collect()
 }

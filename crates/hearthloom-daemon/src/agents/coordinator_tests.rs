@@ -1502,6 +1502,27 @@ fn test_a_pages_labels_are_read_again_at_once_however_many_entries() {
     assert_eq!(few, (1, 1));
 }
 
+/// Each entry of a page is judged by its own labels: one hidden by its first
+/// label never leaves the rest of them to the entry after it.
+#[test]
+fn test_each_entry_is_judged_by_its_own_labels() {
+    use hearthloom_core::store::ContentLabel;
+    let (state, _tmp) = state();
+    let shut = || ContentLabel::unlabeled("read with the vault open", false);
+    let open = || ContentLabel::owner_words("count the boats");
+    let page = [
+        vec![shut(), open()],
+        vec![shut()],
+        vec![open(), open()],
+        vec![open(), shut()],
+        vec![],
+    ];
+    assert_eq!(
+        super::super::supervision::shown_while_locked(&state, &page),
+        [false, false, true, false, true]
+    );
+}
+
 /// DESCRIBING AN AGENT READS ONLY ITS OWN: its standing orders are the only
 /// ones read and viewed, however many other agents' there are, and the
 /// agents are looked at once however long its talk list is.
