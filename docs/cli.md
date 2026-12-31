@@ -593,6 +593,15 @@ a reply drafted to mail sent to one goes out from it. Embers that watch
 mail see the first mailbox; an added one only after `--embers on`.
 `hearthloom node` shows which node watches which mailbox.
 
+### `show` — one memory, whole
+
+```
+hearthloom show ep_0123456789abcdef
+```
+
+Its title and its whole text: an agent's report, a mail, a session. `--json`
+gives everything about it. One in the vault opens only while it is unlocked.
+
 ### `provenance` — how a memory got here
 
 ```
@@ -669,7 +678,7 @@ The moments: `started` (off at first), `finished`, `didnt_finish`,
 `needs_you`, and `note`, which an agent adds itself. `--detail` (`short`,
 `normal`, `full`) is how much of a report a message keeps. Reading them works
 without the vault, leaving out what is in it; `communicates` needs it
-unlocked. Kept 30 days. Messages between agents are `hearthloom inbox`. Both
+unlocked. A message cut short names the command that prints it whole. Kept 30 days. Messages between agents are `hearthloom inbox`. Both
 take `--json`.
 
 ### `query` — the deep-query engine (RLM)

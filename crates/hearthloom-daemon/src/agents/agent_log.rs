@@ -1,10 +1,11 @@
 //! WHAT AGENTS TELL THE OWNER, read and added to (core `store/agent_log.rs`
 //! keeps it, and writes the lines about a run itself).
 //!
-//! READ through `page` alone, whoever asks: with the viewer's vault shut it
-//! leaves out a line of a vault-born run, one about a to-do or a report
-//! since moved into the vault, and one carrying anything of it
-//! (`shown_while_locked`) — before the limit, and never counted.
+//! READ through `shown` alone, whoever asks — the page, an agent's card, the
+//! CLI, Ask, an agent's or a connection's own lookups, a turn replayed, a
+//! brief: what of each line this viewer may read NOW, decided from the state
+//! of its run, report, to-do and labels (core `agent_log_standing`). A line
+//! left out is left out before the limit, and never counted.
 //!
 //! ADDED TO by an agent through the MCP `tasks` tool (mode `tell`): decided
 //! as its other writes to Hearthloom are, labelled with what its runs took
@@ -14,14 +15,16 @@
 
 use anyhow::{anyhow, bail, Result};
 use hearthloom_core::store::{
-    Actor, AgentLogRow, AgentRow, AgentTaskRow, AppReport, Comms, LogFilter, NewTell,
-    COMMS_MOMENTS, LOG_KEEP_DAYS, LOG_MOMENTS, PRESET_PROCEDURE,
+    Actor, AgentLogRow, AgentRow, AgentTaskRow, AppReport, Comms, ContentLabel, LogFilter,
+    LogStanding, NewTell, COMMS_MOMENTS, LOG_KEEP_DAYS, LOG_MOMENTS, LOG_NOTE, PRESET_PROCEDURE,
 };
 use hearthloom_core::{one_line, unseen};
 use serde_json::{json, Value};
 
+use super::clearance::KeyAccess;
 use super::coordination;
 use super::coordinator::line;
+use super::looks::LineReader;
 use crate::AppState;
 
 /// What each moment is called, everywhere.
@@ -35,56 +38,165 @@ pub fn moment_label(moment: &str) -> &'static str {
     }
 }
 
-/// The lines this viewer may see, newest first, and whether there are more.
+/// Who reads the lines.
+#[derive(Clone, Copy)]
+pub enum Viewer<'a> {
+    /// Their page, card, CLI and Ask, with their vault as it is now.
+    Owner,
+    /// An agent, a connection, a restricted Ask — for its own lines too: a
+    /// run's report can be kept from the agent that wrote it.
+    Reader(&'a KeyAccess),
+}
+
+/// What of a line may be read. The line itself, its moment and its agent,
+/// always are.
+#[derive(Debug, Clone, Default)]
+pub struct Shown {
+    pub about: bool,
+    pub text: bool,
+    /// What whoever reads it takes with it (`carried`).
+    pub labels: Vec<ContentLabel>,
+}
+
+/// WHAT OF EACH LINE THIS VIEWER MAY READ NOW, one answer per line. None: not
+/// even that there is one.
+pub fn shown(state: &AppState, viewer: Viewer, rows: &[AgentLogRow]) -> Result<Vec<Option<Shown>>> {
+    let reader = match viewer {
+        Viewer::Owner => None,
+        Viewer::Reader(access) => Some(LineReader::new(state, access)?),
+    };
+    let open = reader.is_none() && !state.store.vault_status().0;
+    let standing = state.store.agent_log_standing(rows)?;
+    rows.iter()
+        .zip(standing)
+        .map(|(row, stands)| {
+            let (about, text) = match &reader {
+                None if open || stands.owner => (true, true),
+                Some(reader) if stands.others => reader.may_read(row, &stands.labels)?,
+                _ => return Ok(None),
+            };
+            Ok(Some(Shown {
+                about,
+                text,
+                labels: carried(row, stands),
+            }))
+        })
+        .collect()
+}
+
+/// What goes with a line's words: what they carry, its run's report, and the
+/// line itself, so that they are asked about again (`LOG_WORDS`).
+fn carried(row: &AgentLogRow, stands: LogStanding) -> Vec<ContentLabel> {
+    let mut labels = stands.labels;
+    labels.extend(stands.report);
+    labels.push(ContentLabel::log_line(&row.id));
+    labels
+}
+
+/// What the lines a `messages` result showed carry (`transcript_reads`): one
+/// no longer kept can't be told.
+pub fn labels_of_result(state: &AppState, result: &str, locked: bool) -> Vec<ContentLabel> {
+    let lost = || ContentLabel::unlabeled("an agent's message no longer kept", locked);
+    let mut labels = Vec::new();
+    let mut rows = Vec::new();
+    for id in shown_ids(result) {
+        match state.store.agent_log_entry(&id) {
+            Ok(Some(row)) => rows.push(row),
+            _ => labels.push(lost()),
+        }
+    }
+    match state.store.agent_log_standing(&rows) {
+        Ok(standing) => labels.extend(
+            rows.iter()
+                .zip(standing)
+                .flat_map(|(row, stands)| carried(row, stands)),
+        ),
+        Err(_) => labels.push(lost()),
+    }
+    labels
+}
+
+/// How far back one page looks for lines its viewer may see, and how far a
+/// card does.
+const LOOK_BACK: usize = 2000;
+const CARD_LOOK_BACK: usize = 200;
+
+/// The lines a viewer may see.
+#[derive(Debug, Default)]
+pub struct Page {
+    pub rows: Vec<AgentLogRow>,
+    pub more: bool,
+    /// It stopped looking at its bound: there can be older ones.
+    pub stopped: bool,
+}
+
+/// The lines the owner may see, newest first, going through at most
+/// `look_back` of them while the vault is shut.
 pub fn page(
     state: &AppState,
     which: &LogFilter,
     limit: usize,
     offset: usize,
-) -> Result<(Vec<AgentLogRow>, bool)> {
+    look_back: usize,
+) -> Result<Page> {
     const WINDOW: usize = 200;
     let open = !state.store.vault_status().0;
     if open {
         let mut rows = state.store.agent_log(which, true, limit + 1, offset)?;
         let more = rows.len() > limit;
         rows.truncate(limit);
-        return Ok((rows, more));
+        return Ok(Page {
+            rows,
+            more,
+            stopped: false,
+        });
     }
-    let (mut seen, mut at, mut out) = (0, 0, Vec::new());
-    loop {
-        let rows = state.store.agent_log(which, false, WINDOW, at)?;
-        let last = rows.len() < WINDOW;
+    let (mut seen, mut at, mut page) = (0, 0, Page::default());
+    while at < look_back {
+        // most often the first few are enough
+        let window = if at == 0 {
+            (offset + limit + 10).min(WINDOW)
+        } else {
+            WINDOW
+        }
+        .min(look_back - at);
+        let rows = state.store.agent_log(which, false, window, at)?;
+        let last = rows.len() < window;
         at += rows.len();
-        let labels: Vec<_> = rows.iter().map(|r| r.labels.clone()).collect();
-        let shown = super::supervision::shown_while_locked(state, &labels);
-        for (row, ok) in rows.into_iter().zip(shown) {
-            if !ok || state.store.agent_log_put_away(&row)? {
-                continue;
-            }
+        let shown = shown(state, Viewer::Owner, &rows)?;
+        for (row, _) in rows.into_iter().zip(shown).filter(|(_, s)| s.is_some()) {
             seen += 1;
             if seen <= offset {
                 continue;
             }
-            if out.len() == limit {
-                return Ok((out, true));
+            if page.rows.len() == limit {
+                page.more = true;
+                return Ok(page);
             }
-            out.push(row);
+            page.rows.push(row);
         }
         if last {
-            return Ok((out, false));
+            return Ok(page);
         }
     }
+    page.stopped = true;
+    Ok(page)
 }
 
 /// A line as the owner reads it: characters they couldn't see are marked.
 pub fn view(state: &AppState, row: &AgentLogRow) -> Value {
-    // cut short: where the whole of it is
-    let whole = match &row.task {
-        Some(task) if row.text.ends_with('…') => {
-            state.store.agent_task_report(task).ok().flatten()
-        }
-        _ => None,
-    };
+    // cut short: where the whole of it is. Only a run's end is its report's
+    // words; a message sent to the owner is whole in the inbox
+    let cut = row.text.ends_with('…');
+    let whole = row
+        .task
+        .as_ref()
+        .filter(|task| cut && row.id == format!("al_{task}_end"))
+        .and_then(|task| state.store.agent_task_report(task).ok().flatten());
+    let message = row
+        .of
+        .as_ref()
+        .filter(|of| cut && of.starts_with("am_") && row.moment == LOG_NOTE);
     // may it still be decided?
     let waiting = row.of.as_deref().is_some_and(|of| {
         let status = if of.starts_with("ap_") {
@@ -113,6 +225,7 @@ pub fn view(state: &AppState, row: &AgentLogRow) -> Value {
         "text": unseen::reveal(&row.text),
         "hidden": unseen::count(&row.text),
         "report": whole.map(|r| r.episode_id),
+        "message": message,
         "delivery": row.delivery,
     })
 }
@@ -123,7 +236,7 @@ pub fn newest(state: &AppState, agent: &str) -> Result<Option<Value>> {
         agent: Some(agent.into()),
         ..Default::default()
     };
-    let (rows, _) = page(state, &which, 1, 0)?;
+    let rows = page(state, &which, 1, 0, CARD_LOOK_BACK)?.rows;
     Ok(rows.first().map(|r| {
         json!({"id": r.id, "at": r.at, "moment": r.moment, "label": moment_label(&r.moment),
                "line": line(&unseen::reveal(first_of(&r.text, &r.about)), 140)})
@@ -140,10 +253,11 @@ fn first_of<'a>(text: &'a str, about: &'a str) -> &'a str {
 
 /// The page the owner asked for.
 pub fn list(state: &AppState, which: &LogFilter, limit: usize, offset: usize) -> Result<Value> {
-    let (rows, more) = page(state, which, limit, offset)?;
+    let page = page(state, which, limit, offset, LOOK_BACK)?;
     Ok(json!({
-        "messages": rows.iter().map(|r| view(state, r)).collect::<Vec<_>>(),
-        "next_offset": more.then_some(offset + limit),
+        "messages": page.rows.iter().map(|r| view(state, r)).collect::<Vec<_>>(),
+        "next_offset": page.more.then_some(offset + limit),
+        "stopped": page.stopped,
         "moments": LOG_MOMENTS.iter().map(|m| json!({"id": m, "label": moment_label(m)}))
             .collect::<Vec<_>>(),
         "keep_days": LOG_KEEP_DAYS,
@@ -315,7 +429,7 @@ pub fn filter_of(state: &AppState, args: &Value) -> Result<LogFilter> {
 pub fn for_owner(state: &AppState, args: &Value, room: usize) -> Result<String> {
     let which = filter_of(state, args)?;
     let offset = args["from"].as_u64().unwrap_or(0) as usize;
-    let (rows, more) = page(state, &which, 30, offset)?;
+    let Page { rows, more, .. } = page(state, &which, 30, offset, LOOK_BACK)?;
     if rows.is_empty() {
         return Ok(format!("{NONE_TOLD} (they are kept {LOG_KEEP_DAYS} days)"));
     }
@@ -342,8 +456,14 @@ pub fn for_owner(state: &AppState, args: &Value, room: usize) -> Result<String> 
         if !r.text.is_empty() {
             item.push_str(&format!(" | {}", quote(&line(&r.text, 500))));
         }
-        if out.len() + item.len() + 100 > room {
-            break;
+        let left = room.saturating_sub(out.len() + 100);
+        if item.len() > left {
+            if shown > 0 {
+                break;
+            }
+            // one is always shown, or `from` would never move on
+            item.truncate(item.floor_char_boundary(left.max(80)));
+            item.push_str("… (cut)");
         }
         out.push_str(&item);
         shown += 1;

@@ -264,6 +264,8 @@ assert.doesNotMatch(connections.connectionsSection({connections: [{...app, sees:
   const longRow = told.logRow({...line, text: "word ".repeat(200), report: "ep_1"});
   assert.match(longRow, /Show all/);
   assert.match(longRow, /#\/search\/ep_1/);
+  assert.doesNotMatch(longRow, /Whole message/);
+  assert.match(told.logRow({...line, moment: "note", message: "am_1"}), /data-message="am_1">Whole message/);
   const asks = {...line, moment: "needs_you", label: "Needs you", waiting: true};
   assert.match(told.logRow(asks), /href="#\/agents\/decisions">Decide/);
   assert.doesNotMatch(told.logRow({...asks, waiting: false}), /decisions|tag-now/);
@@ -304,6 +306,10 @@ assert.doesNotMatch(connections.connectionsSection({connections: [{...app, sees:
     assert.equal(parts[".log-earlier"].hidden, false);
     parts[".log-earlier"].onclick();
     assert.match(calls[2][0], /offset=30/);
+    assert.doesNotMatch(parts[".log-lines"].innerHTML, /looked through/);
+    calls[2][1]({messages: [], next_offset: null, stopped: true});
+    await new Promise((r) => setTimeout(r));
+    assert.match(parts[".log-lines"].innerHTML, /Older messages weren't looked through/);
   }
 }
 // SAVING A CARD: only what the owner moved is sent, memories and switches in one request, and a save

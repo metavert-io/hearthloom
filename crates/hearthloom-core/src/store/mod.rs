@@ -75,9 +75,9 @@ mod vectors;
 mod verdicts;
 
 pub use agent_log::{
-    log_cutoff, says_done, AgentLogRow, AppReport, Comms, LogFilter, NewTell, COMMS_DETAIL,
-    COMMS_MOMENTS, COMMS_NOTE_CHARS, LOG_KEEP_DAYS, LOG_MOMENTS, LOG_NOTE, TELLS_A_DAY,
-    TELLS_A_RUN, TELL_CHARS,
+    log_cutoff, says_done, AgentLogRow, AppReport, Comms, LogFilter, LogStanding, NewTell,
+    COMMS_DETAIL, COMMS_MOMENTS, COMMS_NOTE_CHARS, LOG_KEEP_DAYS, LOG_MOMENTS, LOG_NOTE,
+    NO_RESULT_WHY, REPORT_KEPT_FROM_AGENTS, TELLS_A_DAY, TELLS_A_RUN, TELL_CHARS,
 };
 pub use agents::{
     decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, Policy, TaskStart,
@@ -101,7 +101,7 @@ pub use checks::{merge_results, CheckResult, TaskChecks};
 pub use clearance::{
     agent_id_shaped, board_check, board_shaped, flow_check, talk_shaped, Channel, Clearance,
     ContentLabel, MemoryLevel, ReadAccess, ResolvedClearance, WrittenUnder, AGENT_WORDS,
-    BOARD_WORDS, OWNER_WORDS, PACKAGE_WORDS, READ_IN_PLACE, TALK_OWNER,
+    BOARD_WORDS, LOG_WORDS, OWNER_WORDS, PACKAGE_WORDS, READ_IN_PLACE, TALK_OWNER,
 };
 pub use compartments::{
     check_compartments, enter_area_filter, enter_compartments, Compartment, CompartmentFilter,
@@ -3420,6 +3420,13 @@ impl Store {
                 &[
                     ("governance", "comms", "TEXT"),
                     ("governance", "comms_at", "TEXT"),
+                    // was a message written while a run born of the vault
+                    // was going? Decided when it is recorded; NULL (kept
+                    // from before) counts as yes (`agent_log::log_message`)
+                    ("agent_messages", "sensitive", "INTEGER"),
+                    // why a report was filed in the vault when nothing in it
+                    // is private (`REPORT_KEPT_FROM_AGENTS`)
+                    ("agent_tasks", "report_kept", "TEXT"),
                 ],
             )?;
         }

@@ -81,8 +81,15 @@ fn lines(m: &Value) -> String {
     for line in s(m, "text").lines().filter(|l| !l.trim().is_empty()) {
         out.push_str(&format!("\n    {line}"));
     }
-    if let Some(report) = m["report"].as_str() {
-        out.push_str(&format!("\n    the whole report: hearthloom show {report}"));
+    for (key, what, command) in [
+        ("report", "report", "show"),
+        ("message", "message", "inbox read"),
+    ] {
+        if let Some(id) = m[key].as_str() {
+            out.push_str(&format!(
+                "\n    the whole {what}: hearthloom {command} {id}"
+            ));
+        }
     }
     out
 }
@@ -118,6 +125,8 @@ pub async fn list(client: &Client, which: &Which, as_json: bool) -> Result<()> {
     }
     if let Some(next) = page["next_offset"].as_u64() {
         println!("\nearlier ones: --offset {next}");
+    } else if page["stopped"] == true {
+        println!("\nolder ones weren't looked through: name an agent, or unlock the vault");
     }
     Ok(())
 }
@@ -198,5 +207,19 @@ mod tests {
             lines(&m),
             "2026-05-01 08:12  Scout  Finished: count the boats\n    Twelve.\n    Two moored."
         );
+    }
+    /// What it says to type is a command there is.
+    #[test]
+    fn test_a_cut_message_names_the_command_that_prints_it_whole() {
+        use clap::Parser;
+        for (key, id) in [("report", "ep_1"), ("message", "am_1")] {
+            let out = lines(&json!({ key: id }));
+            let command = out.split(": ").last().unwrap();
+            assert!(command.ends_with(id), "{out}");
+            assert!(
+                crate::Cli::try_parse_from(command.split(' ')).is_ok(),
+                "{command}"
+            );
+        }
     }
 }

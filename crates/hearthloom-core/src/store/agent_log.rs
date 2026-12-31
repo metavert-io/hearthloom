@@ -24,20 +24,31 @@
 //! state, why?}`; `sent | waiting | failed` are for channels to come). Today
 //! it is always `KEPT_HERE`: nothing here sends anything anywhere.
 //!
+//! A LINE IS A COPY: may its words still be read is decided from what they
+//! were copied from as it is NOW, by `Store::agent_log_standing` alone.
+//!
 //! BOUNDED: `LOG_KEEP_DAYS`, by the same rule on every node (a line past it
 //! is not taken from a peer either), `LOG_TEXT_CHARS`, and the caps on what
 //! an agent adds, checked in the transaction that adds it.
 
+use std::collections::{BTreeSet, HashMap};
+
 use anyhow::{anyhow, bail, Result};
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::agents::{row_to_task, TASK_COLS};
 use super::charters::{takes_stamp, valid_stamp};
-use super::clearance::{agent_id_shaped, governance_row_for};
+use super::clearance::{
+    agent_id_shaped, governance_row_for, task_clearance_unchanged, words_under, LOG_WORDS,
+};
 use super::coordination::MessageRow;
-use super::{record_mutation, Actor, AgentTaskRow, Clearance, ContentLabel, Store, PRESET_FETCH};
+use super::privacy::{load_rules, rules_match_text, PrivacyRule};
+use super::{
+    record_mutation, Actor, AgentTaskRow, ContentLabel, Store, PRESET_FETCH, PRESET_PROCEDURE,
+};
 use crate::one_line;
 use crate::time::now_utc;
 
@@ -56,6 +67,12 @@ pub const COMMS_NOTE_CHARS: usize = 600;
 
 const ABOUT_CHARS: usize = 200;
 const NAME_CHARS: usize = 80;
+
+/// Why a run failed that never came back (`agent_tasks.error`).
+pub const NO_RESULT_WHY: &str = "no result arrived in time";
+/// `agent_tasks.report_kept`: its report is in the vault only so that no
+/// agent reads it (daemon `report_place`), not for what it holds.
+pub const REPORT_KEPT_FROM_AGENTS: &str = "from_agents";
 
 /// The moments of a run, as told, and the one an agent makes itself.
 pub const LOG_MOMENTS: &[&str] = &["started", "finished", "didnt_finish", "needs_you", LOG_NOTE];
@@ -108,17 +125,43 @@ fn cut(text: &str, most: usize) -> String {
 }
 
 /// A report as a line keeps it: without the word it begins with, which the
-/// moment says.
+/// moment says, and what set that word apart. The rest is kept to the
+/// letter: it can begin with a path, an option or a name.
 fn report_words(text: &str, most: usize) -> String {
-    let Some((_, rest)) = marker(text) else {
-        return cut(text, most);
-    };
-    let rest =
-        rest.trim_start_matches(|c: char| !c.is_alphanumeric() && !matches!(c, '"' | '(' | '['));
-    // it begins the line now
-    let mut rest = rest.chars();
-    let first = rest.next().into_iter().flat_map(char::to_uppercase);
-    cut(&first.chain(rest).collect::<String>(), most)
+    let rest = marker(text).and_then(|(_, rest)| {
+        let dressed = text.trim_start();
+        let dress = dressed.len() - dressed.trim_start_matches(['*', '_', '(', '[']).len();
+        after_marker(rest, dress)
+    });
+    cut(rest.unwrap_or(text), most)
+}
+
+/// What follows a marker, without its punctuation and as many closing `*`,
+/// `_`, `)` and `]` as opened before it (`dress`). None: the word goes
+/// straight on (`DONE.txt`), so nothing sets it apart.
+fn after_marker(rest: &str, dress: usize) -> Option<&str> {
+    let closes = |s: &str| s.len() - s.trim_start_matches(['*', '_', ')', ']']).len();
+    let ends = |s: &str| s.chars().next().is_none_or(char::is_whitespace);
+    let mut at = &rest[closes(rest).min(dress)..];
+    let left = dress - closes(rest).min(dress);
+    // `.`, `:`, `!` … up to a space, or a colon with the words right after
+    let after = at.trim_start_matches(['.', ':', ',', ';', '!']);
+    let after = &after[closes(after).min(left)..];
+    if ends(after) {
+        at = after;
+    } else if let Some(words) = at.strip_prefix([':', '—', '–']) {
+        return Some(words.trim_start());
+    } else {
+        return None;
+    }
+    let words = at.trim_start();
+    // a dash or a colon on its own, on the marker's line (on the next it is
+    // a list's)
+    let same_line = !at[..at.len() - words.len()].contains('\n');
+    Some(match words.strip_prefix(['-', '—', '–', ':']) {
+        Some(more) if same_line && ends(more) => more.trim_start(),
+        _ => words,
+    })
 }
 
 /// What an approval asks, in a line. A command is shown as it would run.
@@ -436,24 +479,27 @@ fn todo_in(conn: &Connection, task: &str) -> Result<Option<String>> {
     .map_err(Into::into)
 }
 
-/// What a run's report carries: its agent's words, under the clearance it
-/// holds, and everything the run was given, read or brought back.
+/// What a run's report carries: its agent's words, under the clearance the
+/// run STARTED under — not known, once the agent holds another — and
+/// everything the run was given, read or brought back.
 fn labels_of(conn: &Connection, task: &AgentTaskRow, agent: &str) -> Result<Vec<ContentLabel>> {
-    let raw: Option<Option<String>> = conn
-        .query_row(
-            "SELECT clearance FROM governance WHERE id = ?1",
-            [agent],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let clearance = raw
-        .flatten()
-        .map_or_else(Clearance::nothing, |raw| Clearance::from_stored(&raw));
-    let mut labels = vec![ContentLabel::agent_wrote(
-        agent,
-        &name_in(conn, agent)?,
-        &clearance,
-    )];
+    let mut words =
+        ContentLabel::agent_wrote(agent, &name_in(conn, agent)?, &words_under(conn, agent)?);
+    let began: Option<String> = conn.query_row(
+        "SELECT started_at FROM agent_tasks WHERE id = ?1",
+        [&task.id],
+        |r| r.get(0),
+    )?;
+    if began.is_some() && task_clearance_unchanged(conn, &task.id)?.is_none() {
+        words.written_under = None;
+    }
+    let mut labels = vec![words];
+    carry(&mut labels, task);
+    Ok(labels)
+}
+
+/// Add what a run was given, read or brought back.
+fn carry(labels: &mut Vec<ContentLabel>, task: &AgentTaskRow) {
     for label in [&task.taint_labels, &task.brief_labels, &task.output_labels]
         .into_iter()
         .flatten()
@@ -462,7 +508,6 @@ fn labels_of(conn: &Connection, task: &AgentTaskRow, agent: &str) -> Result<Vec<
             labels.push(label.clone());
         }
     }
-    Ok(labels)
 }
 
 fn line_of(
@@ -611,15 +656,13 @@ pub(super) fn log_message(conn: &Connection, actor: &Actor, m: &MessageRow) -> R
         ),
         _ => return Ok(()),
     };
-    // a message doesn't say its run was born of the vault; when it names no
-    // one run, any going now counts
-    let sensitive = conn
-        .prepare(
-            "SELECT 1 FROM agent_tasks WHERE sensitive != 0
-                 AND CASE WHEN ?1 IS NULL THEN agent_id = ?2 AND status = 'running'
-                          ELSE id = ?1 END LIMIT 1",
-        )?
-        .exists(rusqlite::params![m.task_id, agent])?;
+    // decided when it was recorded (`decide_sensitive`), not by what runs now
+    let sensitive: Option<bool> = conn.query_row(
+        "SELECT sensitive FROM agent_messages WHERE id = ?1",
+        [&m.id],
+        |r| r.get(0),
+    )?;
+    let sensitive = sensitive.unwrap_or(true);
     let todo = match &m.task_id {
         Some(task) => todo_in(conn, task)?,
         None => None,
@@ -647,6 +690,202 @@ pub(super) fn log_message(conn: &Connection, actor: &Actor, m: &MessageRow) -> R
         },
     )?;
     Ok(())
+}
+
+/// The page's statement and its arguments, but the limit and the offset. Only
+/// what was asked for is in it: a test for "any" would keep SQLite off the
+/// agent's index.
+fn log_sql(which: &LogFilter, sensitive: bool) -> (String, Vec<SqlValue>) {
+    // on `at`, so that it reads the index in order and stops at the limit
+    let mut wheres = vec!["at > ''".to_string()];
+    let mut args: Vec<SqlValue> = Vec::new();
+    for (test, value) in [
+        ("agent = ?", &which.agent),
+        ("moment = ?", &which.moment),
+        ("(task = ? OR todo = ?)", &which.about),
+    ] {
+        if let Some(value) = value {
+            args.push(value.clone().into());
+            wheres.push(test.replace('?', &format!("?{}", args.len())));
+        }
+    }
+    if !sensitive {
+        wheres.push(
+            "sensitive = 0 AND NOT EXISTS (SELECT 1 FROM agent_tasks t
+                 WHERE t.id = agent_log.task AND t.sensitive != 0)"
+                .into(),
+        );
+    }
+    let sql = format!(
+        "SELECT {COLS} FROM agent_log WHERE {}
+         -- within one second: how a run ended, what came in it, its start
+         ORDER BY at DESC,
+           CASE moment WHEN 'finished' THEN 0 WHEN 'didnt_finish' THEN 0
+             WHEN 'started' THEN 2 ELSE 1 END, id DESC
+         LIMIT ?{} OFFSET ?{}",
+        wheres.join(" AND "),
+        args.len() + 1,
+        args.len() + 2
+    );
+    (sql, args)
+}
+
+/* ————— may its words be read now ————— */
+
+/// Whether a line's words may be read now, and what they carry
+/// (`Store::agent_log_standing`).
+#[derive(Debug, Clone, Default)]
+pub struct LogStanding {
+    /// By the owner with the vault shut. (With it open: always.)
+    pub owner: bool,
+    /// By anyone else, whose own clearance is asked besides: an agent, a
+    /// connection, a restricted Ask, a brief.
+    pub others: bool,
+    /// What they carry: the line's labels and its run's, as the record has
+    /// them now.
+    pub labels: Vec<ContentLabel>,
+    /// The run's report, as it stands. Apart, since the owner may read a line
+    /// whose report is only kept from agents.
+    pub report: Vec<ContentLabel>,
+}
+
+struct Facts {
+    owner: bool,
+    others: bool,
+    labels: Vec<ContentLabel>,
+    /// The episodes of its run's report that stand.
+    reports: Vec<String>,
+}
+
+/// What each line rests on, but for what its labels name.
+fn facts_of(conn: &Connection, rows: &[AgentLogRow]) -> Result<Vec<Facts>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rules = load_rules(conn)?;
+    // the runs of to-dos that are put away (a to-do can name its run after a
+    // line about it was written)
+    let away: BTreeSet<String> = conn
+        .prepare(
+            "SELECT job FROM agent_todos WHERE job IS NOT NULL AND sensitive != 0
+             UNION
+             SELECT json_extract(handoff, '$.job') FROM tasks
+             WHERE handoff IS NOT NULL AND scope = 'private' AND json_valid(handoff)
+               AND json_extract(handoff, '$.job') IS NOT NULL",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<std::result::Result<_, _>>()?;
+    rows.iter()
+        .map(|row| {
+            let mut f = Facts {
+                owner: true,
+                others: true,
+                labels: row.labels.clone(),
+                reports: Vec::new(),
+            };
+            let mut hidden =
+                row.sensitive || rules_match_text(&rules, &format!("{}\n{}", row.about, row.text));
+            if let Some(todo) = &row.todo {
+                hidden |= todo_put_away(conn, todo)?;
+            }
+            if let Some(task) = &row.task {
+                hidden |= away.contains(task);
+                hidden |= !run_stands(conn, &rules, row, task, &mut f)?;
+            }
+            if hidden {
+                (f.owner, f.others) = (false, false);
+            }
+            Ok(f)
+        })
+        .collect()
+}
+
+/// In the vault, or not held here.
+fn todo_put_away(conn: &Connection, id: &str) -> Result<bool> {
+    let sql = if id.starts_with("ao_") {
+        "SELECT sensitive != 0 FROM agent_todos WHERE id = ?1"
+    } else {
+        "SELECT scope = 'private' FROM tasks WHERE id = ?1"
+    };
+    let away: Option<Option<bool>> = conn.query_row(sql, [id], |r| r.get(0)).optional()?;
+    Ok(away.flatten().unwrap_or(true))
+}
+
+/// The run a line is about, and its report: false when neither the owner
+/// with the vault shut nor anyone else may read the line. Adds what the run
+/// carries.
+fn run_stands(
+    conn: &Connection,
+    rules: &[PrivacyRule],
+    row: &AgentLogRow,
+    task: &str,
+    f: &mut Facts,
+) -> Result<bool> {
+    let run = conn
+        .query_row(
+            &format!("SELECT {TASK_COLS}, report_kept FROM agent_tasks WHERE id = ?1"),
+            [task],
+            |r| Ok((row_to_task(r)?, r.get::<_, Option<String>>("report_kept")?)),
+        )
+        .optional()?;
+    let Some((run, kept)) = run.filter(|(run, _)| !run.sensitive) else {
+        return Ok(false);
+    };
+    carry(&mut f.labels, &run);
+    let ends = row.id == format!("al_{task}_end") && !row.text.is_empty();
+    if ends && run.preset.as_deref() == Some(PRESET_PROCEDURE) && run.output_labels.is_empty() {
+        f.labels.push(ContentLabel::unlabeled(
+            "what a procedure brought back (not labelled yet)",
+            false,
+        ));
+    }
+    let filed: Vec<(String, bool, bool, bool)> = conn
+        .prepare(
+            "SELECT id, superseded_by IS NULL, scope = 'private', scope_changed_at IS NOT NULL
+             FROM episodes /* all-episodes: labels only, to decide what may be shown */
+             WHERE source = 'agent' AND source_ref = 'task:' || ?1",
+        )?
+        .query_map([task], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<std::result::Result<_, _>>()?;
+    if filed.is_empty() {
+        // one comes with a run's own words: until it is here, where they
+        // belong isn't known. Why Hearthloom ended a run has none
+        let error = run.error.as_deref().unwrap_or("").trim();
+        let hearthlooms = match run.status.as_str() {
+            "cancelled" | "refused" => !error.is_empty(),
+            _ => error == NO_RESULT_WHY,
+        };
+        f.owner &= !ends || hearthlooms;
+        return Ok(true);
+    }
+    for (id, _, private, moved) in filed.into_iter().filter(|(_, stands, ..)| *stands) {
+        if private {
+            f.others = false;
+            f.owner &= !moved
+                && kept.as_deref() == Some(REPORT_KEPT_FROM_AGENTS)
+                && !report_matches(conn, rules, &id)?;
+        }
+        f.reports.push(id);
+    }
+    // replaced by nothing that stands: retired, or taken away
+    Ok(!f.reports.is_empty())
+}
+
+/// Does a privacy rule match a report as it is kept? One that can't be read
+/// counts as matched.
+fn report_matches(conn: &Connection, rules: &[PrivacyRule], id: &str) -> Result<bool> {
+    if rules.is_empty() {
+        return Ok(false);
+    }
+    let text: Option<String> = conn
+        .query_row(
+            "SELECT title || char(10) || body FROM episode_fts WHERE rowid =
+                 (SELECT fts_rowid FROM episodes WHERE id = ?1 /* all-episodes: matched, never shown */)",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(text.is_none_or(|text| rules_match_text(rules, &text)))
 }
 
 /// What an agent tells the owner itself.
@@ -827,23 +1066,109 @@ impl Store {
         Ok(told)
     }
 
-    /// Has what a line is about moved into the vault since: its to-do, or its
-    /// run's report? A report FILED there when the run ended doesn't count:
-    /// that keeps it from agents and says nothing of what it holds
-    /// (`report_place`), so the owner reads its line as they do its job.
-    pub fn agent_log_put_away(&self, row: &AgentLogRow) -> Result<bool> {
-        let conn = self.lock();
-        let todo = conn
-            .prepare("SELECT 1 FROM tasks WHERE id = ?1 AND scope = 'private'")?
-            .exists([&row.todo])?;
-        let report = conn
-            .prepare(
-                "SELECT 1 FROM episodes WHERE source = 'agent' AND source_ref = 'task:' || ?1
-                   AND superseded_by IS NULL AND scope = 'private'
-                   AND scope_changed_at IS NOT NULL",
-            )?
-            .exists([&row.task])?;
-        Ok(todo || report)
+    /// MAY THESE LINES' WORDS BE READ NOW, one answer per line, in one read of
+    /// all of them. A line is a copy, and the right to read it lives where it
+    /// was copied from: its run (born of the vault, what it carries), its
+    /// report (put away, retired, matched by a privacy rule), its to-do, and
+    /// each thing its labels name. EVERY reader of the log asks this — the
+    /// daemon's `agent_log::shown`, and `labels_read_again` for words taken
+    /// from a line (`LOG_WORDS`). What can't be told hides it.
+    pub fn agent_log_standing(&self, rows: &[AgentLogRow]) -> Result<Vec<LogStanding>> {
+        let mut facts = facts_of(&self.lock(), rows)?;
+        // the lines whose words these carry, and those they carry in turn
+        let mut held: HashMap<String, Option<usize>> = HashMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            held.insert(row.id.clone(), Some(i));
+        }
+        loop {
+            let named: BTreeSet<String> = facts
+                .iter()
+                .flat_map(|f| &f.labels)
+                .filter(|l| l.kind == LOG_WORDS)
+                .map(|l| l.id.clone().unwrap_or_default())
+                .filter(|id| !held.contains_key(id))
+                .collect();
+            if named.is_empty() {
+                break;
+            }
+            let conn = self.lock();
+            let mut more = Vec::new();
+            for id in named {
+                let row = entry_in(&conn, &id)?;
+                held.insert(id, row.as_ref().map(|_| facts.len() + more.len()));
+                more.extend(row);
+            }
+            facts.extend(facts_of(&conn, &more)?);
+        }
+        // everything they carry, read again at once
+        let all: Vec<ContentLabel> = facts.iter().flat_map(|f| f.labels.clone()).collect();
+        let mut fresh = self.record_labels_read_again(&all)?.into_iter();
+        for f in &mut facts {
+            f.labels = fresh.by_ref().take(f.labels.len()).collect();
+            f.others &= !f
+                .labels
+                .iter()
+                .any(|l| l.area.as_deref() == Some("private"));
+            f.owner &= f.labels.iter().all(ContentLabel::open_while_locked);
+        }
+        // a line that carries one put away is put away with it
+        loop {
+            let mut changed = false;
+            for i in 0..facts.len() {
+                let (mut owner, mut others) = (facts[i].owner, facts[i].others);
+                for l in facts[i].labels.iter().filter(|l| l.kind == LOG_WORDS) {
+                    let of = l.id.as_ref().and_then(|id| held.get(id)).copied().flatten();
+                    owner &= of.is_some_and(|of| facts[of].owner);
+                    others &= of.is_some_and(|of| facts[of].others);
+                }
+                changed |= (owner, others) != (facts[i].owner, facts[i].others);
+                (facts[i].owner, facts[i].others) = (owner, others);
+            }
+            if !changed {
+                break;
+            }
+        }
+        facts
+            .into_iter()
+            .take(rows.len())
+            .map(|f| {
+                Ok(LogStanding {
+                    owner: f.owner,
+                    others: f.others,
+                    labels: f.labels,
+                    report: self.episode_labels(&f.reports)?,
+                })
+            })
+            .collect()
+    }
+
+    /// `labels_read_again` for words taken from the log's lines: `private`
+    /// once the line is put away or gone.
+    pub(super) fn log_labels_read_again(&self, labels: &mut [ContentLabel]) -> Result<()> {
+        let ids: BTreeSet<String> = labels
+            .iter()
+            .filter(|l| l.kind == LOG_WORDS)
+            .filter_map(|l| l.id.clone())
+            .collect();
+        if ids.is_empty() && !labels.iter().any(|l| l.kind == LOG_WORDS) {
+            return Ok(());
+        }
+        let mut rows = Vec::new();
+        for id in &ids {
+            rows.extend(self.agent_log_entry(id)?);
+        }
+        let standing = self.agent_log_standing(&rows)?;
+        let open: BTreeSet<&str> = rows
+            .iter()
+            .zip(&standing)
+            .filter(|(_, s)| s.others)
+            .map(|(r, _)| r.id.as_str())
+            .collect();
+        for label in labels.iter_mut().filter(|l| l.kind == LOG_WORDS) {
+            let stands = label.id.as_deref().is_some_and(|id| open.contains(id));
+            label.area = (!stands).then(|| "private".into());
+        }
+        Ok(())
     }
 
     pub fn agent_log_entry(&self, id: &str) -> Result<Option<AgentLogRow>> {
@@ -861,29 +1186,10 @@ impl Store {
         offset: usize,
     ) -> Result<Vec<AgentLogRow>> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {COLS} FROM agent_log
-             WHERE (?1 IS NULL OR agent = ?1) AND (?2 IS NULL OR moment = ?2)
-               AND (?3 IS NULL OR task = ?3 OR todo = ?3)
-               AND (?4 OR (sensitive = 0 AND NOT EXISTS (SELECT 1 FROM agent_tasks t
-                     WHERE t.id = agent_log.task AND t.sensitive != 0)))
-             -- within one second: how a run ended, what came in it, its start
-             ORDER BY at DESC,
-               CASE moment WHEN 'finished' THEN 0 WHEN 'didnt_finish' THEN 0
-                 WHEN 'started' THEN 2 ELSE 1 END, id DESC
-             LIMIT ?5 OFFSET ?6"
-        ))?;
-        let rows = stmt.query_map(
-            rusqlite::params![
-                which.agent,
-                which.moment,
-                which.about,
-                sensitive,
-                limit as i64,
-                offset as i64
-            ],
-            row_to_log,
-        )?;
+        let (sql, mut args) = log_sql(which, sensitive);
+        args.extend([(limit as i64).into(), (offset as i64).into()]);
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(args), row_to_log)?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(Into::into)
     }
@@ -1062,7 +1368,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{AgentIn, AgentRow, NewMessage};
+    use crate::store::{AgentIn, AgentRow, Clearance, NewMessage};
 
     fn owner() -> Actor {
         Actor::new("human:dashboard")
@@ -1147,12 +1453,15 @@ mod tests {
         let agent = hand(&s, "Scout");
         for back in [
             "DROP TABLE agent_log; ALTER TABLE governance DROP COLUMN comms;
-             ALTER TABLE governance DROP COLUMN comms_at; PRAGMA user_version = 87;",
+             ALTER TABLE governance DROP COLUMN comms_at;
+             ALTER TABLE agent_messages DROP COLUMN sensitive;
+             ALTER TABLE agent_tasks DROP COLUMN report_kept; PRAGMA user_version = 87;",
             "PRAGMA user_version = 87;",
         ] {
             s.lock().execute_batch(back).unwrap();
             let s = Store::open(&path).unwrap();
             assert_eq!(s.agent_comms(&agent.id).unwrap(), Comms::default());
+            s.set_agent_task_report_kept("at_none").unwrap();
             s.agent_log_tell(&owner(), &note(&agent, "hello", &[]))
                 .unwrap();
             assert!(!s.agent_log_since("", 10).unwrap()["items"]
@@ -1196,7 +1505,7 @@ mod tests {
         assert_eq!(
             told(&s),
             [
-                line("didnt_finish", "ask", "The gate is shut"),
+                line("didnt_finish", "ask", "the gate is shut"),
                 line("didnt_finish", "break", "it crashed"),
                 line("didnt_finish", "not allowed", "your policy says no"),
                 line("finished", "count the boats", "Twelve boats."),
@@ -1413,6 +1722,147 @@ mod tests {
             1
         );
         assert!(log(&s).is_empty());
+    }
+
+    /// WHAT A RUN READ UNDER A CLEARANCE IT NO LONGER HOLDS isn't passed off
+    /// as read under the one it holds: its report's words name none.
+    #[test]
+    fn test_a_clearance_changed_during_a_run_is_not_the_one_its_words_name() {
+        let s = Store::open_in_memory().unwrap();
+        let agent = hand(&s, "Scout");
+        let narrow =
+            Clearance::check(&json!({"memory": "compartments", "compartments": ["area:work"]}))
+                .unwrap();
+        let under = |id: &str| {
+            let row = s.agent_log_entry(&format!("al_{id}_end")).unwrap().unwrap();
+            row.labels[0].written_under.clone()
+        };
+        s.agent_clearance_set(&owner(), &agent.id, &Clearance::all())
+            .unwrap();
+        let wide = queued(&s, &agent, "wide", false);
+        starts(&s, &wide);
+        s.agent_clearance_set(&owner(), &agent.id, &narrow).unwrap();
+        moves(&s, &wide, "done", Some("read it all"), None);
+        assert_eq!(under(&wide), None);
+        let kept = queued(&s, &agent, "kept", false);
+        starts(&s, &kept);
+        moves(&s, &kept, "done", Some("read work"), None);
+        assert_eq!(under(&kept).unwrap().compartments, ["area:work"]);
+        // one refused before it began read nothing
+        let never = queued(&s, &agent, "never", false);
+        moves(&s, &never, "refused", None, Some("your policy says no"));
+        assert_eq!(under(&never).unwrap().compartments, ["area:work"]);
+    }
+
+    /// A MESSAGE HELD FOR THE OWNER'S OK is of the vault if its run was, also
+    /// when it is sent after that run ended, by another node, or by one that
+    /// was never told.
+    #[test]
+    fn test_a_held_message_keeps_what_was_decided_when_it_was_written() {
+        let (a, b) = (
+            Store::open_in_memory().unwrap(),
+            Store::open_in_memory().unwrap(),
+        );
+        let agent = hand(&a, "Scout");
+        let held = |body: &str| {
+            let new = NewMessage {
+                sender: format!("agent:{}", agent.id),
+                sender_name: "Scout".into(),
+                recipient: "owner".into(),
+                recipient_name: "the owner".into(),
+                body: body.into(),
+                status: "held".into(),
+                ..Default::default()
+            };
+            a.message_record(&owner(), &new).unwrap().id
+        };
+        let shut = queued(&a, &agent, "shut", true);
+        starts(&a, &shut);
+        let (here, there) = (held("a secret"), held("another secret"));
+        moves(&a, &shut, "done", Some("hidden"), None);
+        let open = held("nothing much");
+        b.agents_sync_apply(&a.agents_sync_export("").unwrap())
+            .unwrap();
+        b.messages_apply(&a.messages_since("", 100).unwrap())
+            .unwrap();
+        let sent = |s: &Store, id: &str| {
+            s.message_decide(&owner(), id, true, None).unwrap();
+            s.agent_log_entry(&format!("al_{id}_sent"))
+                .unwrap()
+                .unwrap()
+                .sensitive
+        };
+        assert!(sent(&a, &here));
+        assert!(sent(&b, &there));
+        assert!(!sent(&a, &open));
+        let mut old = a.messages_since("", 100).unwrap();
+        for item in old["items"].as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("sensitive");
+        }
+        let c = Store::open_in_memory().unwrap();
+        c.messages_apply(&old).unwrap();
+        c.lock()
+            .execute("UPDATE agent_messages SET status = 'held'", [])
+            .unwrap();
+        assert!(sent(&c, &open), "not known counts as yes");
+    }
+
+    /// THE REPORT IS KEPT TO THE LETTER: only the marker goes, and what set
+    /// it apart.
+    #[test]
+    fn test_only_the_marker_and_its_separators_are_cut() {
+        for (said, kept) in [
+            ("DONE ./run.sh works", "./run.sh works"),
+            ("DONE: ../notes/a.md", "../notes/a.md"),
+            ("DONE:/etc/hosts is fine", "/etc/hosts is fine"),
+            (
+                "DONE. https://example.org/A?b=C",
+                "https://example.org/A?b=C",
+            ),
+            ("DONE --force was needed", "--force was needed"),
+            ("DONE: myVar is set", "myVar is set"),
+            ("**DONE.** **Twelve** boats", "**Twelve** boats"),
+            ("**DONE**: _all_ of it", "_all_ of it"),
+            ("NOT DONE — the gate is shut", "the gate is shut"),
+            ("DONE - fine", "fine"),
+            ("DONE!! 12 boats", "12 boats"),
+            ("(DONE) twelve", "twelve"),
+            ("DONE:\n- boats\n- cars", "- boats\n- cars"),
+            ("DONE.txt is written", "DONE.txt is written"),
+            ("DONE", ""),
+            ("done", ""),
+            ("Twelve boats", "Twelve boats"),
+        ] {
+            assert_eq!(report_words(said, 100), kept, "{said:?}");
+        }
+    }
+
+    /// One agent's page reads that agent's part of the index, never the log.
+    #[test]
+    fn test_an_agents_page_uses_its_index() {
+        let s = Store::open_in_memory().unwrap();
+        let conn = s.lock();
+        for (agent, index) in [
+            (Some("ag_x"), "idx_agent_log_agent (agent=? AND at>?)"),
+            (None, "idx_agent_log_at (at>?)"),
+        ] {
+            for sensitive in [true, false] {
+                let which = LogFilter {
+                    agent: agent.map(String::from),
+                    ..Default::default()
+                };
+                let (sql, mut args) = log_sql(&which, sensitive);
+                args.extend([1i64.into(), 0i64.into()]);
+                let plan: Vec<String> = conn
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                    .unwrap()
+                    .query_map(rusqlite::params_from_iter(args), |r| r.get(3))
+                    .unwrap()
+                    .collect::<std::result::Result<_, _>>()
+                    .unwrap();
+                assert!(plan[0].contains(index), "{plan:?}");
+            }
+        }
     }
 
     /// HOW IT COMMUNICATES: strict in, forgiving out, and by its own stamp

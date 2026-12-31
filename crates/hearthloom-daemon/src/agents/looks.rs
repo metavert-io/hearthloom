@@ -32,11 +32,13 @@ use std::collections::BTreeMap;
 
 use anyhow::{anyhow, Result};
 use hearthloom_core::store::{
-    and_list, flow_check, kinds_seen, seen_kind, Actor, Channel, Clearance, CompartmentFilter,
-    ContentLabel, KindSeen, MemoryLevel, ReadScope, Sees, VirtualSourceDef,
+    and_list, flow_check, kinds_seen, seen_kind, Actor, AgentLogRow, AgentRow, Channel, Clearance,
+    CompartmentFilter, ContentLabel, KindSeen, MemoryLevel, ReadScope, Sees, VirtualSourceDef,
+    AGENT_WORDS,
 };
 use serde_json::{json, Value};
 
+use super::agent_log::{self, Viewer};
 use super::clearance::{KeyAccess, KeyReads};
 use super::coordinator::line;
 use super::jobs::{self, Job};
@@ -174,9 +176,9 @@ pub struct Found {
     pub note: String,
     /// What was read, for the taint and the brief of whoever reads it.
     pub labels: Vec<ContentLabel>,
-    /// The jobs whose own words were shown.
+    /// The jobs and messages whose own words were shown.
     pub said: Vec<String>,
-    /// The jobs whose request was shown.
+    /// Those of which what they are about was shown: a job's request.
     pub asked: Vec<String>,
     /// How many there were, when it gives fewer (0: it gives them all).
     pub total: usize,
@@ -1043,89 +1045,149 @@ fn jobs_of(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> 
     Ok(found)
 }
 
-/// What agents told the owner. A line about a job shows as much of it as the
-/// job itself would (`job_words`); one about none, by the area of its to-do.
-fn messages(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
-    const MOST: usize = 25;
-    let one = arg(args, "id");
-    let words = words_in(args);
-    let rows = match one {
-        Some(id) => state.store.agent_log_entry(id)?.into_iter().collect(),
-        None => {
-            let which = super::agent_log::filter_of(state, args)?;
-            state.store.agent_log(&which, false, 200, 0)?
-        }
-    };
-    let hosts = Hosts::default();
-    let agents = jobs::agents_by_id(state);
-    let areas = Areas::read(state)?;
-    let mut found = Found {
-        note: jobs::freshness(state, true),
-        ..Default::default()
-    };
-    for row in rows {
-        // the vault's never show here, whoever's is open
-        if row.sensitive || state.store.agent_log_put_away(&row)? {
-            continue;
-        }
-        let own = access.agent.as_deref() == Some(row.agent.as_str());
-        let (about, report) = match &row.task {
+/// How much of what agents told the owner a reader may be shown: the part of
+/// `agent_log::shown` that is its own access.
+pub(super) struct LineReader<'a> {
+    state: &'a AppState,
+    access: &'a KeyAccess,
+    hosts: Hosts,
+    agents: std::collections::HashMap<String, (AgentRow, String)>,
+    areas: Areas,
+}
+
+impl<'a> LineReader<'a> {
+    pub(super) fn new(state: &'a AppState, access: &'a KeyAccess) -> Result<Self> {
+        Ok(LineReader {
+            state,
+            access,
+            hosts: Hosts::default(),
+            agents: jobs::agents_by_id(state),
+            areas: Areas::read(state)?,
+        })
+    }
+
+    /// (what it is about, its words), for a line anyone but the owner may
+    /// read at all; `labels`: what its words carry now. A line about a job
+    /// shows as much of it as the job itself would (`job_words`); one about
+    /// none, by the area of its to-do.
+    pub(super) fn may_read(
+        &self,
+        row: &AgentLogRow,
+        labels: &[ContentLabel],
+    ) -> Result<(bool, bool)> {
+        let (state, access) = (self.state, self.access);
+        let (about, said) = match &row.task {
             Some(task) => match state.store.agent_task(task)? {
                 Some(task) => {
-                    let job = Job::of(state, &hosts, &agents, task)?;
-                    job_words(state, access, &areas, &job)?
+                    let job = Job::of(state, &self.hosts, &self.agents, task)?;
+                    job_words(state, access, &self.areas, &job)?
                 }
-                None => (own, own),
+                None => (false, false),
             },
             None => {
                 let area = match &row.todo {
                     Some(todo) => state.store.task(todo)?.map(|t| t.scope),
                     None => None,
                 };
-                let within = own || in_areas(access, area.as_deref());
+                let within = in_areas(access, area.as_deref());
                 (
                     within,
-                    within && (own || access.live.sees.reaches("agents", "reports")),
+                    within && access.live.sees.reaches("agents", "reports"),
                 )
             }
         };
-        let text = own || (report && row.of.is_none() && flows(state, access, &row.labels)?);
-        // whom it writes to stays between them
+        // whom an agent writes to stays between them, and what an approval
+        // or a message in the inbox says is the owner's to read
         let inbox = row.of.as_deref().is_some_and(|of| of.starts_with("am_"));
-        let title = if about && !inbox && !row.about.is_empty() {
-            format!(
-                "{}: {}",
-                super::agent_log::moment_label(&row.moment),
-                line(&row.about, 160)
-            )
-        } else {
-            super::agent_log::moment_label(&row.moment).to_string()
+        Ok((
+            about && !inbox && !row.about.is_empty(),
+            said && row.of.is_none() && !row.text.is_empty() && self.takes(labels),
+        ))
+    }
+
+    /// May it take words that carry these? What an agent wrote is judged, for
+    /// a reader of no memory, by the areas its other kinds keep to
+    /// (core `agent_words_under`).
+    fn takes(&self, labels: &[ContentLabel]) -> bool {
+        let access = self.access;
+        let reader = super::clearance::resolved_for_key(
+            access.agent.as_deref().unwrap_or("key"),
+            &access.reads,
+        );
+        let of_words = match access.live.clearance.memory {
+            MemoryLevel::None => reader_of_areas(access),
+            _ => reader.clone(),
         };
-        let mut says = format!("{} told the owner", line(&row.agent_name, 60));
-        if text && !row.text.is_empty() {
-            says.push_str(&format!(
-                " (its words, not checked): {}",
-                if one.is_some() {
-                    row.text.clone()
-                } else {
-                    line(&row.text, 300)
-                }
-            ));
+        // what Ask wrote is as private as what it read, labelled beside it
+        labels.iter().filter(|l| l.kind != "ask").all(|label| {
+            let to = if label.kind == AGENT_WORDS {
+                &of_words
+            } else {
+                &reader
+            };
+            flow_check(std::slice::from_ref(label), to, Channel::Read).is_ok()
+        })
+    }
+}
+
+/// What agents told the owner, as much of each as this reader may see
+/// (`agent_log::shown`).
+fn messages(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
+    const MOST: usize = 25;
+    const LOOK_BACK: usize = 200;
+    let one = arg(args, "id");
+    let words = words_in(args);
+    let rows = match one {
+        Some(id) => state.store.agent_log_entry(id)?.into_iter().collect(),
+        None => {
+            let which = agent_log::filter_of(state, args)?;
+            state.store.agent_log(&which, false, LOOK_BACK, 0)?
         }
-        if !words.is_empty() && hits(&words, &format!("{title} {says}")) == 0 {
-            continue;
-        }
-        if text || about {
-            found.labels.extend(row.labels);
-        }
-        found.items.push(Item {
-            id: row.id,
-            title,
-            text: says,
-            at: Some(row.at),
-        });
-        if found.items.len() == MOST {
-            break;
+    };
+    let mut found = Found {
+        note: jobs::freshness(state, true),
+        ..Default::default()
+    };
+    'rows: for rows in rows.chunks(50) {
+        let shown = agent_log::shown(state, Viewer::Reader(access), rows)?;
+        for (row, shown) in rows.iter().zip(shown) {
+            let Some(shown) = shown else { continue };
+            let mut title = agent_log::moment_label(&row.moment).to_string();
+            if shown.about {
+                title.push_str(&format!(": {}", line(&row.about, 160)));
+            }
+            let mut says = format!("{} told the owner", line(&row.agent_name, 60));
+            if shown.text {
+                says.push_str(&format!(
+                    " (its words, not checked): {}",
+                    if one.is_some() {
+                        row.text.clone()
+                    } else {
+                        line(&row.text, 300)
+                    }
+                ));
+            }
+            if !words.is_empty() && hits(&words, &format!("{title} {says}")) == 0 {
+                continue;
+            }
+            if shown.text {
+                found.said.push(row.id.clone());
+            }
+            if shown.about {
+                found.asked.push(row.id.clone());
+            }
+            if shown.text || shown.about {
+                found.labels.extend(shown.labels);
+            }
+            found.items.push(Item {
+                id: row.id.clone(),
+                title,
+                text: says,
+                at: Some(row.at.clone()),
+            });
+            if found.items.len() == MOST {
+                break 'rows;
+            }
         }
     }
     if one.is_some() && found.items.is_empty() {
@@ -1335,8 +1397,8 @@ fn usage(state: &AppState, args: &Value) -> Result<Found> {
 /* ————— replaying what was looked up ————— */
 
 /// What one lookup showed, kept on its step of the trace: the kind, the ids,
-/// the jobs whose words were shown (what they said, what they were asked) —
-/// never their content.
+/// the jobs and messages whose words were shown (what they said, what they
+/// are about) — never their content.
 pub fn shown_json(found: &Found) -> Value {
     json!({
         "kind": found.kind,
@@ -1379,8 +1441,8 @@ pub fn still_shown(state: &AppState, access: &KeyAccess, shown: &Value) -> bool 
             return false;
         };
         look(state, access, by.handle, &json!({"id": id})).is_ok_and(|now| {
-            // a job's words that were shown must be shown still; those that
-            // weren't are no loss
+            // words that were shown must be shown still; those that weren't
+            // are no loss
             let still = |then: &[Value], now: &[String]| {
                 !then.iter().any(|s| s == id) || now.iter().any(|s| s == id)
             };

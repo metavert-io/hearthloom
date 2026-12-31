@@ -350,6 +350,14 @@ pub const AGENT_WORDS: &str = "agent_words";
 /// the agent writes next carries it.
 pub const BOARD_WORDS: &str = "board";
 
+/// The kind of label WORDS TAKEN FROM A LINE OF THE MESSAGE LOG carry (v88,
+/// store `agent_log.rs`), beside what the line itself carries: the line's id,
+/// so whoever keeps the words asks again whether it may still be read — its
+/// run, report and to-do can move into the vault after it was read. Read
+/// again, a line put away, or no longer kept, is `private`
+/// (`Store::labels_read_again`).
+pub const LOG_WORDS: &str = "agent_log";
+
 /// What an agent was cleared for when it wrote something: its memory level
 /// and, for `compartments`, the compartments (canonical labels). What it
 /// wrote can carry no more of the record than that.
@@ -469,6 +477,26 @@ impl ContentLabel {
             compartment: Some(compartment.into()),
             ..Default::default()
         }
+    }
+
+    /// Words taken from the line `id` of the message log (`LOG_WORDS`).
+    pub fn log_line(id: &str) -> Self {
+        ContentLabel {
+            kind: LOG_WORDS.into(),
+            id: Some(id.into()),
+            outside: true,
+            locked: true,
+            what: Some("what an agent told you".into()),
+            ..Default::default()
+        }
+    }
+
+    /// May a viewer whose vault is shut read what carries this? Nothing in
+    /// the vault, and nothing read with a vault open that can't be told apart
+    /// from it (`flow_check`'s rule for `all`).
+    pub fn open_while_locked(&self) -> bool {
+        self.area.as_deref() != Some("private")
+            && (self.kind == OWNER_WORDS || self.area.is_some() || self.locked)
     }
 
     /// The owner's own words (a question they asked), kept WHOLE: a brief
@@ -912,10 +940,11 @@ pub fn flow_check(
                 // an agent's words carry at most what it was cleared for:
                 // taken only from a writer cleared for no more than this
                 // reader (no memory, or compartments it holds too)
-                let admitted = if label.kind == AGENT_WORDS {
-                    written_within(label, &to.clearance.compartments)
-                } else {
-                    to.filter.as_ref().is_some_and(|f| f.admits(label))
+                let admitted = match label.kind.as_str() {
+                    AGENT_WORDS => written_within(label, &to.clearance.compartments),
+                    // what the line carries is labelled beside it
+                    LOG_WORDS => true,
+                    _ => to.filter.as_ref().is_some_and(|f| f.admits(label)),
                 };
                 if !admitted {
                     return Err(format!(
@@ -1001,6 +1030,80 @@ fn board_cleared(
     Ok(())
 }
 
+/// `Store::agent_task_clearance_unchanged`, inside another operation.
+pub(super) fn task_clearance_unchanged(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+) -> Result<Option<Clearance>> {
+    let Some((agent, under)) = conn
+        .query_row(
+            "SELECT agent_id, clearance_at FROM agent_tasks WHERE id = ?1",
+            [task_id],
+            |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let Some(agent) = agent else {
+        return Ok(None);
+    };
+    let (raw, at): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT clearance, clearance_at FROM governance WHERE id = ?1",
+            [&agent],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or((None, None));
+    let now = match (&raw, &at) {
+        (Some(raw), Some(at)) => Some(clearance_identity(raw, at)),
+        _ => None,
+    }
+    .filter(|identity| !identity.is_empty());
+    if now != under.filter(|u| !u.is_empty()) {
+        return Ok(None);
+    }
+    Ok(Some(match raw {
+        Some(raw) => Clearance::from_stored(&raw),
+        None => Clearance::nothing(),
+    }))
+}
+
+/// THE CLEARANCE AN AGENT'S WORDS COUNT AS WRITTEN UNDER: the one it holds.
+/// An agent of no memory that the owner let see notes, tasks or jobs writes
+/// under the life areas those keep to (`areas_but_health`): only a reader
+/// cleared for them all takes its words. So does one they were turned off
+/// for since — what it read before isn't recorded.
+pub(super) fn words_under(conn: &rusqlite::Connection, agent_id: &str) -> Result<Clearance> {
+    let (raw, sees): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT clearance, sees FROM governance WHERE id = ?1",
+            [agent_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    let mut clearance = raw.map_or_else(Clearance::nothing, |raw| Clearance::from_stored(&raw));
+    let sees = sees
+        .map(|raw| super::Sees::from_stored(&raw))
+        .unwrap_or_default();
+    if clearance.memory == MemoryLevel::None
+        && ["notes", "tasks", "agents", "origin"]
+            .iter()
+            .any(|kind| sees.decided(kind))
+    {
+        clearance.memory = MemoryLevel::Compartments;
+        clearance.compartments = super::areas_but_health();
+    }
+    Ok(clearance)
+}
+
 impl Store {
     /// An agent's clearance: the stored one, or the default when none is
     /// set — `none` (v77): a new agent starts with no memory, and an agent
@@ -1030,45 +1133,12 @@ impl Store {
     /// run read was cleared under a clearance whose value is no longer
     /// known here. Where a run's report is filed rests on it.
     pub fn agent_task_clearance_unchanged(&self, task_id: &str) -> Result<Option<Clearance>> {
-        let conn = self.lock();
-        let Some((agent, under)) = conn
-            .query_row(
-                "SELECT agent_id, clearance_at FROM agent_tasks WHERE id = ?1",
-                [task_id],
-                |r| {
-                    Ok((
-                        r.get::<_, Option<String>>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                    ))
-                },
-            )
-            .optional()?
-        else {
-            return Ok(None);
-        };
-        let Some(agent) = agent else {
-            return Ok(None);
-        };
-        let (raw, at): (Option<String>, Option<String>) = conn
-            .query_row(
-                "SELECT clearance, clearance_at FROM governance WHERE id = ?1",
-                [&agent],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?
-            .unwrap_or((None, None));
-        let now = match (&raw, &at) {
-            (Some(raw), Some(at)) => Some(clearance_identity(raw, at)),
-            _ => None,
-        }
-        .filter(|identity| !identity.is_empty());
-        if now != under.filter(|u| !u.is_empty()) {
-            return Ok(None);
-        }
-        Ok(Some(match raw {
-            Some(raw) => Clearance::from_stored(&raw),
-            None => Clearance::nothing(),
-        }))
+        task_clearance_unchanged(&self.lock(), task_id)
+    }
+
+    /// The clearance an agent's words count as written under (`words_under`).
+    pub fn agent_words_under(&self, agent_id: &str) -> Result<Clearance> {
+        words_under(&self.lock(), agent_id)
     }
 
     /// Is this agent's stored clearance one that this build can read and
@@ -1397,10 +1467,21 @@ impl Store {
     /// These labels read again from the record: each memory's, note's and
     /// board's as the record has it NOW (moved into the vault, given another
     /// area, linked to another Project, a board's compartment), each
-    /// entity's life area as it is now (the rest of its label as it was),
-    /// the rest as they were. One the record no longer holds keeps its old
-    /// label.
+    /// entity's life area as it is now (the rest of its label as it was), a
+    /// message's (`LOG_WORDS`) put away or not, the rest as they were. One
+    /// the record no longer holds keeps its old label; a message no longer
+    /// held is private.
     pub fn labels_read_again(&self, labels: &[ContentLabel]) -> Result<Vec<ContentLabel>> {
+        let mut fresh = self.record_labels_read_again(labels)?;
+        self.log_labels_read_again(&mut fresh)?;
+        Ok(fresh)
+    }
+
+    /// `labels_read_again`, but for the messages (`agent_log.rs` reads those).
+    pub(super) fn record_labels_read_again(
+        &self,
+        labels: &[ContentLabel],
+    ) -> Result<Vec<ContentLabel>> {
         let ids_of = |kinds: &[&str]| -> Vec<String> {
             labels
                 .iter()

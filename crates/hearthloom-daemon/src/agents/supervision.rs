@@ -945,13 +945,10 @@ pub(crate) fn shown_while_locked(
     labels
         .iter()
         .map(|carried| {
-            fresh.by_ref().take(carried.len()).fold(true, |shown, l| {
-                shown
-                    && l.area.as_deref() != Some("private")
-                    && (l.kind == hearthloom_core::store::OWNER_WORDS
-                        || l.area.is_some()
-                        || l.locked)
-            })
+            fresh
+                .by_ref()
+                .take(carried.len())
+                .fold(true, |shown, l| shown && l.open_while_locked())
         })
         .collect()
 }

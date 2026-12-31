@@ -231,6 +231,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<GmailCmd>,
     },
+    /// Print one memory, whole: a report, a mail, a session (its id, ep_…).
+    #[command(name = "show")]
+    ShowMemory { id: String },
     /// How a memory got here: who wrote it, on which of your nodes, the
     /// route it took, and the agent task (what it read) when an agent did.
     Provenance { id: String },
@@ -2266,6 +2269,10 @@ async fn main() -> Result<()> {
                 }) => (on_off(state.as_deref(), "watch")?, every, address),
             };
             ops::gmail(&client, address.as_deref(), watch, every, as_json).await?;
+        }
+        Cmd::ShowMemory { id } => {
+            let client = Client::with_url(home, url.clone())?;
+            ops::show(&client, &id, as_json).await?;
         }
         Cmd::Provenance { id } => {
             let client = Client::with_url(home, url.clone())?;

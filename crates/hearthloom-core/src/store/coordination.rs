@@ -176,6 +176,45 @@ fn sql_value(v: &Value) -> rusqlite::types::Value {
     }
 }
 
+/// WAS A MESSAGE WRITTEN IN A RUN BORN OF THE VAULT? Decided as it is
+/// recorded, while its run is known, and kept for its line in the message
+/// log: a held one is sent later, when that run may be over. The run it
+/// names, or — it names none — any of its agent's going now. A run that
+/// isn't held here counts as one.
+fn decide_sensitive(conn: &rusqlite::Connection, id: &str, m: &NewMessage) -> Result<()> {
+    let sensitive: bool = match (&m.task_id, m.sender.strip_prefix("agent:")) {
+        (Some(task), _) => conn
+            .query_row(
+                "SELECT sensitive != 0 FROM agent_tasks WHERE id = ?1",
+                [task],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(true),
+        (None, Some(agent)) => conn
+            .prepare(
+                "SELECT 1 FROM agent_tasks
+                 WHERE agent_id = ?1 AND status = 'running' AND sensitive != 0 LIMIT 1",
+            )?
+            .exists([agent])?,
+        (None, None) => false,
+    };
+    conn.execute(
+        "UPDATE agent_messages SET sensitive = ?2 WHERE id = ?1",
+        rusqlite::params![id, sensitive],
+    )?;
+    Ok(())
+}
+
+/// What was decided (`decide_sensitive`), from here or from the node that
+/// recorded it: yes from either stays; not known stays not known.
+fn sensitive_of(mine: Option<bool>, theirs: Option<bool>) -> Option<bool> {
+    match (mine, theirs) {
+        (Some(a), Some(b)) => Some(a || b),
+        (a, b) => a.or(b),
+    }
+}
+
 /// WHAT ONLY EVER MOVES ONE WAY on a message, merged into `base` from
 /// `other` (two copies of one row, in `MESSAGE_COLS` order): read and
 /// acknowledged stay so (the earlier time of the two), a thread filed stays
@@ -619,6 +658,7 @@ impl Store {
                 now,
             ],
         )?;
+        decide_sensitive(&conn, &id, m)?;
         count_held(&conn, m.task_id.as_deref(), &m.sender, &m.status)?;
         record_mutation(
             &conn,
@@ -800,12 +840,16 @@ impl Store {
             limit,
         )?;
         let mut stmt = conn.prepare(&format!(
-            "SELECT {MESSAGE_COLS} FROM agent_messages WHERE synced_at > ?1 AND synced_at <= ?2
-             ORDER BY synced_at, id"
+            "SELECT {MESSAGE_COLS}, sensitive FROM agent_messages
+             WHERE synced_at > ?1 AND synced_at <= ?2 ORDER BY synced_at, id"
         ))?;
         let items: Vec<Value> = stmt
-            .query_map(rusqlite::params![since, next], row_to_message)?
-            .map(|m| m.map(|m| serde_json::to_value(m).unwrap_or(Value::Null)))
+            .query_map(rusqlite::params![since, next], |r| {
+                let mut item = serde_json::to_value(row_to_message(r)?).unwrap_or(Value::Null);
+                // not in `MessageRow`: only the log's business
+                item["sensitive"] = json!(r.get::<_, Option<bool>>(17)?);
+                Ok(item)
+            })?
             .collect::<std::result::Result<_, _>>()?;
         Ok(json!({"items": items, "next": next}))
     }
@@ -869,6 +913,15 @@ impl Store {
                 s("acked_at"),
                 updated_at,
             ]);
+            let held: Option<bool> = tx
+                .query_row(
+                    "SELECT sensitive FROM agent_messages WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let sensitive = sensitive_of(held, r["sensitive"].as_bool());
             let local: Option<(String, Value)> = tx
                 .query_row(
                     &format!("SELECT updated_at, {MESSAGE_COLS} FROM agent_messages WHERE id = ?1"),
@@ -907,6 +960,12 @@ impl Store {
                         )?;
                         applied += 1;
                     }
+                    if sensitive != held {
+                        tx.execute(
+                            "UPDATE agent_messages SET sensitive = ?2 WHERE id = ?1",
+                            rusqlite::params![id, sensitive],
+                        )?;
+                    }
                     continue;
                 }
                 row = merge_for_good(&row, mine);
@@ -916,11 +975,13 @@ impl Store {
             // kept as held here, read before the old row goes
             tx.execute(
                 &format!(
-                    "INSERT OR REPLACE INTO agent_messages ({MESSAGE_COLS}, moved_at)
+                    "INSERT OR REPLACE INTO agent_messages ({MESSAGE_COLS}, moved_at, sensitive)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                             (SELECT moved_at FROM agent_messages WHERE id = ?1))"
+                             (SELECT moved_at FROM agent_messages WHERE id = ?1), ?18)"
                 ),
-                rusqlite::params_from_iter((0..17).map(|i| sql_value(&row[i]))),
+                rusqlite::params_from_iter((0..17).map(|i| sql_value(&row[i])).chain([
+                    sensitive.map_or(rusqlite::types::Value::Null, |s| (s as i64).into()),
+                ])),
             )?;
             applied += 1;
         }

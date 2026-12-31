@@ -1035,11 +1035,19 @@ sent/waiting/failed and why.
 - An agent adds a `note` with MCP `tasks`, mode `tell`: decided as its other
   writes are (`decide_write`), labelled with what its runs took in, capped in
   the transaction (`TELLS_A_RUN`, `TELLS_A_DAY`).
-- READ ONLY THROUGH `agent_log::page` (the owner) or `looks::look` (an agent
-  that sees agents: the words only at `reports`, never those of an approval
-  or an inbox message). With the vault shut, a line of a vault-born run, one
-  whose to-do or report moved into the vault since, and one carrying anything
-  of it are left out before the limit and never counted.
+- A LINE IS A COPY, and ONE FUNCTION decides who may read its words NOW:
+  daemon `agent_log::shown` (the owner, or a reader by its access — for its
+  own lines too), on core `agent_log_standing` (the state of its run, report,
+  to-do, labels and the privacy rules). Every reader goes through it: the
+  page, card, CLI, Ask, `looks::look`, a replayed turn, and a brief — words
+  taken from a line carry `LOG_WORDS`, which `labels_read_again` makes
+  `private` once the line is put away. Never add a check beside it; what
+  can't be told hides the line. Left out before the limit, never counted.
+- A report in the vault is hidden from everyone but the owner. With the vault
+  shut they read its line only when the run says the report is there just to
+  keep it from agents (`agent_tasks.report_kept`, set by `record_outcome`), no
+  rule matches it and nobody moved it. A message's `sensitive` is decided when
+  it is recorded, never when it is approved.
 - HOW AN AGENT COMMUNICATES (`Comms`: detail, moments, note) says which
   moments are kept, how much of a report, and how to write it
   (`with_comms`, in the brief handed over, never stored). It must never grant

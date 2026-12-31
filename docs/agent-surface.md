@@ -134,10 +134,11 @@ ends with `<your_report>`, about how to write the final answer. It gives no
 access, allows no action, and names no one to send anything to.
 
 HTTP, owner only: `GET /v1/agents/log?agent=&moment=&about=&limit=&offset=`
-(without the vault, what is in it is left out), and `GET`/`POST
-/v1/agents/comms` (`{id, comms: {detail, moments, note}}`, vault open). An
-agent that may see agents can look them up through its Ask, with the words
-only where it sees reports. Messages are kept 30 days.
+(without the vault, what is in it is left out; `stopped` says older ones
+weren't looked through), and `GET`/`POST /v1/agents/comms` (`{id, comms:
+{detail, moments, note}}`, vault open). An agent that may see agents can look
+them up through its Ask, with the words only where it would be shown the
+job's report now, its own jobs included. Messages are kept 30 days.
 
 The shell has the same list (`hearthloom task`, docs/cli.md), and so does
 HTTP: `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`,

@@ -25,6 +25,7 @@ export function logRow(m, when = (t) => t, agent = true) {
       : `<p class="log-text">${marked(text)}</p>`}
     ${m.hidden ? `<p class="agent-hidden">⚠ ${m.hidden} hidden character${m.hidden === 1 ? "" : "s"}, shown as ⟦U+…⟧</p>` : ""}
     ${m.report ? `<a class="section-link" href="#/search/${encodeURIComponent(m.report)}">Whole report</a>` : ""}
+    ${m.message ? `<button class="linkish log-whole" data-message="${esc(m.message)}">Whole message</button>` : ""}
     ${m.moment !== "needs_you" ? "" : open ? `<a class="section-link" href="#/agents/decisions">Decide</a>` : `<span class="meta">No longer waiting</span>`}
   </article>`;
 }
@@ -42,6 +43,20 @@ export function logSection(agent, agents = []) {
 }
 
 const chosen = {};
+
+/// Put the whole of a message that was cut short in its place.
+async function whole(button, api) {
+  const line = button.closest(".log-line");
+  button.disabled = true;
+  try {
+    const { message } = await api(`/v1/agents/messages/${encodeURIComponent(button.dataset.message)}`);
+    line.querySelector(".log-text").outerHTML = `<p class="log-text">${marked(message.body)}</p>`;
+    button.remove();
+  } catch (err) {
+    button.disabled = false;
+    button.textContent = `Couldn't load it: ${err.message}. Try again`;
+  }
+}
 
 export function wireLog(body, { api, when }) {
   body.querySelectorAll("[data-log-of]").forEach((el) => {
@@ -67,6 +82,8 @@ export function wireLog(body, { api, when }) {
         if (offset) lines.insertAdjacentHTML("beforeend", rows);
         else lines.innerHTML = rows || `<p class="meta">${kept.moment || kept.agent ? "No messages like this."
           : `No messages yet. You'll see here when ${agent ? "it" : "an agent"} finishes, can't finish or needs you.`}</p>`;
+        if (page.stopped) lines.insertAdjacentHTML("beforeend", `<p class="meta">Older messages weren't looked through. Choose an agent, or unlock the vault.</p>`);
+        lines.querySelectorAll(".log-whole").forEach((b) => { b.onclick = () => whole(b, api); });
         earlier.hidden = page.next_offset == null;
         earlier.onclick = () => fill(page.next_offset);
       } catch (err) {

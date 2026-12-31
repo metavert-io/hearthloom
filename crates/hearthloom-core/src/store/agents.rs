@@ -995,6 +995,20 @@ impl Store {
         self.agent_task(id)?.ok_or_else(|| anyhow!("no such task"))
     }
 
+    /// A run's report was filed in the vault only to keep it from agents
+    /// (daemon `report_place`): not born of the vault, and matched by no
+    /// privacy rule.
+    pub fn set_agent_task_report_kept(&self, id: &str) -> Result<()> {
+        self.lock().execute(
+            &format!(
+                "UPDATE agent_tasks SET report_kept = ?2, updated_at = {} WHERE id = ?1",
+                task_stamp_sql(3)
+            ),
+            rusqlite::params![id, super::REPORT_KEPT_FROM_AGENTS, now_utc()],
+        )?;
+        Ok(())
+    }
+
     /// Record the labels of what a task brought back (each once).
     pub fn set_agent_task_output_labels(&self, id: &str, labels: &[ContentLabel]) -> Result<()> {
         let conn = self.lock();
@@ -2235,6 +2249,7 @@ impl Store {
                     "recipe",
                     "checks",
                     "check_results",
+                    "report_kept",
                 ],
             ),
             (

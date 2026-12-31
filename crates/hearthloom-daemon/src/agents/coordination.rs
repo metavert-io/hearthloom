@@ -493,22 +493,9 @@ pub(super) fn carry_boards(
 /// and nothing records how much). Then the clearance it wrote under is not
 /// known, which no compartment-limited reader takes (`written_within`).
 ///
-/// AN AGENT OF NO MEMORY that the owner let see notes, tasks or jobs writes
-/// under the life areas those keep to (`looks::areas_of`): only a reader
-/// cleared for them all takes its words. So does one they were turned off
-/// for since — what it read before isn't recorded.
+/// For an agent of no memory see core `agent_words_under`.
 pub(super) fn words_label(state: &AppState, agent: &AgentRow) -> Result<ContentLabel> {
-    let mut clearance = state.store.agent_clearance(&agent.id)?;
-    if clearance.memory == MemoryLevel::None {
-        let sees = state.store.agent_sees(&agent.id)?;
-        if ["notes", "tasks", "agents", "origin"]
-            .iter()
-            .any(|kind| sees.decided(kind))
-        {
-            clearance.memory = MemoryLevel::Compartments;
-            clearance.compartments = hearthloom_core::store::areas_but_health();
-        }
-    }
+    let clearance = state.store.agent_words_under(&agent.id)?;
     let mut label = ContentLabel::agent_wrote(&agent.id, &agent.name, &clearance);
     if !state
         .store

@@ -15660,9 +15660,13 @@ async fn agents_log_list(
         )));
     }
     let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    Ok(Json(crate::agents::agent_log::list(
-        &state, &which, limit, q.offset,
-    )?))
+    // off the runtime: with the vault shut it goes through many lines
+    let page = crate::scoped::spawn_blocking(move || {
+        crate::agents::agent_log::list(&state, &which, limit, q.offset)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("reading the messages stopped: {e}"))??;
+    Ok(Json(page))
 }
 
 /// How an agent communicates: the owner with the vault open, like the rest
@@ -15696,6 +15700,14 @@ async fn agents_comms_set(
     require_owner(&auth, "change how your agents communicate")?;
     agents_vault_open(&state)?;
     let agent = agent_by_id_or_name(&state, &body.id)?;
+    // an older host drops it and tells its runs nothing (agents::COMMS_ROLE)
+    if !crate::agents::host_announces(&state, &agent.id, crate::agents::COMMS_ROLE) {
+        return Err(bad_request(format!(
+            "{} lives on a node whose Hearthloom is too old to keep this — update it, let the \
+             nodes sync, then set it",
+            agent.name
+        )));
+    }
     let comms = state
         .store
         .agent_comms_set(&Actor::new("human:dashboard"), &agent.id, &body.comms)

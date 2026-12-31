@@ -788,6 +788,19 @@ pub async fn gmail(
     Ok(())
 }
 
+/// `hearthloom show <id>`: one memory's title and its whole text.
+pub async fn show(client: &Client, id: &str, as_json: bool) -> Result<()> {
+    let memory = client.get(&format!("/v1/episode/{id}"), &[]).await?;
+    if as_json {
+        println!("{memory}");
+        return Ok(());
+    }
+    let s = |key: &str| memory[key].as_str().unwrap_or("");
+    println!("{}\n", s("title"));
+    println!("{}", s("body").trim_end());
+    Ok(())
+}
+
 /// `hearthloom provenance <id>` — how a memory got here (v61): the
 /// owner's detail view of it carries the provenance the dashboard shows.
 pub async fn provenance(client: &Client, id: &str, as_json: bool) -> Result<()> {
