@@ -290,7 +290,7 @@ fn live_look(
         }
         // the attempt itself taints: what the source answered is never said
         Err(Refused::Unread(label)) => {
-            read.push(label);
+            read.push(*label);
             Err(anyhow::anyhow!(UNREAD))
         }
         Err(Refused::Failed(err)) => Err(err),

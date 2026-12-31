@@ -39,7 +39,11 @@ pub fn extract_hashtags(text: &str) -> (String, Vec<String>) {
     let mut tags = Vec::new();
     let mut clean = Vec::new();
     for word in text.split_whitespace() {
-        if let Some(tag) = tag_of(word) {
+        if let Some(tag) = word.strip_prefix('#').filter(|t| {
+            t.len() >= 2
+                && t.chars()
+                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+        }) {
             let tag = tag.to_lowercase();
             if !tags.contains(&tag) {
                 tags.push(tag);
@@ -49,28 +53,6 @@ pub fn extract_hashtags(text: &str) -> (String, Vec<String>) {
         }
     }
     (clean.join(" "), tags)
-}
-
-/// The tag a word is read as, if it is one.
-fn tag_of(word: &str) -> Option<&str> {
-    word.strip_prefix('#').filter(|t| {
-        t.len() >= 2
-            && t.chars()
-                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-    })
-}
-
-/// Words that aren't the owner's, for a to-do of theirs: what
-/// `extract_hashtags` would read as a tag stays as a plain word, so it sets
-/// nothing. Every other `#` (a link's, an issue's number, a name's) and the
-/// spacing stay.
-pub fn without_hashtags(text: &str) -> String {
-    text.split_inclusive(char::is_whitespace)
-        .map(|part| match tag_of(part.trim_end()) {
-            Some(_) => &part[1..],
-            None => part,
-        })
-        .collect()
 }
 
 /// Rebuild a task's @[Name] mention links from its description — the
@@ -106,6 +88,33 @@ pub struct TaskRow {
     pub updated_at: String,
     pub completed_at: Option<String>,
     pub linked_note: Option<String>,
+}
+
+/// A plain, one-time to-do in these exact words: no #tag of theirs means
+/// anything. For words the owner didn't write but took as theirs
+/// (own_tasks.rs), inside the caller's transaction.
+pub(super) fn insert_plain_task(
+    conn: &rusqlite::Connection,
+    actor: &Actor,
+    words: &str,
+    scope: &str,
+) -> Result<String> {
+    let id = ids::task_id();
+    conn.execute(
+        "INSERT INTO tasks (id, kind, description, tags, frequency, scope, created_at, updated_at)
+         VALUES (?1, 'plain', ?2, '[]', 'one-time', ?3, ?4, ?4)",
+        rusqlite::params![id, words, scope, now_utc()],
+    )?;
+    index_task_mentions(conn, &id, words)?;
+    record_mutation(
+        conn,
+        actor,
+        "task_added",
+        &format!("task_added:{id}"),
+        &json!({"id": id, "kind": "plain", "description": words, "tags": []}),
+    )?;
+    super::journal_row(conn, actor, "task", "tasks", &id, "create")?;
+    Ok(id)
 }
 
 /// A to-do that was handed over, with what its row keeps of it

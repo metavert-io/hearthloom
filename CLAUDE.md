@@ -984,7 +984,7 @@ mode `add` with an agent's key; ids start `ao_`:
 - They show in Agents' own alone and raise no badge, notification or
   question of their own (an approval still waits in "Needs your decision").
   What agents finished is ONE LINE PER AGENT in "Since you last looked"
-  (`own_finished`; its `jobs` are left out of the digest's list).
+  (`own_finished`); their runs are never in the digest (`RUNS_FINISHED`).
 - FOR ITSELF: a note; it never starts a run. FOR `owner`: a proposal, theirs
   only when taken. FOR ANOTHER AGENT: a real agent task through
   `dispatch_held`, and only if the maker's talk list names the other and the
@@ -999,9 +999,21 @@ mode `add` with an agent's key; ids start `ao_`:
 - CAPS, in the transaction that makes one: `OPEN_TODOS` open and
   `TODOS_A_DAY` in 24 hours per maker, `TODO_DEPTH` deep. A refusal names
   the cap it met.
+- WHO SEES ONE (`seen_by`, the only door to `list`, `get`, `start`, `done`):
+  its maker, and the agent it is for once its work may go (approved, or the
+  rules let it), then under that agent's own clearance. One born of the vault
+  shows only to a run born of it, and a result from such a run puts the row
+  there. A maker always reads its own note back; it still taints the run.
 - Its maker, the agent it is for, or the owner ends it, no one else. The
-  maker may withdraw one that hasn't begun, and learns how it ended, never
-  what was said.
+  maker may only withdraw one that hasn't begun ("stopped", whatever it
+  says), and learns how it ended, never what was said. `start`, `done` and
+  `not_done` go through `decide_write`, as `add` does.
+- ENDED STAYS ENDED: across sync an ended copy beats an open one whatever the
+  stamps (`meet_in`), and `stop_ended` cancels its agent task, before a run
+  too. Every cancel goes through `cancel_agent_task`, which denies the
+  approvals waiting on the task in the same transaction.
+- THE OWNER'S TASK AND THE END are one transaction (`agent_todo_take`), and
+  an agent's words are never read for #tags.
 
 ## Materialized vs virtualized sources (architectural direction)
 

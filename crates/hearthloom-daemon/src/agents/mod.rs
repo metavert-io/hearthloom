@@ -2028,15 +2028,17 @@ pub fn decide_approval(
     Ok(approval)
 }
 
+/// End a task that hasn't ended, and deny the approvals waiting on it. `by`:
+/// who did.
 pub fn cancel(state: &AppState, task_id: &str, by: &str) -> Result<AgentTaskRow> {
-    let task = state.store.set_agent_task_status(
-        &Actor::new(by),
-        task_id,
-        "cancelled",
-        None,
-        Some("cancelled by you"),
-        None,
-    )?;
+    let why = match by.split_once(':') {
+        Some(("agent", name)) => format!("withdrawn by the agent {name}"),
+        Some(("system", _)) => "cancelled by Hearthloom".to_string(),
+        _ => "cancelled by you".to_string(),
+    };
+    let task = state
+        .store
+        .cancel_agent_task(&Actor::new(by), task_id, &why)?;
     revoke_tokens(task_id);
     Ok(task)
 }
@@ -2747,6 +2749,11 @@ pub(crate) async fn run_one_for_test(state: AppState, agent: AgentRow, task: Age
 async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let actor = Actor::new(format!("agent:{}", agent.name));
     let node = node_name(&state);
+    // an agent's task that ended (here or on another node) before its run
+    // began never starts
+    if own_tasks::stop_ended(&state, Some(&task.id)) > 0 {
+        return;
+    }
     // its charter's budget used, with "pause new tasks" on: it waits (the
     // owner raises the budget, or the month turns)
     if let Some(waiting) = crate::budget::agent_paused(&state, &agent) {

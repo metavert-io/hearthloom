@@ -49,7 +49,11 @@ pin release tags, never a branch.
 - Accepting a proposed memory says "Saves a memory. Nothing will run."
 - What an agent sees beside its memories can be set, and an agent moved, only
   where that computer's Hearthloom is new enough to keep it.
-- A proposal made into a to-do keeps what "done" means, and its other `#`s.
+- A proposal made into a to-do keeps what "done" means, and its words as they were.
+
+### Fixed
+- Cancelling an agent task also settles the approval that was waiting for it,
+  so it no longer stays under "Needs your decision".
 
 ## 0.5.105 — 2026-12-31
 

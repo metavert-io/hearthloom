@@ -234,41 +234,31 @@ impl Store {
     /// MAKE A PROPOSAL'S WORDS A TO-DO of the owner's (status `todo`): the
     /// way work an agent proposed becomes work — on the Desk, theirs, until
     /// they give it out. Returns the to-do's id. The words are the
-    /// proposer's, so their hashtags set nothing (no repeats, no reminder).
+    /// proposer's, exactly, with what "done" means after them (as when the
+    /// owner takes a task an agent made); no #tag of theirs sets anything.
+    /// The decision and the to-do are one transaction.
     pub fn proposal_to_todo(&self, actor: &Actor, id: &str) -> Result<String> {
         let entry = self
             .quarantine_entry(id)?
             .filter(|e| e.status == "pending")
             .ok_or_else(|| anyhow!("no pending quarantine entry {id}"))?;
         let clipped = |text: &str, most: usize| -> String {
-            super::tasks::without_hashtags(&text.chars().take(most).collect::<String>())
+            text.trim().chars().take(most).collect::<String>()
         };
         let mut words = clipped(&words_of(&entry.content), 4000);
-        if words.trim().is_empty() {
+        if words.is_empty() {
             return Err(anyhow!("this proposal says nothing to do"));
         }
-        // what "done" means goes with it, as when the owner takes over a
-        // task an agent made (daemon `own_tasks::owner_takes`)
-        if let Some(when) = entry.content["done_when"]
-            .as_str()
-            .map(str::trim)
-            .filter(|w| !w.is_empty())
-        {
-            words = format!("{} (done when: {})", words.trim_end(), clipped(when, 300));
+        let when = clipped(entry.content["done_when"].as_str().unwrap_or(""), 300);
+        if !when.is_empty() {
+            words.push_str(&format!(" (done when: {when})"));
         }
-        self.decide_quarantine(actor, id, "todo")?;
-        self.add_task(
-            actor,
-            "plain",
-            &words,
-            None,
-            None,
-            "one-time",
-            "personal",
-            None,
-            None,
-            &[],
-        )
+        let mut conn = self.lock();
+        let conn = conn.transaction()?;
+        decide_in(&conn, actor, id, "todo")?;
+        let task = super::tasks::insert_plain_task(&conn, actor, &words, "personal")?;
+        conn.commit()?;
+        Ok(task)
     }
 
     /// One entry by its id, whatever was decided.
@@ -313,23 +303,26 @@ impl Store {
     }
 
     fn decide_quarantine(&self, actor: &Actor, id: &str, status: &str) -> Result<()> {
-        let conn = self.lock();
-        let changed = conn.execute(
-            "UPDATE quarantine SET status = ?1 WHERE id = ?2 AND status = 'pending'",
-            [status, id],
-        )?;
-        if changed == 0 {
-            return Err(anyhow!("no pending quarantine entry {id}"));
-        }
-        record_mutation(
-            &conn,
-            actor,
-            "quarantine_resolved",
-            &format!("quarantine_resolved:{id}"),
-            &json!({"id": id, "status": status}),
-        )?;
-        Ok(())
+        decide_in(&self.lock(), actor, id, status)
     }
+}
+
+fn decide_in(conn: &rusqlite::Connection, actor: &Actor, id: &str, status: &str) -> Result<()> {
+    let changed = conn.execute(
+        "UPDATE quarantine SET status = ?1 WHERE id = ?2 AND status = 'pending'",
+        [status, id],
+    )?;
+    if changed == 0 {
+        return Err(anyhow!("no pending quarantine entry {id}"));
+    }
+    record_mutation(
+        conn,
+        actor,
+        "quarantine_resolved",
+        &format!("quarantine_resolved:{id}"),
+        &json!({"id": id, "status": status}),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -441,10 +434,10 @@ mod tests {
         assert_eq!(store.quarantine_pending(5).unwrap().len(), 1);
     }
 
-    /// What "done" means goes with the to-do; only what would be read as a
-    /// tag loses its `#`.
+    /// What "done" means goes with the to-do, whose words stay as they were:
+    /// no `#` of theirs is lost, and none is read as a tag.
     #[test]
-    fn test_a_to_do_keeps_the_proposals_done_when_and_its_other_hashes() {
+    fn test_a_to_do_keeps_the_proposals_done_when_and_its_words() {
         let store = Store::open_in_memory().unwrap();
         let ids = store
             .propose_memories(
@@ -461,8 +454,8 @@ mod tests {
         let task = store.task(&task).unwrap().unwrap();
         assert_eq!(
             task.description,
-            "Fix issue #7 (https://example.com/a#part) weekly #x tidy \
-             (done when: the C# port builds daily)"
+            "Fix issue #7 (https://example.com/a#part)\n#weekly #x tidy \
+             (done when: the C# port builds #daily)"
         );
         assert!(task.tags.is_empty(), "{:?}", task.tags);
         assert_eq!(task.frequency, "one-time");

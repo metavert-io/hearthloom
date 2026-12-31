@@ -216,61 +216,79 @@ fn end_open_tasks(
         let rows = stmt.query_map([agent_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         rows.collect::<std::result::Result<_, _>>()?
     };
-    let now = now_utc();
     let mut cancelled = Vec::new();
     let mut running = Vec::new();
     let mut denied = 0;
-    // each row stamped past its own stamp (`stamp_after`): the agents leg
-    // takes a row only when strictly newer, and stamps have whole seconds —
-    // a cancellation in the second of the row's last write would never
-    // reach a peer that holds that write
     for (id, status, updated_at) in open {
-        let changed = conn.execute(
-            "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?4,
-                 finished_at = ?3
-             WHERE id = ?1 AND status IN ('proposed', 'queued', 'running')",
-            rusqlite::params![id, why, now, super::repair::stamp_after(&updated_at)],
-        )?;
-        if changed == 0 {
+        let Some(settled) = end_open_task(conn, actor, &id, &updated_at, why)? else {
             continue;
-        }
-        super::journal_row(conn, actor, "agent_task", "agent_tasks", &id, "update")?;
-        let waiting: Vec<(String, String)> = {
-            let mut stmt = conn.prepare(
-                "SELECT id, updated_at FROM agent_approvals
-                 WHERE task_id = ?1 AND status = 'pending'",
-            )?;
-            let rows = stmt.query_map([&id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            rows.collect::<std::result::Result<_, _>>()?
         };
-        for (approval, updated_at) in waiting {
-            conn.execute(
-                "UPDATE agent_approvals SET status = 'denied', decided_by = ?2, decided_at = ?3,
-                     updated_at = ?4
-                 WHERE id = ?1 AND status = 'pending'",
-                rusqlite::params![
-                    approval,
-                    actor.actor,
-                    now,
-                    super::repair::stamp_after(&updated_at)
-                ],
-            )?;
-            super::journal_row(
-                conn,
-                actor,
-                "agent_approval",
-                "agent_approvals",
-                &approval,
-                "update",
-            )?;
-            denied += 1;
-        }
+        denied += settled;
         if status == "running" {
             running.push(id.clone());
         }
         cancelled.push(id);
     }
     Ok((cancelled, running, denied))
+}
+
+/// End one task that hasn't ended (`updated_at` its stamp) and deny the
+/// approvals waiting on it: how many, or None when it had ended. Inside the
+/// caller's transaction.
+fn end_open_task(
+    conn: &rusqlite::Connection,
+    actor: &Actor,
+    id: &str,
+    updated_at: &str,
+    why: &str,
+) -> Result<Option<usize>> {
+    let now = now_utc();
+    let mut denied = 0;
+    // each row stamped past its own stamp (`stamp_after`): the agents leg
+    // takes a row only when strictly newer, and stamps have whole seconds —
+    // a cancellation in the second of the row's last write would never
+    // reach a peer that holds that write
+    let changed = conn.execute(
+        "UPDATE agent_tasks SET status = 'cancelled', error = ?2, updated_at = ?4,
+                 finished_at = ?3
+             WHERE id = ?1 AND status IN ('proposed', 'queued', 'running')",
+        rusqlite::params![id, why, now, super::repair::stamp_after(updated_at)],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    super::journal_row(conn, actor, "agent_task", "agent_tasks", id, "update")?;
+    let waiting: Vec<(String, String)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, updated_at FROM agent_approvals
+                 WHERE task_id = ?1 AND status = 'pending'",
+        )?;
+        let rows = stmt.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for (approval, updated_at) in waiting {
+        conn.execute(
+            "UPDATE agent_approvals SET status = 'denied', decided_by = ?2, decided_at = ?3,
+                     updated_at = ?4
+                 WHERE id = ?1 AND status = 'pending'",
+            rusqlite::params![
+                approval,
+                actor.actor,
+                now,
+                super::repair::stamp_after(&updated_at)
+            ],
+        )?;
+        super::journal_row(
+            conn,
+            actor,
+            "agent_approval",
+            "agent_approvals",
+            &approval,
+            "update",
+        )?;
+        denied += 1;
+    }
+    Ok(Some(denied))
 }
 
 /// An agent's tasks that haven't ended — `idx_agent_tasks_agent`, then the
@@ -415,9 +433,12 @@ pub const GOVERNANCE_DECIDER: &str = "system:governance";
 
 /// Runs that moved here after `?1` — finished, done or failed, as this node
 /// saw them finish (`moved_at`, `idx_agent_tasks_moved`). `?2` as above.
+/// Never a run of a task an agent made: those are a line per agent of their
+/// own (daemon `own_tasks::view`), and counted there.
 const RUNS_FINISHED: &str = "FROM agent_tasks INDEXED BY idx_agent_tasks_moved
      WHERE moved_at > ?1 AND status IN ('done', 'failed')
-       AND (?2 OR sensitive = 0)";
+       AND (?2 OR sensitive = 0)
+       AND NOT EXISTS (SELECT 1 FROM agent_todos o WHERE o.job = agent_tasks.id)";
 
 /// Runs that moved here in the second `?1` past this node's row `?2`, done
 /// or failed: a second holding more than a page is read a page at a time,
@@ -425,7 +446,8 @@ const RUNS_FINISHED: &str = "FROM agent_tasks INDEXED BY idx_agent_tasks_moved
 /// order, so a page seeks from its row. `?3` as above.
 const RUNS_IN_SECOND: &str = "FROM agent_tasks INDEXED BY idx_agent_tasks_moved
      WHERE moved_at = ?1 AND rowid > ?2 AND status IN ('done', 'failed')
-       AND (?3 OR sensitive = 0)";
+       AND (?3 OR sensitive = 0)
+       AND NOT EXISTS (SELECT 1 FROM agent_todos o WHERE o.job = agent_tasks.id)";
 
 impl Store {
     /// An agent's stop as stored; None = never stopped.
@@ -860,6 +882,32 @@ impl Store {
     pub fn agent_unread_count(&self, agent_id: &str) -> Result<i64> {
         let conn = self.lock();
         Ok(conn.query_row(UNREAD_OF, [agent_id], |r| r.get(0))?)
+    }
+
+    /// Cancel one task: it ends, and the approvals waiting on it are denied,
+    /// in one transaction. One already cancelled stays so; one that ended
+    /// another way is an error.
+    pub fn cancel_agent_task(&self, actor: &Actor, id: &str, why: &str) -> Result<AgentTaskRow> {
+        let task = self
+            .agent_task(id)?
+            .ok_or_else(|| anyhow!("no such task"))?;
+        if task.status == "cancelled" {
+            return Ok(task);
+        }
+        let ended = {
+            let mut conn = self.lock();
+            let tx = conn.transaction()?;
+            let ended = end_open_task(&tx, actor, id, &task.updated_at, why)?;
+            tx.commit()?;
+            ended
+        };
+        let now = self
+            .agent_task(id)?
+            .ok_or_else(|| anyhow!("task vanished after write"))?;
+        if ended.is_none() {
+            return Err(anyhow!("that task already ended ({})", now.status));
+        }
+        Ok(now)
     }
 
     /// The runs that moved here after `after` (finished, done or failed, as
@@ -1941,7 +1989,8 @@ mod tests {
         let triggers: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type = 'trigger' AND name LIKE '%_moved_%'",
+                 WHERE type = 'trigger' AND name LIKE '%_moved_%'
+                   AND tbl_name IN ('agent_tasks', 'agent_messages')",
                 [],
                 |r| r.get(0),
             )

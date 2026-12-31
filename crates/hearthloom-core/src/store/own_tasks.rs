@@ -15,7 +15,7 @@
 
 use anyhow::{anyhow, bail, Result};
 use rusqlite::OptionalExtension;
-use serde_json::json;
+use serde_json::{json, Map, Value};
 
 use super::agents::task_stamp_sql;
 use super::{record_mutation, Actor, ContentLabel, Store};
@@ -86,11 +86,75 @@ pub struct AgentTodoRow {
     pub created_at: String,
     pub started_at: Option<String>,
     pub closed_at: Option<String>,
+    /// When THIS node saw it end (`MOVED_AT_DDL`).
+    pub moved_at: Option<String>,
+}
+
+/// `moved_at` — when this node saw a task end, written here or arriving by
+/// sync: what "since you last looked" goes by, as for runs and messages
+/// (supervision.rs `MOVED_AT_DDL`). Node-local (sync.rs
+/// `NODE_LOCAL_COLUMNS`).
+pub(crate) const MOVED_AT_DDL: &str = "
+    CREATE TRIGGER IF NOT EXISTS agent_todos_moved_ins AFTER INSERT ON agent_todos
+        WHEN NEW.moved_at IS NULL AND NEW.status != 'open'
+    BEGIN
+        UPDATE agent_todos SET moved_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE rowid = NEW.rowid;
+    END;
+    CREATE TRIGGER IF NOT EXISTS agent_todos_moved_upd AFTER UPDATE ON agent_todos
+        WHEN NEW.moved_at IS NULL AND NEW.status != 'open'
+    BEGIN
+        UPDATE agent_todos SET moved_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+         WHERE rowid = NEW.rowid;
+    END;";
+
+/// A PEER'S COPY MEETS OURS (sync.rs `apply_operational`): one that ended
+/// stays ended, whatever the stamps, so an open copy never replaces it (None)
+/// and an ended copy replaces an open one (`true`). Between two that stand
+/// alike the newer wins, as anywhere. Which agent task it became, and that it
+/// came of the vault, are facts neither copy can lose: both keep them.
+pub(super) fn meet_in(
+    conn: &rusqlite::Connection,
+    mut theirs: Map<String, Value>,
+) -> Result<Option<(Map<String, Value>, bool)>> {
+    let id = theirs.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let ours: Option<(String, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT status, job, sensitive FROM agent_todos WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((status, job, sensitive)) = ours else {
+        return Ok(Some((theirs, false)));
+    };
+    let text = |k: &str| theirs.get(k).and_then(|v| v.as_str()).map(String::from);
+    let both_job = job.clone().or(text("job"));
+    let both_sensitive = sensitive.max(
+        theirs
+            .get("sensitive")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1),
+    );
+    if both_job != job || both_sensitive != sensitive {
+        conn.execute(
+            "UPDATE agent_todos SET job = ?2, sensitive = ?3 WHERE id = ?1",
+            rusqlite::params![id, both_job, both_sensitive],
+        )?;
+    }
+    let theirs_open = text("status").as_deref() == Some("open");
+    theirs.insert("job".into(), json!(both_job));
+    theirs.insert("sensitive".into(), json!(both_sensitive));
+    Ok(match (status == "open", theirs_open) {
+        (false, true) => None,
+        (true, false) => Some((theirs, true)),
+        _ => Some((theirs, false)),
+    })
 }
 
 const COLS: &str = "id, creator, creator_name, assignee, assignee_name, words, done_when, labels, \
      sensitive, made_in, depth, node, job, status, closed_by, result, created_at, started_at, \
-     closed_at";
+     closed_at, moved_at";
 
 fn row_to_todo(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTodoRow> {
     let labels: String = r.get(7)?;
@@ -126,6 +190,7 @@ fn row_to_todo(r: &rusqlite::Row<'_>) -> rusqlite::Result<AgentTodoRow> {
         created_at: r.get(16)?,
         started_at: r.get(17)?,
         closed_at: r.get(18)?,
+        moved_at: r.get(19)?,
     })
 }
 
@@ -137,6 +202,38 @@ fn todo_in(conn: &rusqlite::Connection, id: &str) -> Result<Option<AgentTodoRow>
     )
     .optional()
     .map_err(Into::into)
+}
+
+/// One change to an open one, stamped past its own (a peer that read the row
+/// in this second must still take it). False when it isn't open. `params`: its
+/// id and the time, then what `set` names from ?3 on.
+fn change_in(
+    conn: &rusqlite::Connection,
+    actor: &Actor,
+    id: &str,
+    set: &str,
+    what: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<bool> {
+    let changed = conn.execute(
+        &format!(
+            "UPDATE agent_todos SET {set}, updated_at = {} WHERE id = ?1 AND status = 'open'",
+            task_stamp_sql(2)
+        ),
+        params,
+    )?;
+    if changed == 0 {
+        return Ok(false);
+    }
+    record_mutation(
+        conn,
+        actor,
+        "agent_todo_changed",
+        &format!("agent_todo_changed:{id}:{}", uuid::Uuid::new_v4().simple()),
+        &json!({"id": id, "what": what}),
+    )?;
+    super::journal_row(conn, actor, "agent_todo", "agent_todos", id, "update")?;
+    Ok(true)
 }
 
 /// Is this the id of a task an agent made (never one of the owner's)?
@@ -246,21 +343,20 @@ impl Store {
         todo_in(&self.lock(), id)
     }
 
-    /// The open ones and those closed after `since`, newest first. Unguarded:
-    /// the caller leaves out what its viewer may not see.
+    /// The open ones and those this node saw end after `since`, newest first.
+    /// Unguarded: the caller leaves out what its viewer may not see.
     pub fn agent_todos(&self, since: &str, limit: usize) -> Result<Vec<AgentTodoRow>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {COLS} FROM agent_todos WHERE status = 'open' OR closed_at > ?1
-             ORDER BY status = 'open' DESC, COALESCE(closed_at, created_at) DESC, id LIMIT {limit}"
+            "SELECT {COLS} FROM agent_todos WHERE status = 'open' OR moved_at > ?1
+             ORDER BY status = 'open' DESC, COALESCE(moved_at, created_at) DESC, id LIMIT {limit}"
         ))?;
         let rows = stmt.query_map([since], row_to_todo)?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(Into::into)
     }
 
-    /// One change to an open one, stamped past its own (a peer that read the
-    /// row in this second must still take it). False when it isn't open.
+    /// `change_in`, in a transaction of its own.
     fn agent_todo_change(
         &self,
         actor: &Actor,
@@ -274,26 +370,48 @@ impl Store {
         all.extend_from_slice(params);
         let mut conn = self.lock();
         let conn = conn.transaction()?;
-        let changed = conn.execute(
-            &format!(
-                "UPDATE agent_todos SET {set}, updated_at = {} WHERE id = ?1 AND status = 'open'",
-                task_stamp_sql(2)
-            ),
-            all.as_slice(),
-        )?;
-        if changed == 0 {
-            return Ok(false);
-        }
-        record_mutation(
-            &conn,
-            actor,
-            "agent_todo_changed",
-            &format!("agent_todo_changed:{id}:{}", uuid::Uuid::new_v4().simple()),
-            &json!({"id": id, "what": what}),
-        )?;
-        super::journal_row(&conn, actor, "agent_todo", "agent_todos", id, "update")?;
+        let changed = change_in(&conn, actor, id, set, what, &all)?;
         conn.commit()?;
-        Ok(true)
+        Ok(changed)
+    }
+
+    /// Those that ended while the agent task they became goes on: the owner or
+    /// the maker ended it before that task was here, or on another node. One
+    /// its own agent reported on from the run itself may finish.
+    pub fn agent_todos_ended_with_work(&self, job: Option<&str>) -> Result<Vec<AgentTodoRow>> {
+        let cols: Vec<String> = COLS.split(',').map(|c| format!("o.{}", c.trim())).collect();
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM agent_tasks t CROSS JOIN agent_todos o ON o.job = t.id
+             WHERE t.status IN ('proposed', 'queued', 'running') AND o.status != 'open'
+               AND (t.status != 'running' OR o.closed_by IS NOT o.assignee)
+               AND (?1 IS NULL OR t.id = ?1)",
+            cols.join(", ")
+        ))?;
+        let rows = stmt.query_map([job], row_to_todo)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// THE OWNER TAKES ONE: a plain task of theirs in these words, and the end
+    /// of this one, or neither. None when it had already ended.
+    pub fn agent_todo_take(
+        &self,
+        actor: &Actor,
+        id: &str,
+        words: &str,
+        scope: &str,
+    ) -> Result<Option<String>> {
+        let now = now_utc();
+        let mut conn = self.lock();
+        let conn = conn.transaction()?;
+        let set = "status = 'taken', closed_by = 'owner', closed_at = ?2";
+        if !change_in(&conn, actor, id, set, "taken", &[&id, &now])? {
+            return Ok(None);
+        }
+        let task = super::tasks::insert_plain_task(&conn, actor, words, scope)?;
+        conn.commit()?;
+        Ok(Some(task))
     }
 
     /// The agent task it became.
@@ -307,15 +425,16 @@ impl Store {
         self.agent_todo_change(actor, id, set, "started", &[])
     }
 
-    /// End it, once: false when it already ended. `labels`: what the result
-    /// carries, kept with what the words do.
+    /// End it, once: false when it already ended. `result`: what was said, the
+    /// labels it carries (kept with what the words do), and whether it was
+    /// said in a run born of the vault, which keeps the whole row there.
     pub fn agent_todo_close(
         &self,
         actor: &Actor,
         id: &str,
         status: &str,
         by: &str,
-        result: Option<(&str, &[ContentLabel])>,
+        result: Option<(&str, &[ContentLabel], bool)>,
     ) -> Result<bool> {
         if !ENDS.contains(&status) {
             bail!("a task doesn't end as {status:?}");
@@ -325,7 +444,9 @@ impl Store {
         };
         let mut labels = row.labels;
         let mut said = None;
-        if let Some((text, carries)) = result {
+        let mut sensitive = false;
+        if let Some((text, carries, of_vault)) = result {
+            sensitive = of_vault;
             said = Some(text.trim().chars().take(RESULT_CHARS).collect::<String>())
                 .filter(|t| !t.is_empty());
             for label in carries {
@@ -338,9 +459,10 @@ impl Store {
         self.agent_todo_change(
             actor,
             id,
-            "status = ?3, closed_by = ?4, result = ?5, labels = ?6, closed_at = ?2",
+            "status = ?3, closed_by = ?4, result = ?5, labels = ?6, closed_at = ?2, \
+             sensitive = MAX(sensitive, ?7)",
             status,
-            &[&status, &by, &said, &labels],
+            &[&status, &by, &said, &labels, &sensitive],
         )
     }
 
@@ -483,7 +605,8 @@ mod tests {
     fn test_one_ends_once() {
         let s = Store::open_in_memory().unwrap();
         let t = s.agent_todo_add(&actor(), &note("x")).unwrap();
-        let close = |how| s.agent_todo_close(&actor(), &t.id, how, "ag_one", Some(("ok", &[])));
+        let close =
+            |how| s.agent_todo_close(&actor(), &t.id, how, "ag_one", Some(("ok", &[], false)));
         assert!(close("gone").is_err());
         assert!(close("done").unwrap());
         assert!(!close("not_done").unwrap());
@@ -535,5 +658,128 @@ mod tests {
         // a node without the table takes the rest of the page
         b.lock().execute("DROP TABLE agent_todos", []).unwrap();
         b.apply_operational(&home_b, &page).unwrap();
+    }
+
+    struct Node(Store, Home);
+
+    impl Node {
+        fn page(&self) -> Value {
+            self.0.export_operational(&self.1).unwrap()
+        }
+
+        fn takes(&self, page: &Value) {
+            self.0.apply_operational(&self.1, page).unwrap();
+        }
+
+        fn todo(&self, id: &str) -> AgentTodoRow {
+            self.0.agent_todo(id).unwrap().unwrap()
+        }
+
+        fn sql(&self, sql: &str) {
+            self.0.lock().execute_batch(sql).unwrap();
+        }
+    }
+
+    fn two_nodes(tmp: &tempfile::TempDir) -> (Node, Node) {
+        let node = |name: &str| {
+            let home = Home::at(tmp.path().join(name));
+            home.init().unwrap();
+            Node(Store::open_in_memory().unwrap(), home)
+        };
+        (node("a"), node("b"))
+    }
+
+    /// ENDED STAYS ENDED ACROSS SYNC, whatever the stamps: an open copy
+    /// touched later neither reopens it nor outlives the end, and what each
+    /// copy knew of its work and of the vault is kept by both.
+    #[test]
+    fn test_an_ended_one_stays_ended_whatever_the_stamps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = two_nodes(&tmp);
+        let t = a.0.agent_todo_add(&actor(), &note("x")).unwrap();
+        b.takes(&a.page());
+        // ended on one; on the other, later, it was handed over
+        assert!(a
+            .0
+            .agent_todo_close(&actor(), &t.id, "stopped", TODO_OWNER, None)
+            .unwrap());
+        b.0.agent_todo_set_job(&actor(), &t.id, "at_1").unwrap();
+        b.sql("UPDATE agent_todos SET updated_at = '2099-01-01T00:00:00Z', sensitive = 1");
+        let (ended, open) = (a.page(), b.page());
+        a.takes(&open);
+        b.takes(&ended);
+        for node in [&a, &b] {
+            let now = node.todo(&t.id);
+            assert_eq!(
+                (now.status.as_str(), now.job.as_deref(), now.sensitive),
+                ("stopped", Some("at_1"), true)
+            );
+        }
+        // trimmed on one, an open copy elsewhere goes too and never returns
+        let u = a.0.agent_todo_add(&actor(), &note("y")).unwrap();
+        b.takes(&a.page());
+        b.sql("UPDATE agent_todos SET updated_at = '2099-01-01T00:00:00Z'");
+        a.0.agent_todo_close(&actor(), &u.id, "done", "ag_one", None)
+            .unwrap();
+        a.0.agent_todos_trim(&actor(), "9999").unwrap();
+        a.takes(&b.page());
+        assert!(a.0.agent_todo(&u.id).unwrap().is_none());
+        let deletes = a.0.journal_export(0, 1000).unwrap();
+        b.0.apply_journal(&Actor::new("peer:a"), &deletes).unwrap();
+        assert!(b.0.agent_todo(&u.id).unwrap().is_none());
+    }
+
+    /// WHEN THIS NODE SAW IT END is its own: never sent, stamped on arrival,
+    /// and kept when a later copy of the row comes.
+    #[test]
+    fn test_when_it_was_seen_to_end_is_this_nodes_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = two_nodes(&tmp);
+        let t = a.0.agent_todo_add(&actor(), &note("x")).unwrap();
+        assert!(a.todo(&t.id).moved_at.is_none());
+        a.0.agent_todo_close(&actor(), &t.id, "done", "ag_one", None)
+            .unwrap();
+        a.sql("UPDATE agent_todos SET closed_at = '2026-01-01T00:00:00Z', moved_at = '2026-01-01T00:00:00Z'");
+        let page = a.page();
+        assert!(!page["agent_todos"].to_string().contains("moved_at"));
+        b.takes(&page);
+        assert!(b.todo(&t.id).moved_at.unwrap().as_str() > "2026-01-02");
+        assert_eq!(b.0.agent_todos("2026-06-01", 10).unwrap().len(), 1);
+        b.sql("UPDATE agent_todos SET moved_at = '2026-02-02T00:00:00Z'");
+        a.sql("UPDATE agent_todos SET updated_at = '2099-01-01T00:00:00Z'");
+        b.takes(&a.page());
+        assert!(b.page()["agent_todos"].to_string().contains("2099-01-01"));
+        assert_eq!(
+            b.todo(&t.id).moved_at.as_deref(),
+            Some("2026-02-02T00:00:00Z")
+        );
+    }
+
+    /// THE OWNER TAKES ONE WHOLE OR NOT AT ALL: the task and the end are one
+    /// transaction, and its words are never read for #tags.
+    #[test]
+    fn test_taking_one_is_all_or_nothing_and_its_tags_are_words() {
+        let s = Store::open_in_memory().unwrap();
+        let owner = Actor::new("human:dashboard");
+        let take = |id: &str| s.agent_todo_take(&owner, id, "Call #daily #today", "personal");
+        let t = s.agent_todo_add(&actor(), &note("x")).unwrap();
+        // the task can't be written: the row stays open
+        s.lock()
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON tasks
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .unwrap();
+        assert!(take(&t.id).is_err());
+        assert_eq!(s.agent_todo(&t.id).unwrap().unwrap().status, "open");
+        s.lock().execute_batch("DROP TRIGGER full;").unwrap();
+        let task = take(&t.id).unwrap().unwrap();
+        let task = s.task(&task).unwrap().unwrap();
+        assert_eq!(task.description, "Call #daily #today");
+        assert!(task.tags.is_empty(), "{:?}", task.tags);
+        assert_eq!(task.frequency, "one-time");
+        // ended already: no second task
+        assert!(take(&t.id).unwrap().is_none());
+        assert_eq!(s.list_tasks(None, 10).unwrap().len(), 1);
     }
 }

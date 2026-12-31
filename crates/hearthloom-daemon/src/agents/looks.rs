@@ -192,7 +192,7 @@ pub enum Refused {
     Off(&'static str),
     /// A source read in place gave nothing. Its own error can quote it, so
     /// only `UNREAD` is ever said; the source, to taint what read it.
-    Unread(ContentLabel),
+    Unread(Box<ContentLabel>),
     Failed(anyhow::Error),
 }
 
@@ -1072,7 +1072,7 @@ fn origin(
         #[cfg(test)]
         stall(name);
         let text = crate::virtual_source::fetch_with(state, def, path, None, true)
-            .map_err(|_| Refused::Unread(read(name)))?;
+            .map_err(|_| Refused::Unread(Box::new(read(name))))?;
         found.labels.push(read(name));
         found.items.push(Item {
             id: id.to_string(),

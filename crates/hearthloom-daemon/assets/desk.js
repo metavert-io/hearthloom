@@ -1332,7 +1332,10 @@ async function paintSupervisor(host) {
   let d, given;
   try { [d, given] = await Promise.all([api("/v1/agents/digest"), loadHandoffs(api).catch(() => null)]); } catch { loadError(host, "agent updates", () => paintSupervisor(host)); return; }
   const c = d.counts || {};
-  const total = (c.moved || 0) + (c.stuck || 0) + (c.needs_you || 0) + (given?.own_finished || []).length;
+  // agents' own tasks: a line per agent, never one per task (the digest leaves their runs out)
+  const ownLines = given?.own_finished || [];
+  const movedAll = (c.moved || 0) + ownLines.length;
+  const total = movedAll + (c.stuck || 0) + (c.needs_you || 0);
   // what connected apps finished has no run, so the digest doesn't have it
   const byApps = (given?.finished || []).filter((f) => !f.job);
   if (!host.isConnected) return;
@@ -1374,11 +1377,8 @@ async function paintSupervisor(host) {
   // what moved comes a page at a time, oldest first: the whole page shows,
   // and "I've looked" acknowledges just that page — the next look shows
   // what came after it
-  // agents' own tasks: a line per agent, never one per task
-  const ownLines = given?.own_finished || [];
-  const ownJobs = new Set(ownLines.flatMap((l) => l.jobs));
   const movedItems = d.moved || [];
-  const movedRows = [...movedItems.filter((i) => !ownJobs.has(i.task)).map(moved),
+  const movedRows = [...movedItems.map(moved),
     ...ownLines.map((l) => `<b>${esc(l.agent)}</b> — agents' own tasks: ${esc(ownFinished(l))}`)];
   const movedLater = Math.max(0, (c.moved || 0) - movedItems.length);
   const movedGroup = movedRows.length ? `
@@ -1390,7 +1390,7 @@ async function paintSupervisor(host) {
     <h2 class="section-title">Your agents
       <a class="meta desk-panel-link" href="#/agents">on the Agents page →</a></h2>
     <div class="digest-counts">
-      <span class="meta digest-count"><b>${c.moved || 0}</b> moved since ${esc(when(d.since))} UTC</span>
+      <span class="meta digest-count"><b>${movedAll}</b> moved since ${esc(when(d.since))} UTC</span>
       <span class="meta digest-count"><b>${c.stuck || 0}</b> stuck</span>
       <span class="meta digest-count"><b>${c.needs_you || 0}</b> need you</span>
     </div>

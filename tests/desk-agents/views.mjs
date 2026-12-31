@@ -90,11 +90,20 @@ assert.equal((closed.match(/data-reopen/g) || []).length, 1, "each finished to-d
 assert.doesNotMatch(closed, /same work/);
 assert.match(closed, /says it's done/);
 assert.match(closed, /zone-count">1</);
-const lined = summaries.changed({...digest, since: "2026-01-01", moved: [{task: "at_1", request: "noise"}, {task: "at_2", request: "noise"}], counts: {moved: 2}},
-  [], [{agent: "<Hand>", agent_id: "ag_1", done: 2, not_done: 1, jobs: ["at_1", "at_2"]}]);
-assert.doesNotMatch(lined, /noise/, "agents' own tasks are a line per agent, not one each");
-assert.match(lined, /&lt;Hand&gt;[\s\S]*finished 2, couldn&#39;t finish 1/);
-assert.match(lined, /zone-count">1</);
+// agents' own tasks: a line per agent beside what the digest counts, in the badge and on the updates page alike
+const ownLine = {agent: "<Hand>", agent_id: "ag_1", done: 2, not_done: 1};
+const ranToo = {...digest, since: "2026-01-01", moved: [{task: "at_3", agent: "Eye", request: "its own run"}], counts: {moved: 4}};
+const lined = summaries.changed(ranToo, [], [ownLine]);
+assert.match(lined, /its own run[\s\S]*&lt;Hand&gt;[\s\S]*finished 2, couldn&#39;t finish 1/);
+assert.match(lined, /zone-count">5</);
+const updatesPage = source("desk.js").match(/^async function paintSupervisor[\s\S]*?^}$/m)[0];
+const paintUpdates = new Function("api", "loadHandoffs", "esc", "ownFinished", `${updatesPage}\nreturn paintSupervisor;`)(
+  async () => ranToo, async () => ({own_finished: [ownLine], finished: []}),
+  (s) => String(s ?? "").replaceAll("<", "&lt;").replaceAll(">", "&gt;"), () => "finished 2");
+const updatesHost = {isConnected: true, innerHTML: "", querySelector: () => null};
+await paintUpdates(updatesHost);
+assert.match(updatesHost.innerHTML, /<b>5<\/b> moved since/);
+assert.match(updatesHost.innerHTML, /its own run[\s\S]*&lt;Hand&gt;/);
 assert.match(updates, /zone-count">300</);
 assert.doesNotMatch(updates, /seen/);
 console.log("Summary bounds, exact totals, routes, escaping and decline-only approvals passed.");

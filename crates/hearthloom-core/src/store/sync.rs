@@ -95,6 +95,7 @@ fn b64_decode(s: &str) -> Option<Vec<u8>> {
 const NODE_LOCAL_COLUMNS: &[(&str, &[&str])] = &[
     ("intents", &["last_seq", "last_checked"]),
     ("notes_index", &["views"]),
+    ("agent_todos", &["moved_at"]),
 ];
 
 fn node_local(table: &str, column: &str) -> bool {
@@ -593,6 +594,14 @@ impl Store {
                     .filter(|(k, _)| !node_local(table, k) && columns.contains(k.as_str()))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
+                let (stripped, ends) = if table == "agent_todos" {
+                    match super::own_tasks::meet_in(&tx, stripped)? {
+                        Some(met) => met,
+                        None => continue,
+                    }
+                } else {
+                    (stripped, false)
+                };
                 let obj = &stripped;
                 // LWW gate: if our local row is strictly newer (by updated_at,
                 // else created_at), keep it and skip the sender's stale copy.
@@ -629,7 +638,9 @@ impl Store {
                             |row| row.get(0),
                         )
                         .optional()?;
-                    if tomb.is_some_and(|t| t.as_str() >= sender_ts) {
+                    // (one an agent made is deleted only once it ended, and
+                    // stays ended whatever a peer did to it since)
+                    if tomb.is_some_and(|t| table == "agent_todos" || t.as_str() >= sender_ts) {
                         continue;
                     }
                 }
@@ -647,7 +658,9 @@ impl Store {
                         .optional()?
                         .flatten();
                     if let Some(local) = local_ts {
-                        if local.as_str() > sender_ts {
+                        // `ends`: an ended copy over an open one, whatever the
+                        // stamps (own_tasks.rs `meet_in`)
+                        if local.as_str() > sender_ts && !ends {
                             continue; // our copy is newer — keep it
                         }
                         // The same stamp, different contents: every node
@@ -657,7 +670,7 @@ impl Store {
                         // (only where the stamp is a real `updated_at`: a
                         // table that falls back to `created_at` can't tell an
                         // edit from a tie, so its incoming copy still wins)
-                        if ts_col == "updated_at" && local.as_str() == sender_ts {
+                        if ts_col == "updated_at" && local.as_str() == sender_ts && !ends {
                             let cols: Vec<&String> = obj.keys().collect();
                             let mine: Option<serde_json::Map<String, serde_json::Value>> = tx
                                 .query_row(
@@ -1088,6 +1101,9 @@ impl Store {
             applied += 1;
             if op == "delete" {
                 if let Some((table, ts_expr)) = journaled_kind(kind) {
+                    // one an agent made was ended when it was deleted, so an
+                    // open copy here goes too, whatever its stamp
+                    let ts = if table == "agent_todos" { "9999" } else { ts };
                     let removed = tx.execute(
                         &format!("DELETE FROM {table} WHERE id = ?1 AND {ts_expr} <= ?2"),
                         rusqlite::params![id, ts],

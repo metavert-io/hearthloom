@@ -111,7 +111,10 @@ An agent can also make tasks: `add` with `text`, optional `done_when`, and
 These never appear among the owner's to-dos: they are in the Agents' own part,
 where the owner can take, stop or dismiss each. `list` returns an agent's own
 under `own`, without their words; `get` reads one. The agent marks its task
-`done` or `not_done` itself. An agent may have 10 open and make 20 in 24
+`done` or `not_done` itself. Work for another agent shows to that agent only
+once it may go (the owner approved it, or the rules let it); its maker can
+only withdraw it, before it begins. What an agent wrote in a run started from
+the owner's vault shows only to such a run. An agent may have 10 open and make 20 in 24
 hours, and a task made while working on another agent's task goes no more than
 2 deep; a refusal says which limit was met.
 
