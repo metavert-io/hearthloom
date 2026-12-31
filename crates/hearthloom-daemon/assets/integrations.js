@@ -5,6 +5,8 @@
 // export. This page is the future home of federations, MCP clients, and
 // API-based progressive upkeep — add them as cards here.
 
+import { paintChannels } from "/assets/channels.js";
+
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&#39;", "'": "&#39;" }[c]));
 
@@ -1768,6 +1770,7 @@ export async function mount(view, helpers) {
     <div id="int-embeddings"></div>
     <div id="int-gmail"></div>
     <div id="int-calendar"></div>
+    <div id="int-channels"></div>
     <div id="int-pair"></div>
     <div id="int-hearthfs"><div class="loading">…</div></div>
     <div id="int-agents"><div class="loading">…</div></div>
@@ -1856,10 +1859,15 @@ export async function mount(view, helpers) {
       }
     }, 5000);
   }
-  paintAnthropic(view.querySelector("#int-anthropic")).catch(() => {});
-  paintEmbeddings(view.querySelector("#int-embeddings")).catch(() => {});
-  paintGmail(view.querySelector("#int-gmail")).catch(() => {});
-  paintCalendar(view.querySelector("#int-calendar")).catch(() => {});
+  const channels = view.querySelector("#int-channels");
+  Promise.allSettled([
+    paintAnthropic(view.querySelector("#int-anthropic")),
+    paintEmbeddings(view.querySelector("#int-embeddings")),
+    paintGmail(view.querySelector("#int-gmail")),
+    paintCalendar(view.querySelector("#int-calendar")),
+    paintChannels(channels, helpers),
+    // once what stands above it has its height
+  ]).then(() => { if (location.hash === "#/integrations/slack") channels.scrollIntoView(); });
   paintPair(view.querySelector("#int-pair"), { visitRule: true });
   paintHearthfs(view.querySelector("#int-hearthfs")).catch(() => {});
   paintAgentAccess(view.querySelector("#int-agents")).catch(() => {});

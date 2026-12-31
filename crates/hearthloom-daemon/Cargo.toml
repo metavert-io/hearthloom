@@ -19,7 +19,7 @@ reqwest = { workspace = true }
 sentry = { workspace = true }
 sha2 = { workspace = true }
 futures-core = "0.3"
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 tempfile = { workspace = true }
 uuid = { workspace = true }
 axum = { workspace = true }
@@ -28,6 +28,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_urlencoded = "0.7"
 tokio-util = { version = "0.7", features = ["io"] }
+# a messaging channel's socket (Slack Socket Mode); TLS as reqwest has it
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # a dropped .tgz unpacks in-process like a zip (both already in the
 # dependency graph: zip's deflate backend, tract's model loader)

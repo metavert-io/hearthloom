@@ -12,6 +12,7 @@ mod archives_place;
 mod ask_restricted_tests;
 mod budget;
 mod bus;
+mod channels;
 mod child_env;
 mod consolidate;
 mod dashboard;
@@ -388,6 +389,8 @@ pub async fn run(home: Home) -> Result<()> {
     // Hybrid peer sync: dormant until a peer is paired (Integrations).
     tokio::spawn(sync::run_loop(state.clone()));
     tokio::spawn(agents::run_loop(state.clone()));
+    // Messaging channels this node sends for: dormant until one is connected.
+    tokio::spawn(channels::run_loop(state.clone()));
     // The push bus subscriber (15b): one outbound SSE subscription to
     // the paired peer; feature-detects an old peer and stays poll-only.
     tokio::spawn(bus::run_subscriber(state.clone()));

@@ -1373,7 +1373,7 @@ async fn sync_inner(state: &AppState) -> Result<Value> {
     // on the OTHER node need them too. Feature-detect degrade: 404 on
     // an older peer skips the leg, never fails the exchange.
     {
-        let legs: [(&str, &str, &str); 8] = [
+        let legs: [(&str, &str, &str); 9] = [
             ("locations", "peer_locations", "location observations"),
             ("contacts", "peer_contacts", "contact cards"),
             ("device_state", "peer_device_state", "device states"),
@@ -1391,6 +1391,8 @@ async fn sync_inner(state: &AppState) -> Result<Value> {
                 "peer_agent_log",
                 "agents' messages to the owner",
             ),
+            // v89: messaging channels, and what became of each line in them
+            ("channels", "peer_channels", "messaging channels"),
         ];
         for (path, wm, _label) in legs {
             let since = state
@@ -1405,6 +1407,7 @@ async fn sync_inner(state: &AppState) -> Result<Value> {
                 "mail_matches" => state.store.mail_matches_since(&since, 500),
                 "messages" => state.store.messages_since(&since, 500),
                 "agent_log" => state.store.agent_log_since(&since, 500),
+                "channels" => state.store.channels_since(&since, 500),
                 _ => state.store.device_states_since(&since, 2000),
             };
             if let Ok(batch) = batch {
@@ -1452,6 +1455,7 @@ async fn sync_inner(state: &AppState) -> Result<Value> {
                             "mail_matches" => state.store.mail_matches_apply(&batch),
                             "messages" => state.store.messages_apply(&batch),
                             "agent_log" => state.store.agent_log_apply(&batch),
+                            "channels" => state.store.channels_apply(&batch),
                             _ => state.store.device_states_apply(&batch),
                         };
                         if path == "mail_matches" && applied.is_ok_and(|n| n > 0) {
