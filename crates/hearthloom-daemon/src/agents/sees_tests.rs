@@ -749,6 +749,38 @@ async fn test_a_proposed_assignment_always_waits_for_the_owner() {
     assert_eq!(w.state.store.agent_tasks(50, true).unwrap().len(), jobs + 1);
 }
 
+/// WHAT SAVING STORES is what the card shows (assets/handoff.js
+/// `proposalBody`): the title and the `text`, or, without one, every field.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_saving_a_proposal_stores_its_text_or_every_field() {
+    let w = world();
+    let (_, key) = w.connect("helper", "all", json!({})).await;
+    w.tool(
+        &key,
+        "propose_memory",
+        json!({"entries": [
+            {"kind": "note", "title": "Seats", "text": "Prefers window seats", "extra": "UNSHOWN"},
+            {"kind": "note", "title": "Tea", "body": "Drinks it green", "extra": "and shown"}]}),
+    )
+    .await;
+    let mut kept = Vec::new();
+    for p in w.state.store.quarantine_pending(10).unwrap() {
+        let uri = format!("/v1/quarantine/{}", p.id);
+        let yes = json!({"actor": "human:dashboard", "resolution": "accept"});
+        let (status, out) = w.owner("POST", &uri, yes).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+        let id = out["episode_id"].as_str().unwrap();
+        let row = w.state.store.episode(id).unwrap().unwrap();
+        kept.push((row.title, w.state.store.episode_body(id).unwrap().unwrap()));
+    }
+    let saved = |title: &str| &kept.iter().find(|(t, _)| t == title).unwrap().1;
+    assert!(saved("Seats").contains("Prefers window seats"));
+    assert!(!saved("Seats").contains("UNSHOWN"), "{kept:?}");
+    for field in ["Drinks it green", "extra", "and shown"] {
+        assert!(saved("Tea").contains(field), "{kept:?}");
+    }
+}
+
 /// SAVING A MEMORY RUNS NOTHING, however much it reads like work.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_saving_a_proposed_memory_starts_nothing() {

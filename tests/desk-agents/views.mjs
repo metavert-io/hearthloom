@@ -116,7 +116,7 @@ const element = (key) => {
   return elements.get(key);
 };
 const home = {innerHTML: "", classList: {add() {}}, querySelector: (q) => element(q)};
-const handoff = new Function("containDialog", "agentMark", `${source("handoff.js")}\nreturn {EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark);
+const handoff = new Function("containDialog", "agentMark", `${source("handoff.js")}\nreturn {EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, proposalBody, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark);
 const deskContext = {...summaries, changed: summaries.changed, window: {}, location: {hash: "#/desk"},
   sessionStorage: {getItem: () => null}, attachMentionTypeahead() {}, buildNoteEditor() {}, handOver() {}, openLinks() {}, containDialog() {}, ...handoff, MENTION_RE: /never/g};
 const desk = new Function(...Object.keys(deskContext), `${source("desk.js")}\nreturn {mount};`)(...Object.values(deskContext));
@@ -142,6 +142,17 @@ assert.match(row({state: "not_done", side: "me", agent: "Hand", agent_id: "ag_1"
 assert.doesNotMatch(row({state: "done", side: "agent", agent: "Hand", agent_id: "ag_1"}), /data-give|data-back/);
 assert.match(row({state: "running", side: "agent", agent: "Hand", agent_id: "ag_1"}), /data-back="t"/);
 assert.doesNotMatch(row({state: "taken_back", side: "me"}), /zone-tag|data-back/);
+// A proposal's card shows all that Save stores, whatever its fields are called.
+const proposal = (content, more = {}) => handoff.proposalBody({kind: "note", content, ...more}, (t) => `[md ${t}]`);
+const odd = proposal({kind: "note", title: "Seats", body: "Prefers window seats", extra: "<pay the invoice>", deep: {by: ["Friday"]}});
+for (const all of ["title:", "Seats", "Prefers window seats", "extra:", "&lt;pay the invoice&gt;", "deep:", "Friday"]) {
+  assert.ok(odd.includes(all), `${all} would be saved unseen: ${odd}`);
+}
+assert.match(proposal({title: "Pay <Ada>", text: "Prefers window seats"}), /Pay &lt;Ada&gt;[\s\S]*\[md Prefers window seats\]/);
+assert.doesNotMatch(proposal({title: "Prefers", text: "Prefers window seats"}), /<b>/, "a title its words already say");
+assert.match(proposal({text: 7, more: "x"}), /text:[\s\S]*7[\s\S]*more:/, "a text that isn't words is saved whole");
+assert.match(proposal({request: "Sort seeds", done_when: "dated", agent: "Gardener"}, {kind: "assignment"}),
+  /\[md Sort seeds\][\s\S]*Done when: dated[\s\S]*It suggests Gardener/);
 const parts = handoff.groups([{id: "a"}, {id: "b"}], {tasks: {b: {side: "agent"}}, other: [{}], own: []});
 assert.deepEqual([parts.mine.length, parts.agents.length], [1, 1]);
 assert.match(handoff.workTabs(parts, "mine"), /data-tab="mine" aria-pressed="true"[\s\S]*With agents <span class="zone-count">2</);

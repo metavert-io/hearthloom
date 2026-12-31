@@ -3,7 +3,7 @@
 
 import { containDialog } from "/assets/dialogs.js";
 import { loadError, zoneHead } from "/assets/supervision.js";
-import { openGive } from "/assets/handoff.js";
+import { openGive, proposalBody } from "/assets/handoff.js";
 import { handOver, openLinks, openExternal } from "/assets/ember-shell.js";
 import {
   NEW_BOARD, agentChecker, planBoardChoice, planClean, planSteps, planText, postPlan,
@@ -2952,9 +2952,7 @@ async function renderTend() {
     ${proposals.map((p) => `
       <div class="card tend-card" data-proposal="${esc(p.id)}">
         <span class="kind">${esc(p.kind === "assignment" ? "work for an agent" : p.kind)} · from ${esc(p.actor)}</span>
-        <div class="md">${md(proposalWords(p) || JSON.stringify(p.content))}</div>
-        ${p.kind === "assignment" && p.content?.done_when ? `<p class="meta">Done when: ${esc(p.content.done_when)}</p>` : ""}
-        ${p.kind === "assignment" && p.content?.agent ? `<p class="meta">It suggests ${esc(p.content.agent)}.</p>` : ""}
+        ${proposalBody(p, md)}
         <p class="meta">${esc(acceptSays(p))}</p>
         <div class="tend-actions">
           ${p.kind === "assignment" ? "" : `<button class="btn" data-act="accept">Save</button>`}
