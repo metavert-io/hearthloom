@@ -69,7 +69,7 @@ const backMark = `<svg class="zone-mark" viewBox="0 0 24 24" aria-hidden="true">
 export function groups(tasks, data) {
   const withAgent = (t) => data?.tasks?.[t.id]?.side === "agent";
   return { mine: tasks.filter((t) => !withAgent(t)), agents: tasks.filter(withAgent),
-    other: data?.other || [], own: data?.own || [] };
+    other: data?.other || [], own: [...(data?.own_tasks || []), ...(data?.own || [])] };
 }
 
 /// The switch between them, with how many each holds.
@@ -90,14 +90,37 @@ const FROM = { ask: "asked through Ask", schedule: "on a schedule", agents: "" }
 export const otherRow = (h) => `<li class="home-task work-row"><span class="work-what">${esc(h.what)}${
   FROM[h.from] ? ` <span class="meta">${FROM[h.from]}</span>` : ""}${stepsOf(h)}</span>${chipOf(h)}</li>`;
 
-/// What agents are settling between themselves.
-export const ownRow = (t) => `<li class="home-task work-row"><a href="#/agents/messages"><span class="work-what">${
+// Where a task an agent made stands: a note to itself and a proposal have words of their own.
+const madeChip = (t) => t.kind === "proposal" ? `<span class="zone-tag">Suggested</span>`
+  : t.state === "to_do" ? `<span class="zone-tag">Not started</span>`
+    : chipOf({ ...t, agent: t.kind === "note" ? t.by : t.for, agent_id: t.kind === "note" ? null : t.for_id });
+
+const LONG = 160;
+
+/// A task an agent made: what, whose, for whom, how it stands, and the owner's two answers.
+const madeRow = (t) => {
+  const whom = t.kind === "note" ? "itself" : t.kind === "proposal" ? "you" : t.for;
+  const name = esc(t.what.slice(0, 80));
+  const rest = [t.what.length > LONG ? t.what : "", t.done_when ? `Done when: ${t.done_when}` : ""].filter(Boolean);
+  const [take, drop] = t.kind === "proposal" ? ["Add to my list", "Dismiss"] : ["Make it mine", t.job ? "Stop" : "Dismiss"];
+  return `<li class="home-task work-row"><span class="work-what">${esc(t.what.length > LONG ? `${t.what.slice(0, LONG)}…` : t.what)}
+    <span class="meta">${esc(`${t.by}, for ${whom}`)}</span>${rest.length
+      ? `<details class="work-more"><summary class="meta">More</summary>${rest.map((r) => `<p>${esc(r)}</p>`).join("")}</details>` : ""}${stepsOf(t)}</span>${madeChip(t)}
+    <button class="give-btn" data-own="${esc(t.id)}" data-do="take-back" title="${take}" aria-label="${take}: ${name}">${t.kind === "proposal" ? addMark : backMark}</button>
+    <button class="give-btn" data-own="${esc(t.id)}" data-do="dismiss" title="${drop}" aria-label="${drop}: ${name}">${dropMark}</button></li>`;
+};
+
+const addMark = `<svg class="zone-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>`;
+const dropMark = `<svg class="zone-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>`;
+
+/// Agents' own: a task one made, or what they are settling between themselves.
+export const ownRow = (t) => t.kind ? madeRow(t) : `<li class="home-task work-row"><a href="#/agents/messages"><span class="work-what">${
   esc(t.about || "A conversation")}<span class="meta">${esc(t.between.join(" and "))}</span></span></a>
   <span class="zone-tag">${t.messages} message${t.messages === 1 ? "" : "s"}</span></li>`;
 
 /// What to say where a part is empty.
 export const EMPTY = { mine: "Nothing for you to do.", agents: "Nothing is with an agent.",
-  own: "Your agents aren't settling anything between themselves." };
+  own: "Your agents have nothing of their own under way." };
 
 const words = (task) => {
   const items = task.kind === "checklist" ? (task.payload?.items || []).filter((i) => !i.done) : [];
@@ -106,7 +129,8 @@ const words = (task) => {
 
 // what decides which rows a part shows: when it changes, the list is drawn again
 const layout = (d) => JSON.stringify([Object.entries(d?.tasks || {}).map(([id, h]) => [id, h.side, h.steps]).sort(),
-  (d?.other || []).map((o) => [o.id, o.state]), (d?.own || []).map((o) => [o.thread, o.messages])]);
+  (d?.other || []).map((o) => [o.id, o.state]), (d?.own || []).map((o) => [o.thread, o.messages]),
+  (d?.own_tasks || []).map((o) => [o.id, o.state, o.steps])]);
 
 const watching = new WeakMap(); // a list drawn again replaces its watcher
 
@@ -128,6 +152,14 @@ export function wireHandoffs(host, tasks, data, { api, apiPost, moved = () => {}
         refresh();
       };
     });
+    host.querySelectorAll("[data-own]").forEach((b) => {
+      b.onclick = async () => {
+        b.disabled = true;
+        try { await apiPost(`/v1/tasks/${encodeURIComponent(b.dataset.own)}/${b.dataset.do}`, {}); } catch { /* it moved on: the refresh shows where to */ }
+        await refresh();
+        b.disabled = false; // still there: it can be tried again
+      };
+    });
     host.querySelectorAll(".handoff-ask").forEach((b) => {
       b.onclick = (e) => {
         e.stopPropagation(); // the Ask panel closes on a click outside it
@@ -140,7 +172,7 @@ export function wireHandoffs(host, tasks, data, { api, apiPost, moved = () => {}
   const mine = () => host.isConnected && watching.get(host) === me;
   const again = () => {
     clearTimeout(timer);
-    if (data?.other?.length || Object.values(data?.tasks || {}).some((h) => h.side === "agent" && h.state !== "waiting")) timer = setTimeout(refresh, 5000);
+    if (data?.other?.length || (data?.own_tasks || []).some((t) => t.job) || Object.values(data?.tasks || {}).some((h) => h.side === "agent" && h.state !== "waiting")) timer = setTimeout(refresh, 5000);
   };
   const refresh = async () => {
     if (!mine()) return;

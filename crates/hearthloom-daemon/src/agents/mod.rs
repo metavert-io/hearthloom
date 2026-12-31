@@ -48,6 +48,9 @@ pub mod openclaw;
 #[cfg(test)]
 mod order_tests;
 pub mod orders;
+pub mod own_tasks;
+#[cfg(test)]
+mod own_tasks_tests;
 pub mod procedure;
 #[cfg(test)]
 mod recipe_tests;
@@ -1801,6 +1804,20 @@ pub(crate) fn dispatch(
     task: &AgentTaskRow,
     sensitive: bool,
 ) -> Result<()> {
+    dispatch_held(state, actor, agent, task, sensitive, None)
+}
+
+/// `dispatch`, but what policy would let go at once waits for the owner when
+/// `hold` says why: words nobody has seen (a hand-over through MCP, a
+/// connected app's task for another agent), whatever the taint switch says.
+pub(crate) fn dispatch_held(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    sensitive: bool,
+    hold: Option<&str>,
+) -> Result<()> {
     let request = task.request.as_str();
     let tainted = task.tainted.as_deref();
     // A STOPPED AGENT IS HANDED NOTHING (v80, supervision.rs) — before any
@@ -1854,6 +1871,9 @@ pub(crate) fn dispatch(
             "the daily limit of {} agent tasks is reached",
             policy.tasks_per_day
         ));
+    }
+    if let Some(why) = hold.filter(|_| decision == Decision::Auto) {
+        decision = Decision::Ask(why.to_string());
     }
     let summary = format!(
         "{} → {}",
@@ -2607,6 +2627,8 @@ fn record_outcome(
     let title = match &order {
         // a standing order's failure is escalated (orders.rs), once a day
         Some(_) if !ok => None,
+        // agents' work for each other is on the Desk, a line per agent
+        None if own_tasks::asked_by(task).is_some() => None,
         Some(o) => Some(format!(
             "{} ran the standing order \"{}\"",
             agent.name,
@@ -2709,6 +2731,16 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     } else {
         None
     };
+    // work another agent asked for goes only while both may still have it
+    if let Err(why) = own_tasks::may_still_go(&state, &agent, &task) {
+        let why = format!("{} can't be given this now: {why}", agent.name);
+        let _ =
+            state
+                .store
+                .set_agent_task_status(&actor, &task.id, "refused", None, Some(&why), None);
+        crate::bus::touch(&state, "operational.changed");
+        return;
+    }
     // THE FLOW CHECK AT DISPATCH: what the brief carries, read again, must
     // pass the agent's clearance as it is NOW — every start, a restart too
     let task = clearance::brief_at_dispatch(&state, &agent, &task);
@@ -2944,6 +2976,7 @@ pub fn report(state: &AppState, task_id: &str, ok: bool, text: &str) -> Result<A
     }
     chain::catch_up(state);
     handoff::settle(state);
+    own_tasks::settle(state);
     Ok(task)
 }
 
@@ -3015,6 +3048,7 @@ fn runner_turn(state: &AppState, announced: &mut std::time::Instant) {
     chain::catch_up(state);
     // a to-do of the owner's an agent finished is closed on the Desk
     handoff::settle(state);
+    own_tasks::settle(state);
     // standing orders: fire what is due here, escalate what waits
     // (off the runtime, at most every 20 seconds, one at a time)
     orders::tick_soon(state);

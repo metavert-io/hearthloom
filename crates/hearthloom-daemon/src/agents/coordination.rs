@@ -74,7 +74,11 @@ pub fn caller_agent(access: Option<&KeyAccess>) -> Option<String> {
 /// limit through these tools, as it doesn't through the memory tools. Its
 /// compartments BY NAME (an agent's words, a board's one compartment) are
 /// those both name (`common_labels`).
-fn reader_for(state: &AppState, agent_id: &str, reads: &KeyReads) -> Result<ResolvedClearance> {
+pub(super) fn reader_for(
+    state: &AppState,
+    agent_id: &str,
+    reads: &KeyReads,
+) -> Result<ResolvedClearance> {
     let mut reader = state.store.resolve_clearance(agent_id)?;
     match reads {
         KeyReads::Refused(why) => return Err(anyhow!("{why}")),
@@ -206,7 +210,7 @@ pub fn class_of_call(tool: &str, input: &Value) -> Option<&'static str> {
         }),
         "mcp__hearthloom__send" if sends_to_board(input) => Some(BOARD_WRITE_CLASS),
         "mcp__hearthloom__send" => Some("communicate"),
-        // the to-dos the owner gave it (mcp_tasks.rs)
+        // the to-dos the owner gave it and its own (mcp_tasks.rs)
         "mcp__hearthloom__tasks" => Some(crate::mcp_tasks::class_of(input)),
         _ => None,
     }
@@ -224,6 +228,8 @@ pub fn decided_on_arrival(tool: &str, input: &Value) -> bool {
             .get("mode")
             .and_then(|m| m.as_str())
             .is_some_and(|m| m != "read"),
+        // adding a task, or saying how one stands (mcp_tasks.rs)
+        "mcp__hearthloom__tasks" => crate::mcp_tasks::class_of(input) != "read",
         _ => false,
     }
 }
@@ -348,7 +354,7 @@ fn text_arg(args: &Value, key: &str) -> Result<String> {
 /// `taint_if_unseen` rule) and the label of every board it may use (what it
 /// read of them isn't recorded anywhere). Fails closed: a running task
 /// whose record can't be read adds a board label no reader is cleared for.
-fn writer_taint(
+pub(super) fn writer_taint(
     state: &AppState,
     agent_id: &str,
 ) -> (Option<String>, Option<String>, Vec<ContentLabel>) {
@@ -455,7 +461,11 @@ fn boards_it_may_use(state: &AppState, agent_id: &str) -> Vec<ContentLabel> {
 /// (`label_agent_task`), so what it writes next carries them
 /// (`writer_taint`) and its report is filed in the vault (`report_place`).
 /// Fails when one can't be recorded: the caller then hands nothing over.
-fn carry_boards(state: &AppState, agent: &AgentRow, labels: &[ContentLabel]) -> Result<()> {
+pub(super) fn carry_boards(
+    state: &AppState,
+    agent: &AgentRow,
+    labels: &[ContentLabel],
+) -> Result<()> {
     let boards: Vec<&ContentLabel> = labels.iter().filter(|l| l.kind == BOARD_WORDS).collect();
     if boards.is_empty() {
         return Ok(());
@@ -479,7 +489,7 @@ fn carry_boards(state: &AppState, agent: &AgentRow, labels: &[ContentLabel]) -> 
 /// ran: what the task read then can be more than the clearance now admits,
 /// and nothing records how much). Then the clearance it wrote under is not
 /// known, which no compartment-limited reader takes (`written_within`).
-fn words_label(state: &AppState, agent: &AgentRow) -> Result<ContentLabel> {
+pub(super) fn words_label(state: &AppState, agent: &AgentRow) -> Result<ContentLabel> {
     let clearance = state.store.agent_clearance(&agent.id)?;
     let mut label = ContentLabel::agent_wrote(&agent.id, &agent.name, &clearance);
     if !state
@@ -505,7 +515,7 @@ fn words_label(state: &AppState, agent: &AgentRow) -> Result<ContentLabel> {
 /// (status, reason) — `sent`/`live`, `held` for the owner's OK, or
 /// `refused`. Under the writer's policy and taint (`decide`), and its
 /// charter: an agent its budget has paused waits for the owner.
-fn decide_write(
+pub(super) fn decide_write(
     state: &AppState,
     agent: &AgentRow,
     class: &str,
@@ -783,7 +793,7 @@ fn may_still_send(state: &AppState, message: &MessageRow) -> std::result::Result
 /// What one message carries to this reader, checked AGAIN as it is read
 /// (its labels read again from the record, against the reader's clearance
 /// as it is now): Ok(labels), or why it is withheld.
-fn readable(
+pub(super) fn readable(
     state: &AppState,
     reader: &ResolvedClearance,
     labels: &[ContentLabel],
@@ -801,7 +811,7 @@ fn readable(
 /// Fails when its running tasks can't be read or a taint can't be written,
 /// as `carry_boards` does: the caller then hands nothing over — what isn't
 /// the owner's never reaches a task left untainted.
-fn taint_reader(
+pub(super) fn taint_reader(
     state: &AppState,
     agent: &AgentRow,
     what: &str,
@@ -833,7 +843,7 @@ fn taint_reader(
 /// and the text inside a defused `<message>` fence. The two are defused in
 /// ONE pass, as `fenced_entry` does: a name ending in `<` and a text starting
 /// `/message>` are a closing tag only once joined.
-fn fenced(tag: &str, from: &str, body: &str) -> String {
+pub(super) fn fenced(tag: &str, from: &str, body: &str) -> String {
     let inside = format!("from: {}\n{body}", hearthloom_core::one_line(from));
     format!(
         "<{tag}>\n{}\n</{tag}>",
@@ -878,7 +888,12 @@ fn fenced_entry(from: &str, e: &BoardEntryRow) -> String {
 /// task; with two running, either may be reading the other's words. Words
 /// written while two ran name no task (`writer_taint`), so they never count
 /// as a later reader's own.
-fn from_this_run(own: &str, running: &[String], writer: &str, task: &Option<String>) -> bool {
+pub(super) fn from_this_run(
+    own: &str,
+    running: &[String],
+    writer: &str,
+    task: &Option<String>,
+) -> bool {
     writer == own && matches!(running, [only] if task.as_deref() == Some(only.as_str()))
 }
 
@@ -1281,7 +1296,8 @@ pub fn tend(state: &AppState) -> Result<(usize, usize)> {
     let trimmed = state
         .store
         .messages_trim(&Actor::new("system:coordination"), &before)?;
-    if filed > 0 || trimmed > 0 {
+    let forgotten = super::own_tasks::trim(state)?;
+    if filed > 0 || trimmed > 0 || forgotten > 0 {
         crate::bus::touch(state, "operational.changed");
     }
     Ok((filed, trimmed))

@@ -1154,7 +1154,9 @@ fn handoff_words(h: &Value) -> String {
 }
 
 /// The list as the Desk parts it: `mine`, `with_agents`, `other_work` (asked
-/// of agents, not a to-do), `agents_own`, `finished`. Each to-do carries its
+/// of agents, not a to-do), `agents_own` (what agents are settling),
+/// `agents_own_tasks` (tasks they made; `_finished` a line per agent since you
+/// last looked, `_ended` each one), `finished`. Each to-do carries its
 /// `handoff`.
 async fn task_parts(client: &Client) -> Result<Value> {
     let tasks = client
@@ -1173,9 +1175,58 @@ async fn task_parts(client: &Client) -> Result<Value> {
     }
     Ok(json!({
         "mine": mine, "with_agents": with, "other_work": given["other"],
-        "agents_own": given["own"], "finished": given["finished"],
+        "agents_own": given["own"], "agents_own_tasks": given["own_tasks"],
+        "agents_own_finished": given["own_finished"], "agents_own_ended": given["own_ended"],
+        "finished": given["finished"],
         "agents": given["agents"], "ask": given["ask"], "last": given["last"],
     }))
+}
+
+/// What one agent finished of agents' own tasks since you last looked.
+fn finished_line(line: &Value) -> String {
+    let count = |k: &str| line[k].as_i64().unwrap_or(0);
+    let mut said = Vec::new();
+    if count("done") > 0 {
+        said.push(format!("finished {}", count("done")));
+    }
+    if count("not_done") > 0 {
+        said.push(format!("couldn't finish {}", count("not_done")));
+    }
+    format!(
+        "{} {}",
+        line["agent"].as_str().unwrap_or("an agent"),
+        said.join(", ")
+    )
+}
+
+/// A task an agent made: whose, for whom, how it stands, and what it is.
+fn own_line(task: &Value) -> String {
+    let by = task["by"].as_str().unwrap_or("an agent");
+    let whom = match task["kind"].as_str() {
+        Some("note") => format!("{by}, for itself"),
+        Some("proposal") => format!("{by}, for you"),
+        _ => format!("{by}, for {}", task["for"].as_str().unwrap_or("an agent")),
+    };
+    let stands = match task["state"].as_str().unwrap_or("") {
+        "to_do" => "not started".into(),
+        "proposed" => "take it back to make it yours, or dismiss it".into(),
+        "stopped" => "stopped".into(),
+        "taken" => "you took it".into(),
+        "done" if task["kind"] == "proposal" => "ended".into(),
+        "done" => "says it's done".into(),
+        "not_done" => "says it's not done".into(),
+        state => handoff_words(
+            &json!({"state": state, "agent": match task["kind"].as_str() {
+                Some("asked") => &task["for"],
+                _ => &task["by"],
+            }}),
+        ),
+    };
+    format!(
+        "{}  {}  ({whom})  [{stands}]",
+        task["id"].as_str().unwrap_or(""),
+        hearthloom_core::one_line(task["what"].as_str().unwrap_or(""))
+    )
 }
 
 fn task_line(task: &Value) -> String {
@@ -1199,6 +1250,11 @@ pub async fn task_list(client: &Client, only: Option<&str>, as_json: bool) -> Re
             Some("with_agents") => {
                 json!({"with_agents": parts["with_agents"], "other_work": parts["other_work"]})
             }
+            Some("agents_own") => json!({
+                "agents_own": parts["agents_own"],
+                "agents_own_tasks": parts["agents_own_tasks"],
+                "agents_own_finished": parts["agents_own_finished"],
+            }),
             Some(part) => json!({part: parts[part]}),
         };
         println!("{}", serde_json::to_string_pretty(&shown)?);
@@ -1228,8 +1284,9 @@ pub async fn task_list(client: &Client, only: Option<&str>, as_json: bool) -> Re
         }
     }
     if only.is_none_or(|o| o == "agents_own") {
-        let list = rows("agents_own");
-        heading("Agents' own", list.len());
+        let (list, made) = (rows("agents_own"), rows("agents_own_tasks"));
+        heading("Agents' own", list.len() + made.len());
+        made.iter().for_each(|t| println!("  {}", own_line(t)));
         for talk in &list {
             println!(
                 "  {} and {}: {}  ({} messages)",
@@ -1239,12 +1296,33 @@ pub async fn task_list(client: &Client, only: Option<&str>, as_json: bool) -> Re
                 talk["messages"]
             );
         }
+        for line in &rows("agents_own_finished") {
+            println!("  {}", finished_line(line));
+        }
     }
     Ok(())
 }
 
 pub async fn task_show(client: &Client, id: &str, as_json: bool) -> Result<()> {
     let parts = task_parts(client).await?;
+    if let Some(task) = ["agents_own_tasks", "agents_own_ended"]
+        .iter()
+        .filter_map(|part| parts[*part].as_array())
+        .flatten()
+        .find(|t| t["id"] == id)
+    {
+        if as_json {
+            println!("{}", serde_json::to_string_pretty(task)?);
+            return Ok(());
+        }
+        println!("{}", own_line(task));
+        for (name, field) in [("done when: ", "done_when"), ("", "note")] {
+            if let Some(text) = task[field].as_str().filter(|t| !t.is_empty()) {
+                println!("{name}{text}");
+            }
+        }
+        return Ok(());
+    }
     let task = ["mine", "with_agents", "finished"]
         .iter()
         .filter_map(|part| parts[*part].as_array())

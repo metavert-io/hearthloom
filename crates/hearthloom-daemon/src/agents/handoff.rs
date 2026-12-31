@@ -62,7 +62,8 @@ const CLOSING_MINUTES: i64 = 60;
 const LOOK_BACK_DAYS: i64 = 7;
 
 /// Every hand-over's brief ends with this, whatever runs the agent.
-const FINISH: &str = "When you have finished, begin your final answer with DONE or NOT DONE, \
+pub(super) const FINISH: &str =
+    "When you have finished, begin your final answer with DONE or NOT DONE, \
                       then say what you did or what is still missing.";
 
 /// A hand-over as the owner (or, `via`, a program speaking for them) asks it.
@@ -81,7 +82,7 @@ pub struct Give<'a> {
 
 /// Why the owner can't give this agent work now. "Ask may use" is not asked:
 /// the owner named the agent, as with a standing order.
-fn cannot_take(state: &AppState, agent: &AgentRow) -> Option<String> {
+pub(super) fn cannot_take(state: &AppState, agent: &AgentRow) -> Option<String> {
     if state.store.agent_stopped(&agent.id) {
         return Some("Stopped. Start it again on the Agents page.".into());
     }
@@ -91,7 +92,7 @@ fn cannot_take(state: &AppState, agent: &AgentRow) -> Option<String> {
     None
 }
 
-fn minutes_since(at: Option<&str>) -> Option<i64> {
+pub(super) fn minutes_since(at: Option<&str>) -> Option<i64> {
     let at = chrono::DateTime::parse_from_rfc3339(at?).ok()?;
     Some(chrono::Utc::now().signed_duration_since(at).num_minutes())
 }
@@ -101,7 +102,7 @@ fn clip(text: &str, most: usize) -> String {
 }
 
 /// Does what the agent said begin with NOT DONE (however it dressed it)?
-fn says_not_done(result: Option<&str>) -> bool {
+pub(super) fn says_not_done(result: Option<&str>) -> bool {
     let words: String = result
         .unwrap_or("")
         .trim_start_matches(|c: char| !c.is_alphanumeric())
@@ -145,7 +146,11 @@ enum Outcome {
 
 /// Where a handed-over to-do that isn't finished stands: one word the Desk
 /// shows, whose turn it is, and the agent it is with.
-fn standing(state: &AppState, kept: &Value, agents: &[(AgentRow, String)]) -> Result<Value> {
+pub(super) fn standing(
+    state: &AppState,
+    kept: &Value,
+    agents: &[(AgentRow, String)],
+) -> Result<Value> {
     let mut out = json!({
         "to": kept["to"], "at": kept["at"], "ask_id": kept["ask_id"], "job": kept["job"],
         "done": kept["done"], "agent": null, "agent_id": null, "note": null,
@@ -241,8 +246,10 @@ fn under_way(word: &str) -> bool {
 /// to and the owner's last choice; where each open handed-over to-do stands
 /// (`tasks`; one without a row there is simply the owner's); the work asked
 /// of agents that isn't a to-do — through Ask, or a schedule, one row each
-/// (`other`); what agents are settling with each other (`own`); and what
-/// agents finished lately (`finished`), which the owner can reopen. An
+/// (`other`); what agents are settling with each other (`own`) and the tasks
+/// they made (`own_tasks`, own_tasks.rs, with what became of those that
+/// ended); and what agents finished lately (`finished`), which the owner can
+/// reopen. An
 /// agent's role, and any agent's words, show only with the vault open.
 pub fn view(state: &AppState) -> Result<Value> {
     let agents = super::all_agents(state);
@@ -276,6 +283,7 @@ pub fn view(state: &AppState) -> Result<Value> {
         .find(|k| k.handoff["via"].is_null())
         .map(|k| k.handoff["to"].clone());
     let mut threads = threads(state, open)?;
+    let made = super::own_tasks::view(state, &mut threads)?;
     let mut tasks = serde_json::Map::new();
     let mut jobs = HashSet::new();
     let mut finished = Vec::new();
@@ -306,6 +314,7 @@ pub fn view(state: &AppState) -> Result<Value> {
     let mut other = Vec::new();
     for job in state.store.agent_tasks(200, open)? {
         if jobs.contains(&job.id)
+            || made.jobs.contains(&job.id)
             || job.agent_id.is_none()
             || !matches!(job.status.as_str(), "proposed" | "queued" | "running")
         {
@@ -333,6 +342,7 @@ pub fn view(state: &AppState) -> Result<Value> {
     Ok(json!({
         "agents": listed, "ask": {"cannot": ask_cannot}, "last": last,
         "tasks": tasks, "other": other, "own": own, "finished": finished,
+        "own_tasks": made.tasks, "own_finished": made.finished, "own_ended": made.ended,
     }))
 }
 
@@ -480,7 +490,8 @@ pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
     }
     let words = give.request.trim();
     let private = todo.scope == "private";
-    let tainted = give
+    // always the owner's OK, whatever the agent's rules say of taint
+    let hold = give
         .via
         .map(|by| format!("handed over through MCP by {by}, not by you in Hearthloom"));
     let actor = Actor::new("human:dashboard");
@@ -491,7 +502,7 @@ pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
         words,
         &told(words, give.when, give.decides),
         &["read".into()],
-        tainted.as_deref(),
+        hold.as_deref(),
         private,
         &[],
         None,
@@ -504,7 +515,12 @@ pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
     }
     kept["job"] = json!(job.id);
     keep(state, task_id, &kept)?;
-    let card = super::hand_over(state, &actor, &agent, &job, private)?;
+    super::dispatch_held(state, &actor, &agent, &job, private, hold.as_deref())?;
+    let job = state
+        .store
+        .agent_task(&job.id)?
+        .ok_or_else(|| anyhow!("task vanished"))?;
+    let card = super::task_card(state, &job)?;
     super::kick();
     crate::bus::touch(state, "operational.changed");
     Ok(card)

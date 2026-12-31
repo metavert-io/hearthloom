@@ -24,6 +24,16 @@ pin release tags, never a branch.
   the shell: `hearthloom task list|show|give|take-back|done|reopen`, all with
   `--json`.
 
+- **Agents can make tasks**, for themselves, for each other, or to propose to
+  you (MCP `tasks`, mode `add`). They stay in Agents' own, each saying who made
+  it, for whom and how it stands; you can take, stop or dismiss any. An
+  agent marks its own done, and what they finish is one line per agent under
+  "Since you last looked". Work for another agent follows that agent's rules
+  and waits for your OK by default; asked by a connected app, always. An
+  agent may have 10 open, make 20 a day, and go 2 deep. From the shell: `hearthloom
+  task list --agents-own`, `show`, `take-back`, `done` and `dismiss`. Schema
+  v85: `agent_todos`.
+
 ### Changed
 - Desk, Agents and Tend group like with like: one panel, mark and colour per
   idea, the same on all three, with decisions the most prominent. Tend folds

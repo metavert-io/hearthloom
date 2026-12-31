@@ -60,10 +60,10 @@ caller is only shown the modes it may use:
 |---|---|
 | the owner | `list`, `get`, `add`, `done`, `give`, `take_back` |
 | a key with tasks access | `list`, `get`; with write also `add`, `done` |
-| an agent's key, a connected app's included | `list`, `get`, `start`, `done`, `not_done`, on what the owner gave it |
+| an agent's key, a connected app's included | `list`, `get`, `add`, `start`, `done`, `not_done`, on what the owner gave it and on tasks agents made that are its own |
 
 - `list` groups by whose turn it is: `mine` (the owner's) and `with_agents`,
-  and for the owner `other_work`, `agents_own`, `finished_lately` and the
+  and for the owner `other_work`, `agents_own`, `agents_own_tasks`, `finished_lately` and the
   `agents` that can take work. A key learns that an agent has a to-do and how
   it stands, never which agent.
 - `give` (`id`, `to`, optional `request`, `done_when`, `decides`) always
@@ -74,9 +74,25 @@ caller is only shown the modes it may use:
   hands it back. An agent Hearthloom runs has finished when its run ends:
   it begins its final answer with DONE or NOT DONE.
 
+An agent can also make tasks: `add` with `text`, optional `done_when`, and
+`to`:
+
+| `to` | what happens |
+|---|---|
+| left out | a note to itself of what is left. It starts nothing; the agent finds it with `list` in a later run |
+| another agent (name or id) | work for that agent, under its own rules. The owner must have put it on the maker's talk list. It waits for the owner's OK by default, and always when a connected app asks |
+| `owner` | a proposal. It joins the owner's list only if they take it |
+
+These never appear among the owner's to-dos: they are in the Agents' own part,
+where the owner can take, stop or dismiss each. `list` returns an agent's own
+under `own`, without their words; `get` reads one. The agent marks its task
+`done` or `not_done` itself. An agent may have 10 open and make 20 in 24
+hours, and a task made while working on another agent's task goes no more than
+2 deep; a refusal says which limit was met.
+
 The shell has the same list (`hearthloom task`, docs/cli.md), and so does
 HTTP: `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`,
-`/take-back`, `/complete`, `/uncomplete`.
+`/take-back`, `/dismiss` (a task an agent made), `/complete`, `/uncomplete`.
 
 ## CAN / MAY / WILL-ENFORCE
 
