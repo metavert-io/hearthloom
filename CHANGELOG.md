@@ -6,6 +6,19 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+### Added
+- **Your agents' messages in your own Slack.** Integrations → Slack, in three
+  steps: make the app from a filled-in link, pair it with a code, choose what
+  it may show. One thread for each job, to your direct messages or a private
+  channel with only you in it. What it may not show arrives as one line and a
+  link; nothing from your vault is sent. Quiet hours, pause, and a place for
+  each agent. Agents → Messages says of each whether it was sent, is waiting,
+  or wasn't and why. It only sends: answering from Slack comes later. In the
+  shell: `hearthloom channels`. See `docs/messaging.md`. Schema v89:
+  `channels`, `channel_outbox`.
+
 ## 0.5.108 — 2026-12-31
 
 ### Added

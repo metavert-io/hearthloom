@@ -125,7 +125,9 @@ most of them: Hearthloom notes when a run started, finished, didn't finish or
 needs an OK, and shows the start of the agent's final answer beside it. For
 something that can't wait for the final answer, `tell` with `text` (up to
 1,000 characters), and optionally `id`, a to-do of its own. It is kept in
-Hearthloom and sent nowhere. The agent's policy for adding to Hearthloom must
+Hearthloom; if the owner connected their own Slack, they may get it there
+too, as they chose (`docs/messaging.md`). An agent can't choose where, or
+see whether it was sent. The agent's policy for adding to Hearthloom must
 not be `never`; an agent may do it 5 times in a run and 20 times in 24 hours.
 
 The owner can say how an agent communicates: how much detail, which moments

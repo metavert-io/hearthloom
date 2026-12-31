@@ -110,7 +110,8 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v88**: v88 what agents tell the owner (`agent_log`) and how each
+  **currently v89**: v89 messaging channels (`channels`, `channel_outbox`)
+  — see MESSAGING CHANNELS, v88 what agents tell the owner (`agent_log`) and how each
   communicates (`governance.comms` + `comms_at`, its own LWW) — see WHAT
   AGENTS TELL THE OWNER, v87 what an agent or connected app sees beside its
   memories (`governance.sees` + `sees_at`, JSON kind → level, its own LWW —
@@ -1019,9 +1020,9 @@ mode `add` with an agent's key; ids start `ao_`:
 
 WHAT AGENTS TELL THE OWNER (v88; core `store/agent_log.rs` the table
 `agent_log`, daemon `agents/agent_log.rs`, `assets/messages.js`): one line per
-moment of a run, kept and synced. NOTHING IS SENT ANYWHERE; `delivery` is
-`[{channel: "hearthloom", state: "kept"}]`, with room for a channel's
-sent/waiting/failed and why.
+moment of a run, kept and synced. The log sends nothing itself: `delivery` is
+always `[{channel: "hearthloom", state: "kept"}]`, and what a messaging channel
+did with a line is joined in as it is shown (`channels::deliveries`).
 - THE FACTS ARE HEARTHLOOM'S. started, finished, didnt_finish and needs_you
   are written by `log_task` / `log_approval` / `log_message` INSIDE the
   transaction that changes the status. Any new place that changes
@@ -1055,6 +1056,37 @@ sent/waiting/failed and why.
   happened. Changing it needs the owner with the vault open.
 - Kept `LOG_KEEP_DAYS`, by every node alike; an older line is refused from a
   peer, so there are no tombstones.
+
+MESSAGING CHANNELS (v89; core `store/channels.rs`, daemon `channels/`,
+`assets/channels.js`, cli `channels.rs`; the owner's guide is
+docs/messaging.md): lines of the log sent to the owner's own Slack. It only
+sends; the socket is open only while a pairing code is live.
+- PROVIDER-NEUTRAL: a provider is an `Adapter` (`mod.rs`), and only
+  `adapters()` names one. What is said, to whom, when and whether is decided
+  outside it. A second one (`mock.rs`) keeps that true in the tests.
+- WHAT MAY BE SHOWN is `agent_log::shown` with `Viewer::Channel`, under the
+  channel's own clearance (an agent's choices, `none` until the owner picks),
+  asked again right before each send. Hidden words: the title and a link. In
+  the vault: nothing. Can't be told: it waits, then stays in Hearthloom. Never
+  a check of its own here.
+- ONLY THE OWNER READS IT: `Adapter::audience` must find the owner and the bot
+  and no one else, asked again before sending (kept `AUDIENCE_FOR`).
+- ONE HOST, the node the tokens were entered on; `mine` guards every write.
+  Tokens are in `<home>/channels/<id>.sealed` (`seal_node`): never in the
+  database, a log, an error, an export or a sync page. `Tokens` prints as
+  nothing; a provider's error text is never passed on. Another node takes over
+  only when the owner says so there; the old one then deletes its tokens.
+- THE OUTBOX HOLDS NO WORDS, one row per line and channel, whose id is the
+  attempt key. `sending` is written BEFORE the request; a row found in it (a
+  restart, no answer) is looked for in Slack by that key before it is sent
+  again. So: at least once, and twice only when Slack can't tell.
+- NO REPLAY: pairing, resuming or changing who sends moves `since`; pause,
+  unpair and disconnect drop what waits. Dropped is `kept`, never `failed`.
+- AN AGENT'S WORDS go in `plain_text` blocks only, never as Slack markup, with
+  secrets redacted and links not unfolded.
+- `HEARTHLOOM_SLACK_API_URL` (tests) is taken only for `http://127.0.0.1:`.
+  Tests use `fake_slack.rs`; `tests/channels/run.mjs` runs the whole of it
+  against `examples/fake-slack.rs`. No test talks to Slack.
 
 ## Materialized vs virtualized sources (architectural direction)
 
