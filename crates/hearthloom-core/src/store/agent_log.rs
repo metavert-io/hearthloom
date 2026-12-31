@@ -145,13 +145,10 @@ fn after_marker(rest: &str, dress: usize) -> Option<&str> {
     // `.`, `:`, `!` … up to a space, or a colon with the words right after
     let after = at.trim_start_matches(['.', ':', ',', ';', '!']);
     let after = &after[closes(after).min(left)..];
-    if ends(after) {
-        at = after;
-    } else if let Some(words) = at.strip_prefix([':', '—', '–']) {
-        return Some(words.trim_start());
-    } else {
-        return None;
+    if !ends(after) {
+        return at.strip_prefix([':', '—', '–']).map(str::trim_start);
     }
+    at = after;
     let words = at.trim_start();
     // a dash or a colon on its own, on the marker's line (on the next it is
     // a list's)
