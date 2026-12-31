@@ -11,7 +11,7 @@ pin release tags, never a branch.
 ### Added
 - **The to-do list is where you ask agents for work.** The agent mark on a
   task, or For beside Add, opens a dialog: edit what to do, choose an agent or
-  let Ask choose, and say what done means and who decides it. Your last choice
+  let AI choose the agent, and say what done means and who decides it. Your last choice
   is the default on every device. The list has three parts: Mine, With agents
   and Agents' own. A task an agent finishes leaves the list and shows under
   "Since you last looked" with Reopen, saying whether the agent says it's done

@@ -1690,7 +1690,7 @@ async function mountHome(container) {
   const whoFor = (given) => {
     const select = get("capture-for"), now = select.value;
     const able = (given?.agents || []).filter((a) => !a.cannot);
-    select.innerHTML = `<option value="">Me</option>${given && !given.ask?.cannot && able.length ? `<option value="ask">Let Ask choose</option>` : ""}${
+    select.innerHTML = `<option value="">Me</option>${given && !given.ask?.cannot && able.length ? `<option value="ask">Let AI Choose the Agent</option>` : ""}${
       able.map((a) => `<option value="${esc(a.id)}">${esc(a.name)}</option>`).join("")}`;
     if ([...(select.options || [])].some((o) => o.value === now)) select.value = now;
   };

@@ -862,7 +862,7 @@ hearthloom task list                       # Mine, With agents, Agents' own
 hearthloom task list --with-agents         # one part: --mine, --with-agents, --agents-own
 hearthloom task show ID                    # who has it, how it stands, what was said
 hearthloom task give ID --to Researcher --done-when "three sources, one page"
-hearthloom task give ID --ask              # Ask picks the agent
+hearthloom task give ID --ask              # let AI choose the agent
 hearthloom task give ID --to Coder --decides file --done-when report.md
 hearthloom task take-back ID               # stops a run under way
 hearthloom task done ID

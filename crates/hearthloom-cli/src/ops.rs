@@ -1131,7 +1131,7 @@ pub async fn task_add(client: &Client, description: &str) -> Result<()> {
 fn handoff_words(h: &Value) -> String {
     let who = h["agent"].as_str().unwrap_or("Ask");
     match h["state"].as_str().unwrap_or("") {
-        "choosing" => "Ask is choosing an agent".into(),
+        "choosing" => "AI is choosing the agent".into(),
         "needs_you" => format!("{who} needs you"),
         "queued" => format!("{who}: waiting to start"),
         "running" => format!("{who} is working on it"),

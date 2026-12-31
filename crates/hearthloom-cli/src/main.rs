@@ -404,7 +404,7 @@ enum TaskCmd {
     Reopen { id: String },
     /// Take a task back from an agent; a run under way is stopped.
     TakeBack { id: String },
-    /// Give a task to one of your agents, or let Ask choose. With neither
+    /// Give a task to one of your agents, or let AI choose the agent. With neither
     /// --to nor --ask it goes where the last one went. The agent's own rules
     /// apply, so it may wait for your OK.
     Give {
@@ -413,7 +413,7 @@ enum TaskCmd {
         /// An agent's name or id.
         #[arg(long, conflicts_with = "ask")]
         to: Option<String>,
-        /// Let Ask pick the agent.
+        /// Let AI choose the agent (Ask picks one).
         #[arg(long)]
         ask: bool,
         /// What to do, in your words (default: the task's text).

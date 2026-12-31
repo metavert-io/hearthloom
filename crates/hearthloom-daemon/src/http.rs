@@ -18043,7 +18043,7 @@ struct AskEnd {
 
 /// THE OWNER'S ASK, start to finish: run, traced, recorded, and handed to
 /// governance when it delegates. Its events go to `sender` as they happen
-/// (the Ask panel's stream); the Desk's "let Ask choose" reads only how it
+/// (the Ask panel's stream); the Desk's "Let AI Choose the Agent" reads only how it
 /// ended.
 async fn owner_ask(
     state: AppState,

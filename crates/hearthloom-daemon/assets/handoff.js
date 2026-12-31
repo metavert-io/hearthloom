@@ -1,6 +1,6 @@
 // handoff.js — the Desk's list as the place work is asked for: whose turn each to-do is (yours, an
 // agent's, or agents among themselves), and giving one to an agent. The owner picks an agent, or lets
-// Ask choose; the choice is remembered on the server, so it is the default on every device.
+// AI choose the agent; the choice is remembered on the server, so it is the default on every device.
 import { containDialog } from "/assets/dialogs.js";
 import { agentMark } from "/assets/supervision.js";
 
@@ -17,7 +17,7 @@ function standing(h) {
   const work = h.agent_id && !h.pull ? `#/agents/${encodeURIComponent(h.agent_id)}` : "#/agents";
   const results = h.agent_id && !h.pull ? `${work}/results` : "";
   return {
-    choosing: ["Ask is choosing an agent…", "", ""],
+    choosing: ["AI is choosing the agent…", "", ""],
     given: ["Handed over", "", work],
     waiting: [`${who} hasn't picked it up`, "", ""],
     picked_up: [`${who} is working on it`, "tag-ok", ""],
@@ -178,7 +178,7 @@ export async function openGive(task, { api, apiPost, to = "" }) {
     overlay.onclick = (e) => { if (e.target === overlay) close(); };
     loadHandoffs(api).then((data) => {
       if (!overlay.isConnected) return;
-      const choices = [{ id: "ask", name: "Let Ask choose", cannot: data.ask.cannot,
+      const choices = [{ id: "ask", name: "Let AI Choose the Agent", cannot: data.ask.cannot,
         about: "Ask looks up what the task needs, picks the agent that fits, and briefs it. It takes a minute or so." },
       ...data.agents.map((a) => ({ ...a, about: a.pull
         ? "A connected app: it sees this the next time it looks at its tasks" : [a.role, a.node].filter(Boolean).join(" · ") }))];
@@ -203,7 +203,7 @@ export async function openGive(task, { api, apiPost, to = "" }) {
       const form = overlay.querySelector("form");
       const ok = form.querySelector(".give-ok");
       const picked = () => choices.find((c) => c.id === form.querySelector('[name="give-to"]:checked')?.value);
-      const label = () => { const c = picked(); ok.textContent = !c || c.id === "ask" ? "Let Ask choose" : `Give to ${c.name}`; };
+      const label = () => { const c = picked(); ok.textContent = !c || c.id === "ask" ? "Let AI Choose the Agent" : `Give to ${c.name}`; };
       label();
       const whenLabel = () => {
         const file = form.elements.decides.value === "file";
