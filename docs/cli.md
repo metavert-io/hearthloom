@@ -55,9 +55,10 @@ hearthloom channels setup slack                     # how to make the app
 hearthloom channels connect slack                   # asks for the two tokens
 hearthloom channels pair slack                      # a code to send to the bot
 hearthloom channels set slack --memory compartments --compartments area:work
-hearthloom channels set slack --agents scout,mason --quiet 22:00-07:00
+hearthloom channels set slack --agents ag_1a2b3c,ag_4d5e6f
+hearthloom channels set slack --quiet 22:00-07:00 --tz Europe/Paris
 hearthloom channels places slack                    # private channels with the bot in them
-hearthloom channels set slack --place dm --agent-place scout=C0123
+hearthloom channels set slack --place dm --agent-place ag_1a2b3c=C0123
 hearthloom channels test slack
 hearthloom channels pause slack                     # and resume, unpair, disconnect
 ```
@@ -65,7 +66,8 @@ hearthloom channels pause slack                     # and resume, unpair, discon
 The tokens are read from the keyboard or from stdin, one a line, never from
 an argument. `--memory` is `all` (everything but the vault), `compartments`
 or `none`: what a message may show; anything else arrives as one line and a
-link. `pair` waits for the code to arrive (`--no-wait` doesn't), and
+link. Agents are named by their ids (`hearthloom agents roster --json` lists
+them), and quiet hours come with their time zone. `pair` waits for the code to arrive (`--no-wait` doesn't), and
 `disconnect` asks for `--yes`. Connecting, pairing, resuming and `set` need
 the vault unlocked; stopping doesn't. `connect --take-over` moves sending to
 this node when the one that had it is gone. All take `--json`. The whole

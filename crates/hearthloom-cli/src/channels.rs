@@ -177,8 +177,11 @@ fn lines(entry: &Value, agents: &Value) -> String {
         _ => "on",
     };
     let mut out = format!("{name}: {status} · {} · sent by {host}", s(c, "workspace"));
-    if !s(&c["problem"], "why").is_empty() {
-        out.push_str(&format!("\n  not sending: {}", s(&c["problem"], "why")));
+    let problem = &c["problem"];
+    if !s(problem, "why").is_empty() {
+        let only = s(problem, "only");
+        let to = if only.is_empty() { "" } else { " to " };
+        out.push_str(&format!("\n  not sending{to}{only}: {}", s(problem, "why")));
     }
     if ["connected", "no_tokens"].contains(&s(c, "status")) {
         return out;
@@ -407,6 +410,43 @@ mod tests {
         );
         let e = sorted(&fields, "hunter2").unwrap_err().to_string();
         assert!(!e.contains("hunter2"), "{e}");
+    }
+
+    /// What docs/cli.md shows can be typed as it stands: it parses, and an
+    /// agent is named by its id, the only thing the node takes.
+    #[test]
+    fn test_the_documented_changes_are_taken() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Line {
+            #[command(subcommand)]
+            cmd: Cmd,
+        }
+        let doc = include_str!("../../../docs/cli.md");
+        let mut changes = 0;
+        for line in doc
+            .lines()
+            .chain(include_str!("../../../docs/messaging.md").lines())
+        {
+            let Some(rest) = line.strip_prefix("hearthloom channels ") else {
+                continue;
+            };
+            let words = rest.split('#').next().unwrap_or("").split_whitespace();
+            let parsed = Line::try_parse_from(["channels"].into_iter().chain(words));
+            let Cmd::Set { change, .. } = parsed.unwrap_or_else(|e| panic!("{line}: {e}")).cmd
+            else {
+                continue;
+            };
+            let body = change.body().unwrap_or_else(|e| panic!("{line}: {e}"));
+            changes += 1;
+            let senders = body["senders"].as_array().into_iter().flatten();
+            let places = body["places"].as_object().into_iter().flatten();
+            let named = senders.filter_map(Value::as_str);
+            for agent in named.chain(places.map(|(agent, _)| agent.as_str())) {
+                assert!(agent.starts_with("ag_"), "{line}: {agent} is no id");
+            }
+        }
+        assert!(changes >= 4, "the examples weren't found");
     }
 
     #[test]
