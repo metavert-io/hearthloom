@@ -267,7 +267,7 @@ assert.doesNotMatch(connections.connectionsSection({connections: [{...app, sees:
   const line = {id: "al_1", at: "2026-05-01T08:12:00Z", agent: {id: "ag_0", name: "Marketing lead"}, moment: "finished",
     label: "Finished", about: "count <the> boats", text: "Twelve<script>bad()</script>⟦U+200B⟧", hidden: 1, delivery: []};
   const row = told.logRow(line);
-  assert.doesNotMatch(row, /<script>/);
+  assert.ok(!row.toLowerCase().includes("<script"), "the words are escaped");
   assert.match(row, /<mark class="unseen">⟦U\+200B⟧<\/mark>/);
   assert.match(row, /1 hidden character,/);
   assert.match(row, /#\/agents\/ag_0\/messages/);
