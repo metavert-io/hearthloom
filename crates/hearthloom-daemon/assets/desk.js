@@ -1722,7 +1722,7 @@ async function mountHome(container) {
       const row = (t) => `<li class="home-task">
         ${t.kind === "plain" ? `<button class="task-done-btn" data-done="${esc(t.id)}" aria-label="Complete: ${esc(preview(t.description, 80))}">✓</button>` : ""}
         <a href="#/desk/tasks/${encodeURIComponent(t.id)}">${esc(preview(t.description, 110))}</a>
-        ${t.remind_at ? `<span class="zone-tag${/^overdue|today$/.test(dueText(t.remind_at)) ? " tag-now" : ""}">${esc(dueText(t.remind_at))}</span>` : ""}
+        ${t.remind_at ? `<span class="zone-tag${/^(?:overdue|due today)\b/.test(dueText(t.remind_at)) ? " tag-now" : ""}">${esc(dueText(t.remind_at))}</span>` : ""}
         ${handoffControls(t, given)}${stepsOf(given?.tasks?.[t.id])}</li>`;
       const rows = workTab === "own" ? parts.own.map(ownRow)
         : workTab === "agents" ? [...parts.agents.map(row), ...parts.other.map(otherRow)] : parts.mine.map(row);
