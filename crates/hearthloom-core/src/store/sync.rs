@@ -128,6 +128,8 @@ const OPERATIONAL_TABLES: &[&str] = &[
     // theirs, where a whole-file copy would keep one
     "board_entries",
     "tasks",
+    // v86: tasks agents made (store own_tasks.rs), beside the owner's list
+    "agent_todos",
     // v63: what waits on the owner in their mail, and their mail rules
     "mail_threads",
     "mail_rules",
@@ -174,6 +176,11 @@ const OPERATIONAL_TABLES: &[&str] = &[
 /// peer that journals kinds this build doesn't know).
 const JOURNALED_KINDS: &[(&str, &str, &str)] = &[
     ("task", "tasks", "COALESCE(updated_at, created_at, '')"),
+    (
+        "agent_todo",
+        "agent_todos",
+        "COALESCE(updated_at, created_at, '')",
+    ),
     ("shared_item", "shared_items", "COALESCE(created_at, '')"),
     (
         "note",

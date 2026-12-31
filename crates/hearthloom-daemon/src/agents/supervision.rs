@@ -659,6 +659,11 @@ fn last_looked(state: &AppState) -> Mark {
         .unwrap_or_else(|| Mark::whole(stamp(Utc::now() - Duration::hours(FIRST_LOOK_HOURS))))
 }
 
+/// When the current viewer last looked.
+pub(super) fn last_looked_at(state: &AppState) -> String {
+    last_looked(state).at
+}
+
 /// The current viewer has looked, up to `as_of` — the digest's own mark
 /// (the end of the page it showed, so what it left for the next page, or
 /// what arrived while it was read, is still news next time); with none

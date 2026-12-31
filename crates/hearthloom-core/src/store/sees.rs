@@ -1,4 +1,4 @@
-//! WHAT AN AGENT OR A CONNECTED APP CAN SEE, kind by kind (v86).
+//! WHAT AN AGENT OR A CONNECTED APP CAN SEE, kind by kind (v87).
 //!
 //! `SEEN_KINDS` is THE ONE TABLE: every kind of data one can be given, its
 //! levels, and the words for it. It drives the enforcement (the daemon's
@@ -238,6 +238,10 @@ pub const TABLE_KINDS: &[(TableKind, &[&str])] = &[
     (
         Door("the board and message tools, by its boards and talk list"),
         &["agent_messages", "board_entries"],
+    ),
+    (
+        Door("the to-do tool, to the agent that made one and the one it is for"),
+        &["agent_todos"],
     ),
     (Door("its own conversations, by asker"), &["ask_log"]),
     (Door("a proposal of its own, by its id"), &["quarantine"]),
@@ -1185,7 +1189,7 @@ mod tests {
                  ALTER TABLE governance DROP COLUMN sees_at;
                  INSERT INTO governance (id, policy, updated_at)
                  VALUES ('ag_x', '{}', '2026-01-01T00:00:00Z');
-                 PRAGMA user_version = 85;",
+                 PRAGMA user_version = 86;",
             )
             .unwrap();
         }
@@ -1198,7 +1202,7 @@ mod tests {
             );
             let conn = s.lock();
             sees_lww(&conn, "ag_x", set, "2026-01-02T00:00:00Z").unwrap();
-            conn.execute_batch("PRAGMA user_version = 85;").unwrap();
+            conn.execute_batch("PRAGMA user_version = 86;").unwrap();
         }
         let s = Store::open(&path).unwrap();
         assert!(s.agent_sees("ag_x").unwrap().on("notes"), "kept");

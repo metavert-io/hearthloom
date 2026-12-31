@@ -12,19 +12,20 @@
 //!   `list`, `get`, and with write `add` and `done`, as on `/v1/tasks`. Of a
 //!   to-do an agent has it learns that much and how it stands, never which
 //!   agent: that isn't in its grant.
-//! - AN AGENT'S KEY (a connected app, or an agent with a key): only the
-//!   to-dos the owner gave it, and of those only the words handed over.
-//!   `start`, `done` and `not_done` are for a connected app; an agent
-//!   Hearthloom runs has finished when its run ends. This needs no grant and
-//!   shows nothing of the owner's list.
-//!
-//! Agents can't add to-dos or hand work to each other yet.
+//! - AN AGENT'S KEY (a connected app, or an agent with a key): the to-dos
+//!   the owner gave it, and of those only the words handed over, and the
+//!   tasks agents made that are its own (agents/own_tasks.rs): `add` makes
+//!   one for itself, for another agent, or as a proposal to the owner. On
+//!   what the owner gave it, `start`, `done` and `not_done` are for a
+//!   connected app; an agent Hearthloom runs has finished when its run ends.
+//!   This needs no grant and shows nothing of the owner's list.
 
 use anyhow::{anyhow, bail, Result};
+use hearthloom_core::store::is_agent_todo;
 use serde_json::{json, Value};
 
 use crate::agents::clearance::{KeyAccess, KeyReads};
-use crate::agents::handoff;
+use crate::agents::{handoff, own_tasks};
 use crate::http::AuthInfo;
 use crate::AppState;
 
@@ -36,7 +37,7 @@ const LISTED: usize = 50;
 /// What `initialize` tells a caller that has this tool.
 pub const GUIDANCE: &str = "tasks is the owner's to-do list and the work handed to their agents: list shows whose turn each one is.";
 /// ...and an agent's key.
-pub const AGENT_GUIDANCE: &str = "tasks shows what the owner gave you to do: call it with mode list when you start, then report done or not_done.";
+pub const AGENT_GUIDANCE: &str = "tasks shows what the owner gave you to do and what you left yourself: call it with mode list when you start, then report done or not_done. Use mode add for work that is left, not for every step.";
 
 /// Who is calling, as far as this tool goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,7 +54,7 @@ impl Caller {
             Caller::Owner => &["list", "get", "add", "done", "give", "take_back"],
             Caller::Key { write: true } => &["list", "get", "add", "done"],
             Caller::Key { write: false } => &["list", "get"],
-            Caller::Agent(_) => &["list", "get", "start", "done", "not_done"],
+            Caller::Agent(_) => &["list", "get", "add", "start", "done", "not_done"],
             Caller::Nobody => &[],
         }
     }
@@ -64,11 +65,17 @@ pub fn caller(auth: &AuthInfo, access: Option<&KeyAccess>) -> Caller {
         return Caller::Owner;
     };
     if let Some(grants) = &claims.grants {
-        if let Some(agent) = &grants.agent {
+        // whose key it is, as the reads resolved it: an older agent's key
+        // names its agent only on the agent's row (`agent_of_key`)
+        let agent = access.and_then(|a| a.agent.as_ref());
+        if let Some(agent) = agent.or(grants.agent.as_ref()) {
             return match access.map(|a| &a.reads) {
                 None | Some(KeyReads::Refused(_)) => Caller::Nobody,
                 _ => Caller::Agent(agent.clone()),
             };
+        }
+        if matches!(access.map(|a| &a.reads), Some(KeyReads::Refused(_))) {
+            return Caller::Nobody;
         }
         return match (grants.tasks.can_read(), grants.tasks.can_write()) {
             (_, true) => Caller::Key { write: true },
@@ -82,7 +89,7 @@ pub fn caller(auth: &AuthInfo, access: Option<&KeyAccess>) -> Caller {
     let has = |s: &str| claims.scopes.iter().any(|x| x == s);
     if has("write") {
         Caller::Key { write: true }
-    } else if has("read") || has("mcp") {
+    } else if has("read") {
         Caller::Key { write: false }
     } else {
         Caller::Nobody
@@ -118,7 +125,18 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                 "string",
                 "done: what you did. not_done: what is missing, or why you can't",
             );
-            "What the owner gave you to do. \"list\" (default) shows your open to-dos: the owner's words, what done means (done_when) and who decides it. If the owner connected you as an app: \"start\" says you are on it, \"done\" says you finished (it closes the to-do, or asks the owner to check, as they chose), \"not_done\" hands it back. If Hearthloom runs you, your to-do is finished when your run ends: begin your final answer with DONE or NOT DONE."
+            field("text", "string", "add: the task, in plain words");
+            field(
+                "done_when",
+                "string",
+                "add: what done means, so it can be marked done when that is so",
+            );
+            field(
+                "to",
+                "string",
+                "add: who it is for. Yourself when left out; another agent on your talk list (name or id); or \"owner\", to propose it to them",
+            );
+            "What the owner gave you to do, and the tasks agents make. \"list\" (default) shows your open to-dos (`to_do`: the owner's words, what done means and who decides it) and the tasks you made or another agent gave you (`own`: read one with \"get\"). \"add\" makes a task: for yourself, a note of what is left for a later run, which starts nothing; for another agent, work that usually waits for the owner's OK; for the owner, a proposal they may take or dismiss. Add few: there is a limit on how many are open and made in a day. Mark yours \"done\" as soon as what done means is so, or \"not_done\" if you can't or it no longer matters. If the owner connected you as an app: \"start\" says you are on it, \"done\" says you finished (it closes the to-do, or asks the owner to check, as they chose), \"not_done\" hands it back. If Hearthloom runs you, your to-do is finished when your run ends: begin your final answer with DONE or NOT DONE."
         }
         _ => {
             if caller.modes().contains(&"add") {
@@ -146,7 +164,7 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                 );
                 fields["decides"] = json!({"type": "string", "enum": ["agent", "me", "file"],
                     "description": "give: who says it is done: the agent (default), the owner (\"me\"), or a file being there"});
-                "The owner's to-do list, and the work handed to agents. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do), `with_agents` (handed over, with who has it and how it stands) and `agents_own` (what agents are settling with each other). \"get\" shows one; \"add\" adds one for the owner; \"done\" ticks one off; \"give\" hands one to an agent, which waits for the owner's OK in Hearthloom before anything runs; \"take_back\" stops the agent and returns it. A to-do is asked for here and stays until it is done."
+                "The owner's to-do list, and the work handed to agents. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do), `with_agents` (handed over, with who has it and how it stands), `agents_own` (what agents are settling with each other) and `agents_own_tasks` (tasks agents made for themselves, for each other, or to propose to the owner; \"done\" ends one, \"take_back\" makes it the owner's). \"get\" shows one; \"add\" adds one for the owner; \"done\" ticks one off; \"give\" hands one to an agent, which waits for the owner's OK in Hearthloom before anything runs; \"take_back\" stops the agent and returns it. A to-do is asked for here and stays until it is done."
             } else {
                 "The owner's to-do list. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do) and `with_agents` (someone else is on it, and how it stands). \"get\" shows one. With write access, \"add\" adds one for the owner and \"done\" ticks one off."
             }
@@ -172,7 +190,13 @@ fn optional<'a>(args: &'a Value, key: &str) -> &'a str {
 }
 
 /// Run it for a caller that sees it (`Nobody` never gets here).
-pub fn call(state: &AppState, auth: &AuthInfo, caller: &Caller, args: &Value) -> Result<Value> {
+pub fn call(
+    state: &AppState,
+    auth: &AuthInfo,
+    access: Option<&KeyAccess>,
+    caller: &Caller,
+    args: &Value,
+) -> Result<Value> {
     let mode = mode(args);
     if !caller.modes().contains(&mode) {
         bail!(
@@ -191,7 +215,8 @@ pub fn call(state: &AppState, auth: &AuthInfo, caller: &Caller, args: &Value) ->
         }
     }
     if let Caller::Agent(id) = caller {
-        return for_agent(state, id, mode, args);
+        let access = access.ok_or_else(|| anyhow!("this key isn't an agent's"))?;
+        return for_agent(state, access, id, mode, args);
     }
     // as on `/v1/tasks`: a scoped key reads nothing while the vault is open
     if auth.0.as_ref().is_some_and(|c| c.grants.is_some()) && !state.store.vault_status().0 {
@@ -219,6 +244,10 @@ pub fn call(state: &AppState, auth: &AuthInfo, caller: &Caller, args: &Value) ->
         }
         "done" => {
             let id = text(args, "id")?;
+            if *caller == Caller::Owner && is_agent_todo(id) {
+                own_tasks::owner_closes(state, id, "done")?;
+                return Ok(json!({"id": id, "done": true}));
+            }
             // only one this caller may see
             one(state, caller, id)?;
             state.store.complete_task(&actor, &state.home, id, None)?;
@@ -230,6 +259,10 @@ pub fn call(state: &AppState, auth: &AuthInfo, caller: &Caller, args: &Value) ->
         }
         "take_back" => {
             let id = text(args, "id")?;
+            if is_agent_todo(id) {
+                let task = own_tasks::owner_takes(state, id)?;
+                return Ok(json!({"id": task, "taken_back": true}));
+            }
             handoff::take_back(state, id)?;
             Ok(json!({"id": id, "taken_back": true}))
         }
@@ -258,19 +291,47 @@ pub fn call(state: &AppState, auth: &AuthInfo, caller: &Caller, args: &Value) ->
                     via: Some("a program"),
                 },
             )?;
+            let status = &card["task"]["status"];
             Ok(
-                json!({"id": id, "to": card["agent"]["name"], "status": card["task"]["status"],
-                      "note": "nothing runs until the owner approves it in Hearthloom"}),
+                json!({"id": id, "to": card["agent"]["name"], "status": status,
+                "note": if status == "refused" {
+                    "the owner's rules don't let this agent take it, so nothing runs"
+                } else {
+                    "nothing runs until the owner approves it in Hearthloom"
+                }}),
             )
         }
     }
 }
 
-fn for_agent(state: &AppState, id: &str, mode: &str, args: &Value) -> Result<Value> {
+fn for_agent(
+    state: &AppState,
+    access: &KeyAccess,
+    id: &str,
+    mode: &str,
+    args: &Value,
+) -> Result<Value> {
     if mode == "list" {
-        return Ok(json!({"to_do": handoff::given_to(state, id)?}));
+        return Ok(json!({"to_do": handoff::given_to(state, id)?,
+                         "own": own_tasks::list_for(state, id)?}));
+    }
+    let agent = || {
+        state
+            .store
+            .agent(id)?
+            .ok_or_else(|| anyhow!("this key's agent doesn't live on this node"))
+    };
+    if mode == "add" {
+        let (what, when) = (text(args, "text")?, optional(args, "done_when"));
+        return own_tasks::add(state, &agent()?, what, when, optional(args, "to"));
     }
     let task = text(args, "id")?;
+    if is_agent_todo(task) {
+        return match mode {
+            "get" => own_tasks::open_one(state, access, &agent()?, task),
+            _ => own_tasks::report(state, &agent()?, task, mode, optional(args, "result")),
+        };
+    }
     if mode == "get" {
         return handoff::given_to(state, id)?
             .into_iter()
@@ -279,11 +340,7 @@ fn for_agent(state: &AppState, id: &str, mode: &str, args: &Value) -> Result<Val
                 anyhow!("no open task {task} is yours (list shows what you were given)")
             });
     }
-    let agent = state
-        .store
-        .agent(id)?
-        .ok_or_else(|| anyhow!("this key's agent doesn't live on this node"))?;
-    handoff::report(state, &agent, task, mode, optional(args, "result"))
+    handoff::report(state, &agent()?, task, mode, optional(args, "result"))
 }
 
 /// A to-do as this caller may see it: a key learns that an agent has it and
@@ -302,8 +359,29 @@ fn row(caller: &Caller, task: &hearthloom_core::store::TaskRow, with: &Value) ->
     out
 }
 
+/// A task an agent made, for the owner's model: the agent's words fenced.
+fn made_by_agent(task: &Value) -> Value {
+    let mut out = task.clone();
+    for field in ["what", "done_when", "note"] {
+        if let Some(words) = task[field].as_str().filter(|w| !w.is_empty()) {
+            let words = crate::fence::outside(words, &["message"]);
+            out[field] = json!(format!("<message>\n{words}\n</message>"));
+        }
+    }
+    out
+}
+
 fn one(state: &AppState, caller: &Caller, id: &str) -> Result<Value> {
     let view = handoff::view(state)?;
+    if *caller == Caller::Owner && is_agent_todo(id) {
+        return ["own_tasks", "own_ended"]
+            .iter()
+            .filter_map(|part| view[*part].as_array())
+            .flatten()
+            .find(|t| t["id"] == id)
+            .map(made_by_agent)
+            .ok_or_else(|| anyhow!("no such to-do: {id}"));
+    }
     let task = state
         .store
         .task(id)?
@@ -332,6 +410,13 @@ fn list(state: &AppState, caller: &Caller) -> Result<Value> {
         // work asked of agents that isn't a to-do (through Ask, a schedule)
         out["other_work"] = view["other"].clone();
         out["agents_own"] = view["own"].clone();
+        out["agents_own_tasks"] = view["own_tasks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(LISTED)
+            .map(made_by_agent)
+            .collect();
         out["finished_lately"] = view["finished"].clone();
         out["agents"] = view["agents"]
             .as_array()
@@ -342,4 +427,37 @@ fn list(state: &AppState, caller: &Caller) -> Result<Value> {
             .collect();
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hearthloom_core::store::{Access, ApiKeyClaims, KeyGrants};
+
+    /// An agent's key made before its grants named the agent is still that
+    /// agent's: it never reads the owner's list with its tasks grant.
+    #[test]
+    fn test_an_older_agent_key_is_its_agents() {
+        let grants = KeyGrants {
+            tasks: Access::Read,
+            ..Default::default()
+        };
+        let auth = AuthInfo(Some(ApiKeyClaims {
+            grants: Some(grants),
+            id: "k".into(),
+            name: "k".into(),
+            scopes: vec![],
+        }));
+        let access = |agent: Option<&str>, reads| KeyAccess {
+            agent: agent.map(String::from),
+            reads,
+            live: Default::default(),
+        };
+        let its = access(Some("ag_1"), KeyReads::Unlimited);
+        assert_eq!(caller(&auth, Some(&its)), Caller::Agent("ag_1".into()));
+        let stopped = access(Some("ag_1"), KeyReads::Refused("stopped".into()));
+        assert_eq!(caller(&auth, Some(&stopped)), Caller::Nobody);
+        let plain = access(None, KeyReads::Unlimited);
+        assert_eq!(caller(&auth, Some(&plain)), Caller::Key { write: false });
+    }
 }

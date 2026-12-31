@@ -2107,7 +2107,7 @@ impl Store {
         // So does a STOP (v80, store/supervision.rs), by the same rule on its
         // own stamp: a node that couldn't take it yet must not keep running
         // the agent once its cursor is past the page that carried it. And
-        // what an agent can SEE (v86, store/sees.rs): a kind turned off must
+        // what an agent can SEE (v87, store/sees.rs): a kind turned off must
         // reach every node.
         for row in rows_of(
             "SELECT * FROM governance
@@ -2482,7 +2482,7 @@ impl Store {
                     if let (Some(id), Some(raw), Some(at)) = (id, text("stop"), text("stop_at")) {
                         applied += super::supervision::stop_lww(&tx, id, raw, at)?;
                     }
-                    // what it can see (v86): the same — an older node's row
+                    // what it can see (v87): the same — an older node's row
                     // never opens or closes a kind
                     if let (Some(id), Some(raw), Some(at)) = (id, text("sees"), text("sees_at")) {
                         applied += super::sees::sees_lww(&tx, id, raw, at)?;

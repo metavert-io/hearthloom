@@ -2447,6 +2447,8 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .work-tabs .zone-count { padding: 3px 7px; font-size: 12px; }
 .work-what { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
 .work-row { min-height: 44px; }
+.work-more summary { display: inline-block; padding: 4px 0; cursor: pointer; }
+.work-more p { margin: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .work-row .zone-tag { flex: 0 0 auto; }
 .summary-list .work-row a.zone-tag { display: inline-block; min-height: 0; min-width: 0; }
 .summary-list a.work-step, .work-step { display: block; min-height: 0; font-size: 14px; color: var(--ink-mute); }
@@ -2491,3 +2493,4 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
   .home-task { row-gap: 0; padding-bottom: 6px; }
   .home-task .handoff { min-height: 32px; }
 }
+.stuck-line { margin: var(--s2) 0 0; }

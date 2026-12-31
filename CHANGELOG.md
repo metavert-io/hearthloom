@@ -9,20 +9,15 @@ pin release tags, never a branch.
 ## Unreleased
 
 ### Added
-- **The to-do list is where you ask agents for work.** The agent mark on a
-  task, or For beside Add, opens a dialog: edit what to do, choose an agent or
-  let AI choose the agent, and say what done means and who decides it. Your last choice
-  is the default on every device. The list has three parts: Mine, With agents
-  and Agents' own. A task an agent finishes leaves the list and shows under
-  "Since you last looked" with Reopen, saying whether the agent says it's done
-  or it was checked; one it couldn't finish comes back to Mine. Tasks can be
-  taken back, and given to a connected app, which sees them when it next
-  looks. The agent's own rules and approvals apply as to any other work.
-  Schema v85: `tasks.handoff`.
-- **The same list for other programs.** An MCP tool, `tasks`, whose modes
-  depend on the caller; giving work through it always waits for your OK. From
-  the shell: `hearthloom task list|show|give|take-back|done|reopen`, all with
-  `--json`.
+- **Agents can make tasks**, for themselves, for each other, or to propose to
+  you (MCP `tasks`, mode `add`). They stay in Agents' own, each saying who made
+  it, for whom and how it stands; you can take, stop or dismiss any. An
+  agent marks its own done, and what they finish is one line per agent under
+  "Since you last looked". Work for another agent follows that agent's rules
+  and waits for your OK by default; asked by a connected app, always. An
+  agent may have 10 open, make 20 a day, and go 2 deep. From the shell: `hearthloom
+  task list --agents-own`, `show`, `take-back`, `done` and `dismiss`. Schema
+  v86: `agent_todos`.
 - **Ask knows where a job stands.** It looks up when agent work was asked for,
   approved, started and ended, or what it waits for, and tells a known cause
   from a likely one. Live state beats an old note, and "I can't see that" is
@@ -35,7 +30,41 @@ pin release tags, never a branch.
   an agent from its card, through the same dialog as any task. A connected app
   may propose work for one of your agents; it always waits for you, whatever
   that agent may do by itself. In the shell: `hearthloom quarantine todo`.
-  Schema v86: `governance.sees`.
+  Schema v87: `governance.sees`.
+
+### Changed
+- "Everything but the vault" means it. A connected app or agent set to it can
+  look up your notes, tasks and goals, agents and their jobs, sources read in
+  place, and AI usage as they are now, not only saved memories. Each has its
+  own switch (agents: off, status, or status and reports), and the label
+  always names what is off.
+- Connections you already have gain nothing by themselves: the card says what
+  one can't see and asks once, Turn on or Keep off. Turning one on needs the
+  vault open.
+- Turning a kind off also hides its saved copies from that app or agent
+  (finished to-dos, settled notes, other agents' reports).
+- Direct MCP lookups and Ask follow the same switches. When an answer needs
+  something that is off, it says so and where to turn it on, and the card
+  shows what was asked for.
+- Accepting a proposed memory says "Saves a memory. Nothing will run."
+
+## 0.5.105 — 2026-12-31
+
+### Added
+- **The to-do list is where you ask agents for work.** The agent mark on a
+  task, or For beside Add, opens a dialog: edit what to do, pick an agent or
+  "Let AI Choose the Agent", and say what done means and who decides it. Your
+  last choice is the default on every device. The list has three parts: Mine, With agents
+  and Agents' own. A task an agent finishes leaves the list and shows under
+  "Since you last looked" with Reopen, saying whether the agent says it's done
+  or it was checked; one it couldn't finish comes back to Mine. Tasks can be
+  taken back, and given to a connected app, which sees them when it next
+  looks. The agent's own rules and approvals apply as to any other work.
+  Schema v85: `tasks.handoff`.
+- **The same list for other programs.** An MCP tool, `tasks`, whose modes
+  depend on the caller; giving work through it always waits for your OK. From
+  the shell: `hearthloom task list|show|give|take-back|done|reopen`, all with
+  `--json`.
 
 ### Changed
 - Desk, Agents and Tend group like with like: one panel, mark and colour per
@@ -57,20 +86,11 @@ pin release tags, never a branch.
   warnings for files not shown. The read route has the approval's owner and
   vault gate. Clipped action inputs can only be declined, including through
   the API.
-- "Everything but the vault" means it. A connected app or agent set to it can
-  look up your notes, tasks and goals, agents and their jobs, sources read in
-  place, and AI usage as they are now, not only saved memories. Each has its
-  own switch (agents: off, status, or status and reports), and the label
-  always names what is off.
-- Connections you already have gain nothing by themselves: the card says what
-  one can't see and asks once, Turn on or Keep off. Turning one on needs the
-  vault open.
-- Turning a kind off also hides its saved copies from that app or agent
-  (finished to-dos, settled notes, other agents' reports).
-- Direct MCP lookups and Ask follow the same switches. When an answer needs
-  something that is off, it says so and where to turn it on, and the card
-  shows what was asked for.
-- Accepting a proposed memory says "Saves a memory. Nothing will run."
+- The access choices for connected apps and agents say what they cover: memories
+  only, not agents and their jobs, live notes or goals, and of your tasks only those you give them. Connected apps
+  and their Ask are told the same, so an old note about an agent is no longer
+  taken for its current state.
+- The Desk says when agent work is stuck or an agent is stopped.
 - A paused schedule no longer shows a next run. Approvals name the agent that
   asks and say how long a scrolling input is.
 - Desk and Agents use readable errors with Retry, reflowing layouts, larger

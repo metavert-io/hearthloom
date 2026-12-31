@@ -120,6 +120,8 @@ pub const TABLE_CLASSES: &[(&str, TableClass)] = &[
     ("self_model", TableClass::Exported),
     ("consolidation_state", TableClass::Exported),
     ("tasks", TableClass::Exported),
+    // v86: tasks agents made — primary state, like the messages they send
+    ("agent_todos", TableClass::Exported),
     ("task_templates", TableClass::Exported),
     ("task_mentions", TableClass::Exported),
     ("notes_index", TableClass::Exported),

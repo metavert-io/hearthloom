@@ -337,7 +337,7 @@ impl Job {
 
 /// Does what the agent said begin with NOT DONE?
 fn says_not_done(result: Option<&str>) -> bool {
-    super::handoff::says_not_done(result)
+    super::handoff::says(result) == Some(false)
 }
 
 /// HOW FRESH THIS IS: this computer's own rows are live; what another one

@@ -6,7 +6,7 @@
 //
 // Lazy-loaded like atlas/pulse; helpers passed in from app.js.
 
-import { decisions, changed, preview, loadError, zoneHead } from "/assets/supervision.js";
+import { decisions, changed, ownFinished, stuckLine, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { buildNoteEditor, attachMentionTypeahead, MENTION_RE } from "/assets/notes.js";
 import { handOver, openLinks } from "/assets/ember-shell.js";
 import {
@@ -1253,8 +1253,8 @@ async function paintMail(host) {
   // mail held for a private memory an earlier version kept (sent only to a
   // viewer whose vault is open — virtual_source.rs MailHold)
   const held = data.triage?.held;
-  if (!threads.length && !err && !held) { host.hidden = true; host.innerHTML = ""; return; }
   host.hidden = false;
+  if (!threads.length && !err && !held) { host.innerHTML = `<p class="meta">No mail is waiting for you.</p>`; return; }
   const label = { needs_reply: "reply", scheduling: "a time", opportunity: "a look" };
   const gmail = (id, account) => id
     ? `${gmailBase(account)}#search/${encodeURIComponent("rfc822msgid:" + id)}` : null;
@@ -1329,12 +1329,15 @@ async function paintMail(host) {
    each order's state, last run and next run. ————— */
 async function paintSupervisor(host) {
   if (!host) return;
-  let d;
-  try { d = await api("/v1/agents/digest"); } catch { loadError(host, "agent updates", () => paintSupervisor(host)); return; }
+  let d, given;
+  try { [d, given] = await Promise.all([api("/v1/agents/digest"), loadHandoffs(api).catch(() => null)]); } catch { loadError(host, "agent updates", () => paintSupervisor(host)); return; }
   const c = d.counts || {};
-  const total = (c.moved || 0) + (c.stuck || 0) + (c.needs_you || 0);
-  if (!total && !(d.stopped || []).length) { host.hidden = true; host.innerHTML = ""; return; }
+  const total = (c.moved || 0) + (c.stuck || 0) + (c.needs_you || 0) + (given?.own_finished || []).length;
+  // what connected apps finished has no run, so the digest doesn't have it
+  const byApps = (given?.finished || []).filter((f) => !f.job);
+  if (!host.isConnected) return;
   host.hidden = false;
+  if (!total && !(d.stopped || []).length && !byApps.length) { host.innerHTML = `<p class="meta">Nothing new from your agents.</p>`; return; }
   const when = (t) => (t || "").replace("T", " ").slice(0, 16);
   const link = (i, text) => `<a href="${esc(i.link || "#/agents")}">${text}</a>`;
   const moved = (i) => i.kind === "thread"
@@ -1371,12 +1374,17 @@ async function paintSupervisor(host) {
   // what moved comes a page at a time, oldest first: the whole page shows,
   // and "I've looked" acknowledges just that page — the next look shows
   // what came after it
+  // agents' own tasks: a line per agent, never one per task
+  const ownLines = given?.own_finished || [];
+  const ownJobs = new Set(ownLines.flatMap((l) => l.jobs));
   const movedItems = d.moved || [];
+  const movedRows = [...movedItems.filter((i) => !ownJobs.has(i.task)).map(moved),
+    ...ownLines.map((l) => `<b>${esc(l.agent)}</b> — agents' own tasks: ${esc(ownFinished(l))}`)];
   const movedLater = Math.max(0, (c.moved || 0) - movedItems.length);
-  const movedGroup = movedItems.length ? `
+  const movedGroup = movedRows.length ? `
     <div class="digest-group"><div class="meta"><b>moved</b>${movedLater
       ? ` <span class="meta">— the ${movedItems.length} oldest; ${movedLater} more after these</span>` : ""}</div>
-      ${movedItems.map((i) => `<div class="meta digest-item">${moved(i)}</div>`).join("")}
+      ${movedRows.map((r) => `<div class="meta digest-item">${r}</div>`).join("")}
     </div>` : "";
   host.innerHTML = `
     <h2 class="section-title">Your agents
@@ -1390,7 +1398,9 @@ async function paintSupervisor(host) {
     ${group("needs you", d.needs_you || [], needs, c.needs_you || 0)}
     ${group("stuck", d.stuck || [], stuck, c.stuck || 0)}
     ${movedGroup}
-    ${movedItems.length ? `<div class="tend-actions"><button class="btn btn-quiet desk-digest-seen">${movedLater
+    ${group("finished by connected apps", byApps, (f) => `<b>${esc(f.agent)}</b> says it's done: ${esc(f.description)}${
+      f.result ? ` — ${esc(f.result)}` : ""}`, byApps.length)}
+    ${movedRows.length ? `<div class="tend-actions"><button class="btn btn-quiet desk-digest-seen">${movedLater
       ? "I've looked — show the next" : "I've looked"}</button></div>` : ""}`;
   const seen = host.querySelector(".desk-digest-seen");
   if (seen) seen.onclick = async () => {
@@ -1685,7 +1695,7 @@ async function mountHome(container) {
   const desc = get("capture-text");
   const kind = get("capture-kind");
   attachMentionTypeahead(desc);
-  let finished = [], latest = null;
+  let finished = [], ownLines = [], latest = null;
   // who a new task is for: always you to begin with, so a quick note never goes to an agent by accident
   const whoFor = (given) => {
     const select = get("capture-for"), now = select.value;
@@ -1697,7 +1707,7 @@ async function mountHome(container) {
   const drawUpdates = () => {
     const host = get("home-updates");
     if (!latest || !host.isConnected) return;
-    host.innerHTML = changed(latest, finished);
+    host.innerHTML = changed(latest, finished, ownLines);
     host.querySelectorAll("[data-reopen]").forEach((b) => { b.onclick = async () => {
       b.disabled = true;
       try {
@@ -1717,7 +1727,7 @@ async function mountHome(container) {
       const row = (t) => `<li class="home-task">
         ${t.kind === "plain" ? `<button class="task-done-btn" data-done="${esc(t.id)}" aria-label="Complete: ${esc(preview(t.description, 80))}">✓</button>` : ""}
         <a href="#/desk/tasks/${encodeURIComponent(t.id)}">${esc(preview(t.description, 110))}</a>
-        ${t.remind_at ? `<span class="zone-tag${/^overdue|today$/.test(dueText(t.remind_at)) ? " tag-now" : ""}">${esc(dueText(t.remind_at))}</span>` : ""}
+        ${t.remind_at ? `<span class="zone-tag${/^(?:overdue|due today)\b/.test(dueText(t.remind_at)) ? " tag-now" : ""}">${esc(dueText(t.remind_at))}</span>` : ""}
         ${handoffControls(t, given)}${stepsOf(given?.tasks?.[t.id])}</li>`;
       const rows = workTab === "own" ? parts.own.map(ownRow)
         : workTab === "agents" ? [...parts.agents.map(row), ...parts.other.map(otherRow)] : parts.mine.map(row);
@@ -1727,6 +1737,7 @@ async function mountHome(container) {
       wireTabs(host, tasks);
       whoFor(given);
       finished = given?.finished || [];
+      ownLines = given?.own_finished || [];
       drawUpdates();
       wireHandoffs(host, d.tasks || [], given, { api, apiPost, moved: () => { tasks(); digest(); } });
       host.querySelectorAll("[data-done]").forEach((b) => { b.onclick = async () => {
@@ -1770,7 +1781,7 @@ async function mountHome(container) {
       drawUpdates();
       try {
         const c = await api("/v1/agents/checks");
-        if (decisionsHost.isConnected) decisionsHost.innerHTML = decisions(d, c.tasks);
+        if (decisionsHost.isConnected) decisionsHost.innerHTML = decisions(d, c.tasks) + stuckLine(d);
       } catch { if (decisionsHost.isConnected) loadError(decisionsHost, "decisions", digest); }
     } catch {
       if (!updatesHost.isConnected) return;

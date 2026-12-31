@@ -630,9 +630,10 @@ fn call_tool(
         // THE TO-DO LIST (mcp_tasks.rs): a caller it isn't for is told it is
         // unknown, as `tools/list` doesn't show it
         crate::mcp_tasks::NAME => {
-            match crate::mcp_tasks::caller(auth, access_of(state, auth, access).as_ref()) {
+            let resolved = access_of(state, auth, access);
+            match crate::mcp_tasks::caller(auth, resolved.as_ref()) {
                 crate::mcp_tasks::Caller::Nobody => return Err(format!("unknown tool: {name}")),
-                caller => crate::mcp_tasks::call(state, auth, &caller, &args),
+                caller => crate::mcp_tasks::call(state, auth, resolved.as_ref(), &caller, &args),
             }
         }
         tool if crate::agents::coordination::TOOLS.contains(&tool) => {
@@ -1680,10 +1681,22 @@ mod tests {
         );
         assert_eq!(
             modes(Some(hands.clone())).await,
-            Some(json!(["list", "get", "start", "done", "not_done"]))
+            Some(json!(["list", "get", "add", "start", "done", "not_done"]))
         );
         let refused = call(&state, Some(&none), "tasks", json!({})).await;
         assert!(refused.unwrap_err().contains("unknown tool"));
+        // an ordinary key needs `read`, as on `/v1/tasks`: `mcp` alone isn't it
+        for (scopes, sees) in [
+            (&["mcp"][..], None),
+            (&["mcp", "read"][..], Some(json!(["list", "get"]))),
+        ] {
+            let scopes: Vec<String> = scopes.iter().map(|s| s.to_string()).collect();
+            let made =
+                state
+                    .store
+                    .create_api_key_scoped(&owner(), &scopes.join("+"), &scopes, None, None);
+            assert_eq!(modes(Some(made.unwrap().1)).await, sees, "{scopes:?}");
+        }
 
         let add = json!({"mode": "add", "text": "Compare the quotes"});
         assert!(call(&state, Some(&read), "tasks", add.clone())
@@ -1728,6 +1741,48 @@ mod tests {
         call(&state, Some(&write), "tasks", done).await.unwrap();
         let left = call(&state, None, "tasks", json!({})).await.unwrap();
         assert_eq!(left["counts"], json!({"mine": 0, "with_agents": 0}));
+
+        // a task an agent made: its words fenced for the owner's model, no
+        // sign of it for a key with a tasks grant or another agent, and no
+        // one but the owner, its maker or who it is for ends it
+        let add = json!({"mode": "add", "text": "Look at the zebra"});
+        let made = call(&state, Some(&hands), "tasks", add).await.unwrap()["id"].clone();
+        let seen = call(&state, None, "tasks", json!({})).await.unwrap();
+        assert_eq!(
+            seen["agents_own_tasks"][0]["what"],
+            "<message>\nLook at the zebra\n</message>"
+        );
+        assert_eq!(seen["counts"], json!({"mine": 0, "with_agents": 0}));
+        for secret in [&read, &write, &idles] {
+            let list = call(&state, Some(secret), "tasks", json!({}))
+                .await
+                .unwrap()
+                .to_string();
+            assert!(!list.contains("zebra") && !list.contains("ao_"), "{list}");
+            for mode in ["get", "done", "take_back"] {
+                let args = json!({"mode": mode, "id": made, "result": "x"});
+                assert!(call(&state, Some(secret), "tasks", args).await.is_err());
+            }
+        }
+        for path in ["dismiss", "take-back", "complete"] {
+            for secret in [&read, &write, &hands] {
+                let request = axum::http::Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/tasks/{}/{path}", made.as_str().unwrap()))
+                    .header("host", "127.0.0.1:43278")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {secret}"))
+                    .body(axum::body::Body::from(r#"{"actor":"human:x"}"#))
+                    .unwrap();
+                let answer = crate::http::router(state.clone())
+                    .oneshot(request)
+                    .await
+                    .unwrap();
+                assert_eq!(answer.status(), 403, "{path}");
+            }
+        }
+        let done = json!({"mode": "done", "id": made});
+        call(&state, Some(&hands), "tasks", done).await.unwrap();
 
         // the vault's to-dos: not listed, not found
         let hidden = state

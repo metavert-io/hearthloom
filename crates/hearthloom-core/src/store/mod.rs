@@ -46,6 +46,7 @@ mod oauth;
 mod observations;
 mod opportunities;
 mod orders;
+mod own_tasks;
 mod owned;
 mod photo;
 mod plugins;
@@ -146,6 +147,10 @@ pub use opportunities::OpportunityRow;
 pub use orders::{
     order_slot, order_task_id, parse_order_slot, OrderIn, OrderRow, OrderTask, CONSUMED_DAYS,
     ORDER_BRIEF_CHARS, PRESET_PROCEDURE, RUN_KINDS,
+};
+pub use own_tasks::{
+    is_agent_todo, AgentTodoRow, NewAgentTodo, OPEN_TODOS, TODOS_A_DAY, TODO_CHARS, TODO_DEPTH,
+    TODO_KEEP_DAYS, TODO_OWNER, TODO_WHEN_CHARS,
 };
 pub use owned::{
     git_author, git_commit_concern, git_commit_head, git_repo_key, key_of_ref, not_ownable_reason,
@@ -497,7 +502,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 86;
+const SCHEMA_VERSION: i64 = 87;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3316,7 +3321,44 @@ impl Store {
             add_missing_columns(&conn, &[("tasks", "handoff", "TEXT")])?;
         }
         if version < 86 {
-            // v86: what an agent or connected app can see beside its memory
+            // v86: `agent_todos` — a task an agent made (store/own_tasks.rs): who
+            // for (itself, another agent, or `owner`: a proposal), its words
+            // with the labels they carry, how deep in a chain it is, the
+            // agent task it became and how it ended. Never a row of `tasks`,
+            // the owner's list. Mirrored and journaled; a node without the
+            // table skips it.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS agent_todos (
+                     id TEXT PRIMARY KEY,
+                     creator TEXT NOT NULL,
+                     creator_name TEXT NOT NULL DEFAULT '',
+                     assignee TEXT NOT NULL,
+                     assignee_name TEXT NOT NULL DEFAULT '',
+                     words TEXT NOT NULL,
+                     done_when TEXT NOT NULL DEFAULT '',
+                     labels TEXT NOT NULL DEFAULT '[]',
+                     sensitive INTEGER NOT NULL DEFAULT 0,
+                     made_in TEXT,
+                     depth INTEGER NOT NULL DEFAULT 1,
+                     node TEXT NOT NULL DEFAULT '',
+                     job TEXT,
+                     status TEXT NOT NULL,
+                     closed_by TEXT,
+                     result TEXT,
+                     created_at TEXT NOT NULL,
+                     started_at TEXT,
+                     closed_at TEXT,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_agent_todos_creator
+                     ON agent_todos(creator, created_at);
+                 CREATE INDEX IF NOT EXISTS idx_agent_todos_status
+                     ON agent_todos(status, closed_at);
+                 CREATE INDEX IF NOT EXISTS idx_agent_todos_job ON agent_todos(job);",
+            )?;
+        }
+        if version < 87 {
+            // v87: what an agent or connected app can see beside its memory
             // (store/sees.rs). `governance.sees` — JSON, kind → level —
             // under its own stamp, `sees_at`. NULL = never decided: every
             // kind off, as it was, until the owner says yes.

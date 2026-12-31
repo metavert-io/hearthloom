@@ -409,7 +409,7 @@ function paint() {
       <a class="section-link" href="#/notes">All boards in Notes</a>
       <h3>Checks to answer</h3>
       ${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard(true) || `<p class="meta">No checks waiting.</p>`}`;
-  } else if (d.locked && !["work", "results"].includes(tab) || d.locked && agentViews.some(([key]) => key === part)) {
+  } else if (d.locked && agentViews.some(([key]) => key === part)) {
     content = restricted;
   } else if (part === "schedules") {
     content = failed("schedules") ? `<div data-load-error="schedules"></div>` : `<p class="meta">Work an agent does on a schedule or trigger, under its own access and rules.</p>` + (agents.filter((a) => !harnessOf(a.harness).connected_app)

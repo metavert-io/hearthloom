@@ -886,6 +886,9 @@ hearthloom task give ID --to Coder --decides file --done-when report.md
 hearthloom task take-back ID               # stops a run under way
 hearthloom task done ID
 hearthloom task reopen ID
+hearthloom task list --agents-own          # tasks agents made, and what they are settling
+hearthloom task take-back ao_ID            # one an agent made becomes yours
+hearthloom task dismiss ao_ID              # or goes away; a run under way is stopped
 ```
 
 The same list as the Desk's Next actions and the MCP `tasks` tool
@@ -894,6 +897,10 @@ goes where the last one went, and the agent's own rules still apply, so it
 may wait for your OK. `--decides` says whose word closes the task: `agent`
 (the default), `me` (you're asked to check it) or `file` (the file named in
 `--done-when` is there). Every command takes `--json`.
+
+Tasks agents make for themselves, for each other or to propose to you have
+ids that start `ao_`. They are only in Agents' own; `show`, `done`,
+`take-back` and `dismiss` work on them.
 
 Quick capture to the Desk; `#tags` (`#urgent`, `#today`, `#daily`,
 template names) and `@[mentions]` work exactly as they do there.

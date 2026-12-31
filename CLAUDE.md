@@ -110,10 +110,11 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v86**: v86 what an agent or connected app sees beside its
+  **currently v87**: v87 what an agent or connected app sees beside its
   memories (`governance.sees` + `sees_at`, JSON kind → level, its own LWW —
-  see WHAT AN AGENT CAN SEE), v85 a to-do handed to an agent (`tasks.handoff`, JSON — see
-  "The to-do list is where agents are asked for work"), v84 the node's OAuth server for MCP clients
+  see WHAT AN AGENT CAN SEE), v86 the tasks agents make (`agent_todos`, never rows of
+  `tasks`), v85 a to-do handed to an agent (`tasks.handoff`, JSON) — see for both
+  "The to-do list is where agents are asked for work", v84 the node's OAuth server for MCP clients
   (`oauth_clients` — a pre-registered confidential client per connection:
   its secret's SHA-256, its kind chatgpt|claude|local|other, which fixes
   its redirect addresses (core `oauth.rs::redirect_allowed`, exact
@@ -935,12 +936,13 @@ docs/agent-surface.md; keep all of them true when a mode changes.
 
 | | the owner | a key with tasks access | an agent's key |
 |---|---|---|---|
-| MCP `tasks` modes | list, get, add, done, give, take_back | list, get; with write add, done | list, get, start, done, not_done |
-| sees | everything | whether an agent has a to-do, never which | only what the owner gave it |
-| CLI | `task add/list/show/give/take-back/done/reopen`, each with `--json` | | |
-| HTTP | `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`, `/take-back`, `/complete`, `/uncomplete` (hand-over routes: owner only) | `/v1/tasks` | |
+| MCP `tasks` modes | list, get, add, done, give, take_back | list, get; with write add, done | list, get, add, start, done, not_done |
+| sees | everything | whether an agent has a to-do, never which | what the owner gave it, and tasks agents made that it made or was given |
+| CLI | `task add/list/show/give/take-back/dismiss/done/reopen`, each with `--json` | | |
+| HTTP | `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`, `/take-back`, `/dismiss`, `/complete`, `/uncomplete` (hand-over routes, and any on an `ao_` id: owner only) | `/v1/tasks` | |
 
-Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`;
+Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`, bar core
+`uncomplete_task`, which marks a reopened one let go of;
 `mcp_tasks.rs` the tool; `assets/handoff.js` the rows, tabs and dialog):
 - THREE PARTS, by whose turn it is: Mine, With agents, Agents' own. One row
   per request: agents' talk about a to-do shows inside its row (`steps`), a
@@ -950,16 +952,19 @@ Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`;
 - A RUN THAT ENDED IS NOT WORK DONE. Every brief ends by asking for DONE or
   NOT DONE; NOT DONE returns the to-do. `done.decides` says whose word closes
   it: `agent` (shown as "says it's done", never "checked"), `file`, `me`.
+  An answer that begins with neither closes nothing: the owner looks.
+- The owner's tick ends it: an agent still at it is stopped (`ticked`). What
+  Ask chose counts only for the hand-over it was asked for (`turn`); come
+  too late, it is stopped.
 - ONE NODE CLOSES IT, the one it was given on, on its runner's tick
   (`settle`). The memory it leaves names the agent and carries agent trust
   unless the owner confirmed it. What the owner reopens stays open.
 - The agent's rules, approvals and daily limit apply as to any task. `give`
-  over MCP is tainted: it ALWAYS waits for the owner's OK, never goes to Ask
+  over MCP is tainted and held (`hand_over_held`): it ALWAYS waits for the
+  owner's OK, the taint rule off or not, never goes to Ask
   or a connected app, and doesn't change the dialog's default.
 - A CONNECTED APP can be given a to-do though Hearthloom never runs it: it
   waits until the app calls `tasks`. Never a private one, never a file check.
-- Agents can't add to-dos or give each other work yet. When they can, it is
-  capped and lands in Agents' own.
 - WORK A CONNECTION PROPOSES (`propose_memory`, kind `assignment`) ALWAYS
   WAITS in quarantine, whatever the policy of the agent it names, and the
   answer never says whether there is such an agent. A yes can't save it as a
@@ -968,6 +973,35 @@ Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`;
   out (`openGive` with a `make()`: the to-do is made only when the owner
   presses Give). Accepting a memory says "Saves a memory. Nothing will run.";
   `reads_like_work` only decides whether its card offers the dialog too.
+
+TASKS AGENTS MAKE (v86; `agents/own_tasks.rs` is the only writer; core
+`store/own_tasks.rs` the table `agent_todos` and the caps). MCP `tasks`
+mode `add` with an agent's key; ids start `ao_`:
+- A TABLE OF ITS OWN: everything that reads `tasks` (keys with a grant,
+  friends' shares, nodes not upgraded yet) shows it as the owner's list.
+  Never put an agent's row in `tasks`; only `owner_takes` does, on the
+  owner's click.
+- They show in Agents' own alone and raise no badge, notification or
+  question of their own (an approval still waits in "Needs your decision").
+  What agents finished is ONE LINE PER AGENT in "Since you last looked"
+  (`own_finished`; its `jobs` are left out of the digest's list).
+- FOR ITSELF: a note; it never starts a run. FOR `owner`: a proposal, theirs
+  only when taken. FOR ANOTHER AGENT: a real agent task through
+  `dispatch_held`, and only if the maker's talk list names the other and the
+  other's clearance holds what the words carry (`may_go`, asked again by
+  `may_still_go` right before the run). Tainted from the start, so it waits
+  for the owner by default; from a connected app it ALWAYS waits, the taint
+  switch off or not. Never to Ask, never to a connected app, never from a
+  run born of the vault.
+- THE WORDS ARE NEVER THE OWNER'S. They stay out of `request` (which titles
+  the report), reach a model only fenced (`words_for_model`), and `list`
+  leaves them out; opening one taints the reader.
+- CAPS, in the transaction that makes one: `OPEN_TODOS` open and
+  `TODOS_A_DAY` in 24 hours per maker, `TODO_DEPTH` deep. A refusal names
+  the cap it met.
+- Its maker, the agent it is for, or the owner ends it, no one else. The
+  maker may withdraw one that hasn't begun, and learns how it ended, never
+  what was said.
 
 ## Materialized vs virtualized sources (architectural direction)
 
@@ -3203,7 +3237,7 @@ the design log 2026-07-14.
   `grants` column that fails to parse reads as deny-all, never as an
   unscoped key. `key_requests` holds a minted secret for ONE collection
   and erases it.
-- **WHAT AN AGENT CAN SEE IS ONE TABLE (v86, core `store/sees.rs`, daemon
+- **WHAT AN AGENT CAN SEE IS ONE TABLE (v87, core `store/sees.rs`, daemon
   `agents/looks.rs` + `agents/jobs.rs`).** `SEEN_KINDS` lists every kind of
   data an agent or connected app can be given: memories and health (decided
   by the clearance), notes, tasks and goals, agents and their jobs (off /

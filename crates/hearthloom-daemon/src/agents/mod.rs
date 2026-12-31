@@ -50,6 +50,9 @@ pub mod openclaw;
 #[cfg(test)]
 mod order_tests;
 pub mod orders;
+pub mod own_tasks;
+#[cfg(test)]
+mod own_tasks_tests;
 pub mod procedure;
 #[cfg(test)]
 mod recipe_tests;
@@ -1668,7 +1671,20 @@ pub(crate) fn hand_over(
     task: &AgentTaskRow,
     sensitive: bool,
 ) -> Result<Value> {
-    dispatch(state, actor, agent, task, sensitive)?;
+    hand_over_held(state, actor, agent, task, sensitive, None)
+}
+
+/// `hand_over`, where `hold` (why, if anything) makes it wait for the owner's
+/// OK whatever the agent's rules and the taint rule would let start.
+pub(crate) fn hand_over_held(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    sensitive: bool,
+    hold: Option<&str>,
+) -> Result<Value> {
+    dispatch_held(state, actor, agent, task, sensitive, hold)?;
     let task = state
         .store
         .agent_task(&task.id)?
@@ -1805,6 +1821,17 @@ pub(crate) fn dispatch(
     task: &AgentTaskRow,
     sensitive: bool,
 ) -> Result<()> {
+    dispatch_held(state, actor, agent, task, sensitive, None)
+}
+
+fn dispatch_held(
+    state: &AppState,
+    actor: &Actor,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    sensitive: bool,
+    hold: Option<&str>,
+) -> Result<()> {
     let request = task.request.as_str();
     let tainted = task.tainted.as_deref();
     // A STOPPED AGENT IS HANDED NOTHING (v80, supervision.rs) — before any
@@ -1858,6 +1885,9 @@ pub(crate) fn dispatch(
             "the daily limit of {} agent tasks is reached",
             policy.tasks_per_day
         ));
+    }
+    if let (Decision::Auto, Some(why)) = (&decision, hold) {
+        decision = Decision::Ask(why.to_string());
     }
     let summary = format!(
         "{} → {}",
@@ -2640,6 +2670,8 @@ fn record_outcome(
     let title = match &order {
         // a standing order's failure is escalated (orders.rs), once a day
         Some(_) if !ok => None,
+        // agents' work for each other is on the Desk, a line per agent
+        None if own_tasks::asked_by(task).is_some() => None,
         Some(o) => Some(format!(
             "{} ran the standing order \"{}\"",
             agent.name,
@@ -2742,6 +2774,16 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     } else {
         None
     };
+    // work another agent asked for goes only while both may still have it
+    if let Err(why) = own_tasks::may_still_go(&state, &agent, &task) {
+        let why = format!("{} can't be given this now: {why}", agent.name);
+        let _ =
+            state
+                .store
+                .set_agent_task_status(&actor, &task.id, "refused", None, Some(&why), None);
+        crate::bus::touch(&state, "operational.changed");
+        return;
+    }
     // THE FLOW CHECK AT DISPATCH: what the brief carries, read again, must
     // pass the agent's clearance as it is NOW — every start, a restart too
     let task = clearance::brief_at_dispatch(&state, &agent, &task);
@@ -2977,6 +3019,7 @@ pub fn report(state: &AppState, task_id: &str, ok: bool, text: &str) -> Result<A
     }
     chain::catch_up(state);
     handoff::settle(state);
+    own_tasks::settle(state);
     Ok(task)
 }
 
@@ -3048,6 +3091,7 @@ fn runner_turn(state: &AppState, announced: &mut std::time::Instant) {
     chain::catch_up(state);
     // a to-do of the owner's an agent finished is closed on the Desk
     handoff::settle(state);
+    own_tasks::settle(state);
     // standing orders: fire what is due here, escalate what waits
     // (off the runtime, at most every 20 seconds, one at a time)
     orders::tick_soon(state);
@@ -3459,7 +3503,7 @@ pub fn keep_after_refusal(state: &AppState, agent: &AgentRow, move_id: &str) -> 
 }
 
 /// The clearance, charter, stop and what it may see beside its memory
-/// (`sees`, v86) a move carries: as stored here, each with its own stamp
+/// (`sees`, v87) a move carries: as stored here, each with its own stamp
 /// (`clearance_at`, `charter_at`, `stop_at`, `sees_at`), so the
 /// receiver settles them by the same last-writer-wins as the agents leg — a
 /// change the owner makes after the move, on either node, still wins
@@ -3588,7 +3632,7 @@ fn install(state: &AppState, bundle: &Value, agent: AgentRow) -> Result<AgentRow
             .store
             .agent_charter_adopt(&actor, &agent.id, &raw, &at)?;
     }
-    // what it may see beside its memory (v86): one an older node's bundle
+    // what it may see beside its memory (v87): one an older node's bundle
     // doesn't carry stays undecided, so off
     if let Some((raw, at)) = carried(bundle, "sees") {
         state.store.agent_sees_adopt(&actor, &agent.id, &raw, &at)?;

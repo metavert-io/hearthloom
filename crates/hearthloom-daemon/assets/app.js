@@ -3631,6 +3631,7 @@ function paintVault(status) {
   if (flipped) askVaultChanged().catch(() => {});
   if (flipped && status.locked) {
     document.querySelectorAll(".note-overlay").forEach((el) => { el.hidden = true; });
+    document.querySelectorAll(".give-card").forEach((el) => { el.parentElement.remove(); });
     if (!confirmOverlay.hidden) confirmOverlay.querySelector("#confirm-cancel").click();
   }
   if (status.locked) {

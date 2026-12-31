@@ -75,15 +75,30 @@ export function decisions(digest, checks, limit = 3) {
     }).join("")}</ul>`;
 }
 
+// Work that can't go on by itself, and stopped agents: one line, only when there is something.
+export function stuckLine(digest) {
+  const n = Number(digest.counts?.stuck || 0), stopped = digest.stopped || [];
+  const parts = [n ? `${n} piece${n === 1 ? "" : "s"} of agent work stuck` : "",
+    stopped.length ? `${esc(preview(stopped.join(", "), 60))} stopped` : ""].filter(Boolean);
+  return parts.length ? `<p class="stuck-line"><a class="section-link" href="#/desk/updates"><span class="${
+    n ? "state-bad" : "meta"}">${parts.join(" · ")}</span></a></p>` : "";
+}
+
 const HOW = { said: "says it's done", checked: "finished, checked", you: "finished, you confirmed" };
 
-// `finished`: to-dos agents closed (handoff.js), each once, in place of its run.
-export function changed(digest, finished = [], limit = 3) {
+/// What one agent finished of agents' own tasks: one line, however many.
+export const ownFinished = (l) => [l.done ? `finished ${l.done}` : "", l.not_done ? `couldn't finish ${l.not_done}` : ""]
+  .filter(Boolean).join(", ");
+
+// `finished`: to-dos agents closed (handoff.js), each once, in place of its run. `lines`: agents' own
+// tasks, a line per agent in place of their runs.
+export function changed(digest, finished = [], lines = [], limit = 3) {
   const closed = finished.filter((f) => !digest.since || f.at > digest.since);
-  const jobs = new Set(closed.map((f) => f.job).filter(Boolean));
+  const ownJobs = lines.flatMap((l) => l.jobs);
+  const jobs = new Set([...closed.map((f) => f.job).filter(Boolean), ...ownJobs]);
   const items = [...closed.map((f) => ({ ...f, kind: "todo" })),
-    ...(digest.moved || []).filter((i) => !jobs.has(i.task))].slice(0, limit);
-  const total = Number(digest.counts?.moved || 0) + closed.filter((f) => !f.job).length;
+    ...(digest.moved || []).filter((i) => !jobs.has(i.task)), ...lines.map((l) => ({ ...l, kind: "own" }))].slice(0, limit);
+  const total = Math.max(0, Number(digest.counts?.moved || 0) - ownJobs.length) + lines.length + closed.filter((f) => !f.job).length;
   const row = (i) => i.kind === "thread"
     ? ["Thread settled", "", i.summary?.title || (i.between || []).join(" and ")]
     : [i.agent, i.status === "failed" ? "couldn't finish" : "finished", i.report?.title || i.request];
@@ -93,8 +108,13 @@ export function changed(digest, finished = [], limit = 3) {
       if (i.kind === "todo") {
         return `<li class="closed-row"><a class="update-row" href="${i.job && i.agent_id
           ? `#/agents/${esc(encodeURIComponent(i.agent_id))}/results` : "#/desk/tasks"}"><span class="meta">${esc(preview(i.agent, 40))}
-          <span class="state-ok">${HOW[i.how] || "finished"}</span></span><span>${esc(preview(i.description, 120))}</span></a>
+          <span class="state-ok">${HOW[i.how] || "finished"}</span></span><span>${esc(preview(i.description, 120))}${
+          i.result ? ` <span class="meta">${esc(preview(i.result, 160))}</span>` : ""}</span></a>
           <button class="btn btn-quiet" data-reopen="${esc(i.id)}" aria-label="Reopen: ${esc(preview(i.description, 80))}">Reopen</button></li>`;
+      }
+      if (i.kind === "own") {
+        return `<li><a class="update-row" href="#/agents/${esc(encodeURIComponent(i.agent_id))}"><span class="meta">${
+          esc(preview(i.agent, 40))}</span><span>Agents' own tasks: ${esc(ownFinished(i))}</span></a></li>`;
       }
       const [who, state, text] = row(i);
       return `<li><a class="update-row" href="${esc(i.link?.startsWith("#/agents")

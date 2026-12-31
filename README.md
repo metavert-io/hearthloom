@@ -714,7 +714,9 @@ own can't be written to by an agent, silently phoned home, or shut off.
   `traverse`, `recall`, `propose_memory` — plus, for an agent's own key
   only, the fixed coordination set (`inbox`, `send`, `board`), and `tasks`,
   your to-do list and the work you handed to agents, showing each caller
-  only what it may see
+  only what it may see (an agent may leave itself a note of what is left, ask
+  another agent, or propose something to you; none of it joins your list
+  unless you take it)
   ([docs/agent-surface.md](docs/agent-surface.md)). Every tool
   says whether it only reads (MCP annotations: the four readers are
   read-only, the writers aren't, none is destructive or reaches outside

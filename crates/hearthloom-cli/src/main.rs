@@ -384,8 +384,9 @@ enum AuthCmd {
 enum TaskCmd {
     /// Add a task — #tags and @[mentions] work like the Desk.
     Add { description: Vec<String> },
-    /// The to-do list by whose turn it is: yours, with your agents, and what
-    /// agents are settling between themselves. A flag shows one part.
+    /// The to-do list by whose turn it is: yours, with your agents, and
+    /// agents' own (tasks they made, and what they are settling between
+    /// themselves). A flag shows one part.
     List {
         /// Only what is yours to do.
         #[arg(long, conflicts_with_all = ["with_agents", "agents_own"])]
@@ -393,7 +394,8 @@ enum TaskCmd {
         /// Only what an agent has, and how it stands.
         #[arg(long, conflicts_with = "agents_own")]
         with_agents: bool,
-        /// Only what agents are settling between themselves.
+        /// Only agents' own: the tasks they made for themselves, each other
+        /// or to propose to you, and what they are settling.
         #[arg(long)]
         agents_own: bool,
     },
@@ -403,8 +405,11 @@ enum TaskCmd {
     Done { id: String },
     /// Put a finished task back on your list.
     Reopen { id: String },
-    /// Take a task back from an agent; a run under way is stopped.
+    /// Take a task back from an agent; a run under way is stopped. One an
+    /// agent made becomes yours, on your list.
     TakeBack { id: String },
+    /// Dismiss a task an agent made; a run under way on it is stopped.
+    Dismiss { id: String },
     /// Give a task to one of your agents, or let AI choose the agent. With neither
     /// --to nor --ask it goes where the last one went. The agent's own rules
     /// apply, so it may wait for your OK.
@@ -2565,6 +2570,10 @@ async fn main() -> Result<()> {
             TaskCmd::TakeBack { id } => {
                 let client = Client::with_url(home, url.clone())?;
                 ops::task_move(&client, &id, "take-back", "yours again", as_json).await?;
+            }
+            TaskCmd::Dismiss { id } => {
+                let client = Client::with_url(home, url.clone())?;
+                ops::task_move(&client, &id, "dismiss", "dismissed", as_json).await?;
             }
             TaskCmd::Give {
                 id,
