@@ -1,3 +1,4 @@
+import { loadError } from "/assets/supervision.js";
 // network.js — the Network page (☰ → Network): connections to other
 // brains and what this record shares with each. Two directions on one
 // page: brains I can ask (outbound, their grant — with an abbreviated
@@ -58,7 +59,8 @@ function effSummary(eff) {
 /* ————— brains I can ask (outbound) ————— */
 
 async function paintFriends(host) {
-  const data = await api("/v1/friends").catch(() => ({ friends: [] }));
+  const data = await api("/v1/friends").catch(() => null);
+  if (!data) { loadError(host, "friends", () => paintFriends(host)); return; }
   const rows = (data.friends || []).map((f) => `
     <div class="card" data-friend="${esc(f.name)}">
       <div class="task-row" style="align-items:baseline">
@@ -150,15 +152,14 @@ async function paintFriends(host) {
 /* ————— my calling card ————— */
 
 async function paintMyCard(host) {
-  // one shared editor (app.js) — the same card lives on Settings
-  host.innerHTML = `<div class="card"><div id="net-mycard-inner"></div></div>`;
-  window.mountProfileCard?.(host.querySelector("#net-mycard-inner"));
+  host.innerHTML = `<a class="section-link" href="#/settings/profile">Edit your profile & identities</a>`;
 }
 
 /* ————— the default sharing template ————— */
 
 async function paintDefault(host, onChange) {
-  const tpl = await api("/v1/grants/default").catch(() => ({}));
+  const tpl = await api("/v1/grants/default").catch(() => null);
+  if (!tpl) { loadError(host, "sharing defaults", () => paintDefault(host, onChange)); return; }
   const eff = resolveEff(tpl, {});
   host.innerHTML = `
     <div class="card" style="border-color:var(--line)">
@@ -219,10 +220,11 @@ function triLabel(v, inherited) {
 
 async function paintGrants(host) {
   const [data, tpl, allShares] = await Promise.all([
-    api("/v1/grants").catch(() => ({ grants: [] })),
-    api("/v1/grants/default").catch(() => ({})),
-    api("/v1/sharing").catch(() => ({ shares: [] })),
+    api("/v1/grants").catch(() => null),
+    api("/v1/grants/default").catch(() => null),
+    api("/v1/sharing").catch(() => null),
   ]);
+  if (!data || !tpl || !allShares) { loadError(host, "sharing grants", () => paintGrants(host)); return; }
   const grants = (data.grants || []).filter((g) => g.friend !== "__default__");
   const rows = grants.map((g) => {
     const over = g.sharing || {};
@@ -464,7 +466,7 @@ function groupEff(sharing) {
 
 async function paintGroups(host) {
   const data = await api("/v1/groups").catch(() => null);
-  if (!data) { host.innerHTML = `<p class="meta">groups are unavailable right now.</p>`; return; }
+  if (!data) { loadError(host, "sharing groups", () => paintGroups(host)); return; }
   const groups = data.groups || [];
   const connections = data.connections || [];
   const repaint = () => paintGroups(host);
@@ -600,7 +602,8 @@ function paintGroupPanel(panel, group, connections, act, repaint) {
 }
 
 async function paintAccesses(host) {
-  const data = await api("/v1/network/accesses").catch(() => ({ accesses: [] }));
+  const data = await api("/v1/network/accesses").catch(() => null);
+  if (!data) { loadError(host, "access ledger", () => paintAccesses(host)); return; }
   const rows = (data.accesses || []).slice(0, 20).map((a) => `
     <div class="meta" style="padding:2px 0">${esc(a.ts.slice(0, 16).replace("T", " "))} —
       <b>${esc(a.payload?.friend || "?")}</b> ${esc(a.payload?.op || a.payload?.surface || "")}
@@ -617,18 +620,18 @@ export async function mount(view, helpers) {
     <p class="subhead">Connections are consent-governed in both directions: a default you
       set once, per-friend overrides when someone's different, and per-item shares that
       punch through. Every access is on the record — literally.</p>
-    <div class="section-title">brains I can ask</div>
+    <h2 class="section-title">brains I can ask</h2>
     <div id="net-friends"><div class="loading">…</div></div>
-    <div class="section-title" style="margin-top:var(--s5)">my calling card</div>
+    <h2 class="section-title" style="margin-top:var(--s5)">my calling card</h2>
     <div id="net-mycard"><div class="loading">…</div></div>
-    <div class="section-title" style="margin-top:var(--s5)">what I share</div>
+    <h2 class="section-title" style="margin-top:var(--s5)">what I share</h2>
     <div id="net-default"><div class="loading">…</div></div>
     <div id="net-grants"><div class="loading">…</div></div>
-    <div class="section-title" style="margin-top:var(--s5)">groups
-      <span class="meta" style="font-weight:400">— share with several connections at once</span></div>
+    <h2 class="section-title" style="margin-top:var(--s5)">groups
+      <span class="meta" style="font-weight:400">— share with several connections at once</span></h2>
     <div id="net-groups"><div class="loading">…</div></div>
-    <div class="section-title" style="margin-top:var(--s5)">who asked my brain
-      <span class="meta" style="font-weight:400">— the transparency ledger</span></div>
+    <h2 class="section-title" style="margin-top:var(--s5)">who asked my brain
+      <span class="meta" style="font-weight:400">— the transparency ledger</span></h2>
     <div id="net-accesses"><div class="loading">…</div></div>`;
   await paintFriends(view.querySelector("#net-friends"));
   await paintMyCard(view.querySelector("#net-mycard"));

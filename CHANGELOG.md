@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Settings is a searchable directory with focused pages. Background work is grouped by purpose, with running, paused, failed and waiting states separate from its enabled setting.
+- Integrations opens with connected services and items needing attention. Add a connection holds the searchable catalog and all sixteen import sources. Slack, AI providers, phones, calendars, embers and connected apps keep their own editors.
+- Agents’ Access & rules and the rules for all agents open with effective access summaries and closed groups. Unsaved fields survive opening and closing groups.
+- Existing dashboard links keep working. Configuration load failures offer Retry; private configuration views refresh when the vault relocks.
+
 Versioning starts here (2026-07-16). Everything before today shipped as
 `0.1.0` in nine days of continuous deployment; the 0.1.0 section below is
 a coarse retrospective, not a release ledger — the design log

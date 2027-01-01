@@ -1,4 +1,4 @@
-// connections.js — ☰ → Agents → Connected apps: chat apps and agents
+// connections.js — Integrations → Apps using Hearthloom: chat apps and agents
 // (ChatGPT, Claude, Claude Code, Codex, any MCP client) connected to
 // Hearthloom as agents it never runs. Each calls in with its own key, which
 // reaches only Hearthloom's MCP endpoint and reads what its clearance allows
@@ -326,4 +326,29 @@ export function wireConnections(body, { api, apiPost, confirmDanger, reload, lis
       action: "make a new one",
     });
   });
+}
+
+export async function mount(host, helpers) {
+  state.open = false;
+  state.made = null;
+  const { region } = await import("/assets/configuration.js");
+  let list, choices;
+  const reload = async (fetch) => {
+    if (!host.isConnected) return;
+    if (fetch || !list) {
+      const agentData = await helpers.api("/v1/agents");
+      if (!host.isConnected) return;
+      if (agentData.locked) {
+        state.made = null;
+        host.innerHTML = `<p>Unlock the vault to see or change connected apps.</p>`;
+        return;
+      }
+      list = await helpers.api("/v1/agents/connections");
+      choices = agentData.compartment_choices;
+    }
+    if (!host.isConnected) { state.made = null; return; }
+    host.innerHTML = connectionsSection(list, choices);
+    wireConnections(host, { ...helpers, list, reload: (fetch) => region(host, "connected apps", () => reload(fetch)) });
+  };
+  await reload(true);
 }

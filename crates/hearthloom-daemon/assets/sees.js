@@ -1,3 +1,4 @@
+import { loadError } from "/assets/supervision.js";
 // sees.js — what an agent or connected app can see, kind by kind: its label, the one question about
 // kinds it was never given, a switch for each, what it asked for and didn't get, and a look at what it
 // would get now. Every word about a kind comes from the server (core store/sees.rs, the one table), so
@@ -110,7 +111,7 @@ export function wireSees(host, { api, apiPost, confirmDanger, changed, save: tog
         const seen = (await api(`/v1/agents/sees/preview?id=${encodeURIComponent(id)}`)).preview;
         into.innerHTML = seen.refused ? `<p class="meta">Nothing now: ${esc(seen.refused)}</p>`
           : `<p class="meta">The newest of each. It can look up the rest.</p>${seen.kinds.map(previewRow).join("")}`;
-      } catch (err) { into.innerHTML = `<p class="meta">${esc(err.message)}</p>`; }
+      } catch { loadError(into, "access preview", () => look.ontoggle()); }
     };
   });
 }

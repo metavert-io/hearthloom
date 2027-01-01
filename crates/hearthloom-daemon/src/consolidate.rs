@@ -314,9 +314,35 @@ fn automation_due(store: &Store, key: &str) -> bool {
     }
 }
 
+/// Eligibility is a threshold, not a promised start time: the loop runs passes in order.
+pub fn automation_next_eligible(store: &Store, key: &str) -> anyhow::Result<Option<String>> {
+    let (enabled, frequency) = automation_setting(store, key);
+    if !enabled {
+        return Ok(None);
+    }
+    let hours = FREQUENCIES
+        .iter()
+        .find(|(name, _)| *name == frequency)
+        .map(|(_, hours)| *hours)
+        .unwrap_or(0.0);
+    Ok(store
+        .consolidation_state(&format!("settings.{key}.last_run"))?
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+        .map(|last| (last + chrono::Duration::seconds((hours * 3600.0) as i64)).to_rfc3339()))
+}
+
+/// Keep only the outcome's time here; error text can contain private record content.
+pub fn automation_failed(store: &Store, key: &str) {
+    let _ = store.set_consolidation_state(
+        &format!("settings.{key}.last_failed_at"),
+        &hearthloom_core::time::now_utc(),
+    );
+}
+
 /// Stamp `last_ran_at` — the DISPLAY timestamp shown on the Settings page,
 /// updated by BOTH scheduled and manual runs.
 fn stamp_last_ran(store: &Store, key: &str) {
+    let _ = store.set_consolidation_state(&format!("settings.{key}.last_failed_at"), "");
     let _ = store.set_consolidation_state(
         &format!("settings.{key}.last_ran_at"),
         &hearthloom_core::time::now_utc(),
@@ -357,6 +383,14 @@ fn due_claim(state: &AppState, key: &str) -> Option<crate::AutomationGuard> {
 /// (a manual run is an explicit exception) and stamps only `last_ran_at`.
 /// The caller holds the single-flight guard for the task's lifetime.
 pub async fn run_automation(state: &AppState, key: &str, actor: &Actor) -> anyhow::Result<Value> {
+    let result = run_automation_inner(state, key, actor).await;
+    if result.is_err() && AUTOMATIONS.iter().any(|a| a.key == key) {
+        automation_failed(&state.store, key);
+    }
+    result
+}
+
+async fn run_automation_inner(state: &AppState, key: &str, actor: &Actor) -> anyhow::Result<Value> {
     let auto = AUTOMATIONS
         .iter()
         .find(|a| a.key == key)
@@ -608,6 +642,7 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                     written
                 }
                 Err(err) => {
+                    automation_failed(&state.store, "daily_digest");
                     tracing::warn!("semantic summary failed: {err}");
                     false
                 }
@@ -663,6 +698,7 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                 n
             }
             Err(err) => {
+                automation_failed(&state.store, "chapters");
                 tracing::warn!("chapter headings failed: {err:#}");
                 0
             }
@@ -715,6 +751,7 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                     n
                 }
                 Err(err) => {
+                    automation_failed(&state.store, "opportunity_scan");
                     tracing::warn!("opportunity scan failed: {err:#}");
                     0
                 }
@@ -779,6 +816,7 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                     n
                 }
                 Err(err) => {
+                    automation_failed(&state.store, "semantic_pairs");
                     tracing::warn!("semantic pair refresh failed: {err:#}");
                     0
                 }
@@ -806,6 +844,7 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                     days
                 }
                 Err(err) => {
+                    automation_failed(&state.store, "health_day_finalize");
                     tracing::warn!("health day finalize failed: {err:#}");
                     0
                 }
@@ -833,6 +872,7 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                     m + s
                 }
                 Err(err) => {
+                    automation_failed(&state.store, "photos_day_finalize");
                     tracing::warn!("photo day finalize failed: {err:#}");
                     0
                 }
@@ -862,7 +902,10 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                     tracing::info!("trip reconcile: {days} day(s), {minted} minted, {absorbed} phone trips absorbed");
                 }
             }
-            Err(e) => tracing::warn!("trip reconcile failed: {e:#}"),
+            Err(e) => {
+                automation_failed(&state.store, "trips_finalize");
+                tracing::warn!("trip reconcile failed: {e:#}");
+            }
         }
     }
     clock.lap("trips_finalize");
@@ -890,6 +933,7 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                     days
                 }
                 Err(err) => {
+                    automation_failed(&state.store, "visits_finalize");
                     tracing::warn!("visit finalize failed: {err:#}");
                     0
                 }
@@ -939,7 +983,10 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                 }
                 automation_ran(&state.store, "gmail_pull");
             }
-            Err(err) => tracing::warn!("gmail pull failed: {err:#}"),
+            Err(err) => {
+                automation_failed(&state.store, "gmail_pull");
+                tracing::warn!("gmail pull failed: {err:#}");
+            }
         }
     }
     clock.lap("gmail_pull");
@@ -951,7 +998,10 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
         if let Some(_g) = due_claim(state, "ember_removals") {
             match crate::registry_client::check_installed_removals(state).await {
                 Ok(_) => automation_ran(&state.store, "ember_removals"),
-                Err(err) => tracing::warn!("ember removals check failed: {err:#}"),
+                Err(err) => {
+                    automation_failed(&state.store, "ember_removals");
+                    tracing::warn!("ember removals check failed: {err:#}");
+                }
             }
         }
     }
@@ -1067,6 +1117,7 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                     n
                 }
                 Err(err) => {
+                    automation_failed(&state.store, "relationship_briefs");
                     tracing::warn!("relationship briefs failed: {err:#}");
                     0
                 }
@@ -1097,6 +1148,7 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                 n
             }
             Err(err) => {
+                automation_failed(&state.store, "lint");
                 tracing::warn!("record lint failed: {err:#}");
                 0
             }
@@ -1114,6 +1166,7 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                 written
             }
             Err(err) => {
+                automation_failed(&state.store, "weekly_review");
                 tracing::warn!("weekly review failed: {err:#}");
                 false
             }
@@ -1151,6 +1204,7 @@ pub async fn consolidate(state: &AppState) -> anyhow::Result<Value> {
                 n
             }
             Err(err) => {
+                automation_failed(&state.store, "topic_pages");
                 tracing::warn!("topic pages failed: {err:#}");
                 0
             }
@@ -3881,6 +3935,52 @@ mod tests {
             );
         }
         assert!(state.store.episode(&poison).unwrap().is_some());
+    }
+
+    #[test]
+    fn test_automation_display_outcomes_and_eligibility_do_not_move_schedule() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(
+            automation_next_eligible(&store, "daily_digest").unwrap(),
+            None
+        );
+        store
+            .set_consolidation_state("settings.daily_digest.last_run", "2026-12-01T00:00:00Z")
+            .unwrap();
+        assert_eq!(
+            automation_next_eligible(&store, "daily_digest")
+                .unwrap()
+                .as_deref(),
+            Some("2026-12-01T22:00:00+00:00")
+        );
+        automation_failed(&store, "daily_digest");
+        assert!(!store
+            .consolidation_state("settings.daily_digest.last_failed_at")
+            .unwrap()
+            .unwrap()
+            .is_empty());
+        stamp_last_ran(&store, "daily_digest");
+        assert_eq!(
+            store
+                .consolidation_state("settings.daily_digest.last_failed_at")
+                .unwrap()
+                .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            store
+                .consolidation_state("settings.daily_digest.last_run")
+                .unwrap()
+                .as_deref(),
+            Some("2026-12-01T00:00:00Z")
+        );
+        store
+            .set_consolidation_state("settings.daily_digest.enabled", "false")
+            .unwrap();
+        assert_eq!(
+            automation_next_eligible(&store, "daily_digest").unwrap(),
+            None
+        );
     }
 
     /// The idle refresh leaves out a checkout one of this node's agents

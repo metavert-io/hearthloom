@@ -1748,8 +1748,17 @@ and `/brain`, with the `friend` scope.
   list APIs (`offset`), links every waiting board, and includes every pending
   owner check. Approval privacy filtering precedes pagination and counting. Agent routes have
   Work, Results, Access & rules and Setup, with separate routes for schedules,
-  messages, runs, recipes/tools, connected apps, global rules and adding an
-  agent. `supervision.js` shares summary rendering; `dialogs.js` manages focus. Other views: Notes, Memories (the workbench with the Dial
+  messages, runs, recipes/tools, global rules and adding an
+  agent. Connected apps now live at `#/integrations/apps` (the Agents link
+  and former route still lead there). Access & rules uses five closed
+  subject groups with saved effective values and draft indicators.
+  Settings is a searchable directory leading to focused subject routes;
+  Integrations lists connected items before its searchable Add a connection
+  catalog. Background passes have purpose groups and separate enabled,
+  readiness, outcome and next-eligibility fields; no scheduler or schema
+  behavior changes. `configuration.js` shares routing/disclosures; profile,
+  privacy, background work, connections and imports have separate modules.
+  See `docs/ux-settings-integrations.md` for every destination. `supervision.js` shares summary rendering; `dialogs.js` manages focus. Other views: Notes, Memories (the workbench with the Dial
   timeline), Relationships, Day, Search, Tend, Privacy, Integrations,
   Settings, Ask, and a Visualize group (Loom, Orrery, Constellation and
   Galaxy, Atlas, Pulse, Biography, Ribbons). New asset files must be

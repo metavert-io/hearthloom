@@ -11,7 +11,7 @@ approving something, is still done in Hearthloom: every message has a link.
 ## Set it up
 
 You need a Slack workspace where you may install apps. Do this on the node
-that is always on. Open **☰ → Integrations → Slack**, with your vault
+that is always on. Open **☰ → Integrations → Slack** (or **Add a connection → Slack** the first time), with your vault
 unlocked, and press **Set up**.
 
 **1. Make the app**

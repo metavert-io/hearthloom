@@ -348,7 +348,7 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   calendar venues, scan captures; UNIQUE(source, source_ref) = per-source
   idempotency only), clustered per closed day by the `visits_finalize`
   pass (daemon visits.rs: ~100 m grown by accuracy, ≤20 min gap; a lone
-  photo is NOT a visit — dwell or ≥3 obs over ≥20 min, AND at least one non-calendar observation unless the owner's synced `visits.calendar_alone` is on (default off since 0.5.71; Integrations → Pair a device; the `visit_rule` envelope rides the operational mirror BOTH ways, LWW by its stamp, a tie goes to off). Calendar-only visits the setting counts mint as `visit:<day>:c<n>`, so a node's setting never moves a sensed `visit:<day>:<n>` ref; visits the pre-0.5.71 rule minted from a calendar entry alone are withdrawn once on every node (`withdraw_calendar_only`: superseded by the id of `visit:<day>#calendar-only`, begun by the first pass run with the setting off — a start that syncs; episodes-rowid watermark). Switching changes later days only) into `visit`
+  photo is NOT a visit — dwell or ≥3 obs over ≥20 min, AND at least one non-calendar observation unless the owner's synced `visits.calendar_alone` is on (default off since 0.5.71; Integrations → Phone & tablet; the `visit_rule` envelope rides the operational mirror BOTH ways, LWW by its stamp, a tie goes to off). Calendar-only visits the setting counts mint as `visit:<day>:c<n>`, so a node's setting never moves a sensed `visit:<day>:<n>` ref; visits the pre-0.5.71 rule minted from a calendar entry alone are withdrawn once on every node (`withdraw_calendar_only`: superseded by the id of `visit:<day>#calendar-only`, begun by the first pass run with the setting off — a start that syncs; episodes-rowid watermark). Switching changes later days only) into `visit`
   episodes citing every contributing source — cross-source dedup happens
   at CLUSTER time, never by trusting client keys; `visit_day` is the
   minted ledger (photo_day precedent, superset guard, `visit:<day>:<idx>#r<n>`
@@ -766,6 +766,29 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 - `scripts/install.sh` — binary + launchd agent install
 
 ## Dashboard (http://127.0.0.1:43278)
+
+Settings (`#/settings`) is a eleven-category searchable directory, including
+Integrations names and everyday synonyms. Focused editors live under
+`#/settings/`: profile, privacy (directory), vault, keys, ownership,
+diagnostics, appearance, background, devices, sharing, costs, system,
+health, updates and setup. AI redirects to `#/integrations/ai`, its one
+editor. Integrations keeps its menu position; its default is connected
+items, attention first, eight per page. `#/integrations/add` is the
+catalog; `imports/<source>` opens one of all sixteen imports. Connected
+apps live at `#/integrations/apps`; `#/agents/connections` redirects there.
+Legacy root links and former card anchors remain accepted. See
+`docs/ux-settings-integrations.md` for the full control and link inventory.
+`configuration.js` shares route parsing, focus, directory and disclosure
+helpers. `settings-profile.js`, `settings-privacy.js`,
+`settings-background.js`, `integrations-index.js`, `integration-imports.js`
+and `agent-access.js` split the views without a build step. Access groups
+retain their input nodes and mark unsaved changes. Never replace those
+nodes just because a group closes or a different group saves. A vault
+relock refreshes these configuration routes before private data remains
+visible. Automation display fields use existing consolidation state:
+`last_failed_at` stores only time, not possibly private error text;
+`next_eligible_at` is a threshold, not a promised start time. Manual runs
+still never move the scheduled run anchor.
 
 "Embers at night" design system (native CSS tokens in app.css, dual theme
 with contrast parity, serif display + mono data, no webfonts). Nav order

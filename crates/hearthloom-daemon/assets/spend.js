@@ -1,3 +1,4 @@
+import { loadError } from "/assets/supervision.js";
 // spend.js — ☰ → Spend: what the thinking costs. Every AI model call
 // Hearthloom makes lands in the usage ledger (llm_usage, v50); this page
 // prices it and breaks it down — headline figures, spend per day stacked
@@ -331,7 +332,7 @@ function grid(d) {
     return `<td class="spend-cell" style="background:color-mix(in srgb, var(--chart-heat) ${pct}%, transparent)">${esc(usd(v))}</td>`;
   };
   return `
-    <div class="section-title">where each model's money goes</div>
+    <h2 class="section-title">where each model's money goes</h2>
     <div class="spend-scroll"><table class="spend-table spend-gridtable">
       <thead><tr><th>model</th>${purposes.map((p) => `<th>${esc(dimLabel("purpose", p.key))}</th>`).join("")}<th>total</th></tr></thead>
       <tbody>${models.map((m) => `<tr><td>${esc(m.key)}</td>
@@ -347,7 +348,7 @@ function tiers(d) {
   const total = rows.reduce((a, r) => a + r.cost, 0) || 1;
   if (!rows.length) return "";
   return `
-    <div class="section-title">by tier</div>
+    <h2 class="section-title">by tier</h2>
     <table class="spend-table"><thead><tr><th>tier</th><th>calls</th><th>tokens in</th>
       <th>tokens out</th><th>cost</th><th>share</th></tr></thead>
       <tbody>${rows.map((r) => `<tr><td>${esc(r.key)}</td><td>${r.calls.toLocaleString()}</td>
@@ -375,7 +376,7 @@ function asks(d) {
   const bar = (n, label, show = true) => `<div class="spend-bin" title="${n} question${n === 1 ? "" : "s"} · from ${esc(label)}">
       <i style="height:${Math.max(n ? 3 : 0, Math.round((n / peak) * 64))}px"></i><span>${show ? esc(label) : "&nbsp;"}</span></div>`;
   return `
-    <div class="section-title">what a question costs</div>
+    <h2 class="section-title">what a question costs</h2>
     <div class="spend-two">
       <div>
         <p class="meta">${a.count} question${a.count === 1 ? "" : "s"} in this window — how many fell in each cost band
@@ -415,8 +416,8 @@ function report(d) {
     : c.key === "purpose" ? dimLabel("purpose", r.purpose)
     : c.num ? (c.key === "calls" || c.key === "errors" ? r[c.key].toLocaleString() : tok(r[c.key])) : r[c.key];
   return `
-    <div class="section-title">the report
-      <button class="btn spend-csv" id="spend-csv">download CSV</button></div>
+    <h2 class="section-title">the report
+      <button class="btn spend-csv" id="spend-csv">download CSV</button></h2>
     <div class="spend-scroll"><table class="spend-table spend-report">
       <thead><tr>${REPORT_COLS.map((c) => `<th data-col="${c.key}" class="${c.num ? "num" : ""}"
         aria-sort="${col === c.key ? (dir > 0 ? "ascending" : "descending") : "none"}">${esc(c.label)}${
@@ -460,6 +461,7 @@ async function load(view) {
     data = await api(`/v1/llm/spend?${params}`);
   } catch (err) {
     const locked = String(err.message || "").includes("vault locked");
+    if (!locked) { loadError(body, "costs", () => load(view)); return; }
     view.querySelector("#spend-controls").innerHTML = "";
     body.innerHTML = `<div class="card">${locked
       ? `<b>🔒 unlock the vault to see spending</b>
@@ -487,10 +489,10 @@ function paint(view) {
   }
   body.innerHTML = `
     ${tiles(d)}
-    <div class="section-title">spend per day
+    <h2 class="section-title">spend per day
       <span class="spend-segs" role="group" aria-label="break down by">
         ${DIMS.map((x) => `<button class="spend-seg${x.key === state.dim ? " on" : ""}" data-dim="${x.key}">by ${x.label}</button>`).join("")}
-      </span></div>
+      </span></h2>
     <div id="spend-chart"></div>
     ${grid(d)}${tiers(d)}${asks(d)}${report(d)}${foot(d)}`;
   paintChart(body.querySelector("#spend-chart"), d.cells, d.from, d.to, state.dim);

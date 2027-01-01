@@ -1,3 +1,4 @@
+import { loadError } from "/assets/supervision.js";
 // monitor.js — ☰ → Monitoring: node-tagged health & observability.
 // Banner says which node you're connected to; tabs switch between the
 // local-device and cloud-based node's telemetry (default = where you
@@ -50,11 +51,11 @@ function chart(el, title, unit, rows, key) {
 async function paintNode(host, node) {
   host.innerHTML = `<div class="loading">reading the gauges…</div>`;
   const h = await api(`/v1/monitor/health?node=${node}&hours=24`).catch(() => null);
-  if (!h) { host.innerHTML = `<p class="meta">telemetry unavailable</p>`; return; }
+  if (!h) { loadError(host, "node health", () => paintNode(host, node)); return; }
   const checks = Object.keys(h.timeline || {});
   host.innerHTML = `
     <div class="card">
-      <div class="section-title">health — last 24 hours</div>
+      <h2 class="section-title">health — last 24 hours</h2>
       ${checks.length ? checks.map((c) => `
         <div style="margin:var(--s2) 0">
           <div class="meta" style="margin-bottom:2px">${esc(CHECK_LABEL[c] || c)}</div>
@@ -65,13 +66,13 @@ async function paintNode(host, node) {
            next sync cycle for the counterpart).</p>`}
     </div>
     <div class="card">
-      <div class="section-title">vitals</div>
+      <h2 class="section-title">vitals</h2>
       <div class="ask-chart" id="mon-cpu"></div>
       <div class="ask-chart" id="mon-mem"></div>
       <div class="ask-chart" id="mon-disk"></div>
     </div>
     <div class="card">
-      <div class="section-title">system log</div>
+      <h2 class="section-title">system log</h2>
       <div class="searchbar">
         <select id="log-level"><option value="">all levels</option>
           <option>info</option><option>warn</option><option>error</option></select>
@@ -95,7 +96,8 @@ async function paintNode(host, node) {
     const level = host.querySelector("#log-level").value;
     const sort = host.querySelector("#log-sort").value;
     const data = await api(`/v1/monitor/logs?node=${node}&limit=${LIMIT}&offset=${offset}` +
-      (level ? `&level=${level}` : "") + `&sort=${sort}`).catch(() => ({ logs: [], total: 0 }));
+      (level ? `&level=${level}` : "") + `&sort=${sort}`).catch(() => null);
+    if (!data) { loadError(host.querySelector("#log-rows"), "logs", loadLogs); return; }
     host.querySelector("#log-rows").innerHTML = (data.logs || []).map((l) => `
       <div class="pm-ep">
         <span class="meta">${esc(l.ts.slice(0, 16).replace("T", " "))}</span>
@@ -129,6 +131,7 @@ async function paintLlmUsage(host, days, node) {
     data = await api(`/v1/llm/usage?days=${days}${node ? `&node=${node}` : ""}`);
   } catch (err) {
     const locked = String(err.message || "").includes("vault locked");
+    if (!locked) { loadError(host, "AI usage", () => paintLlmUsage(host, days, node)); return; }
     host.innerHTML = `<div class="card">${locked
       ? `<b>🔒 unlock the vault to view LLM usage</b>
          <p class="meta">Traces and spend patterns can reveal private activity, so
@@ -172,7 +175,7 @@ async function paintLlmUsage(host, days, node) {
   host.innerHTML = `
     <div class="card">
       <div class="task-row" style="align-items:baseline">
-        <div class="section-title" style="margin:0">totals — last ${days} days</div>
+        <h2 class="section-title" style="margin:0">totals — last ${days} days</h2>
         <b>${fmtUsd(totalCost)}</b>
       </div>
       <p class="meta">${fmtTok(totalCalls)} API calls · ${fmtTok(totalIn)} input +
@@ -181,9 +184,9 @@ async function paintLlmUsage(host, days, node) {
         to reconcile against your provider's console).</p>
       <div class="ask-chart" id="llm-cost-chart"></div>
     </div>
-    <div class="card"><div class="section-title">by purpose</div>
+    <div class="card"><h2 class="section-title">by purpose</h2>
       ${data.purposes.length ? table(roll(data.purposes), "purpose") : `<p class="meta">no LLM calls recorded yet — rows appear as Ask and the consolidation passes run on 0.5.58+.</p>`}</div>
-    <div class="card"><div class="section-title">by model</div>
+    <div class="card"><h2 class="section-title">by model</h2>
       ${data.models.length ? table(roll(data.models), "provider · tier") : `<p class="meta">nothing yet.</p>`}</div>`;
   const chartEl = host.querySelector("#llm-cost-chart");
   if (typeof buildChartSVG === "function" && dailyCost.length > 1) {
@@ -199,6 +202,7 @@ async function paintLlmUsage(host, days, node) {
 export async function mount(view, helpers) {
   ({ api } = helpers);
   const summary = await api("/v1/monitor/summary").catch(() => null);
+  if (!summary) { loadError(view, "system health", () => mount(view, helpers)); return; }
   const here = summary?.this_node || "local";
   const tabs = ["local", "cloud"];
   view.innerHTML = `
@@ -223,7 +227,7 @@ export async function mount(view, helpers) {
           encrypted into <code>.env.sealed</code> (master key: ${esc(summary.secrets.master_key)})
           and the plaintext was shredded.</p>
       </div>` : ""}
-    <div class="section-title" style="margin-top:var(--s4)">LLM usage</div>
+    <h2 class="section-title" style="margin-top:var(--s4)">LLM usage</h2>
     <div class="searchbar" id="llm-scope">
       <button class="loom-chip" data-days="7">7d</button>
       <button class="loom-chip" data-days="30">30d</button>
@@ -234,7 +238,7 @@ export async function mount(view, helpers) {
       <button class="loom-chip resting" data-lnode="cloud">cloud</button>
     </div>
     <div id="llm-usage-host"></div>
-    <div class="section-title" style="margin-top:var(--s4)">node health</div>
+    <h2 class="section-title" style="margin-top:var(--s4)">node health</h2>
     <div class="searchbar" id="mon-tabs">
       ${tabs.map((t) => `<button class="loom-chip${t === here ? "" : " resting"}"
         data-node="${t}">${NODE_LABEL[t]}</button>`).join("")}

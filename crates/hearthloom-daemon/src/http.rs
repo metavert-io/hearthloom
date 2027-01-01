@@ -10934,6 +10934,52 @@ async fn settings_telemetry_test(
     })))
 }
 
+#[cfg(test)]
+mod automation_status_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn status_separates_enabled_running_and_readiness() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = AppState {
+            store: std::sync::Arc::new(hearthloom_core::store::Store::open_in_memory().unwrap()),
+            home: hearthloom_core::paths::Home::at(tmp.path()),
+            embedder: None,
+            llm: None,
+            auth_locked: Default::default(),
+            bus: Default::default(),
+            killswitch: Default::default(),
+            running: Default::default(),
+        };
+        state
+            .store
+            .set_consolidation_state("settings.daily_digest.enabled", "false")
+            .unwrap();
+        crate::consolidate::automation_failed(&state.store, "daily_digest");
+        let guard = state.try_start_automation("daily_digest").unwrap();
+        let Json(value) = settings_automations(State(state.clone()))
+            .await
+            .unwrap_or_else(|ApiError(_, message)| panic!("{message}"));
+        let rows = value["automations"].as_array().unwrap();
+        assert_eq!(rows.len(), crate::consolidate::AUTOMATIONS.len());
+        let digest = rows.iter().find(|r| r["key"] == "daily_digest").unwrap();
+        assert_eq!(digest["enabled"], false);
+        assert_eq!(digest["running"], true);
+        assert_eq!(digest["waiting_for"], "AI provider");
+        assert!(digest["next_eligible_at"].is_null());
+        assert!(digest["last_failed_at"].as_str().unwrap().contains('T'));
+        assert!(digest["scheduled_here"].is_boolean());
+        let photos = rows
+            .iter()
+            .find(|r| r["key"] == "photos_day_finalize")
+            .unwrap();
+        assert_eq!(photos["scheduled_here"], true);
+        assert!(photos["waiting_for"].is_null());
+        drop(guard);
+        assert!(!state.is_automation_running("daily_digest"));
+    }
+}
+
 async fn settings_automations(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
     let mut rows = Vec::new();
     for a in crate::consolidate::AUTOMATIONS {
@@ -10945,6 +10991,21 @@ async fn settings_automations(State(state): State<AppState>) -> Result<Json<Valu
             .store
             .consolidation_state(&format!("settings.{}.last_ran_at", a.key))?;
         let tier = crate::consolidate::automation_tier(&state.store, a.key);
+        let scheduled_here = !a.llm
+            || (crate::agents::thinking_here(&state)
+                && !crate::sync::llm_delegated_to_peer(&state));
+        let waiting_for = if a.llm && state.llm.is_none() {
+            Some("AI provider")
+        } else if a.key == "gmail_pull" && crate::mailboxes::all().is_empty() {
+            Some("Gmail connection")
+        } else if a.key == "ember_removals"
+            && crate::registry_client::configured_registry().is_none()
+        {
+            Some("Ember registry")
+        } else {
+            None
+        };
+
         let mut row = json!({
             "key": a.key,
             "label": a.label,
@@ -10957,6 +11018,11 @@ async fn settings_automations(State(state): State<AppState>) -> Result<Json<Valu
             "frequency": frequency,
             "last_run": last_run,
             "last_ran_at": last_ran_at,
+            "last_failed_at": state.store.consolidation_state(&format!("settings.{}.last_failed_at", a.key))?,
+            "next_eligible_at": crate::consolidate::automation_next_eligible(&state.store, a.key)?,
+            "scheduled_here": scheduled_here,
+            "waiting_for": waiting_for,
+
             "running": state.is_automation_running(a.key),
         });
         // The visit pass's own setting (the Pair-a-device card shows it).

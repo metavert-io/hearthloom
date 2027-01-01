@@ -1,3 +1,4 @@
+import { loadError } from "/assets/supervision.js";
 // peering.js — the Peering page (☰ → Peering): pair this machine with
 // an always-on counterpart, watch the sync reach completion (live,
 // self-refreshing while open), and un-peer behind a styled confirm
@@ -62,7 +63,7 @@ function statusPanel(s) {
         ⚠ this node has no AI key yet.
         ${s.peer_llm_configured
           ? "Your peer holds one — it arrives here automatically (sealed) within a sync cycle; nothing to do."
-          : `Neither node has one — <a href="#/integrations">set it once under Integrations → AI provider</a>; it syncs to your peer automatically.`}</div>` : ""}
+          : `Neither node has one — <a href="#/integrations/ai">set it once under Integrations → AI providers</a>; it syncs to your peer automatically.`}</div>` : ""}
       ${s.llm_configured && s.peer_llm_configured === false ? `<div class="meta" style="margin:var(--s2) 0">
         ○ the peer has no AI key yet — yours is delivered to it automatically (sealed to the
         peer's own keypair) on the next sync cycle; no action needed.</div>` : ""}
@@ -111,7 +112,7 @@ function statusPanel(s) {
 function pairPanel() {
   return `
     <div class="card">
-      <div class="section-title">how to peer this machine with a cloud instance</div>
+      <h2 class="section-title">how to peer this machine with a cloud instance</h2>
       <ol class="meta" style="line-height:1.9; padding-left:1.2em">
         <li><b>Stand up the counterpart.</b> On your own server:
           <code>./scripts/bootstrap.sh --remote</code> (binds publicly; put TLS in front).
@@ -169,7 +170,7 @@ function inboundPanel(inb) {
 
 async function paint(host) {
   const s = await api("/v1/peer").catch(() => null);
-  if (!s) { host.innerHTML = `<p class="meta">peering status unavailable</p>`; return null; }
+  if (!s) { loadError(host, "sync status", () => paint(host)); return null; }
   const inbound = s.inbound && s.inbound.hostname ? inboundPanel(s.inbound) : "";
   // a node that's RECEIVING (or outward-paired) must not re-pitch the
   // how-to-pair/mint-keys instructions — that reads as "set up again"
@@ -282,7 +283,7 @@ const THINKING = {
 };
 async function paintNodes(el) {
   let d;
-  try { d = await api("/v1/nodes"); } catch (err) { el.innerHTML = `<p class="meta">${esc(err.message)}</p>`; return; }
+  try { d = await api("/v1/nodes"); } catch { loadError(el, "nodes", () => paintNodes(el)); return; }
   const ago = (iso) => {
     const mins = Math.round((Date.now() - Date.parse(iso)) / 60000);
     return mins < 2 ? "just now" : mins < 120 ? `${mins} min ago` : `${Math.round(mins / 60)} h ago`;
@@ -336,21 +337,22 @@ export async function mount(view, helpers) {
     <p class="subhead">An always-on counterpart — your own server or a cloud node — that keeps
       a copy of this record and gathers while this machine sleeps.</p>
     <div id="peering-host"><div class="loading">…</div></div>
-    <div class="section-title" style="margin-top:var(--s5)">all your nodes
-      <span class="meta" style="font-weight:400">— every machine running Hearthloom for you, as of its last sync</span></div>
+    <h2 class="section-title" style="margin-top:var(--s5)">all your nodes
+      <span class="meta" style="font-weight:400">— every machine running Hearthloom for you, as of its last sync</span></h2>
     <div id="peering-nodes" class="card"><div class="loading">…</div></div>
-    <div class="section-title" style="margin-top:var(--s5)">node health
-      <a class="meta desk-panel-link" href="#/monitor">full monitoring →</a></div>
+    <h2 class="section-title" style="margin-top:var(--s5)">node health
+      <a class="meta desk-panel-link" href="#/monitor">full monitoring →</a></h2>
     <div id="peering-health" class="card"><div class="loading">…</div></div>`;
   const host = view.querySelector("#peering-host");
   paintNodes(view.querySelector("#peering-nodes"));
   // compact 24h strip for THIS node (full page under ☰ → Monitoring)
-  (async () => {
+  const health = async () => {
     const el = view.querySelector("#peering-health");
     const sum = await api("/v1/monitor/summary").catch(() => null);
-    const node = sum?.this_node || "local";
+    if (!sum) { loadError(el, "node health", health); return; }
+    const node = sum.this_node || "local";
     const h = await api(`/v1/monitor/health?node=${node}&hours=24`).catch(() => null);
-    if (!h) { el.innerHTML = `<p class="meta">telemetry unavailable</p>`; return; }
+    if (!h) { loadError(el, "node health", health); return; }
     const checks = Object.keys(h.timeline || {});
     el.innerHTML = checks.length
       ? checks.map((c) => {
@@ -361,7 +363,8 @@ export async function mount(view, helpers) {
             ${ok ? "healthy" : "degraded"} (${esc(String(last?.ok ?? 0))}/${esc(String(last?.total ?? 0))} recent checks ok)</div>`;
         }).join("")
       : `<p class="meta">health ticks start within a minute of the daemon running.</p>`;
-  })();
+  };
+  health();
   const first = await paint(host);
   // Live while open: refresh so a running first sync visibly climbs.
   // Repaint-in-place only when nothing is focused (don't eat a paste).

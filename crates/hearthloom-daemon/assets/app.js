@@ -902,12 +902,12 @@ async function loadPluginUi() {
 
 /// A plugin page: sandboxed iframe + a scoped token handed via
 /// postMessage (with the CSS palette so it can match the theme).
-async function renderUpgrade() {
+async function renderUpgrade(view = document.getElementById("view")) {
   setNav("upgrade");
   view.innerHTML = `<div class="loading">checking the release channel…</div>`;
   let v;
   try { v = await api("/v1/version"); }
-  catch { view.innerHTML = `<div class="empty">couldn't reach the release channel.</div>`; return; }
+  catch { loadError(view, "updates", () => renderUpgrade(view)); return; }
   const notes = v.notes_url
     ? `<p class="meta"><a href="${esc(v.notes_url)}" target="_blank" rel="noopener">what's new →</a></p>` : "";
   if (!v.update_available) {
@@ -950,7 +950,7 @@ async function renderUpgrade() {
             await new Promise((r) => setTimeout(r, 1500));
             try {
               const h = await (await fetch("/health")).json();
-              if (h.version === res.to) { window.__version = h.version; renderUpgrade(); return; }
+              if (h.version === res.to) { window.__version = h.version; if (view.isConnected) renderUpgrade(view); return; }
             } catch { /* still restarting */ }
           }
         }, 1500);
@@ -1111,8 +1111,8 @@ async function route() {
   // The Desk is home — the dominant surface, Jon's first go-to.
   const hash = location.hash || "#/desk";
   const [, rawPage, ...rest] = hash.split("/");
-  const page = (rawPage || "desk").split("#")[0];
-  const arg = decodeURIComponent(rest.join("/") || "");
+  const page = (rawPage || "desk").split(/[?#]/)[0];
+  const arg = ["settings", "integrations"].includes(page) ? "" : decodeURIComponent(rest.join("/") || "");
   view.className = "view";
   try {
     if (page === "desk") return await renderDesk();
@@ -1143,7 +1143,7 @@ async function route() {
     if (page === "relationships") return renderRelationships();
     if (page === "orrery") return renderOrrery();
     if (page === "analytics") return renderAnalytics();
-    if (page === "integrations") return renderIntegrations();
+    if (page === "integrations") return await renderIntegrations();
     if (page === "apikeys") return renderApiKeys();
     if (page === "peering") return renderPeering();
     if (page === "network") return renderNetwork();
@@ -1151,7 +1151,7 @@ async function route() {
     if (page === "spend") return renderSpend();
     if (page === "agents") return await renderAgents();
     if (page === "about") return renderAbout();
-    if (page === "settings") return renderSettings();
+    if (page === "settings") return await renderSettings();
     if (page === "tend") return renderTend();
     if (page === "ribbons") return renderRibbons();
     if (page === "welcome") return renderWelcome();
@@ -1159,7 +1159,7 @@ async function route() {
     if (page === "plugin") return renderPluginPage(arg);
     return await renderDesk();
   } catch (err) {
-    if (page === "desk" || page === "agents") loadError(view, page === "desk" ? "Desk" : "agents", route);
+    if (["desk", "agents", "settings", "integrations"].includes(page)) loadError(view, page === "desk" ? "Desk" : page, route);
     else view.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
   }
 }
@@ -1176,9 +1176,9 @@ async function loadOnboarding() {
   } catch { /* daemon warming up */ }
 }
 async function setOnboarding(state) {
+  await apiPost("/v1/onboarding", { state });
   onboardingState = state;
   paintOnboardingHero();
-  try { await apiPost("/v1/onboarding", { state }); } catch { /* best-effort */ }
 }
 window.setOnboarding = setOnboarding; // settings.js drives New User Mode
 
@@ -1238,7 +1238,9 @@ window.paintHamAvatar();
 // and Network ("my calling card"): one implementation, one endpoint.
 // The card peer-syncs (LWW) and is what connected friends see.
 window.mountProfileCard = async (host) => {
-  const card = await api("/v1/network/mycard").catch(() => ({}));
+  let card;
+  try { card = await api("/v1/network/mycard"); }
+  catch { loadError(host, "profile", () => window.mountProfileCard(host)); return; }
   host.innerHTML = `
     <div class="meta" style="margin-bottom:var(--s2)">Your card — saved here, synced to your
       other node, and shown to connected friends' brains (it seeds your Person entry in
@@ -1540,10 +1542,31 @@ async function renderSpend() {
 
 async function renderSettings() {
   setNav("settings");
-  view.innerHTML = `<div class="loading">finding the dials…</div>`;
+  const wanted = location.hash;
+  view.innerHTML = `<div class="loading">Loading settings…</div>`;
   const { mount } = await import("/assets/settings.js");
-  view.innerHTML = "";
-  await mount(view, { api, apiPost, apiDelete, confirmDanger });
+  if (wanted !== location.hash) return;
+  const setTheme = (theme) => { document.documentElement.dataset.theme = theme; localStorage.setItem("hearthloom-theme", theme); };
+  const subject = async (part, host) => {
+    if (part === "updates") {
+      await renderUpgrade(host);
+      if (!host.isConnected) return;
+      host.querySelectorAll("h1, .eyebrow").forEach((el) => el.remove());
+      setNav("settings");
+      return;
+    }
+    const file = { vault: "settings-privacy", keys: "keys", devices: "peering", sharing: "network", costs: "spend", health: "monitor" }[part];
+    if (!file) return;
+    const { mount } = await import(`/assets/${file}.js`);
+    if (!host.isConnected) return;
+    await mount(host, { api, apiPost, apiDelete, confirmDanger, openTrace: openAskTrace,
+      paintVault, refreshChips, bodyCache, wireExportCard, noteTitle });
+    if (!host.isConnected) return;
+    host.querySelectorAll("h1").forEach((el) => { el.remove(); });
+    host.querySelectorAll(".eyebrow").forEach((el) => { el.remove(); });
+    setNav("settings");
+  };
+  await mount(view, { api, apiPost, apiDelete, confirmDanger, setTheme, subject });
 }
 
 async function renderNetwork() {
@@ -1566,10 +1589,11 @@ async function renderPeering() {
 
 async function renderIntegrations() {
   setNav("integrations");
-  view.innerHTML = `<div class="loading">opening the connections drawer…</div>`;
+  const wanted = location.hash;
+  view.innerHTML = `<div class="loading">Loading connections…</div>`;
   const { mount } = await import("/assets/integrations.js");
-  view.innerHTML = "";
-  await mount(view, { api, apiPost, confirmDanger });
+  if (wanted !== location.hash) return;
+  await mount(view, { api, apiPost, apiDelete, confirmDanger });
 }
 
 /* ————— API keys: scoped tokens for third-party integrations ————— */
@@ -3367,7 +3391,7 @@ async function renderWelcome() {
              blank re-rendered wizard (a hosted tenant's
              onboarding loop, 2026-07-28). The click listener is wired
              below the template. -->
-        <a class="btn wz-exit" href="#/integrations">open the imports</a>
+        <a class="btn wz-exit" href="#/integrations/imports">Open imports</a>
         <a class="btn btn-quiet wz-exit" href="#/day" id="wz-firstvalue" hidden>show me my own last week →</a>
         <a class="btn btn-quiet wz-exit" href="#/desk" id="wz-done">I'm all set — take me to the Desk →</a>
       </div>
@@ -3655,7 +3679,7 @@ async function refreshVault() {
     const status = await api("/v1/vault");
     const flipped = vaultLocked !== status.locked;
     paintVault(status);
-    if (flipped && /^#\/(desk|agents|ask)(?:[\/#]|$)/.test(location.hash || "#/desk")) {
+    if (flipped && /^#\/(desk|agents|ask|settings|integrations|privacy|apikeys|network)(?:[/?#]|$)/.test(location.hash || "#/desk")) {
       bodyCache.clear();
       refreshChips();
       route();
@@ -3683,199 +3707,9 @@ refreshVault();
 /* ————— privacy: rules + the vault, managed ————— */
 async function renderPrivacy() {
   setNav("privacy");
-  view.innerHTML = `
-    <span class="eyebrow">privacy</span>
-    <h1 class="pagehead">The vault</h1>
-    <p class="subhead">Anything scoped <b>private</b> lives in the vault: locked (the default),
-      it is excluded from every read path — search, recall, dossiers, constellation, ribbons,
-      Ask, agents — with no trace that anything is hidden. Unlocks relock themselves.</p>
-    <div class="digest" id="vault-card"><div class="meta">checking the lock…</div></div>
-    <div class="section-title" style="margin-top:var(--s6)">full export</div>
-    <div class="card" id="export-card">
-      <p class="meta">One zip that can rebuild your entire record on a fresh node —
-        the database snapshot, every memory's raw content, notes and media, plus a
-        readable JSON copy of every table (exclusions are listed in its manifest,
-        each with a reason). <b>Requires the vault unlocked</b>: an export contains
-        everything, private included.</p>
-      <div class="tend-actions">
-        <button class="btn" id="export-start">prepare my export</button>
-        <a class="btn" id="export-download" href="/v1/export/download" download hidden>⬇ download export</a>
-      </div>
-      <div id="export-progress" class="meta" style="margin-top:var(--s2)" hidden></div>
-    </div>
-    <div class="section-title" style="margin-top:var(--s6)">vaulted notes</div>
-    <p class="meta" style="color:var(--ink-mute);max-width:60ch">Vault a single note with the
-      <b>🔒 button in its editor</b>. The count shows always; the titles reveal only while the
-      vault is unlocked.</p>
-    <div id="vaulted-notes"><div class="meta">counting…</div></div>
-    <div class="section-title" style="margin-top:var(--s6)">notes by origin</div>
-    <p class="meta" style="color:var(--ink-mute);max-width:60ch">Vault whole ORIGINS at
-      once — e.g. everything imported from Notion. Vaulting covers the live notes AND
-      their settled snapshots; unvaulting re-checks the rules, which always win.</p>
-    <div id="note-origins"><div class="meta">counting…</div></div>
-    <div class="section-title" style="margin-top:var(--s6)">privacy rules</div>
-    <p class="meta" style="color:var(--ink-mute);max-width:60ch">Rules mark matching material
-      private — retroactively when added, and automatically at ingest forever after.
-      Content is never altered; only the scope label moves.</p>
-    <div class="searchbar" style="margin-top:var(--s4)">
-      <select id="rule-kind" class="btn">
-        <option value="domain">domain</option>
-        <option value="term">search term</option>
-        <option value="entity">entity</option>
-        <option value="place">place</option>
-      </select>
-      <input id="rule-pattern" placeholder="e.g. privateclinic.example">
-      <button class="btn" id="rule-add">add rule</button>
-    </div>
-    <div id="rule-log" class="meta" style="color:var(--accent)"></div>
-    <div id="rule-list"></div>`;
-  wireExportCard();
-
-  const paintVaultCard = (status) => {
-    paintVault(status);
-    document.getElementById("vault-card").innerHTML = status.locked
-      ? `<h2>🔒 locked</h2>
-         <p class="meta">Private material is invisible on every surface. Unlock to see it
-         here and everywhere else for 15 minutes.</p>
-         <div class="tend-actions"><button class="btn" id="vault-act" data-act="unlock">unlock for 15 minutes</button></div>`
-      : `<h2>🔓 open</h2>
-         <p class="meta">Private material is visible. Relocks itself in
-         ~${Math.max(1, Math.round(status.seconds_remaining / 60))} minute(s).</p>
-         <div class="tend-actions"><button class="btn" id="vault-act" data-act="lock">lock now</button></div>`;
-    document.getElementById("vault-act").onclick = async (event) => {
-      const status = await apiPost("/v1/vault", {
-        actor: "human:dashboard",
-        action: event.target.dataset.act,
-      });
-      bodyCache.clear();
-      refreshChips();
-      paintVault(status); // masthead lock + the Ask history follow at once
-      paintVaultCard(status);
-      // the gated sections reveal/hide with the lock
-      paintVaultedNotes();
-      paintRules();
-    };
-  };
-  paintVaultCard(await api("/v1/vault"));
-
-  // — note origins: vault/unvault whole imports in one gesture —
-  const paintNoteOrigins = async () => {
-    const { origins } = await api("/v1/notes/origins");
-    const host = document.getElementById("note-origins");
-    if (!host) return;
-    host.innerHTML = (origins || []).map((o) => `
-      <div class="card tend-card">
-        <div class="tend-pair">
-          <span class="typebadge">${esc(o.origin)}</span>
-          <b>${o.total} note${o.total === 1 ? "" : "s"}</b>
-          <span class="meta">${o.private ? `${o.private} in the vault` : "none vaulted"}</span>
-          <span style="margin-left:auto; display:flex; gap:6px">
-            ${o.private < o.total ? `<button class="btn" data-vault="${esc(o.origin)}">🔒 vault all</button>` : ""}
-            ${o.private > 0 ? `<button class="btn btn-quiet" data-unvault="${esc(o.origin)}">unvault</button>` : ""}
-          </span>
-        </div>
-      </div>`).join("") || `<p class="meta" style="color:var(--ink-faint)">no notes yet.</p>`;
-    host.querySelectorAll("[data-vault]").forEach((b) => {
-      b.onclick = async () => {
-        b.disabled = true;
-        const r = await apiPost("/v1/notes/scope",
-          { actor: "human:dashboard", origin: b.dataset.vault, scope: "private" });
-        toastLine(`${r.notes} ${b.dataset.vault} notes moved into the vault`);
-        paintNoteOrigins();
-      };
-    });
-    host.querySelectorAll("[data-unvault]").forEach((b) => {
-      b.onclick = async () => {
-        b.disabled = true;
-        const r = await apiPost("/v1/notes/scope",
-          { actor: "human:dashboard", origin: b.dataset.unvault, scope: "personal" });
-        toastLine(`${r.notes} ${b.dataset.unvault} notes re-scoped (rule matches stay private)`);
-        paintNoteOrigins();
-      };
-    });
-  };
-  const toastLine = (msg) => {
-    const el = document.getElementById("rule-log");
-    if (el) el.textContent = msg;
-  };
-  paintNoteOrigins();
-
-  const paintRules = async () => {
-    const { rules, locked } = await api("/v1/privacy/rules");
-    document.getElementById("rule-list").innerHTML = rules.length
-      ? rules.map((rule) => `
-        <div class="card tend-card">
-          <div class="tend-pair">
-            <span class="typebadge">${esc(rule.kind)}</span>
-            ${rule.pattern === null
-              ? `<b class="mono" style="color:var(--ink-faint)">🔒 unlock to reveal</b>`
-              : `<b class="mono">${esc(rule.pattern)}</b>`}
-            <span class="meta" style="color:var(--ink-faint)">since ${esc(rule.created_at.slice(0, 10))}</span>
-            ${rule.pattern === null ? "" : `<button class="btn" style="margin-left:auto" data-rm="${esc(rule.id)}">remove</button>`}
-          </div>
-        </div>`).join("")
-      : `<p class="meta" style="color:var(--ink-faint);margin-top:var(--s4)">no rules yet.</p>`;
-    if (locked && rules.length) {
-      document.getElementById("rule-list").insertAdjacentHTML("afterbegin",
-        `<p class="meta" style="color:var(--ink-faint)">🔒 ${rules.length} rule${rules.length === 1 ? "" : "s"} — unlock the vault to see what they match.</p>`);
-    }
-    document.querySelectorAll("[data-rm]").forEach((button) => {
-      button.onclick = async () => {
-        await apiDelete(`/v1/privacy/rules/${button.dataset.rm}?actor=human:dashboard`);
-        document.getElementById("rule-log").textContent =
-          "rule removed — already-private episodes stay private (correct them in Browse)";
-        paintRules();
-      };
-    });
-  };
-  paintRules();
-
-  // vaulted notes: count always, titles only when unlocked
-  const paintVaultedNotes = async () => {
-    const host = document.getElementById("vaulted-notes");
-    if (!host) return;
-    const { count, notes, locked } = await api("/v1/notes/vaulted");
-    if (!count) { host.innerHTML = `<p class="meta" style="color:var(--ink-faint)">no notes in the vault.</p>`; return; }
-    if (locked) {
-      host.innerHTML = `<p class="meta">🔒 ${count} note${count === 1 ? "" : "s"} in the vault — unlock to see which.</p>`;
-      return;
-    }
-    host.innerHTML = notes.map((n) => `
-      <div class="note-row" data-note="${esc(n.id)}">
-        <span class="note-title">${noteTitle(n.title)}</span>
-        <span class="meta">🔒 ${n.updated_at ? esc(n.updated_at.slice(0, 10)) : "—"}
-          <button class="btn btn-quiet vn-unvault" data-note="${esc(n.id)}" data-v="${n.version}" title="take out of the vault">unvault</button></span>
-      </div>`).join("");
-    host.querySelectorAll(".note-row").forEach((row) => {
-      row.onclick = (e) => { if (!e.target.closest("button")) window.__openNoteById?.(row.dataset.note); };
-    });
-    host.querySelectorAll(".vn-unvault").forEach((btn) => {
-      btn.onclick = async () => {
-        await apiPost(`/v1/notes/${btn.dataset.note}`, { actor: "human:dashboard", scope: "personal", version: +btn.dataset.v });
-        paintVaultedNotes();
-      };
-    });
-  };
-  paintVaultedNotes();
-
-  document.getElementById("rule-add").onclick = async () => {
-    const pattern = document.getElementById("rule-pattern").value.trim();
-    if (!pattern) return;
-    const log = document.getElementById("rule-log");
-    try {
-      const result = await apiPost("/v1/privacy/rules", {
-        actor: "human:dashboard",
-        kind: document.getElementById("rule-kind").value,
-        pattern,
-      });
-      log.textContent = `rule added — ${result.episodes_relabeled} existing episode(s) moved to the vault`;
-      document.getElementById("rule-pattern").value = "";
-      refreshChips();
-      paintRules();
-    } catch (err) {
-      log.textContent = err.message;
-    }
-  };
+  const { mount } = await import("/assets/settings-privacy.js");
+  view.classList.add("configuration");
+  await mount(view, { api, apiPost, apiDelete, paintVault, refreshChips, bodyCache, wireExportCard, noteTitle });
 }
 
 /* ————— browse: the data explorer's workbench ————— */

@@ -12,7 +12,7 @@ distribution deliberately deferred. What shipped, beyond this design:
 - **v42**: `plugins` registry (installed manifests, GRANTED scopes, PAT
   binding, enabled) + `plugin_kv` (daemon-mediated storage; watermarked).
 - **Package format**: a dir (or zip) of `hearthember.json` + `bin/<os>`
-  + `ui/`. Installed from a folder or zip (Integrations → embers, or
+  + `ui/`. Installed from a folder or zip (Integrations → Add a connection → Embers, or
   `hearthloom ember install <path>`), or by name from a configured
   **registry** (any server speaking the registry protocol; off by
   default): the CLI and the node check the release's sha256, the
@@ -159,8 +159,9 @@ curation + one-click provisioning, not exclusivity.
 
 ## Install / discover UX
 
-The Integrations page grows a **Plugins** section: browse the central
-index (when configured), install (mint the scoped key, drop the launchd
+Integrations lists installed embers; **Add a connection → Embers** opens
+the same detail, whose **Add an ember** section browses the central
+index (when configured). Install (mint the scoped key, drop the launchd
 unit, start it), status chip per plugin (running / stopped / key revoked),
 uninstall (revoke key + remove unit; the plugin's own data dir is listed,
 never silently deleted). Every plugin action lands in the mutations log.

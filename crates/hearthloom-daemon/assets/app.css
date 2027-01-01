@@ -1866,17 +1866,6 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 }
 @keyframes dayspin { to { transform: rotate(360deg); } }
 
-/* Integrations imports: a responsive grid of cards, not wide horizontals (item 5) */
-#int-imports {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
-  gap: var(--s3);
-  /* every card in a row stretches to the row's full height — uniform
-     silhouettes, no ragged outlines */
-  grid-auto-rows: 1fr;
-  align-items: stretch;
-}
-#int-imports > .card { margin: 0; }
 /* "found in Downloads" rows + move-into-place chooser (item 16) */
 .imp-found-row {
   display: flex; flex-wrap: wrap; gap: var(--s2); align-items: center;
@@ -2560,3 +2549,90 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .chan-looks > summary { min-height: 44px; padding: var(--s2) 0; align-content: center; cursor: pointer; }
 .chan-looks .btn { margin-top: var(--s2); }
 .chan [hidden] { display: none; }
+
+/* Configuration shares the Agents panels; the inventories lead into focused editors. */
+.configuration { --ink-faint: var(--ink-mute); max-width: 1000px; margin-inline: auto; }
+.configuration .pagehead, .agents-view .pagehead { font-size: 32px; margin-bottom: 16px; }
+.configuration :is(.card, .config-panel, input, select, textarea, fieldset),
+.agents-view :is(.config-group, .config-fields) { min-width: 0; max-width: 100%; box-sizing: border-box; }
+.configuration :is(p, li, code, pre, h1, h2, h3, a, label),
+.agents-view :is(.config-group, .access-summary) { overflow-wrap: anywhere; }
+.configuration pre, .agents-view .config-fields pre { white-space: pre-wrap; word-break: break-word; }
+.configuration :is(.searchbar, .task-row, .tend-pair) { flex-wrap: wrap; }
+.configuration :is(input:not([type=checkbox]):not([type=radio]), select, textarea) { min-width: 0; font-size: 16px; }
+.configuration :is(input, select, textarea):not([type=checkbox]):not([type=radio]) { max-width: 100%; }
+.configuration :is(button, .btn, summary, .view-links a),
+.agents-view .config-group :is(button, select, summary) { min-height: 44px; }
+.configuration .linkish { min-width: 44px; }
+.configuration [hidden], .agents-view [hidden] { display: none !important; }
+.config-panel { margin: 16px 0; padding: 12px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-raise); }
+.config-panel > h2 { font-size: 16px; margin: 0 0 4px; color: var(--ink-mute); }
+.config-panel > h2::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 8px; }
+.config-rows, .connection-rows { list-style: none; margin: 0; padding: 0; }
+.config-rows li + li, .connection-rows li + li { border-top: 1px solid var(--line); }
+.config-rows a { display: flex; gap: 12px; align-items: center; min-height: 44px; padding-block: 4px; color: var(--ink); text-decoration: none; }
+.config-rows a > span:first-child { flex: 1; }
+.config-rows small { color: var(--ink-mute); }
+.config-rows a:hover, .config-rows a:focus-visible { color: var(--accent); }
+.config-search { display: grid; gap: 4px; font-size: 14px; }
+.config-search input { width: 100%; min-height: 44px; }
+.config-form { display: flex; flex-wrap: wrap; align-items: end; gap: 16px; }
+.config-form label, .config-panel > label:not(.config-check) { display: grid; gap: 8px; }
+.config-check { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.config-group { border: 1px solid var(--line); border-radius: 8px; margin: 8px 0; background: var(--bg-raise); }
+.config-group > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; cursor: pointer; padding: 10px 12px; list-style: none; }
+.config-group > summary::before { content: "›"; font-size: 22px; color: var(--accent); }
+.config-group[open] > summary::before { transform: rotate(90deg); }
+.config-group > summary h3 { font: 600 16px/1.4 var(--font-body); margin: 0; }
+.config-value { color: var(--ink-mute); font-size: 14px; flex: 1; }
+.config-dirty { color: var(--accent); font-size: 14px; }
+.config-fields { padding: 0 16px 16px; }
+.access-summary { margin-bottom: 16px; }
+.access-summary p { margin: 6px 0; font-size: 14px; color: var(--ink); }
+.connection-rows { margin-top: 16px; border: 1px solid var(--line); border-radius: 12px; padding: 0 16px; background: var(--bg-raise); }
+.connection-rows li { display: flex; gap: 12px; align-items: center; padding: 12px 0; }
+.connection-rows li > div { flex: 1; min-width: 0; }
+.connection-rows h2 { font: 600 16px/1.4 var(--font-body); margin: 0; }
+.connection-rows p { margin: 2px 0; font-size: 14px; }
+.connection-rows small { font-size: 14px; color: var(--ink-mute); }
+.connection-rows .needs-attention h2::before { content: "! "; color: var(--accent); }
+.configuration :is(svg, img) { max-width: 100%; height: auto; }
+.configuration :focus-visible, .config-group :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (max-width: 680px) {
+  .configuration { padding-inline: 16px; }
+  .configuration .pagehead, .agents-view .pagehead { font-size: 28px; }
+  .configuration .card { padding: 16px; }
+  .configuration .searchbar > :is(input, select, label), .configuration .config-form > label { flex-basis: 100% !important; width: 100%; }
+  .configuration .searchbar > .btn { flex: 1 1 auto; }
+  .configuration :is(.veh-grid, .chan-row, .sees-row) { grid-template-columns: minmax(0, 1fr) !important; }
+  .configuration [style*="min-width:220px"] { min-width: 0 !important; }
+  .config-group > summary { gap: 2px 8px; }
+  .config-group > summary .config-value { flex-basis: 100%; padding-left: 20px; }
+  .connection-rows li { align-items: start; }
+  .connection-rows .btn { padding-inline: 10px; white-space: normal; }
+  .agents-view .config-group .agent-mrow { display: flex; flex-wrap: wrap; gap: 8px; }
+  .agents-view .config-group .agent-mrow > span { min-width: 0; }
+  .agents-view .config-group .agent-mrow select { width: 100%; }
+}
+.configuration .plg-config-panel[hidden] { display: none; }
+.configuration .imp-found-modal { padding: 16px; box-sizing: border-box; }
+.configuration .imp-found-box { min-width: 0; max-width: 100%; }
+.configuration .searchbar > *, .agents-view .config-fields .searchbar > * { min-width: 0; }
+.configuration .sees-row, .agents-view .config-fields .sees-row { flex-wrap: wrap; }
+.configuration .sees-row select, .agents-view .config-fields .sees-row select { max-width: 100%; min-height: 44px; }
+.configuration :is(.spend-scroll, .spend-table) { max-width: 100%; }
+.configuration .spend-scroll { overflow: visible; }
+.configuration :is(.spend-table, .mon-usage-table) { table-layout: fixed; }
+.configuration :is(.spend-table, .mon-usage-table) :is(th, td) { white-space: normal; overflow-wrap: anywhere; }
+.configuration label:has(input[type=checkbox], input[type=radio]),
+.agents-view .config-fields label:has(input[type=checkbox], input[type=radio]) { display: flex; min-height: 44px; align-items: center; gap: 8px; }
+@media (max-width: 680px) {
+  .configuration .spend-table { table-layout: fixed; }
+  .configuration .spend-table :is(th, td) { white-space: normal; overflow-wrap: anywhere; padding-inline: 4px; }
+  .configuration .chan-row { flex-wrap: wrap; }
+  .configuration .chan-row select { width: 100%; }
+  .agents-view .config-fields :is(label, input, textarea) { max-width: 100%; min-width: 0; box-sizing: border-box; }
+}
+
+.configuration .task-row > h2 { font-size: 18px; margin: 0; }
+.configuration #settings-subject > :is(h1, .eyebrow) { display: none; }

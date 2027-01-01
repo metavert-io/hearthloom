@@ -1,21 +1,16 @@
-// integrations.js — the connections drawer. HearthFS (the optional
-// semantic-filesystem sidecar) and the imports directory: every way data
-// gets into the record, each with (a) a direct web upload into the inbox
-// drop folder, (b) local file/CLI instructions, (c) where to obtain the
-// export. This page is the future home of federations, MCP clients, and
-// API-based progressive upkeep — add them as cards here.
+import { loadError } from "/assets/supervision.js";
+// Focused connection editors; the welcome flow reuses the exported painters.
 
 import { paintChannels } from "/assets/channels.js";
+import { configurationRoute, heading, focusHeading, region } from "/assets/configuration.js";
+import { mountIndex, connectionCatalog } from "/assets/integrations-index.js";
+import { mountImport } from "/assets/integration-imports.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&#39;", "'": "&#39;" }[c]));
 
 let api, apiPost, confirmDanger;
 const ACTOR = "human:dashboard";
-// set by mount(); lets deep handlers trigger a clean repaint (e.g. when
-// a detached import finishes)
-let REMOUNT = () => {};
-const DETACHED_ADAPTERS = ["mbox", "openai", "facebook", "markdown", "notion", "linkedin", "apple-health"];
 
 /* ————— agent access: who can read this record, and what they did —
    pure aggregation over records that already exist (keys, friend-key
@@ -23,12 +18,15 @@ const DETACHED_ADAPTERS = ["mbox", "openai", "facebook", "markdown", "notion", "
    contract this card makes visible. ————— */
 
 async function paintAgentAccess(host) {
+  const vault = await api("/v1/vault");
+  if (vault.locked) { host.innerHTML = `<p>Unlock the vault to see API access and activity.</p><a href="#/settings/keys">Manage API keys</a>`; return; }
   const [keys, accesses, quarantine] = await Promise.all([
     api("/v1/keys").catch(() => null),
     api("/v1/network/accesses").catch(() => null),
     api("/v1/quarantine").catch(() => null),
   ]);
-  const active = (keys?.keys || []).filter((k) => !k.revoked_at);
+  if (!keys || !accesses || !quarantine) { loadError(host, "API access & activity", () => paintAgentAccess(host)); return; }
+  const active = (keys.keys || []).filter((k) => !k.revoked_at);
   const fmt = (ts) => ts ? esc(String(ts).slice(0, 16).replace("T", " ")) : "never";
   const keyRows = active.slice(0, 6).map((k) => `
     <div class="task-row meta" style="gap:var(--s2)">
@@ -56,9 +54,8 @@ async function paintAgentAccess(host) {
           : ""}
         every Ask run is traced in its history, failures included
       </div>
-      <p class="meta" style="margin-top:var(--s2)">The contract: four read-only MCP tools;
-        the only agent write is a <i>proposal</i> into quarantine; the vault and scope guard
-        filter every read regardless of key scopes. Full text: <code>docs/agent-surface.md</code>.
+      <p><a href="#/settings/keys">Manage API keys</a> · <a href="#/integrations/apps">Apps using Hearthloom</a></p>
+      <p class="meta" style="margin-top:var(--s2)">The vault, each key's grants and the agent's current access filter every read. Connected apps can read only what you allow, and proposals wait for review. Full text: <code>docs/agent-surface.md</code>.
         Honest gap: loopback MCP reads aren't per-call logged — set
         <code>HEARTHLOOM_REQUIRE_KEYS=1</code> and per-agent keys if that matters to you.</p>
     </div>`;
@@ -95,7 +92,7 @@ export function initHelpers(helpers) {
 
 export async function paintAnthropic(host) {
   const s = await api("/v1/integrations/anthropic").catch(() => null);
-  if (!s) { host.innerHTML = `<p class="meta">status unavailable</p>`; return; }
+  if (!s) { loadError(host, "AI providers", () => paintAnthropic(host)); return; }
   const chip = s.active
     ? `<span class="statchip" style="color:var(--ok,#7a9e7e)">● connected</span>`
     : s.configured
@@ -132,7 +129,7 @@ export async function paintAnthropic(host) {
   };
   host.innerHTML = `
     <div class="card">
-      <div class="task-row" style="align-items:baseline"><b>AI provider</b> ${chip}</div>
+      <div class="task-row" style="align-items:baseline"><h2>AI provider</h2> ${chip}</div>
       <p class="meta">Powers the thinking parts: Ask, digests, and idle-time understanding of new
         memories. One provider is active at a time; you can configure others and switch. Keys stay
         sealed on this machine (and, if you enable it, sync encrypted to your own peer).</p>
@@ -245,16 +242,16 @@ export async function paintAnthropic(host) {
 
 export async function paintEmbeddings(host) {
   const s = await api("/v1/integrations/embeddings").catch(() => null);
-  if (!s) { host.innerHTML = ""; return; }
+  if (!s) { loadError(host, "semantic search", () => paintEmbeddings(host)); return; }
   const chip = s.active
     ? `<span class="statchip" style="color:var(--ok,#7a9e7e)">● hybrid search on</span>`
     : s.present
       ? `<span class="statchip">○ installed — loads at next restart</span>`
-      : `<span class="statchip" style="color:var(--ink-faint)">◌ not installed — search is text-only</span>`;
+      : `<span class="statchip" style="color:var(--ink-mute)">◌ not installed — search is text-only</span>`;
   const pct = s.total ? Math.min(100, Math.round((s.bytes / s.total) * 100)) : null;
   host.innerHTML = `
     <div class="card">
-      <div class="task-row" style="align-items:baseline"><b>Semantic search</b> ${chip}</div>
+      <div class="task-row" style="align-items:baseline"><h2>Semantic search</h2> ${chip}</div>
       <p class="meta">A small local embedding model (all-MiniLM, ~90MB) lets search find
         memories by <i>meaning</i>, not just words — and powers semantic pairing, merge
         suggestions, and opportunity spotting. It runs entirely on this machine; the one-time
@@ -297,12 +294,12 @@ export async function paintEmbeddings(host) {
 
 async function paintHearthfs(host) {
   const s = await api("/v1/integrations/hearthfs").catch(() => null);
-  if (!s) { host.innerHTML = `<p class="meta">integration status unavailable</p>`; return; }
+  if (!s) { loadError(host, "HearthFS", () => paintHearthfs(host)); return; }
   const dot = s.enabled && s.online
     ? `<span class="statchip" style="color:var(--ok,#7a9e7e)">● mounted</span>`
     : s.enabled
       ? `<span class="statchip">○ enabled, mount not up</span>`
-      : `<span class="statchip" style="color:var(--ink-faint)">◌ disabled</span>`;
+      : `<span class="statchip" style="color:var(--ink-mute)">◌ disabled</span>`;
   host.innerHTML = `
     <div class="card">
       <div class="task-row" style="align-items:baseline">
@@ -402,7 +399,7 @@ function mailboxBlock(mb, several) {
   const others = mb.also_watching || [];
   return `
       <div class="gm-box" data-mb="${esc(mb.id)}" style="${several ? "border-top:1px solid var(--line,#8883);padding-top:var(--s2);margin-top:var(--s2)" : ""}">
-        ${several ? `<div class="task-row" style="align-items:baseline"><b>${esc(mb.address)}</b></div>` : ""}
+        ${several ? `<div class="task-row" style="align-items:baseline"><h2>${esc(mb.address)}</h2></div>` : ""}
         ${watchLine(mb.watch)}
         ${others.length ? `<p class="meta" style="color:var(--accent)">
           ${esc(others.join(", "))} ${others.length === 1 ? "is" : "are"} also watching this mailbox.
@@ -427,8 +424,7 @@ function mailboxBlock(mb, several) {
 
 export async function paintGmail(host) {
   const s = await api("/v1/integrations/gmail").catch(() => null);
-  if (!s) { host.innerHTML = ""; return; }
-  // a node from 0.5.98 on lists each mailbox; an older one has only one
+  if (!s) { loadError(host, "Gmail", () => paintGmail(host)); return; }
   const boxes = s.mailboxes || (s.configured ? [{
     id: "", address: s.user || "", watch: s.watch, aliases: [], embers: true,
     also_watching: s.also_watching || [], legacy: true,
@@ -438,7 +434,7 @@ export async function paintGmail(host) {
     ? `<span class="statchip" style="color:var(--ok,#7a9e7e)">● ${several
         ? `${boxes.length} mailboxes connected`
         : `connected${boxes[0].address ? ` — ${esc(boxes[0].address)}` : ""}`}</span>`
-    : `<span class="statchip" style="color:var(--ink-faint)">◌ not connected</span>`;
+    : `<span class="statchip" style="color:var(--ink-mute)">◌ not connected</span>`;
   const addForm = (first) => `
         ${appPasswordSteps(first)}
         <div class="searchbar" style="flex-wrap:wrap">
@@ -449,7 +445,7 @@ export async function paintGmail(host) {
         </div>`;
   host.innerHTML = `
     <div class="card">
-      <div class="task-row" style="align-items:baseline"><b>Google Mail (live)</b> ${dot}</div>
+      <div class="task-row" style="align-items:baseline"><h2>Google Mail (live)</h2> ${dot}</div>
       <p class="meta">Keeps your mail current past the last Takeout: new messages arrive within
         seconds into a live archive (searchable at need), and mail you wrote, personal mail,
         and starred mail become memories — deduped against the Takeout, so connecting after an
@@ -523,7 +519,12 @@ export async function paintGmail(host) {
     const poll = setInterval(async () => {
       if (!document.contains(btn)) { clearInterval(poll); return; }
       const now = await api("/v1/integrations/gmail").catch(() => null);
-      if (now && (now.last_ran_at || "") !== before) {
+      if (!now) {
+        clearInterval(poll);
+        loadError(host.querySelector("#gm-note"), "Gmail pull status", () => paintGmail(host));
+        return;
+      }
+      if ((now.last_ran_at || "") !== before) {
         clearInterval(poll);
         paintGmail(host);
       }
@@ -551,15 +552,15 @@ function loadQr() {
    lands on (works on a node with no browser), working hours, free windows. */
 export async function paintCalendar(host) {
   const s = await api("/v1/calendar").catch(() => null);
-  if (!s) { host.innerHTML = ""; return; }
+  if (!s) { loadError(host, "Google Calendar", () => paintCalendar(host)); return; }
   const drafts = await api("/v1/mail/drafts?limit=1").catch(() => null);
   const elsewhere = drafts?.drafter?.writer && !drafts.drafter.writer_is_me ? drafts.drafter.writer : null;
   const dot = s.connected
     ? `<span class="statchip" style="color:var(--ok,#7a9e7e)">● connected${s.account ? ` — ${esc(s.account)}` : ""}</span>`
-    : `<span class="statchip" style="color:var(--ink-faint)">◌ not connected</span>`;
+    : `<span class="statchip" style="color:var(--ink-mute)">◌ not connected</span>`;
   host.innerHTML = `
     <div class="card">
-      <div class="task-row" style="align-items:baseline"><b>Google Calendar (free/busy)</b> ${dot}</div>
+      <div class="task-row" style="align-items:baseline"><h2>Google Calendar (free/busy)</h2> ${dot}</div>
       <p class="meta">Lets reply drafts that settle a time offer times you're actually free. It sees
         only when you're busy and which calendars you have — never what your events are.
         ${elsewhere ? `<b>Connect it on ${esc(elsewhere)}</b>, where your drafts are written.` : ""}</p>
@@ -610,10 +611,12 @@ export async function paintCalendar(host) {
             <button class="btn" id="cal-done">finish</button>
           </div>
         </div>`}
+      <div id="cal-drafter"></div>
       <p class="meta" id="cal-note" hidden></p>
     </div>`;
   const note = host.querySelector("#cal-note");
   const say = (msg) => { note.hidden = false; note.textContent = msg; };
+  if (!drafts) loadError(host.querySelector("#cal-drafter"), "calendar draft location", () => paintCalendar(host));
   // the daemon finds the ID and secret in the JSON and checks them with Google
   const saveClient = async (client_id, client_secret) => {
     say("checking it with Google…");
@@ -646,7 +649,8 @@ export async function paintCalendar(host) {
       // the loopback listener may finish it: watch for that
       const watch = setInterval(async () => {
         const now = await api("/v1/calendar").catch(() => null);
-        if (!host.isConnected || !now) { clearInterval(watch); return; }
+        if (!host.isConnected) { clearInterval(watch); return; }
+        if (!now) { clearInterval(watch); note.hidden = false; loadError(note, "calendar sign-in status", () => paintCalendar(host)); return; }
         if (!now.pending) { clearInterval(watch); paintCalendar(host); }
       }, 2000);
       setTimeout(() => clearInterval(watch), 15 * 60 * 1000);
@@ -667,17 +671,18 @@ export async function paintCalendar(host) {
   });
   const free = host.querySelector("#cal-free");
   if (free) {
-    api("/v1/calendar/free?days=7").then((r) => {
+    const readFree = () => api("/v1/calendar/free?days=7").then((r) => {
       free.innerHTML = `free this week (${esc(r.time_zone)}):<br>` +
         ((r.lines || []).map((l) => esc(l)).join("<br>") || "nothing of 30 minutes or more");
-    }).catch((e) => { free.textContent = "couldn't read the calendar: " + e.message; });
+    }).catch(() => loadError(free, "calendar availability", readFree));
+    readFree();
   }
 }
 
 export function paintPair(host, { visitRule = false } = {}) {
   host.innerHTML = `
     <div class="card">
-      <div class="task-row" style="align-items:baseline"><b>Pair a device</b>
+      <div class="task-row" style="align-items:baseline"><h2>Pair a device</h2>
         <span class="meta">phone / tablet → this brain, one scan</span></div>
       <p class="meta">Mints a device token (read + ingest + notify — it can stream
         health and photo locations but never write or administer) and shows it as
@@ -685,7 +690,7 @@ export function paintPair(host, { visitRule = false } = {}) {
       <div class="searchbar"><button class="btn" id="pair-mint">show pairing code</button></div>
       <div id="pair-out" hidden style="margin-top:var(--s2)"></div>
       ${visitRule ? `
-      <div id="pair-rule" hidden style="margin-top:var(--s3)">
+      <div id="pair-rule" style="margin-top:var(--s3)">
         <label style="display:flex; gap:var(--s2); align-items:baseline">
           <input type="checkbox" id="pair-calendar-alone">
           <span><b>Count a calendar event on its own as a visit</b>
@@ -696,7 +701,7 @@ export function paintPair(host, { visitRule = false } = {}) {
         <p class="meta" id="pair-rule-note" hidden></p>
       </div>` : ""}
     </div>`;
-  if (visitRule) paintVisitRule(host).catch(() => {});
+  if (visitRule) paintVisitRule(host).catch(() => loadError(host.querySelector("#pair-rule"), "calendar visit setting", () => paintPair(host, { visitRule: true })));
   host.querySelector("#pair-mint").addEventListener("click", async () => {
     const out = host.querySelector("#pair-out");
     out.hidden = false;
@@ -760,244 +765,16 @@ async function paintVisitRule(host) {
   });
 }
 
-/* ————— the imports directory ————— */
-
-/* Each entry: how to OBTAIN the export, then the ways in — `upload`
-   (accept = file-picker filter, lands in the inbox drop folder),
-   `local` (copy/CLI instructions verbatim), `adapter` (daemon-side
-   run-now via /v1/ingest/local, for TCC-gated or archive-dir sources).
-   `key` ties the card to the Downloads scanner (item 16) — cards with
-   one get "found in Downloads" rows and the move-into-place path input.
-   `localOnly` marks adapters that read a personal machine's own files —
-   a cloud node hides their run button (item 17). */
-const IMPORTS = [
-  {
-    name: "Mail (Gmail / mbox)",
-    key: "mbox",
-    what: "email becomes searchable episodes; senders become people.",
-    obtain: "Google Takeout → Mail → export. Other providers: any RFC-4180 .mbox file.",
-    upload: ".mbox",
-    uploadNote: "up to 250MB here; bigger archives need the filtered pipeline:",
-    local: "hearthloom ingest mbox <file> --include-labels Sent,Personal,Starred\n# or drop a ≤250MB .mbox into ~/.hearthloom/inbox/",
-    extract: [{ source: "mbox", label: "mbox" }],
-  },
-  {
-    name: "Calendar (.ics)",
-    key: "ics",
-    what: "events with places and attendees.",
-    obtain: "Google Calendar → Settings → export; Apple Calendar → File → Export.",
-    upload: ".ics",
-    local: "drop the .ics into ~/.hearthloom/inbox/  # or: hearthloom ingest ics <file>",
-  },
-  {
-    name: "Claude.ai conversations",
-    key: "chatlog",
-    what: "your Claude conversations, owner-aware.",
-    obtain: "Claude → Settings → Privacy → export data. You get conversations.json.",
-    upload: ".json",
-    local: "drop conversations.json into ~/.hearthloom/inbox/  # or: hearthloom ingest chatlog <file>",
-    extract: [{ source: "chatlog-claude", label: "Claude" }],
-  },
-  {
-    name: "Claude Code sessions",
-    localOnly: true,
-    what: "coding sessions as work episodes.",
-    obtain: "nothing to obtain — reads ~/.claude on this machine.",
-    adapter: "claude-code",
-    local: "hearthloom ingest claude-code",
-  },
-  {
-    name: "iMessage",
-    key: "imessage",
-    localOnly: true,
-    what: "message history, thread-day bundles.",
-    obtain: "nothing to obtain — reads the local Messages database.",
-    adapter: "imessage",
-    adapterNote: "needs Full Disk Access on the daemon; if it fails, Finder-drag the file instead (Finder always has access).",
-    upload: "chat.db",
-    local: "Finder-drag ~/Library/Messages/chat.db into ~/.hearthloom/inbox/",
-    extract: [{ source: "imessage", label: "iMessage" }],
-  },
-  {
-    name: "Apple Photos (location trace)",
-    key: "photos",
-    localOnly: true,
-    what: "where you were, from photo metadata — feeds the Atlas.",
-    obtain: "nothing to obtain — reads the local Photos library.",
-    adapter: "photos",
-    upload: "Photos.sqlite",
-    local: "Finder-drag ~/Pictures/Photos Library.photoslibrary/database/Photos.sqlite into ~/.hearthloom/inbox/",
-  },
-  {
-    name: "Chrome history",
-    localOnly: true,
-    what: "browsing as a research trace.",
-    obtain: "nothing to obtain — reads the local Chrome profile.",
-    adapter: "chrome",
-    local: "hearthloom ingest chrome",
-  },
-  {
-    name: "Git repositories",
-    localOnly: true,
-    what: "commits become a work spine; repos become Projects.",
-    obtain: "nothing to obtain — point it at any local clone.",
-    local: "hearthloom ingest git <repo-path>",
-  },
-  {
-    name: "Substack",
-    what: "your published writing (works on custom domains).",
-    obtain: "nothing to download — fetches from the archive API.",
-    local: "hearthloom ingest substack <publication-url>",
-    extract: [{ source: "substack", label: "Substack" }],
-  },
-  {
-    name: "Apple Health",
-    key: "apple-health",
-    adapter: "apple-health",
-    adapterNote: "runs the staged export at ~/.hearthloom/archives/apple-health (upload or import it first)",
-    what: "one health_day aggregate per day + workouts/ECG/clinical; numbers go to the query sidecar.",
-    obtain: "Health app → profile picture → Export All Health Data → export.zip.",
-    upload: ".zip",
-    local: "drop export.zip into ~/.hearthloom/inbox/",
-    extract: [{ source: "apple-health", label: "Apple Health" }],
-  },
-  {
-    name: "Facebook",
-    key: "facebook",
-    upload: ".zip",
-    uploadNote: "the original DYI zip works — it stages itself; then press run.",
-    what: "posts, albums, messages, events, groups — structural, no LLM burn.",
-    obtain: "facebook.com/dyi → Download Your Information → JSON format, all time.",
-    adapter: "facebook",
-    adapterNote: "extract the archive first (see below), then run.",
-    local: "unzip the DYI archive to ~/.hearthloom/archives/facebook/  # then press run",
-  },
-  {
-    name: "LinkedIn",
-    key: "linkedin",
-    upload: ".zip",
-    uploadNote: "the original export zip works — it stages itself; then press run.",
-    what: "career spine (positions, education, honors, articles) + the richest connections registry.",
-    obtain: "linkedin.com → Settings → Data privacy → Get a copy of your data (full archive).",
-    adapter: "linkedin",
-    adapterNote: "extract the archive first (see below), then run.",
-    local: "unzip the export to ~/.hearthloom/archives/linkedin/  # then press run",
-  },
-  {
-    name: "ChatGPT",
-    key: "openai",
-    upload: ".zip",
-    uploadNote: "the original export zip works — it stages itself; then press run.",
-    what: "every conversation becomes an episode; images preserved.",
-    obtain: "ChatGPT → Settings → Data controls → Export data. You get a zip.",
-    adapter: "openai",
-    adapterNote: "extract the export first (see below), then run.",
-    local: "unzip the export to ~/.hearthloom/archives/openai/  # then press run",
-    estimateOpenai: true,
-    extract: [{ source: "openai", label: "ChatGPT" }],
-    methodNote: "One export, two ways in — use ONE, never both (they'd ingest the same conversations twice). <b>Full export</b> (this card's run/upload): parses the whole zip — every conversation plus preserved images; the complete path. <b>Single conversations.json</b>: drop just that file into the inbox — no images, and huge accounts may find it truncated; only for when that file is all you have.",
-  },
-  {
-    name: "Notion",
-    key: "notion",
-    upload: ".zip",
-    uploadNote: "the original export zip works — it stages itself; then press run.",
-    what: "pages become notes (re-imports update, never duplicate; images preserved).",
-    obtain: "Notion → Settings → Workspace → Export all workspace content (Markdown & CSV).",
-    adapter: "notion",
-    adapterNote: "extract the export first (see below), then run.",
-    local: "unzip the export to ~/.hearthloom/archives/notion/  # then press run",
-  },
-  {
-    name: "Rewind (rescue)",
-    what: "the lifelogger that was remote-killed on 2025-12-19 left years of screen-time and call transcripts stranded on your disk — this rescues them: app sessions become one episode per day, recorded conversations become transcripts. Reads the frozen database in place.",
-    obtain: "nothing to fetch — if Rewind ever ran on this Mac, its database is at ~/Library/Application Support/com.memoryvault.MemoryVault/. Newer installs encrypted it (db-enc.sqlite3): decrypt once with sqlcipher (run now shows the exact commands), then paste the decrypted copy's path below.",
-    adapter: "rewind",
-    localOnly: true,
-    pathInput: "(optional) /path/to/decrypted/rewind.sqlite3 — blank uses the default location",
-    local: "POST /v1/ingest/local {\"adapter\":\"rewind\"}  # or point path at a decrypted copy",
-  },
-  {
-    name: "Markdown vault (Obsidian · Logseq · Reflect)",
-    what: "every .md becomes a live note — wiki-links, tags, frontmatter dates and images preserved; the vault is read in place, never moved or written; re-imports update, never duplicate.",
-    obtain: "any folder of markdown files — an Obsidian vault, a Logseq graph, a Reflect Open export. Paste its full path below.",
-    adapter: "markdown",
-    localOnly: true,
-    pathInput: "/full/path/to/your/vault",
-    mount: true,
-    adapterNote: "imports the vault at the path above (staying in Obsidian? mount instead)",
-    local: 'still living in the vault day-to-day? "mount as virtual source" keeps it at origin — Ask searches it live, and you promote only what\'s worth keeping. "run now" imports it as editable Hearthloom notes.',
-  },
-];
-
-// Extraction-tier options, one <select> per source a card feeds. `tiers`
-// is the source→{tier,default_tier} map from /v1/integrations/extraction;
-// a source absent from the map (LLM not configured, say) still renders at
-// its own resolved value. "disabled" turns entity mining off for that
-// source — the record still ingests, it just skips the LLM pass.
-const EXTRACT_TIERS = ["disabled", "low", "medium", "high"];
-const EXTRACT_TIER_LABEL = {
-  disabled: "no extraction", low: "low", medium: "medium", high: "high",
-};
-
-function extractRow(entry, tiers) {
-  if (!entry.extract) return "";
-  const multi = entry.extract.length > 1;
-  const selects = entry.extract.map((e) => {
-    const cur = tiers[e.source] || {};
-    const val = cur.tier || "disabled";
-    const def = cur.default_tier || "disabled";
-    const opts = EXTRACT_TIERS.map((t) =>
-      `<option value="${t}" ${t === val ? "selected" : ""}>${EXTRACT_TIER_LABEL[t]}${
-        t === def ? " · recommended" : ""}</option>`).join("");
-    return `<label class="meta" style="display:flex;gap:var(--s2);align-items:center">
-      ${multi ? `<span style="width:64px">${esc(e.label)}</span>` : ""}
-      <select class="imp-extract" data-source="${esc(e.source)}">${opts}</select></label>`;
-  }).join("");
-  const rerun = entry.extract.map((e) =>
-    `<a href="#" class="imp-rerun" data-source="${esc(e.source)}">re-interpret ${esc(e.label)} at high quality</a>`
-  ).join(" · ");
-  return `<details class="meta"><summary>entity extraction${
-    multi ? "" : ` — <span class="imp-extract-cur">${esc(
-      EXTRACT_TIER_LABEL[(tiers[entry.extract[0].source] || {}).tier || "disabled"])}</span>`}</summary>
-    <div style="margin:var(--s1) 0 0; display:flex; flex-direction:column; gap:var(--s1)">
-      <span>how hard the LLM mines people, orgs and places from this source's text.</span>
-      ${selects}
-      <span class="meta">${rerun} — stronger verdicts replace weaker ones, never pile up.</span>
-    </div></details>`;
-}
-
-// One "found in Downloads" row (item 16): import = MOVE into place by
-// default; the checkbox keeps the original. An over-limit mbox gets the
-// warning instead of a dead-end move.
-function foundRow(f) {
-  const size = f.bytes ? ` (${Math.round(f.bytes / 1e6) || "<1"} MB)` : "";
-  return `
-    <div class="imp-found-row" data-path="${esc(f.path)}" data-key="${esc(f.key)}">
-      <span class="meta">📥 found <b>${esc(f.name)}</b>${size} in Downloads</span>
-      ${f.warn
-        ? `<span class="meta imp-warn">⚠ ${esc(f.warn)}</span>`
-        : `<button class="btn imp-place">import → ${esc(f.dest)}</button>
-           <label class="meta"><input type="checkbox" class="imp-keep"> keep a copy</label>`}
-    </div>`;
-}
-
-/* ————— plugins: the local install/manage surface (docs/plugins.md).
-   NO central index and NO signing here — distribution is the provisioner's
-   job later; every install is from a folder or zip the user chose and
-   is labeled accordingly. ————— */
-/// Cars an ember reports drives for (v60): who's in them. Owning a car
-/// doesn't make every drive yours — these settings, plus your phone's
-/// evidence, decide whose drive each one was. Hidden until a car exists.
 async function paintVehicles(host) {
   if (!host) return;
   const res = await api("/v1/vehicles").catch(() => null);
-  const cars = res?.vehicles || [];
-  if (!cars.length) { host.innerHTML = ""; return; }
+  if (!res) { loadError(host, "cars", () => paintVehicles(host)); return; }
+  const cars = res.vehicles || [];
+  if (!cars.length) { host.innerHTML = `<p>No cars connected yet. Cars supplied by an ember appear here.</p><a href="#/integrations/embers">Find an ember</a>`; return; }
   const opt = (v, label, cur) => `<option value="${escAttr(v)}"${v === cur ? " selected" : ""}>${esc(label)}</option>`;
   host.innerHTML = `
-    <div class="section-title" style="margin-top:var(--s4)">your cars
-      <span class="meta" style="font-weight:400">— whose drive was it?</span></div>
+    <h2 class="section-title" style="margin-top:var(--s4)">your cars
+      <span class="meta" style="font-weight:400">— whose drive was it?</span></h2>
     ${cars.map((c) => {
       const driverKind = c.aboard_driver === "me" || c.aboard_driver === "unknown" ? c.aboard_driver : "person";
       return `
@@ -1068,7 +845,8 @@ async function paintPlugins(host) {
     api("/v1/plugins/registry/index").catch(() => null),
     api("/v1/plugins/peer").catch(() => null),
   ]);
-  const plugins = data?.plugins || [];
+  if (!data) { loadError(host, "installed embers", () => paintPlugins(host)); return; }
+  const plugins = data.plugins || [];
   const available = (reg?.embers || []).filter(
     (e) => !plugins.some((p) => p.name === e.name));
   const SCOPE_WORDS = {
@@ -1143,7 +921,7 @@ async function paintPlugins(host) {
         e.placement === "local" ? "it reads that machine, so it runs (and is managed) only there"
         : e.placement === "cloud" ? "it belongs on the always-on node"
         : "manage it from that node";
-      return `<div class="section-title" style="margin-top:var(--s3);font-size:0.95em">on your other node</div>` +
+      return `<h2 class="section-title" style="margin-top:var(--s3);font-size:0.95em">on your other node</h2>` +
         remote.map((e) => `
           <div class="card" style="opacity:.85">
             <h3 class="imp-name">${esc(e.name)} <span class="meta">v${esc(e.version)}</span>
@@ -1153,7 +931,9 @@ async function paintPlugins(host) {
               e.sync === "mirror" ? " The memories it records sync here either way; its own stored data reaches only nodes where it's installed." : ""}</p>
           </div>`).join("");
     })()}
-    ${available.length || reg ? `<div class="section-title" style="margin-top:var(--s3);font-size:0.95em">available from the hearth</div>
+    <details class="ember-catalog"><summary>Add an ember</summary>
+    <div id="ember-catalog-error"></div>
+    ${available.length || reg ? `<h2 class="section-title" style="margin-top:var(--s3);font-size:0.95em">available from the hearth</h2>
       <div class="searchbar"><input id="plg-search" placeholder="search for more\u2026" style="flex:1"></div>
       <div id="plg-gallery">${available.map(availCard).join("") ||
         "<p class='meta'>nothing new right now \u2014 more embers appear here as they're published.</p>"}</div>`
@@ -1171,8 +951,10 @@ async function paintPlugins(host) {
         </div>
       </div>
     </details>
+    </details>
     <div id="plg-review" hidden></div>
     <p class="meta" id="plg-msg"></p>`;
+  if (!reg || !peer) loadError(host.querySelector("#ember-catalog-error"), !reg ? "ember catalog" : "embers on the other node", () => paintPlugins(host));
 
   const msg = host.querySelector("#plg-msg");
   const review = host.querySelector("#plg-review");
@@ -1293,7 +1075,8 @@ async function paintPlugins(host) {
       t = setTimeout(async () => {
         const res = await api(`/v1/plugins/registry/index?q=${encodeURIComponent(searchEl.value)}`).catch(() => null);
         const gallery = host.querySelector("#plg-gallery");
-        if (!res || !gallery) return;
+        if (!gallery) return;
+        if (!res) { loadError(gallery, "ember search", () => searchEl.oninput()); return; }
         const names = new Set(plugins.map((p) => p.name));
         gallery.innerHTML = (res.embers || []).filter((e) => !names.has(e.name))
           .map(availCard).join("") || "<p class='meta'>nothing matched.</p>";
@@ -1335,8 +1118,15 @@ async function paintPlugins(host) {
     const schema = plugins.find((x) => x.name === name)?.manifest?.config;
     card.querySelector(".plg-config")?.addEventListener("click", async () => {
       let panel = card.querySelector(".plg-config-panel");
-      if (panel) { panel.remove(); return; } // toggle
-      const current = (await api(`/v1/plugins/${encodeURIComponent(name)}/config`).catch(() => null))?.values || {};
+      if (panel) { panel.hidden = !panel.hidden; return; }
+      const config = await api(`/v1/plugins/${encodeURIComponent(name)}/config`).catch(() => null);
+      if (!config) {
+        let error = card.querySelector(".plg-config-error");
+        if (!error) { error = document.createElement("div"); error.className = "plg-config-error"; card.append(error); }
+        loadError(error, "ember settings", () => { error.remove(); card.querySelector(".plg-config").click(); });
+        return;
+      }
+      const current = config.values || {};
       panel = document.createElement("div");
       panel.className = "plg-config-panel";
       panel.style.marginTop = "var(--s2)";
@@ -1421,455 +1211,29 @@ function alertNote(text) {
   const el = document.createElement("p");
   el.className = "meta";
   el.textContent = text;
-  document.querySelector("#int-plugins")?.prepend(el);
+  document.querySelector("#integration-subject")?.prepend(el);
   setTimeout(() => el.remove(), 8000);
 }
 
-// adapter name → the `<kind>_ingest_done` event prefix
-const STATUS_KEY = { "apple-health": "health" };
-function importStatusLine(entry, imports) {
-  const key = STATUS_KEY[entry.adapter] || entry.adapter;
-  if (!key) return "";
-  let out = "";
-  const s = imports?.last?.[key];
-  if (s) {
-    const when = (s.ts || "").slice(0, 16).replace("T", " ");
-    const nums = Object.entries(s.summary || {})
-      .filter(([, v]) => typeof v === "number" && v > 0)
-      .slice(0, 4)
-      .map(([k, v]) => `${v.toLocaleString()} ${k.replace(/_/g, " ")}`)
-      .join(" · ");
-    out += `<p class="meta imp-status">✓ last import ${esc(when)}${nums ? ` — ${esc(nums)}` : ""}</p>`;
-  }
-  // the LLM phase: the import isn't really "done" until interpretation
-  // has chewed through the backlog — show progress + a rough forecast
-  const interp = imports?.interpreting?.[key];
-  if (interp) {
-    out += `<p class="meta imp-status imp-interp" data-interp-key="${esc(key)}">${interpLine(interp, imports, key)}</p>`;
-  }
-  return out;
-}
-
-// The one honest sentence about interpretation progress. A local
-// forecast only exists when THIS node is doing the extracting — a
-// delegating node's backlog drains at the peer's pace, in jumps, as
-// verdicts sync back (a frozen "~7m left" reads as a stall).
-function interpLine(interp, imports, key) {
-  const n = Number(interp.pending).toLocaleString();
-  let line;
-  if (imports?.llm_blocked) {
-    line = `🧠 interpreting — ${n} to go — <b>paused: the AI provider needs attention</b> (see the AI provider card)`;
-  } else if (!interp.pending) {
-    line = ""; // only the failed warning below
-  } else if (imports?.llm_delegated || imports?.llm_here === false) {
-    line = `🧠 interpreting on your always-on node — ${n} to go (progress lands here as it syncs back)`;
-  } else {
-    line = `🧠 interpreting — ${n} to go, ~${interp.forecast_minutes}m left`;
-  }
-  // Failures never vanish silently: report the count, the captured
-  // reason, and the way back into the queue.
-  if (interp.failed) {
-    const why = interp.error?.error ? ` — ${esc(interp.error.error)}` : "";
-    line += `${line ? "<br>" : ""}⚠ ${Number(interp.failed).toLocaleString()} couldn't be interpreted${why} · <a href="#" class="imp-retry-failed" data-source="${esc(key)}">try again</a>`;
-  }
-  return line;
-}
-
-function importCard(entry, idx, tiers, found, node, imports) {
-  const cloud = node === "cloud";
-  const hits = !cloud && entry.key ? found.filter((f) => f.key === entry.key) : [];
-  return `
-    <div class="card" data-import="${idx}" ${entry.key ? `data-key="${esc(entry.key)}"` : ""} ${entry.adapter ? `data-adapter="${esc(entry.adapter)}"` : ""}>
-      <h3 class="imp-name">${esc(entry.name)}</h3>
-      <p class="imp-what">${esc(entry.what)}</p>
-      <details class="meta imp-obtain"><summary>where do I get it?</summary>
-        <div style="margin-top:var(--s1)">${esc(entry.obtain)}</div></details>
-      ${entry.methodNote ? `<details class="meta"><summary>two methods — which one?</summary>
-        <div style="margin-top:var(--s1)">${entry.methodNote}</div></details>` : ""}
-      ${importStatusLine(entry, imports)}
-      ${hits.slice(0, 2).map(foundRow).join("")}
-      ${hits.length > 2 ? `
-        <a href="#" class="meta imp-found-more">…and ${hits.length - 2} more found in Downloads — review all</a>
-        <div class="imp-found-modal" hidden>
-          <div class="imp-found-box">
-            <div class="task-row" style="justify-content:space-between; align-items:baseline">
-              <b>Found in Downloads — ${esc(entry.name)}</b>
-              <button class="btn btn-quiet imp-found-close">close</button>
-            </div>
-            <div class="imp-found-scroll">${hits.map(foundRow).join("")}</div>
-          </div>
-        </div>` : ""}
-      ${entry.pathInput && !cloud ? `
-        <div class="searchbar" style="margin:var(--s1) 0">
-          <input class="imp-path" placeholder="${esc(entry.pathInput)}" style="flex:1" spellcheck="false">
-        </div>` : ""}
-      <div class="tend-actions" style="align-items:center; flex-wrap:wrap">
-        ${entry.upload ? `
-          <button class="btn imp-upload" data-accept="${esc(entry.upload)}">upload ${esc(entry.upload)}</button>` : ""}
-        ${entry.adapter && !(cloud && entry.localOnly) ? `
-          <button class="btn imp-run" data-adapter="${esc(entry.adapter)}"
-            ${entry.adapterNote ? `title="${esc(entry.adapterNote)}"` : ""}>run now</button>` : ""}
-        ${entry.mount && !cloud ? `
-          <button class="btn btn-quiet imp-mount"
-            title="keep the vault at origin; Ask searches it live, promote what's worth keeping">mount as virtual source</button>` : ""}
-        ${cloud && entry.localOnly ? `
-          <span class="meta">reads a personal machine's own files — run this from your local node</span>` : ""}
-        ${!cloud && entry.key ? `
-          <a href="#" class="meta imp-choose-toggle">somewhere else? move it into place…</a>` : ""}
-        <details class="meta"><summary>running locally</summary>
-          <pre style="white-space:pre-wrap; margin:var(--s1) 0 0">${esc(entry.local)}</pre>
-          ${entry.uploadNote ? `<div>${esc(entry.uploadNote)}</div>` : ""}
-        </details>
-        ${extractRow(entry, tiers)}
-      </div>
-      ${!cloud && entry.key ? `
-        <div class="imp-choose searchbar" hidden style="margin-top:var(--s1)">
-          <input class="imp-choose-path" placeholder="/full/path/to/the/export (file or extracted folder)" style="flex:1" spellcheck="false">
-          <label class="meta"><input type="checkbox" class="imp-keep"> keep a copy</label>
-          <button class="btn imp-place-path">move into place</button>
-        </div>` : ""}
-      ${entry.estimateOpenai ? `<p class="meta imp-estimate" style="margin-top:var(--s1)">sizing the export…</p>` : ""}
-      <p class="meta imp-note" hidden></p>
-    </div>`;
-}
-
-// Human $ / count formatting for the pre-flight estimate.
-const fmtUsd = (n) => n < 0.01 ? "<$0.01" : `$${n.toFixed(2)}`;
-const fmtNum = (n) => Number(n).toLocaleString();
-
-async function paintOpenaiEstimate(card) {
-  const el = card.querySelector(".imp-estimate");
-  if (!el) return;
-  const est = await api("/v1/integrations/openai/estimate").catch(() => null);
-  if (!est) { el.textContent = "estimate unavailable"; return; }
-  if (!est.found) {
-    el.innerHTML = `<span class="kind">before you run</span> no export found at
-      <code>~/.hearthloom/archives/openai/</code> yet — unzip it there first.`;
-    return;
-  }
-  const conv = fmtNum(est.est_conversations);
-  const mb = Math.round(est.bytes / 1e6);
-  if (est.extract_tier === "disabled") {
-    el.innerHTML = `<span class="kind">ready</span> ~${conv} conversations (${mb} MB).
-      Ingest is free; entity extraction is <b>off</b> for this source (change it above to spend on mining people/orgs).`;
-  } else {
-    el.innerHTML = `<span class="kind">before you run</span> ~${conv} conversations (${mb} MB).
-      Ingest is free; entity extraction at <b>${esc(est.extract_tier)}</b> tier
-      (${esc(est.extract_model || "?")}) is a rough <b>${fmtUsd(est.est_extract_usd)}</b>
-      over idle cycles. <span class="meta">${esc(est.rate_note)}</span>`;
-  }
-}
-
-function wireImports(host) {
-  host.querySelectorAll(".imp-upload").forEach((btn) => {
-    btn.onclick = () => {
-      const note = btn.closest(".card").querySelector(".imp-note");
-      const input = document.createElement("input");
-      input.type = "file";
-      const accept = btn.dataset.accept;
-      if (accept.startsWith(".")) input.accept = accept;
-      input.onchange = async () => {
-        const file = input.files?.[0];
-        if (!file) return;
-        note.hidden = false;
-        note.textContent = `uploading ${file.name}…`;
-        try {
-          const res = await fetch(`/v1/inbox/upload?filename=${encodeURIComponent(file.name)}`, {
-            method: "POST", body: file,
-          });
-          const data = await res.json();
-          note.textContent = res.ok
-            ? `✓ ${data.saved} — ${data.note}`
-            : `✗ ${data.error || res.statusText}`;
-        } catch (err) {
-          note.textContent = `✗ ${err.message}`;
-        }
-      };
-      input.click();
-    };
-  });
-  host.querySelectorAll(".imp-run").forEach((btn) => {
-    btn.onclick = async () => {
-      const note = btn.closest(".card").querySelector(".imp-note");
-      // Immediate feedback: disable + spinner while the request is in flight
-      // (item 6). Detached ingests return "started"; the spinner then clears
-      // and the note explains progress lands in daemon.log.
-      const label = btn.textContent;
-      btn.disabled = true;
-      btn.innerHTML = `<span class="spinner"></span> running…`;
-      note.hidden = false;
-      note.textContent = "starting… (big archives run detached — progress in daemon.log)";
-      // a card with a path field (markdown vault) sends it along
-      const path = btn.closest(".card").querySelector(".imp-path")?.value.trim();
-      const res = await apiPost("/v1/ingest/local",
-        { actor: ACTOR, adapter: btn.dataset.adapter, ...(path ? { path } : {}) })
-        .catch((e) => ({ error: e.message }));
-      note.textContent = res?.error ? `✗ ${res.error}` : `✓ ${res.summary || res.note || "started"}`;
-      // detached archive imports keep the spinner until the daemon says
-      // the run finished, then the card repaints with its result line
-      if (!res?.error && DETACHED_ADAPTERS.includes(btn.dataset.adapter)) {
-        btn.dataset.label = label;
-        btn.innerHTML = `<span class="spinner"></span> importing…`;
-        const poll = setInterval(async () => {
-          if (!document.contains(btn)) { clearInterval(poll); return; }
-          const now = await api("/v1/integrations/imports").catch(() => null);
-          if (now && !now.running.length) { clearInterval(poll); REMOUNT(); }
-        }, 4000);
-        return;
-      }
-      btn.disabled = false;
-      btn.textContent = label;
-    };
-  });
-  // 1b's second verb: keep the vault at origin as a plain-dir virtual
-  // source (no HearthFS app required) — Ask gets vsearch/vfetch over it,
-  // promotion stays the explicit materialization step.
-  host.querySelectorAll(".imp-mount").forEach((btn) => {
-    btn.onclick = async () => {
-      const card = btn.closest(".card");
-      const note = card.querySelector(".imp-note");
-      note.hidden = false;
-      const path = card.querySelector(".imp-path")?.value.trim();
-      if (!path) { note.textContent = "✗ enter the vault's full path first"; return; }
-      const stem = path.split("/").filter(Boolean).pop() || "notes";
-      const name = "vault-" + stem.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
-      btn.disabled = true;
-      try {
-        await apiPost("/v1/sources/virtual", {
-          actor: ACTOR, name, adapter: "hearthfs",
-          config: { mount: path, magic: false },
-        });
-        note.textContent = `✓ mounted as virtual source “${name}” — it stays at origin; Ask can search it live, and you can promote files worth keeping into the record`;
-      } catch (err) {
-        // older builds without virtual sources degrade to import-only
-        note.textContent = `✗ couldn't mount (${err.message}) — you can still import it as notes instead`;
-      }
-      btn.disabled = false;
-    };
-  });
-  // overflowed "found in Downloads" rows live in a scrollable modal
-  // instead of eating the card's vertical space
-  host.querySelectorAll(".imp-found-more").forEach((a) => {
-    a.onclick = (e) => {
-      e.preventDefault();
-      a.closest(".card").querySelector(".imp-found-modal").hidden = false;
-    };
-  });
-  host.querySelectorAll(".imp-found-close").forEach((btn) => {
-    btn.onclick = () => { btn.closest(".imp-found-modal").hidden = true; };
-  });
-  host.querySelectorAll(".imp-found-modal").forEach((m) => {
-    m.onclick = (e) => { if (e.target === m) m.hidden = true; };
-  });
-  host.querySelectorAll(".imp-rerun").forEach((a) => {
-    a.onclick = async (e) => {
-      e.preventDefault();
-      const note = a.closest(".card").querySelector(".imp-note");
-      note.hidden = false;
-      note.textContent = "re-queueing…";
-      const res = await apiPost("/v1/integrations/extraction/rerun",
-        { actor: ACTOR, source: a.dataset.source, tier: "high" })
-        .catch((err) => ({ error: err.message }));
-      note.textContent = res?.error ? `✗ ${res.error}`
-        : `✓ ${res.requeued} episodes re-queued — ${res.note}`;
-    };
-  });
-  host.querySelectorAll(".imp-extract").forEach((sel) => {
-    sel.onchange = async () => {
-      const card = sel.closest(".card");
-      const note = card.querySelector(".imp-note");
-      const prev = sel.dataset.prev || sel.value;
-      try {
-        const res = await apiPost("/v1/integrations/extraction",
-          { source: sel.dataset.source, tier: sel.value });
-        sel.value = res.tier; // reflect the resolved value
-        sel.dataset.prev = res.tier;
-        const cur = sel.closest("details")?.querySelector(".imp-extract-cur");
-        if (cur) cur.textContent = EXTRACT_TIER_LABEL[res.tier] || res.tier;
-        // A tier change moves the cost — refresh any estimate on this card.
-        if (card.querySelector(".imp-estimate")) paintOpenaiEstimate(card);
-      } catch (err) {
-        sel.value = prev;
-        note.hidden = false;
-        note.textContent = `✗ couldn't save extraction tier: ${err.message}`;
-      }
-    };
-  });
-  host.querySelectorAll(".card").forEach((card) => {
-    if (card.querySelector(".imp-estimate")) paintOpenaiEstimate(card);
-  });
-
-  // — Downloads move-into-place (item 16) —
-  const place = async (card, path, key, keepCopy, busyEl) => {
-    const note = card.querySelector(".imp-note");
-    note.hidden = false;
-    note.textContent = keepCopy ? "copying into place…" : "moving into place…";
-    if (busyEl) busyEl.disabled = true;
-    const res = await apiPost("/v1/integrations/downloads/place",
-      { path, key, keep_copy: keepCopy }).catch((e) => ({ error: e.message }));
-    if (busyEl) busyEl.disabled = false;
-    if (res?.error) { note.textContent = `✗ ${res.error}`; return false; }
-    note.textContent = `✓ ${res.note}`;
-    if (card.querySelector(".imp-estimate")) paintOpenaiEstimate(card);
-    return true;
-  };
-  host.querySelectorAll(".imp-found-row .imp-place").forEach((btn) => {
-    btn.onclick = async () => {
-      const row = btn.closest(".imp-found-row");
-      const card = btn.closest(".card");
-      const keep = row.querySelector(".imp-keep")?.checked || false;
-      if (await place(card, row.dataset.path, row.dataset.key, keep, btn)) row.remove();
-    };
-  });
-  host.querySelectorAll(".imp-choose-toggle").forEach((a) => {
-    a.onclick = (e) => {
-      e.preventDefault();
-      const chooser = a.closest(".card").querySelector(".imp-choose");
-      chooser.hidden = !chooser.hidden;
-      if (!chooser.hidden) chooser.querySelector(".imp-choose-path").focus();
-    };
-  });
-  host.querySelectorAll(".imp-place-path").forEach((btn) => {
-    btn.onclick = async () => {
-      const card = btn.closest(".card");
-      const chooser = card.querySelector(".imp-choose");
-      const path = chooser.querySelector(".imp-choose-path").value.trim();
-      if (!path) return;
-      const keep = chooser.querySelector(".imp-keep").checked;
-      if (await place(card, path, card.dataset.key, keep, btn)) chooser.hidden = true;
-    };
-  });
-}
-
-/* ————— mount ————— */
-
 export async function mount(view, helpers) {
-  ({ api, apiPost, confirmDanger } = helpers);
-  // Per-source extraction tiers (Phase 3b). Best-effort: a null response
-  // leaves every card at its own resolved default via extractRow's guards.
-  // The Downloads scan (item 16) rides the same paint: found exports
-  // render as import rows on their cards; a cloud node returns none and
-  // the cards adapt (item 17 — upload is the primary path there).
-  const [extraction, dl, imports] = await Promise.all([
-    api("/v1/integrations/extraction").catch(() => null),
-    api("/v1/integrations/downloads").catch(() => null),
-    api("/v1/integrations/imports").catch(() => null),
-  ]);
-  const tiers = {};
-  for (const s of (extraction?.sources || [])) tiers[s.source] = s;
-  const found = dl?.found || [];
-  const node = dl?.this_node || "local";
-  view.innerHTML = `
-    <span class="eyebrow">integrations</span>
-    <h1 class="pagehead">The connections drawer</h1>
-    <p class="subhead">Three things live here: the AI provider that powers thinking,
-      companion systems, and every way to feed the record.</p>
-    <div class="section-title">1 · AI provider</div>
-    <div id="int-anthropic"><div class="loading">…</div></div>
-    <div class="section-title" style="margin-top:var(--s5)">2 · companions</div>
-    <div id="int-embeddings"></div>
-    <div id="int-gmail"></div>
-    <div id="int-calendar"></div>
-    <div id="int-channels"></div>
-    <div id="int-pair"></div>
-    <div id="int-hearthfs"><div class="loading">…</div></div>
-    <div id="int-agents"><div class="loading">…</div></div>
-    <div class="card"><p class="meta">
-      <a href="#/peering">Peering</a> — your always-on counterpart ·
-      <a href="#/network">Network</a> — friends' brains ·
-      <a href="#/apikeys">API Keys</a> — tokens for anything else ·
-      <a href="#/monitor">Monitoring</a> — health &amp; logs</p></div>
-    <div class="section-title" style="margin-top:var(--s5)">3 · imports
-      <span class="meta" style="font-weight:400">— exports in, episodes out; nothing leaves your machine</span></div>
-    <div id="int-imports">${[...IMPORTS].sort((a, b) => a.name.localeCompare(b.name))
-      .map((e, i) => importCard(e, i, tiers, found, node, imports)).join("")}</div>
-    <div class="section-title" style="margin-top:var(--s5)">4 · embers
-      <span class="meta" style="font-weight:400">— small companions that add new powers to your hearth</span></div>
-    <div id="int-plugins"><div class="loading">…</div></div>
-    <div id="int-vehicles"></div>`;
-  paintPlugins(view.querySelector("#int-plugins")).catch(() => {});
-  paintVehicles(view.querySelector("#int-vehicles")).catch(() => {});
-  // Buttons FIRST, companion paints in the background: a slow (or
-  // wedged-mount) HearthFS status call must never leave run-now/upload
-  // dead — that exact chain froze the page on 2026-07-17.
-  REMOUNT = () => mount(view, helpers);
-  wireImports(view.querySelector("#int-imports"));
-  // An import already in flight (or started elsewhere) keeps its card's
-  // run button spinning across reloads; poll until it lands, then show
-  // the fresh last-import line.
-  const applyRunning = (now) => {
-    const running = now?.running, interpreting = now?.interpreting;
-    view.querySelectorAll(".imp-run").forEach((btn) => {
-      const key = STATUS_KEY[btn.dataset.adapter] || btn.dataset.adapter;
-      const importing = (running || []).includes(key);
-      const interp = interpreting && interpreting[key];
-      const active = importing || !!(interp && interp.pending);
-      const label = importing ? "importing…"
-        : interp && interp.pending
-          ? (now?.llm_delegated || now?.llm_here === false)
-            ? "interpreting on your always-on node…"
-            : `interpreting… ~${interp.forecast_minutes}m`
-          : "";
-      if (active) {
-        if (!btn.dataset.label) btn.dataset.label = btn.textContent;
-        btn.disabled = true;
-        btn.innerHTML = `<span class="spinner"></span> ${label}`;
-      } else if (!active && btn.disabled && btn.dataset.label) {
-        btn.disabled = false;
-        btn.textContent = btn.dataset.label;
-        delete btn.dataset.label;
-      }
-    });
-    // The 🧠 status lines update in place — watching a counter that
-    // only moves on a page reload reads as a stall (2026-07-19).
-    view.querySelectorAll(".imp-interp[data-interp-key]").forEach((p) => {
-      const interp = interpreting && interpreting[p.dataset.interpKey];
-      if (interp) p.innerHTML = interpLine(interp, now, p.dataset.interpKey);
-      else p.remove(); // done — the completion repaint below adds the ✓ line
-    });
+  initHelpers(helpers);
+  const { part = "", search = "" } = configurationRoute() || {};
+  const entry = connectionCatalog().find((r) => r.href === `#/integrations/${part}`);
+  const title = entry?.name || ({ add: "Add a connection", imports: "Import a source", access: "API access & activity" }[part]) || "Integrations";
+  view.classList.add("configuration");
+  view.innerHTML = (part ? heading(title, "integrations") : `<h1 class="pagehead" tabindex="-1">Integrations</h1>`)
+    + `<div id="integration-subject"></div>`;
+  focusHeading(view);
+  const host = view.querySelector("#integration-subject");
+  const painters = { ai: paintAnthropic, embeddings: paintEmbeddings, gmail: paintGmail, calendar: paintCalendar,
+    hearthfs: paintHearthfs, vehicles: paintVehicles, embers: paintPlugins, access: paintAgentAccess,
+    slack: (el) => paintChannels(el, helpers), phone: (el) => paintPair(el, { visitRule: true }),
+    apps: async (el) => (await import("/assets/connections.js")).mount(el, helpers),
   };
-  applyRunning(imports);
-  // "try again" on a failed-interpretation warning (delegated handler —
-  // the poll rewrites those paragraphs, so listeners can't live on them)
-  view.addEventListener("click", async (ev) => {
-    const link = ev.target.closest(".imp-retry-failed");
-    if (!link) return;
-    ev.preventDefault();
-    link.textContent = "requeuing…";
-    try {
-      await apiPost("/v1/integrations/extraction/retry-failed", {
-        source: link.dataset.source,
-      });
-      const now = await api("/v1/integrations/imports");
-      applyRunning(now);
-    } catch {
-      link.textContent = "try again (failed — is the daemon up?)";
-    }
+  await region(host, title.toLowerCase(), async () => {
+    if (painters[part]) return painters[part](host);
+    if (part.startsWith("imports/")) return mountImport(host, part.slice(8), helpers);
+    if (!part || part === "add" || part === "imports" || /^connected\/\d+$/.test(part)) return mountIndex(host, helpers, part, search);
+    host.innerHTML = `<p>Connection not found. <a href="#/integrations/add">Find a connection</a></p>`;
   });
-  if (imports?.running?.length || Object.keys(imports?.interpreting || {}).length) {
-    const poll = setInterval(async () => {
-      if (!document.contains(view)) { clearInterval(poll); return; }
-      const now = await api("/v1/integrations/imports").catch(() => null);
-      if (!now) return;
-      applyRunning(now);
-      if (!now.running.length && !Object.keys(now.interpreting || {}).length) {
-        clearInterval(poll);
-        // one clean repaint picks up the new last-import lines
-        mount(view, helpers);
-      }
-    }, 5000);
-  }
-  const channels = view.querySelector("#int-channels");
-  Promise.allSettled([
-    paintAnthropic(view.querySelector("#int-anthropic")),
-    paintEmbeddings(view.querySelector("#int-embeddings")),
-    paintGmail(view.querySelector("#int-gmail")),
-    paintCalendar(view.querySelector("#int-calendar")),
-    paintChannels(channels, helpers),
-    // once what stands above it has its height
-  ]).then(() => { if (location.hash === "#/integrations/slack") channels.scrollIntoView(); });
-  paintPair(view.querySelector("#int-pair"), { visitRule: true });
-  paintHearthfs(view.querySelector("#int-hearthfs")).catch(() => {});
-  paintAgentAccess(view.querySelector("#int-agents")).catch(() => {});
-  return () => {};
 }

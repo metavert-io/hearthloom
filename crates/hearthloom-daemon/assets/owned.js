@@ -1,3 +1,4 @@
+import { loadError } from "/assets/supervision.js";
 // owned.js — "this source is mine" (v68, core store/owned.rs). The
 // owner's list of repositories and publications whose text counts as
 // their own words, and the inline "This is mine" control shown where a
@@ -137,7 +138,7 @@ export function mountForEpisode(host, ownable, helpers, refresh) {
 export async function mountList(host, helpers) {
   const paint = async () => {
     const data = await helpers.api("/v1/owned-sources").catch((err) => ({ error: err.message }));
-    if (data.error) { host.innerHTML = `<p class="meta">${esc(data.error)}</p>`; return; }
+    if (data.error) { loadError(host, "trusted sources", paint); return; }
     const sources = data.sources || [];
     const ids = data.identities || [];
     host.innerHTML = `

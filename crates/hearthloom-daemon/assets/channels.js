@@ -1,3 +1,4 @@
+import { loadError } from "/assets/supervision.js";
 // channels.js — your own messaging channels (Integrations → Slack): what your agents tell you, sent
 // where you read messages. Three steps, one at a time: make the app, pair it with you, choose what it may
 // show. Then, if you turn it on, what you ask there is answered. The server checks everything (daemon
@@ -195,9 +196,10 @@ export function chosenIn(form, here) {
 const kept = {};
 
 export async function paintChannels(host, { api, apiPost, confirmDanger }) {
+  for (const id of Object.keys(kept)) delete kept[id];
   let view;
   try { view = await api("/v1/channels"); } catch (err) {
-    host.innerHTML = `<div class="card"><p class="meta" role="alert">Messaging couldn't be read: ${esc(err.message)}</p></div>`;
+    loadError(host, "Slack", () => paintChannels(host, { api, apiPost, confirmDanger }));
     return;
   }
   const paint = () => {
