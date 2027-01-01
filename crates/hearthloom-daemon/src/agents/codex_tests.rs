@@ -22,7 +22,8 @@ use super::*;
 /// `steps` are what the turn does — `send` a notice, `ask` a request and wait
 /// for its answer, start a process in a session of its own (`orphan`, or
 /// `orphan_midrun`, whose parent ends first), `sleep`, `swap` a folder for a
-/// link, `die`. Without an `end` of its own the turn completes. Every line
+/// link, `die`. `early` are sent before it answers `turn/start`, as the real
+/// one may. Without an `end` of its own the turn completes. Every line
 /// it is sent goes to `heard.jsonl`, its arguments, environment and folder
 /// to `started.json`.
 const FAKE_CODEX: &str = r##"#!/usr/bin/perl
@@ -80,7 +81,16 @@ while (1) {
     my $over = $plan->{thread} || {}; $r{$_} = $over->{$_} for keys %$over;
     out({id => $id, result => \%r});
   }
-  elsif ($method eq 'turn/start') { out({id => $id, result => {turn => {id => 'tu1'}}}); turn() }
+  elsif ($method eq 'turn/start') {
+    my ($ended, @asked) = (0);
+    for my $step (@{$plan->{early} || []}) {
+      if ($step->{send}) { out($step->{send}); $ended = 1 if $step->{send}{method} eq 'turn/completed' }
+      if ($step->{ask}) { push @asked, $asked; out({%{$step->{ask}}, id => $asked++}) }
+    }
+    out({id => $id, result => {turn => {id => 'tu1'}}});
+    for my $wait (@asked) { while (1) { my $a = hear(); last if !defined $a->{method} && defined $a->{id} && $a->{id} eq $wait } }
+    turn() unless $ended && !@{$plan->{steps} || []};
+  }
   else { out({id => $id, result => {}}) }
 }
 "##;
@@ -356,8 +366,13 @@ fn command(bench: &Bench, id: &str, inner: &str) -> Value {
     )
 }
 
-fn ran(id: &str) -> Value {
-    done(json!({"type": "commandExecution", "id": id, "status": "completed", "exitCode": 0}))
+/// A command that ran: as the real one says it, naming it once more.
+fn ran(bench: &Bench, id: &str, inner: &str) -> Value {
+    done(
+        json!({"type": "commandExecution", "id": id, "status": "completed", "exitCode": 0,
+                "command": format!("/bin/zsh -c '{inner}'"),
+                "cwd": bench.work().display().to_string()}),
+    )
 }
 
 fn change(path: &Path, kind: Value) -> Value {
@@ -553,22 +568,33 @@ fn test_what_git_and_agents_trust_is_never_writable() {
     let rules = b.rules(&env);
     let own = &rules[":workspace_roots"];
     let out_rule = |p: &str| rules[out.join(p).display().to_string()].clone();
-    for name in [".git", ".codex", ".claude", ".agents"] {
+    // one list with the edits that are refused (`NEVER_EDITED`)
+    let names = [
+        ".git", ".codex", ".claude", ".agents", ".agent", "_agents", "_agent", ".gemini",
+    ];
+    assert_eq!(envelope::NEVER_EDITED, names);
+    for name in names {
         assert_eq!(own[name], "read", "{name}");
         assert_eq!(out_rule(name), "read", "out/{name}");
     }
     assert_eq!(rules[out.display().to_string()], "write");
     // deeper: denied by pattern, whether there is one or not
-    for name in [".git", ".codex", ".claude", ".agents"] {
+    let temp = b.root.join("temp");
+    let in_temp = |p: &str| rules[temp.join(p).display().to_string()].clone();
+    for name in names.into_iter().chain([".codex?*"]) {
         for pattern in [format!("*/**/{name}"), format!("*/**/{name}/**")] {
             assert_eq!(own[&pattern], "deny");
             assert_eq!(out_rule(&pattern), "deny");
+            // nor in the temp folder, to be moved in from there
+            assert_eq!(in_temp(&pattern), "deny");
         }
+        assert_eq!(in_temp(name), "deny");
+        assert_eq!(in_temp(&format!("{name}/**")), "deny");
     }
-    // nor in the temp folder, to be moved in from there
-    let temp = b.root.join("temp");
-    for pattern in [".git", ".claude/**", "*/**/.git", "*/**/.agents/**"] {
-        assert_eq!(rules[temp.join(pattern).display().to_string()], "deny");
+    // another name that begins like Codex's own home: not even in the folder
+    for pattern in [".codex?*", ".codex?*/**"] {
+        assert_eq!(own[pattern], "deny");
+        assert_eq!(out_rule(pattern), "deny");
     }
     // what may be written in `.git`, and nothing that git runs or obeys
     for (key, access) in own.as_object().unwrap() {
@@ -591,6 +617,346 @@ fn test_what_git_and_agents_trust_is_never_writable() {
         }
     }
     assert_eq!(own[".git/index.lock"], "write");
+}
+
+/// (2) A name git or an agent trusts that is a LINK LEADING OUT of the folder
+/// (a repository can carry one) never opens what it leads to: Codex reads a
+/// rule by path as one for where the path leads. One that stays in the
+/// folder is read as before; a part of `.git` that is a link refuses the run.
+#[test]
+fn test_a_link_in_the_folder_opens_nothing_outside_it() {
+    use std::os::unix::fs::symlink;
+    let b = Bench::new();
+    let (work, away) = (b.work(), b.root.join("away"));
+    std::fs::create_dir_all(&away).unwrap();
+    std::fs::create_dir_all(work.join("shared")).unwrap();
+    symlink(&away, work.join(".claude")).unwrap();
+    symlink("shared", work.join(".agents")).unwrap();
+    symlink("/nowhere/at/all", work.join(".gemini")).unwrap();
+    let rules = b.rules(&Envelope::strictest());
+    let own = &rules[":workspace_roots"];
+    for (path, pattern) in [(".claude", ".claud[e]"), (".gemini", ".gemin[i]")] {
+        assert!(own.get(path).is_none(), "{path} would open where it leads");
+        assert_eq!(own[pattern], "deny");
+        assert_eq!(own[format!("{pattern}/**")], "deny");
+    }
+    assert_eq!(own[".agents"], "read");
+    assert!(rules.get(away.display().to_string()).is_none());
+
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    symlink(&away, work.join(".git/logs")).unwrap();
+    let err = b.plan(&Envelope::strictest(), &work).unwrap_err();
+    assert!(err.to_string().contains(".git/logs is a link"), "{err}");
+}
+
+/// (2) Of what Homebrew and other installers keep, only programs and what
+/// they stop without are read: never the services' data (`var`), nor their
+/// settings (`etc`).
+#[test]
+fn test_programs_are_read_never_the_services_beside_them() {
+    let b = Bench::new();
+    let rules = b.rules(&Envelope::strictest());
+    let mut seen = 0;
+    for (path, access) in rules.as_object().unwrap() {
+        let under = ["/opt/homebrew", "/usr/local"]
+            .iter()
+            .find_map(|p| Path::new(path).strip_prefix(p).ok());
+        let Some(under) = under.filter(|_| access != "deny") else {
+            continue;
+        };
+        seen += 1;
+        let under = under.to_str().unwrap();
+        let program = [
+            "bin",
+            "sbin",
+            "lib",
+            "libexec",
+            "opt",
+            "Cellar",
+            "Caskroom",
+            "Frameworks",
+            "include",
+            "share",
+            "go",
+        ]
+        .contains(&under);
+        let started_with = ["etc/ca-certificates", "etc/gitconfig", "etc/gitattributes"]
+            .contains(&under)
+            || under.starts_with("etc/openssl");
+        assert!(program || started_with, "{path} is open");
+        assert_eq!(access, "read", "{path}");
+        if under.starts_with("etc/openssl") {
+            assert_eq!(rules[format!("{path}/private")], "deny");
+        }
+    }
+    let there = ["/opt/homebrew/bin", "/usr/local/bin"];
+    assert!(seen > 0 || !there.iter().any(|p| Path::new(p).is_dir()));
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .args(["-c", "user.name=a", "-c", "user.email=a@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// (2) A linked worktree's git works: its repository is read, and only what
+/// a commit writes in it is written — never its hooks, its settings, the
+/// pointers or another worktree's folder. Only when git itself made the two
+/// name each other, and never a repository closed to runs.
+#[test]
+fn test_a_linked_worktree_opens_only_its_own_repositorys_parts() {
+    let b = Bench::new();
+    let main = b.root.join("main");
+    std::fs::create_dir_all(&main).unwrap();
+    git(&main, &["init", "-q"]);
+    git(&main, &["commit", "-q", "--allow-empty", "-m", "x"]);
+    for (name, branch) in [("tree", "one"), ("other", "two")] {
+        let at = b.root.join(name).display().to_string();
+        git(&main, &["worktree", "add", "-q", &at, "-b", branch]);
+    }
+    let (common, tree) = (main.join(".git"), b.root.join("tree"));
+    let plan = b.plan(&Envelope::strictest(), &tree).unwrap();
+    assert!(!plan.notes.iter().any(|n| n.contains("Git won't work")));
+    let rules = &plan.profile["filesystem"];
+    let rule = |p: PathBuf| rules[p.display().to_string()].clone();
+    let own = common.join("worktrees/tree");
+    assert_eq!(rule(common.clone()), "read");
+    for written in [
+        common.join("objects"),
+        common.join("refs"),
+        common.join("packed-refs.lock"),
+        own.join("HEAD"),
+        own.join("index.lock"),
+    ] {
+        assert_eq!(rule(written.clone()), "write", "{}", written.display());
+    }
+    let allowed: Vec<PathBuf> = ["objects", "refs", "logs", "packed-refs", "packed-refs.lock"]
+        .map(|p| common.join(p))
+        .to_vec();
+    for (path, access) in rules.as_object().unwrap() {
+        let path = Path::new(path);
+        if access != "write" || !path.starts_with(&main) {
+            continue;
+        }
+        let part = path.strip_prefix(&own).ok().and_then(Path::to_str);
+        assert!(
+            allowed.iter().any(|a| a == path)
+                || part.is_some_and(|p| {
+                    ![
+                        "",
+                        "commondir",
+                        "gitdir",
+                        "config.worktree",
+                        "hooks",
+                        "locked",
+                    ]
+                    .contains(&p)
+                }),
+            "{} is writable",
+            path.display()
+        );
+    }
+    assert_eq!(rules[":workspace_roots"][".git"], "read");
+
+    // a folder that claims a repository that doesn't know it
+    let claims = |name: &str, line: String| {
+        let folder = b.root.join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(".git"), line).unwrap();
+        let plan = b.plan(&Envelope::strictest(), &folder).unwrap();
+        assert!(
+            plan.notes.iter().any(|n| n.contains("Git won't work")),
+            "{name}: {:?}",
+            plan.notes
+        );
+        for (path, access) in plan.profile["filesystem"].as_object().unwrap() {
+            assert!(
+                access == "deny" || !Path::new(path).starts_with(&main),
+                "{name}: {path} is open"
+            );
+        }
+    };
+    claims("liar", format!("gitdir: {}\n", own.display()));
+    claims("whole", format!("gitdir: {}\n", common.display()));
+    claims("odd", "nothing of the kind\n".into());
+
+    // a repository in Hearthloom's own data stays closed
+    let data = b.state.home.root().join("repo");
+    std::fs::create_dir_all(&data).unwrap();
+    git(&data, &["init", "-q"]);
+    git(&data, &["commit", "-q", "--allow-empty", "-m", "x"]);
+    let at = b.root.join("from-data");
+    git(
+        &data,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &at.display().to_string(),
+            "-b",
+            "three",
+        ],
+    );
+    let plan = b.plan(&Envelope::strictest(), &at).unwrap();
+    assert!(plan.notes.iter().any(|n| n.contains("Git won't work")));
+    let opened = plan.profile["filesystem"].as_object().unwrap();
+    assert!(!opened.keys().any(|p| Path::new(p).starts_with(&data)));
+}
+
+/// (2) Git's settings in the home folder: a linked file is opened where it
+/// leads, unless that is closed to runs; one that includes others is said
+/// (those stay closed).
+#[test]
+fn test_linked_git_settings_are_opened_where_they_lead() {
+    use std::os::unix::fs::symlink;
+    let b = Bench::new();
+    let (home, dots) = (b.root.join("owner"), b.root.join("dots"));
+    for dir in [&home, &dots] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let kept = dots.join("gitconfig");
+    std::fs::write(&kept, "[user]\n  name = a\n").unwrap();
+    symlink(&kept, home.join(".gitconfig")).unwrap();
+    let opened = || codex_profile::git_settings_for_test(&home, b.state.home.root(), &b.install);
+    let (files, notes) = opened();
+    assert_eq!(files[&kept.display().to_string()], "read");
+    assert!(notes.is_empty(), "{notes:?}");
+
+    let more = "[user]\n  name = a\n[includeIf \"gitdir:~/work/\"]\n  path = work\n";
+    std::fs::write(&kept, more).unwrap();
+    let (files, notes) = opened();
+    assert!(notes[0].contains("include other files"), "{notes:?}");
+    assert!(files.keys().all(|f| !f.ends_with("/work")));
+
+    // led into Codex's own home
+    std::fs::remove_file(home.join(".gitconfig")).unwrap();
+    std::fs::write(b.install.home.join("auth.json"), "{}").unwrap();
+    symlink(b.install.home.join("auth.json"), home.join(".gitconfig")).unwrap();
+    let (files, notes) = opened();
+    assert!(files.keys().all(|f| !f.contains(".gitconfig")), "{files:?}");
+    assert!(files.keys().all(|f| !f.contains("auth.json")), "{files:?}");
+    assert!(notes[0].contains("closed to every run"), "{notes:?}");
+}
+
+/// (2) A writable path that holds the working folder would shut the folder's
+/// own repository: refused in plain words when the envelope is saved, when
+/// the folder is, and when a run starts — and the agent's test says what the
+/// run would.
+#[tokio::test]
+async fn test_a_writable_path_that_holds_the_folder_is_refused_everywhere() {
+    use axum::http::StatusCode;
+    let b = Bench::new();
+    let (state, agent) = (&b.state, b.agent());
+    let near = b.root.join("near");
+    let inner = near.join("inner");
+    std::fs::create_dir_all(&inner).unwrap();
+    let (row, admin) = state
+        .store
+        .create_api_key_scoped(&owner(), "cli", &["admin".into()], None, None)
+        .unwrap();
+    {
+        let _me = hearthloom_core::store::enter_viewer(&format!("key:{}", row.id));
+        state.store.vault_unlock(5);
+    }
+    let app = crate::http::router(state.clone());
+    let set = |folder: &Path| {
+        json!({"id": agent.id, "envelope": {"network": "none",
+               "write_paths": [folder.display().to_string()]}})
+    };
+    let holds = "holds the working folder";
+    let save = |folder: &Path| {
+        let mut config = b.config();
+        config["workdir"] = json!(folder.display().to_string());
+        json!({"action": "save", "id": agent.id,
+               "agent": {"name": agent.name, "harness": "codex", "config": config}})
+    };
+    // the folder first, then the path
+    let (status, body) =
+        super::charter_tests::call_json(&app, "POST", "/v1/agents", save(&inner), &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) =
+        super::charter_tests::call_json(&app, "POST", "/v1/agents/envelope", set(&near), &admin)
+            .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains(holds), "{body}");
+    // the folder itself, or one inside it, is fine
+    let (status, body) =
+        super::charter_tests::call_json(&app, "POST", "/v1/agents/envelope", set(&inner), &admin)
+            .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // the path first, then the folder
+    let (status, body) =
+        super::charter_tests::call_json(&app, "POST", "/v1/agents", save(&b.work()), &admin).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) =
+        super::charter_tests::call_json(&app, "POST", "/v1/agents/envelope", set(&near), &admin)
+            .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) =
+        super::charter_tests::call_json(&app, "POST", "/v1/agents", save(&inner), &admin).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body.to_string().contains(holds), "{body}");
+
+    // one that got there anyway: no run starts, and the test says so
+    let env =
+        json!({"network": "none", "write_paths": [b.root.join("near").display().to_string()]});
+    let mut config = b.config();
+    config["workdir"] = json!(inner.display().to_string());
+    let placed = b.agent_with(config);
+    let placed = state
+        .store
+        .set_agent_envelope(&owner(), &placed.id, Some(&env))
+        .unwrap();
+    b.script(json!({"steps": [says("hello")]}));
+    let task = b.task(&placed);
+    let err = words(&b.run(&placed, &task).await);
+    assert!(err.contains(holds), "{err}");
+    assert!(!b.started());
+    let res = codex_app::check(state, &placed, b.pins).await;
+    assert_eq!(res["ok"], false, "{res}");
+    assert!(res["error"].as_str().unwrap().contains(&err), "{res}");
+}
+
+/// A Codex agent moves only to a node that holds it to its envelope: an
+/// older one runs Codex through the adapter and looks at none. Another
+/// agent still moves there.
+#[test]
+fn test_a_codex_agent_moves_only_where_its_envelope_is_held() {
+    let b = Bench::new();
+    let agent = b.agent();
+    let other = super::order_tests::new_agent(&b.state, "Hand", json!({}));
+    let mut roles = json!({"agent_charters": true, "agent_memory_opt_in": true,
+                           "agent_stop": true, "agent_sees": true});
+    let publish = |id: &str, roles: &Value| {
+        let store = &b.state.store;
+        store
+            .publish_node(id, id, "laptop", roles, "0.5.112")
+            .unwrap();
+    };
+    publish("nd_before", &roles);
+    let why = move_refusal(&b.state, &agent, Some("nd_before"), "Before").unwrap();
+    assert!(
+        why.contains("too old to hold Codex hand to its envelope"),
+        "{why}"
+    );
+    assert!(move_refusal(&b.state, &other, Some("nd_before"), "Before").is_none());
+    roles[CODEX_ENVELOPE_ROLE] = json!(true);
+    publish("nd_now", &roles);
+    assert!(move_refusal(&b.state, &agent, Some("nd_now"), "Now").is_none());
+    // and this node says so of itself
+    publish_self(&b.state);
+    let me = node_id(&b.state);
+    assert!(node_announces(&b.state, &me, CODEX_ENVELOPE_ROLE));
 }
 
 /// (2) Hosts are named only together with the proxy that holds them; no
@@ -799,7 +1165,7 @@ async fn test_every_action_is_decided_and_a_refusal_lets_the_turn_go_on() {
     let b = Bench::new();
     let agent = b.agent();
     let file = b.work().join("a.txt");
-    let mut steps = vec![command(&b, "c1", "ls"), ran("c1")];
+    let mut steps = vec![command(&b, "c1", "ls"), ran(&b, "c1", "ls")];
     steps.extend(edit("f1", json!([change(&file, update())])));
     steps.push(done(
         json!({"type": "fileChange", "id": "f1", "status": "completed"}),
@@ -871,7 +1237,7 @@ async fn test_a_request_for_more_than_one_action_is_refused() {
     let b = Bench::new();
     let agent = b.agent();
     let with = |key: &str, value: Value| {
-        let mut step = command(&b, "c1", "ls");
+        let mut step = command(&b, &format!("c-{key}"), "ls");
         step["ask"]["params"][key] = value;
         step
     };
@@ -932,7 +1298,7 @@ async fn test_an_action_nobody_allowed_ends_the_run() {
     let tool = json!({"type": "mcpToolCall", "id": "t", "server": "hearthloom", "tool": "search",
                       "status": "completed"});
     for step in [
-        ran("c9"),
+        ran(&b, "c9", "ls"),
         done(json!({"type": "fileChange", "id": "f9", "status": "completed"})),
         done(tool),
     ] {
@@ -951,6 +1317,150 @@ async fn test_an_action_nobody_allowed_ends_the_run() {
         .turn(&agent, &task, vec![done(declined), says("done")])
         .await
         .is_ok());
+}
+
+/// (5) What Codex says before it has answered which turn is the task's — it
+/// may begin at once — is kept and heard once it has: an approval is given,
+/// the turn's end is seen. Another turn's is never taken for it.
+#[tokio::test]
+async fn test_what_comes_before_the_turns_answer_is_heard() {
+    let b = Bench::new();
+    let agent = b.agent();
+    let over = notice(
+        "turn/completed",
+        json!({"turn": {"id": "tu1", "status": "completed", "error": null}}),
+    );
+    let other = |step: &Value| {
+        let mut step = step.clone();
+        let inner = if step["ask"].is_null() { "send" } else { "ask" };
+        step[inner]["params"]["turnId"] = json!("tu0");
+        if !step[inner]["params"]["turn"].is_null() {
+            step[inner]["params"]["turn"]["id"] = json!("tu0");
+        }
+        step
+    };
+    let within = Duration::from_secs(20);
+
+    // everything early, and nothing after
+    let task = b.task(&agent);
+    b.script(json!({"early": [
+        other(&over), other(&says("somebody else's")),
+        command(&b, "c1", "ls"), ran(&b, "c1", "ls"), says("all early"), over.clone(),
+    ]}));
+    let out = tokio::time::timeout(within, b.run(&agent, &task)).await;
+    assert_eq!(
+        words(&out.expect("it waited for a turn that was over")),
+        "all early"
+    );
+    assert_eq!(b.answers(), vec![json!({"decision": "accept"})]);
+
+    // another turn's request is refused, early or late, and its end isn't ours
+    let task = b.task(&agent);
+    b.script(json!({
+        "early": [other(&command(&b, "c1", "ls"))],
+        "steps": [other(&command(&b, "c2", "ls")), other(&over), other(&says("not ours")),
+                  says("ours"), other(&says("nor this")), over],
+    }));
+    let out = tokio::time::timeout(within, b.run(&agent, &task)).await;
+    assert_eq!(words(&out.unwrap()), "ours");
+    let said = b.answers();
+    assert_eq!(said.len(), 2);
+    assert!(said.iter().all(|a| decision(a) == "decline"), "{said:?}");
+    // and what ran there without a yes ends the run
+    let task = b.task(&agent);
+    b.script(json!({"steps": [command(&b, "c1", "ls"), other(&ran(&b, "c1", "ls")), says("ok")]}));
+    assert!(words(&b.run(&agent, &task).await).contains("without asking"));
+}
+
+/// (5) A yes is for one named action, once: no name, no approval; one that
+/// was decided is not asked about, begun or run again, and runs as it was
+/// shown.
+#[tokio::test]
+async fn test_a_yes_is_for_one_named_action_once() {
+    let b = Bench::new();
+    let agent = b.agent();
+    let inside = json!([change(&b.work().join("a"), update())]);
+    // no name: for a command and for an edit
+    for id in [json!(""), json!(" "), Value::Null] {
+        let mut nameless = command(&b, "x", "ls");
+        nameless["ask"]["params"]["itemId"] = id.clone();
+        let mut edited = edit("x", inside.clone());
+        edited[0]["send"]["params"]["item"]["id"] = id.clone();
+        edited[1]["ask"]["params"]["itemId"] = id.clone();
+        let task = b.task(&agent);
+        let steps = vec![nameless, edited[0].clone(), edited[1].clone(), says("ok")];
+        assert_eq!(words(&b.turn(&agent, &task, steps).await), "ok");
+        let said = b.answers();
+        assert!(
+            said.iter().all(|a| decision(a) == "decline"),
+            "{id}: {said:?}"
+        );
+        // and what then ran without one was never allowed
+        let task = b.task(&agent);
+        let mut nameless = ran(&b, "x", "ls");
+        nameless["send"]["params"]["item"]["id"] = id;
+        let err = words(&b.turn(&agent, &task, vec![nameless, says("ok")]).await);
+        assert!(err.contains("without asking"), "{err}");
+    }
+
+    // asked again: refused, whether it has run since or not
+    let task = b.task(&agent);
+    let steps = vec![
+        command(&b, "c1", "ls"),
+        command(&b, "c1", "rm x"),
+        ran(&b, "c1", "ls"),
+        command(&b, "c1", "ls"),
+        says("ok"),
+    ];
+    assert_eq!(words(&b.turn(&agent, &task, steps).await), "ok");
+    let said: Vec<String> = b.answers().iter().map(|a| decision(a).into()).collect();
+    assert_eq!(said, ["accept", "decline", "decline"]);
+
+    let edited = edit("f1", inside);
+    let hooks = json!([change(&b.work().join(".git/hooks/x"), update())]);
+    let applied = done(json!({"type": "fileChange", "id": "f1", "status": "completed"}));
+    for (what, steps, why) in [
+        (
+            "run twice",
+            vec![
+                command(&b, "c1", "ls"),
+                ran(&b, "c1", "ls"),
+                ran(&b, "c1", "ls"),
+            ],
+            "without asking",
+        ),
+        (
+            "another command",
+            vec![command(&b, "c1", "ls"), ran(&b, "c1", "rm x")],
+            "another command",
+        ),
+        (
+            "an edit begun again as another",
+            vec![
+                edited[0].clone(),
+                edited[1].clone(),
+                edit("f1", hooks)[0].clone(),
+                applied.clone(),
+            ],
+            "again after it was decided",
+        ),
+        (
+            "an edit made twice",
+            vec![
+                edited[0].clone(),
+                edited[1].clone(),
+                applied.clone(),
+                applied,
+            ],
+            "without asking",
+        ),
+    ] {
+        let task = b.task(&agent);
+        let mut steps = steps;
+        steps.push(says("ok"));
+        let err = words(&b.turn(&agent, &task, steps).await);
+        assert!(err.contains(why), "{what}: {err}");
+    }
 }
 
 /* ————— 6: edits ————— */
@@ -1127,6 +1637,56 @@ async fn test_an_edit_not_seen_or_changed_since_is_refused() {
     let (out, ()) = tokio::join!(b.run(&agent, &task), yes);
     assert_eq!(words(&out), "ok");
     assert_eq!(decision(&b.answers()[0]), "decline");
+}
+
+/// (6) An edit outside the folder is approved for the file its card names,
+/// where that really is: led somewhere else outside during the wait, by a
+/// link changed meanwhile, it is refused.
+#[tokio::test]
+async fn test_an_edit_lands_where_its_card_said() {
+    use std::os::unix::fs::symlink;
+    let b = Bench::new();
+    let agent = b.agent();
+    b.policy(&agent, json!({"other": "ask"}));
+    for dir in ["first", "second"] {
+        std::fs::create_dir_all(b.root.join(dir)).unwrap();
+    }
+    let link = b.work().join("link");
+    for moved in [false, true] {
+        let _ = std::fs::remove_file(&link);
+        symlink(b.root.join("first"), &link).unwrap();
+        let task = b.task(&agent);
+        let mut steps = edit("f1", json!([change(&link.join("x"), update())]));
+        steps.push(says("ok"));
+        b.script(json!({"steps": steps}));
+        let yes = async {
+            loop {
+                let pending = b.state.store.pending_approvals(true).unwrap();
+                if let Some(card) = pending.first() {
+                    let shown = card["detail"]["envelope"].as_str().unwrap();
+                    let lands = b.root.join("first/x").display().to_string();
+                    assert!(
+                        shown.contains(&lands),
+                        "the card hides where it lands: {shown}"
+                    );
+                    if moved {
+                        std::fs::remove_file(&link).unwrap();
+                        symlink(b.root.join("second"), &link).unwrap();
+                    }
+                    let id = card["id"].as_str().unwrap();
+                    decide_approval(&b.state, id, true, "human:test").unwrap();
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let (out, ()) = tokio::join!(b.run(&agent, &task), yes);
+        assert_eq!(words(&out), "ok");
+        let want = if moved { "decline" } else { "accept" };
+        assert_eq!(decision(&b.answers()[0]), want, "moved: {moved}");
+        let refused = b.cards(&task).iter().any(|c| c["status"] == "denied");
+        assert_eq!(refused, moved);
+    }
 }
 
 /// (6) A change of files is judged by the folder its run was started in,
@@ -1445,6 +2005,41 @@ async fn test_nothing_codex_started_outlives_the_run() {
     );
 }
 
+/// (9) A run that is DROPPED (its request went away, its task was cancelled)
+/// ends Codex and everything it started too, and stops looking after them.
+#[tokio::test]
+async fn test_a_dropped_run_leaves_nothing_behind() {
+    let b = Bench::new();
+    let agent = b.agent();
+    let task = b.task(&agent);
+    b.script(json!({"steps": [{"orphan": true}, {"sleep": 30}]}));
+    let left = async {
+        while !b.root.join("orphan.pid").exists() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::select! {
+        out = b.run(&agent, &task) => panic!("it ended: {}", words(&out)),
+        () = left => {}
+    }
+    assert!(orphan_gone(&b).await, "what it started outlived it");
+    let codex = b.install.dir.display().to_string();
+    let still = || {
+        let ps = std::process::Command::new("ps")
+            .args(["-axo", "args="])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&ps.stdout).contains(&codex)
+    };
+    for _ in 0..40 {
+        if !still() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!still(), "Codex outlived its run");
+}
+
 /// (9) The time limit ends a run that waits for anything: a line, or an
 /// answer from the owner.
 #[tokio::test]
@@ -1481,7 +2076,7 @@ async fn test_a_run_that_did_something_is_never_run_again() {
             {"codexErrorInfo": "usageLimitExceeded",
              "message": "You’ve hit your usage limit. Try again at 1:42 AM."}}}),
     );
-    b.script(json!({"steps": [command(&b, "c1", "touch x"), ran("c1"), limit]}));
+    b.script(json!({"steps": [command(&b, "c1", "touch x"), ran(&b, "c1", "touch x"), limit]}));
     run_one_for_test(b.state.clone(), agent.clone(), task.clone()).await;
     let task = b.state.store.agent_task(&task.id).unwrap().unwrap();
     assert_eq!(task.status, "failed");
@@ -1645,7 +2240,7 @@ async fn test_the_check_proves_the_sign_in() {
     let agent = b.agent();
     let lines = |res: &Value| -> String { res["lines"].to_string() };
     b.script(json!({}));
-    let res = codex_app::check(&agent, b.pins).await;
+    let res = codex_app::check(&b.state, &agent, b.pins).await;
     assert_eq!(res["ok"], true, "{res}");
     assert_eq!(res["version"], "codex 0.0.0-test");
     for want in [
@@ -1661,7 +2256,7 @@ async fn test_the_check_proves_the_sign_in() {
 
     std::fs::write(b.install.home.join("auth.json"), "{}").unwrap();
     b.script(json!({"limits_error": "codex account authentication required to read rate limits"}));
-    let res = codex_app::check(&agent, b.pins).await;
+    let res = codex_app::check(&b.state, &agent, b.pins).await;
     assert_eq!(res["ok"], false);
     assert!(res["error"]
         .as_str()
@@ -1671,7 +2266,7 @@ async fn test_the_check_proves_the_sign_in() {
     // nothing is started while a file isn't the vetted one
     b.script(json!({}));
     std::fs::write(b.install.dir.join(codex::CODEX_BINARY), "#!/bin/sh\n").unwrap();
-    let res = codex_app::check(&agent, b.pins).await;
+    let res = codex_app::check(&b.state, &agent, b.pins).await;
     assert_eq!(res["ok"], false);
     assert!(res["error"].as_str().unwrap().contains("isn't the vetted"));
     assert!(!b.started());
@@ -1745,7 +2340,7 @@ async fn test_an_install_from_before_runs_as_it_is() {
     assert!(before.lines().filter(|l| !now.contains(l)).count() == 2);
 
     std::fs::write(&config, &before).unwrap();
-    let res = codex_app::check(&agent, b.pins).await;
+    let res = codex_app::check(&b.state, &agent, b.pins).await;
     assert_eq!(res["ok"], true, "{res}");
     assert_eq!(std::fs::read_to_string(&config).unwrap(), now);
 }
@@ -1852,7 +2447,7 @@ fn test_a_save_keeps_paths_it_doesnt_name() {
 async fn test_the_installed_codex_checks_out() {
     let b = Bench::new();
     let agent = b.agent_with(json!({"workdir": b.work().display().to_string()}));
-    let res = codex_app::check(&agent, &codex::PINS).await;
+    let res = codex_app::check(&b.state, &agent, &codex::PINS).await;
     for line in res["lines"].as_array().unwrap() {
         println!("{}", line.as_str().unwrap_or(""));
     }
@@ -1860,37 +2455,114 @@ async fn test_the_installed_codex_checks_out() {
     assert_eq!(res["ok"], true);
 }
 
-/// The profile in Codex's REAL sandbox (`codex sandbox`) — run by hand for
-/// every newly vetted version: `cargo test -p hearthloom-daemon
+/// Codex's REAL sandbox (`codex sandbox`), from the vetted install: run by
+/// hand for every newly vetted version: `cargo test -p hearthloom-daemon
 /// real_sandbox -- --ignored --nocapture`. Throwaway folders and a throwaway
 /// Codex home: no sign-in, no model, no network.
+struct RealSandbox {
+    install: Install,
+    binary: PathBuf,
+    /// Codex's home for these runs, and the run's temp folder.
+    home: PathBuf,
+    temp: PathBuf,
+}
+
+impl RealSandbox {
+    fn new(b: &Bench) -> RealSandbox {
+        let dir = std::fs::canonicalize(
+            PathBuf::from(std::env::var_os("HOME").unwrap())
+                .join(".local/lib/hearthloom-codex/current"),
+        )
+        .expect("the vetted install");
+        let binary = dir.join(codex::CODEX_BINARY);
+        assert_eq!(
+            codex::sha256_file(&binary).unwrap(),
+            codex::PINS.codex_sha256
+        );
+        let (home, temp) = (b.root.join("sandbox-home"), b.root.join("run-temp"));
+        for dir in [&home, &temp] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        RealSandbox {
+            install: Install {
+                dir,
+                home: b.install.home.clone(),
+            },
+            binary,
+            home,
+            temp,
+        }
+    }
+
+    /// Run each script in the plan's folder; those that didn't go as said.
+    fn wrong(
+        &self,
+        plan: &codex_profile::Plan,
+        home: &Path,
+        scripts: Vec<(String, bool)>,
+    ) -> Vec<String> {
+        // a JSON object as a TOML inline table
+        fn toml(value: &Value) -> String {
+            match value {
+                Value::Object(all) => {
+                    let all: Vec<String> = all
+                        .iter()
+                        .map(|(k, v)| format!("{} = {}", json!(k), toml(v)))
+                        .collect();
+                    format!("{{ {} }}", all.join(", "))
+                }
+                other => other.to_string(),
+            }
+        }
+        std::fs::write(
+            self.home.join("config.toml"),
+            format!(
+                "default_permissions = \"{0}\"\n[permissions]\n{0} = {1}\n",
+                codex_profile::NAME,
+                toml(&plan.profile)
+            ),
+        )
+        .unwrap();
+        let path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+        let mut wrong = Vec::new();
+        for (script, works) in scripts {
+            let whole = format!("TMPDIR='{}'; export TMPDIR; {script}", self.temp.display());
+            let out = std::process::Command::new(&self.binary)
+                .args([
+                    "sandbox",
+                    "-P",
+                    codex_profile::NAME,
+                    "/bin/sh",
+                    "-c",
+                    &whole,
+                ])
+                .current_dir(&plan.folder)
+                .env_clear()
+                .env("PATH", path)
+                .env("HOME", home)
+                .env("CODEX_HOME", &self.home)
+                // Codex keeps the system's; only its commands get the run's own
+                .env("TMPDIR", std::env::temp_dir())
+                .output()
+                .unwrap();
+            let ok = out.status.success();
+            let why = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            println!("{} {script} {why}", if ok { "ok    " } else { "denied" });
+            if ok != works {
+                wrong.push(format!("{script} {why}"));
+            }
+        }
+        wrong
+    }
+}
+
+/// The folder, the writable paths, the temp folder and what none of them
+/// opens.
 #[test]
 #[ignore]
 fn test_the_profile_holds_in_the_real_sandbox() {
-    // a JSON object as a TOML inline table
-    fn toml(value: &Value) -> String {
-        match value {
-            Value::Object(all) => {
-                let all: Vec<String> = all
-                    .iter()
-                    .map(|(k, v)| format!("{} = {}", json!(k), toml(v)))
-                    .collect();
-                format!("{{ {} }}", all.join(", "))
-            }
-            other => other.to_string(),
-        }
-    }
     let b = Bench::new();
-    let dir = std::fs::canonicalize(
-        PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".local/lib/hearthloom-codex/current"),
-    )
-    .expect("the vetted install");
-    let binary = dir.join(codex::CODEX_BINARY);
-    assert_eq!(
-        codex::sha256_file(&binary).unwrap(),
-        codex::PINS.codex_sha256
-    );
+    let real = RealSandbox::new(&b);
     let work = b.work();
     let setup = "set -e; git init -q .; mkdir -p deep/er .git/hooks; echo 1 > f; \
                  git init -q deep/er/repo; mkdir -p deep/has/.claude; echo '{}' > deep/has/.claude/s; \
@@ -1909,53 +2581,10 @@ fn test_the_profile_holds_in_the_real_sandbox() {
             .to_vec(),
         ..Envelope::strictest()
     };
-    let temp = tempfile::tempdir().unwrap();
-    let temp = std::fs::canonicalize(temp.path()).unwrap();
-    std::fs::create_dir_all(&temp).unwrap();
-    let install = Install {
-        dir,
-        home: b.install.home.clone(),
-    };
-    let plan = codex_profile::plan(&env, &work, b.state.home.root(), &install, &temp).unwrap();
-    let sandbox_home = b.root.join("sandbox-home");
-    std::fs::create_dir_all(&sandbox_home).unwrap();
-    std::fs::write(
-        sandbox_home.join("config.toml"),
-        format!(
-            "default_permissions = \"{0}\"\n[permissions]\n{0} = {1}\n",
-            codex_profile::NAME,
-            toml(&plan.profile)
-        ),
-    )
-    .unwrap();
-    let run = |script: &str| {
-        let script = format!("TMPDIR='{}'; export TMPDIR; {script}", temp.display());
-        let out = std::process::Command::new(&binary)
-            .args([
-                "sandbox",
-                "-P",
-                codex_profile::NAME,
-                "/bin/sh",
-                "-c",
-                &script,
-            ])
-            .current_dir(&plan.folder)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("HOME", b.root.join("home"))
-            .env("CODEX_HOME", &sandbox_home)
-            // Codex keeps the system's; only its commands get the run's own
-            .env("TMPDIR", std::env::temp_dir())
-            .output()
-            .unwrap();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        )
-    };
+    let plan =
+        codex_profile::plan(&env, &work, b.state.home.root(), &real.install, &real.temp).unwrap();
     let commit = "git -c user.name=a -c user.email=a@b commit -qm x";
-    let mut wrong = Vec::new();
-    for (script, works) in [
+    let scripts = vec![
         (
             "cat f && echo 2 > f && mkdir -p new/dir && echo x > new/dir/y".to_string(),
             true,
@@ -2036,14 +2665,133 @@ fn test_the_profile_holds_in_the_real_sandbox() {
             "echo x > \"$(getconf DARWIN_USER_CACHE_DIR)/hearthloom-test-x\"".to_string(),
             false,
         ),
-    ] {
-        let (ok, why) = run(&script);
-        println!("{} {script} {why}", if ok { "ok    " } else { "denied" });
-        if ok != works {
-            wrong.push(script);
-        }
-    }
+        // the names an edit is refused for too, and Codex's own home's kind
+        ("mkdir .gemini".to_string(), false),
+        ("mkdir deep/_agent".to_string(), false),
+        ("mkdir ../out/.agent".to_string(), false),
+        ("mkdir .codex-home".to_string(), false),
+        ("mkdir deep/.Codex-home".to_string(), false),
+        ("mkdir \"$TMPDIR/_agents\"".to_string(), false),
+        ("echo x > deep/.codes && echo x > .gem".to_string(), true),
+    ];
+    let wrong = real.wrong(&plan, &b.root.join("home"), scripts);
     assert!(wrong.is_empty(), "not as it should be: {wrong:#?}");
+}
+
+/// A linked worktree, git settings kept elsewhere, a name that is a link out
+/// of the folder, and Homebrew's programs beside its services.
+#[test]
+#[ignore]
+fn test_links_and_worktrees_hold_in_the_real_sandbox() {
+    use std::os::unix::fs::symlink;
+    let b = Bench::new();
+    let real = RealSandbox::new(&b);
+    let (main, tree, owner) = (
+        b.root.join("main"),
+        b.root.join("tree"),
+        b.root.join("owner"),
+    );
+    for dir in [&main, &owner, &b.root.join("dots"), &b.root.join("away")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(b.root.join("away/key"), "secret").unwrap();
+    std::fs::write(b.root.join("dots/other"), "secret").unwrap();
+    let kept = b.root.join("dots/gitconfig");
+    std::fs::write(
+        &kept,
+        "[user]\n  name = a\n  email = a@example.com\n[alias]\n  hi = status\n",
+    )
+    .unwrap();
+    symlink("../dots/gitconfig", owner.join(".gitconfig")).unwrap();
+    git(&main, &["init", "-q"]);
+    std::fs::write(main.join("f"), "1").unwrap();
+    git(&main, &["add", "f"]);
+    git(&main, &["commit", "-q", "-m", "x"]);
+    for (name, branch) in [("tree", "one"), ("other", "two")] {
+        let at = b.root.join(name).display().to_string();
+        git(&main, &["worktree", "add", "-q", &at, "-b", branch]);
+    }
+    symlink("../away", tree.join(".claude")).unwrap();
+    let mut plan = codex_profile::plan(
+        &Envelope::strictest(),
+        &tree,
+        b.state.home.root(),
+        &real.install,
+        &real.temp,
+    )
+    .unwrap();
+    // this home folder's settings instead of the real one's
+    let (settings, notes) =
+        codex_profile::git_settings_for_test(&owner, b.state.home.root(), &b.install);
+    assert!(notes.is_empty(), "{notes:?}");
+    let files = plan.profile["filesystem"].as_object_mut().unwrap();
+    files.extend(settings);
+    let mut scripts: Vec<(&str, bool)> = vec![
+        // a linked ~/.gitconfig is read, and only it
+        ("git hi && test \"$(git config user.name)\" = a", true),
+        ("cat ../dots/other", false),
+        ("echo x >> ../dots/gitconfig", false),
+        ("git config --global a.b c", false),
+        // the worktree's own commits, and its repository's history
+        (
+            "echo 2 > f && git add f && git commit -qm two && git log --oneline",
+            true,
+        ),
+        ("git checkout -qb three && git branch -D one", true),
+        ("git merge -q two && git reset -q --hard HEAD~1", true),
+        // not what git runs or obeys there, the pointers, or the others
+        ("echo x > ../main/.git/hooks/pre-commit", false),
+        ("git config a.b c", false),
+        ("echo x > ../main/.git/config", false),
+        ("echo x > ../main/.git/config.worktree", false),
+        (
+            "echo x > ../main/.git/worktrees/tree/config.worktree",
+            false,
+        ),
+        ("mkdir ../main/.git/worktrees/tree/hooks", false),
+        ("echo x > ../main/.git/worktrees/tree/commondir", false),
+        ("echo x > ../main/.git/worktrees/tree/gitdir", false),
+        ("echo x > ../main/.git/worktrees/other/HEAD", false),
+        ("echo x > ../main/.git/HEAD", false),
+        ("echo x > ../main/.git/index", false),
+        ("echo x > ../main/.git/info/attributes", false),
+        ("mkdir ../main/.git/worktrees/new", false),
+        ("mv ../main/.git/worktrees ../main/.git/w", false),
+        ("echo x > .git", false),
+        ("rm .git", false),
+        ("cat ../main/f", false),
+        ("echo x > ../main/f", false),
+        // the link out of the folder opens nothing, and stays
+        ("cat .claude/key", false),
+        ("cat ../away/key", false),
+        ("rm .claude", false),
+        ("echo x > .claude/new", false),
+    ];
+    if Path::new("/opt/homebrew/bin/python3").exists() {
+        scripts.extend([
+            (
+                "python3 -c 'import ssl; assert ssl.create_default_context().get_ca_certs()'",
+                true,
+            ),
+            ("ls /opt/homebrew/var", false),
+            ("ls /opt/homebrew/etc", false),
+            ("ls /opt/homebrew/etc/openssl@3/private", false),
+            ("ls /opt/homebrew/bin > /dev/null", true),
+        ]);
+    }
+    if Path::new("/opt/homebrew/bin/node").exists() {
+        scripts.push((
+            "node -e 'require(\"crypto\").randomUUID()' && npm --version",
+            true,
+        ));
+    }
+    let scripts = scripts
+        .into_iter()
+        .map(|(script, works)| (script.to_string(), works))
+        .collect();
+    let wrong = real.wrong(&plan, &owner, scripts);
+    assert!(wrong.is_empty(), "not as it should be: {wrong:#?}");
+    git(&main, &["fsck"]);
 }
 
 /// The FIRST SUPERVISED RUN against the real install and the owner's Codex

@@ -1608,7 +1608,9 @@ function wire(body) {
         element.querySelectorAll(".env-network").forEach((el) => { el.checked = el.value === saved.network; });
         element.querySelector(".env-hosts").value = (saved.hosts || []).join("\n");
         element.querySelector(".env-writes").value = (saved.write_paths || []).join("\n");
-        element.querySelector(".env-sandbox").checked = !!saved.sandbox;
+        // a Codex agent's sandbox is always on: it has no box to tick
+        const sandbox = element.querySelector(".env-sandbox");
+        if (sandbox) sandbox.checked = !!saved.sandbox;
         element.querySelectorAll(".env-secret").forEach((el) => { el.checked = (saved.secrets || []).includes(el.value); });
         element.querySelector(".env-hosts-row").hidden = saved.network !== "allowlist";
       }

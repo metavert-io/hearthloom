@@ -328,7 +328,7 @@ hearthloom agents secret forget DEPLOY_TOKEN
 ```
 
 A Codex agent's sandbox is always on (`--sandbox off` changes nothing), and its
-default is no network. The envelope belongs to this node (it travels with the agent when it
+default is no network; a write path that holds its working folder is refused. The envelope belongs to this node (it travels with the agent when it
 moves). Naming `--hosts` implies `--network allowlist`. Run secrets are
 sealed on this node and reach only the runs of agents whose envelope
 names them — never a fetch task. The listing says plainly what this

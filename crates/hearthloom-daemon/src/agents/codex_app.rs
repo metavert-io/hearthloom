@@ -65,6 +65,8 @@ const RESULT_CHARS: usize = 20_000;
 /// the most changes of one.
 const ITEMS_KEPT: usize = 64;
 const CHANGES_KEPT: usize = 200;
+/// The most messages kept until Codex has answered which turn is ours.
+const EARLY_KEPT: usize = 500;
 /// The record and the tool bridge, as their tools are named
 /// (`mcp__<server>__<tool>`).
 const RECORD: &str = "hearthloom";
@@ -451,11 +453,17 @@ struct Talk<'a> {
     servers: Vec<(&'static str, bool)>,
     thread: Option<String>,
     turn: Option<String>,
+    /// While the task is being sent: what Codex says of a turn before it
+    /// has answered which turn is ours, kept until it has.
+    early: Option<Vec<Value>>,
     /// What each change of files does, from when Codex began it until it is
     /// done.
     changes: VecDeque<(String, Vec<Value>)>,
-    /// Items Hearthloom said yes to.
-    allowed: HashSet<String>,
+    /// Items it asked about, answered either way: each is asked about once.
+    asked: HashSet<String>,
+    /// Items Hearthloom said yes to that haven't ended, each with what the
+    /// yes was for (a command and where it runs).
+    allowed: HashMap<String, Value>,
     /// Tool calls it said yes to that haven't ended, by server and tool.
     calls: HashMap<(String, String), usize>,
     /// It was allowed something that may change something.
@@ -520,6 +528,18 @@ impl Talk<'_> {
     async fn hear(&mut self, wire: &mut Wire, message: &Value) -> Result<bool> {
         let method = message["method"].as_str().unwrap_or("");
         let params = &message["params"];
+        let of_turn = params["turnId"]
+            .as_str()
+            .or_else(|| params["turn"]["id"].as_str());
+        if let Some(early) = self.early.as_mut().filter(|_| of_turn.is_some()) {
+            if early.len() >= EARLY_KEPT {
+                bail!(
+                    "Codex began working without saying on which task, so Hearthloom ended the run"
+                );
+            }
+            early.push(message.clone());
+            return Ok(false);
+        }
         if let Some(id) = message.get("id") {
             let answer = self.asked(method, params).await?;
             wire.send(&reply(id, method, answer)).await?;
@@ -533,13 +553,27 @@ impl Talk<'_> {
                 bail!("Codex started an agent of its own, which Hearthloom doesn't allow, so the run was ended");
             }
         }
+        // a turn Hearthloom didn't start: nothing it says counts as the
+        // task's, and nothing it does was allowed (`ran`)
+        let other = of_turn.is_some() && of_turn != self.turn.as_deref();
+        let kind = params["item"]["type"].as_str().unwrap_or("");
         match method {
+            "item/started" if other => off(kind)?,
+            "item/completed" if other && kind == "agentMessage" => {}
+            "item/fileChange/patchUpdated" | "error" | "turn/completed" if other => {}
             "thread/settings/updated" => held(&params["threadSettings"], false)?,
             "thread/tokenUsage/updated" => self.tokens = params["tokenUsage"]["total"].clone(),
             "account/rateLimits/updated" => self.note_limits(&params["rateLimits"]),
             "item/started" => self.began(&params["item"])?,
             "item/fileChange/patchUpdated" => self.changed(params)?,
-            "item/completed" => self.ran(&params["item"])?,
+            "item/completed" => {
+                if other {
+                    // a yes of the task's turn is not that one's to use
+                    self.allowed
+                        .remove(params["item"]["id"].as_str().unwrap_or(""));
+                }
+                self.ran(&params["item"])?
+            }
             "item/commandExecution/terminalInteraction" => {
                 // polling a command sends nothing; typing is never asked about
                 if params["stdin"].as_str().is_some_and(|s| !s.is_empty()) {
@@ -553,11 +587,8 @@ impl Talk<'_> {
             "error" if params["willRetry"] != true => {
                 self.fault = Some(Fault::of(&params["error"]));
             }
-            "turn/completed" if self.turn.is_some() => {
+            "turn/completed" if of_turn.is_some() => {
                 let turn = &params["turn"];
-                if turn["id"].as_str() != self.turn.as_deref() {
-                    return Ok(false);
-                }
                 self.turn = None;
                 return match turn["status"].as_str() {
                     Some("completed") => Ok(true),
@@ -584,10 +615,15 @@ impl Talk<'_> {
         }
     }
 
-    /// Codex began an item.
+    /// Codex began an item. One it asked about never begins again: a yes
+    /// is for what it was given for, once.
     fn began(&mut self, item: &Value) -> Result<()> {
         let id = item["id"].as_str().unwrap_or("");
-        match item["type"].as_str().unwrap_or("") {
+        let kind = item["type"].as_str().unwrap_or("");
+        if matches!(kind, "fileChange" | "commandExecution") && self.asked.contains(id) {
+            bail!("Codex began an action again after it was decided, so Hearthloom ended the run");
+        }
+        match kind {
             "fileChange" => {
                 let changes = item["changes"].as_array().cloned().unwrap_or_default();
                 self.changes.retain(|(known, _)| known != id);
@@ -609,7 +645,7 @@ impl Talk<'_> {
         let Some((_, known)) = self.changes.iter_mut().find(|(known, _)| known == id) else {
             return Ok(());
         };
-        if *known != changes && self.allowed.contains(id) {
+        if *known != changes && self.allowed.contains_key(id) {
             bail!("Codex changed an edit after it was approved, so Hearthloom ended the run");
         }
         *known = changes;
@@ -630,13 +666,18 @@ impl Talk<'_> {
         match item["type"].as_str().unwrap_or("") {
             "commandExecution" => {
                 let ran = !item["exitCode"].is_null() || status == "completed";
-                if ran && !self.allowed.contains(id) {
+                let yes = self.allowed.remove(id);
+                if ran && yes.is_none() {
                     return unasked("ran a command");
+                }
+                if ran && yes != Some(command_of(item)) {
+                    return unasked("ran another command than the one allowed,");
                 }
             }
             "fileChange" => {
                 self.changes.retain(|(known, _)| known != id);
-                if status == "completed" && !self.allowed.contains(id) {
+                let yes = self.allowed.remove(id);
+                if status == "completed" && yes.is_none() {
                     return unasked("changed files");
                 }
             }
@@ -674,11 +715,30 @@ impl Talk<'_> {
     /// Decide one request of Codex's. Only these three kinds are ever
     /// allowed, each for this once.
     async fn asked(&mut self, method: &str, params: &Value) -> Result<Answer> {
-        let ours = self.thread.is_some() && params["threadId"].as_str() == self.thread.as_deref();
+        let ours = self.thread.is_some()
+            && self.turn.is_some()
+            && params["threadId"].as_str() == self.thread.as_deref()
+            && params["turnId"].as_str() == self.turn.as_deref();
+        // the action it asks about: one of its own tools' has a name, and is
+        // asked about once (a tool server's is counted instead)
+        let item = match method {
+            "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
+                Some(params["itemId"].as_str().unwrap_or("").to_string())
+            }
+            _ => None,
+        };
         let decided = match method {
-            _ if !ours || self.turn.is_none() => Err((
+            _ if !ours => Err((
                 format!("Codex: {method}"),
                 "Codex asked for something outside the task's own turn".to_string(),
+            )),
+            _ if item.as_ref().is_some_and(|i| i.trim().is_empty()) => Err((
+                format!("Codex: {method}"),
+                "Codex asked about an action without saying which".to_string(),
+            )),
+            _ if item.as_ref().is_some_and(|i| !self.asked.insert(i.clone())) => Err((
+                format!("Codex: {method}"),
+                "Codex asked again about an action that was decided already".to_string(),
             )),
             "item/commandExecution/requestApproval" => command_asked(params, &self.folder)
                 .map(|input| ("Bash".to_string(), input))
@@ -704,9 +764,8 @@ impl Talk<'_> {
             return Ok(Answer::No);
         }
         // what the yes covers, so that what runs is held to it
-        let item = params["itemId"].as_str().unwrap_or("").to_string();
-        match method {
-            "mcpServer/elicitation/request" => {
+        match item {
+            None => {
                 let call = (
                     params["serverName"].as_str().unwrap_or("").to_string(),
                     params["_meta"]["tool_name"]
@@ -717,8 +776,8 @@ impl Talk<'_> {
                 *self.calls.entry(call).or_default() += 1;
                 self.did_something |= super::classify_call(&tool, &input) != "read";
             }
-            _ => {
-                self.allowed.insert(item);
+            Some(item) => {
+                self.allowed.insert(item, command_of(params));
                 self.did_something = true;
             }
         }
@@ -726,46 +785,19 @@ impl Talk<'_> {
     }
 
     /// `tool_permission`, within the run's deadline (the owner's answer can
-    /// take minutes). A change of files is judged once more after the yes:
-    /// a link made while the owner was reading could lead it elsewhere.
+    /// take minutes).
     async fn decide(&self, tool: &str, input: &Value) -> Result<bool> {
-        let state = self.watch.state;
-        let judged = || {
-            let (state, task) = (state.clone(), self.task.clone());
-            let (tool, input) = (tool.to_string(), input.clone());
-            tokio::task::spawn_blocking(move || {
-                super::envelope::judge(&state, &task, &tool, &input)
-            })
-        };
-        let before = match tool {
-            FILE_CHANGE => Some(judged().await?),
-            _ => None,
-        };
         let decided = tokio::time::timeout_at(
             self.watch.deadline,
-            super::tool_permission(state, &self.task.id, tool, input),
+            super::tool_permission(self.watch.state, &self.task.id, tool, input),
         )
         .await;
-        let allowed = match decided {
-            Ok((allowed, _why)) => allowed,
+        match decided {
+            Ok((allowed, _why)) => Ok(allowed),
             Err(_) => {
                 self.watch.check()?;
-                false
+                Ok(false)
             }
-        };
-        match before {
-            Some(before) if allowed => {
-                let same = judged().await? == before;
-                if !same {
-                    self.refuse(
-                        tool,
-                        input,
-                        "where it leads changed while it waited for an answer",
-                    );
-                }
-                Ok(same)
-            }
-            _ => Ok(allowed),
         }
     }
 
@@ -952,19 +984,23 @@ impl Talk<'_> {
             super::brief_for_model(self.task)
         );
         let params = json!({"threadId": id, "input": [{"type": "text", "text": prompt}]});
+        // it may begin before it answers which turn this is
+        self.early = Some(Vec::new());
         let started = self.ask(wire, lines, "turn/start", params).await?;
         let turn = started["turn"]["id"]
             .as_str()
             .ok_or_else(|| anyhow!("Codex didn't begin the task"))?;
         self.turn = Some(turn.to_string());
-        loop {
+        let mut over = false;
+        for message in self.early.take().unwrap_or_default() {
+            over = over || self.hear(wire, &message).await?;
+        }
+        while !over {
             let line = self.watch.next_line(lines).await?;
             let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
                 continue;
             };
-            if message.get("method").is_some() && self.hear(wire, &message).await? {
-                break;
-            }
+            over = message.get("method").is_some() && self.hear(wire, &message).await?;
         }
         let said = self.answer.as_deref().unwrap_or(&self.last).trim();
         Ok(if said.is_empty() {
@@ -973,6 +1009,12 @@ impl Talk<'_> {
             said.chars().take(RESULT_CHARS).collect()
         })
     }
+}
+
+/// The command an approval or an item names, and where it runs: what a yes
+/// was given for, and what ran. (Nothing, for a change of files.)
+fn command_of(named: &Value) -> Value {
+    json!([named["command"], named["cwd"]])
 }
 
 /// Err for an item of a kind that is turned off for every run; Ok for one
@@ -1091,14 +1133,7 @@ pub async fn run(
     // Hearthloom's data since it was set refuses the run (`plan`)
     let envelope = Envelope::of(agent).for_task(task);
     let temp = Temp::new()?;
-    let plan = {
-        let (envelope, folder, install) = (envelope.clone(), workdir.clone(), install.clone());
-        let (data, temp) = (state.home.root().to_path_buf(), temp.0.clone());
-        tokio::task::spawn_blocking(move || {
-            super::codex_profile::plan(&envelope, &folder, &data, &install, &temp)
-        })
-        .await??
-    };
+    let plan = planned(state, &envelope, &workdir, &install, &temp).await?;
     let servers = servers(state, agent, task, token);
     let _scratch = ToolScratch(
         state
@@ -1136,8 +1171,10 @@ pub async fn run(
         servers: servers.iter().map(|s| (s.name, s.decides)).collect(),
         thread: None,
         turn: None,
+        early: None,
         changes: VecDeque::new(),
-        allowed: HashSet::new(),
+        asked: HashSet::new(),
+        allowed: HashMap::new(),
         calls: HashMap::new(),
         did_something: false,
         model: String::new(),
@@ -1168,12 +1205,31 @@ pub async fn run(
     })
 }
 
+/// The sandbox a run gets (`codex_profile::plan`), off the runtime: a run's,
+/// and the one the agent's test makes to see that a run can have it.
+async fn planned(
+    state: &AppState,
+    envelope: &Envelope,
+    folder: &Path,
+    install: &Install,
+    temp: &Temp,
+) -> Result<Plan> {
+    let (envelope, folder, install) = (envelope.clone(), folder.to_path_buf(), install.clone());
+    let (data, temp) = (state.home.root().to_path_buf(), temp.0.clone());
+    tokio::task::spawn_blocking(move || {
+        super::codex_profile::plan(&envelope, &folder, &data, &install, &temp)
+    })
+    .await?
+}
+
 /// The Agents page's test of a Codex agent: each finding as a plain line —
-/// the folder, the vetted files, Codex's home, and whether its sign-in
-/// WORKS, asked of Codex itself (`account/rateLimits/read`: no model call).
-pub async fn check(agent: &AgentRow, pins: &'static Pins) -> Value {
+/// the folder, the vetted files, Codex's home, whether ITS ENVELOPE can be
+/// held in that folder (the very plan a run makes) and what its commands
+/// can't do there, and whether its sign-in WORKS, asked of Codex itself
+/// (`account/rateLimits/read`: no model call).
+pub async fn check(state: &AppState, agent: &AgentRow, pins: &'static Pins) -> Value {
     let workdir = super::workdir(&agent.config);
-    let (workdir_ok, folder) = match workdir {
+    let (workdir_ok, folder) = match workdir.clone() {
         None => (false, line(false, "choose a working folder")),
         Some(dir) => {
             let shown = format!("working folder: {}", dir.display());
@@ -1192,6 +1248,19 @@ pub async fn check(agent: &AgentRow, pins: &'static Pins) -> Value {
     let (found, install) = super::codex::survey(agent, pins).await;
     lines.extend(found);
     if let Some(install) = &install {
+        if let Some(workdir) = workdir.filter(|_| workdir_ok) {
+            let plan = match Temp::new() {
+                Ok(temp) => planned(state, &Envelope::of(agent), &workdir, install, &temp).await,
+                Err(e) => Err(e),
+            };
+            match plan {
+                Ok(plan) => {
+                    lines.push(line(true, "its sandbox can hold its envelope here"));
+                    lines.extend(plan.notes.into_iter().map(|note| line(true, note)));
+                }
+                Err(e) => lines.push(line(false, format!("no run would start: {e:#}"))),
+            }
+        }
         lines.push(signed_in(install).await);
     }
     let error = lines.iter().find(|l| !l.ok).map(|l| l.text.clone());

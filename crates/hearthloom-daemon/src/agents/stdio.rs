@@ -10,7 +10,8 @@
 //! - a wait for a line also watches for a stop and the deadline (`Watch`);
 //! - THE END SEQUENCE (`Running::end`) runs at every end: a goodbye, its
 //!   input closed, a few seconds' grace, then everything it started is
-//!   killed (`child_env::Descendants`), its group, and it.
+//!   killed (`child_env::Descendants`), its group, and it. A run that is
+//!   dropped instead of ended is swept the same way, at once.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -229,13 +230,47 @@ async fn note(tree: &Tree) {
     .await;
 }
 
-/// A harness's process while it runs.
+/// A harness's process while it runs. `end` is how a run ends it; one
+/// DROPPED without that (the request that started a test went away, the
+/// task holding the run was cancelled or panicked) ends it too, without the
+/// goodbye and the grace (`Process`).
 pub struct Running {
+    process: Process,
+    pub wire: Wire,
+    pub lines: tokio::sync::mpsc::Receiver<String>,
+}
+
+/// The process, all it started, and who keeps note of that.
+struct Process {
     child: tokio::process::Child,
     tree: Tree,
     watching: tokio::task::JoinHandle<()>,
-    pub wire: Wire,
-    pub lines: tokio::sync::mpsc::Receiver<String>,
+    ended: bool,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.watching.abort();
+        if self.ended {
+            return;
+        }
+        // one last look (`ps`) and the kill, on a thread of its own — and
+        // waited for: what it started is found through it, so it isn't
+        // killed, nor reaped, before. `ps` is given a few seconds at most
+        let pid = self.child.id();
+        let tree = self.tree.clone();
+        let sweep = move || {
+            tree.lock().unwrap_or_else(|p| p.into_inner()).kill_all();
+        };
+        let swept = std::thread::Builder::new()
+            .name("harness-drop".into())
+            .spawn(sweep);
+        if let Ok(swept) = swept {
+            let _ = swept.join();
+        }
+        crate::child_env::kill_group(pid);
+        // the process itself: `kill_on_drop`, right after this
+    }
 }
 
 impl Running {
@@ -273,24 +308,27 @@ impl Running {
                 }
             })
         };
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            watching.abort();
-            end(&mut child, None, None, tree).await;
-            bail!("couldn't talk to {label}");
-        };
-        Ok(Running {
+        let pipes = (child.stdin.take(), child.stdout.take());
+        let process = Process {
             child,
             tree,
             watching,
+            ended: false,
+        };
+        let (Some(stdin), Some(stdout)) = pipes else {
+            end(process, None, None).await;
+            bail!("couldn't talk to {label}");
+        };
+        Ok(Running {
+            process,
             wire: Wire { stdin, next_id: 1 },
             lines: read_lines(stdout),
         })
     }
 
     /// End it and everything it started (`end`), saying `goodbye` first.
-    pub async fn end(mut self, goodbye: Option<Value>) {
-        self.watching.abort();
-        end(&mut self.child, Some(self.wire), goodbye, self.tree).await;
+    pub async fn end(self, goodbye: Option<Value>) {
+        end(self.process, Some(self.wire), goodbye).await;
     }
 }
 
@@ -332,13 +370,10 @@ fn read_lines(stdout: tokio::process::ChildStdout) -> tokio::sync::mpsc::Receive
 /// descendant noted, and its own group, is killed
 /// (`Descendants::kill_all`), then its group (`kill_group`) — all BEFORE it
 /// is waited on (`kill_group`'s rule).
-async fn end(
-    child: &mut tokio::process::Child,
-    wire: Option<Wire>,
-    goodbye: Option<Value>,
-    tree: Tree,
-) {
-    let pid = child.id();
+async fn end(mut process: Process, wire: Option<Wire>, goodbye: Option<Value>) {
+    process.watching.abort();
+    let tree = process.tree.clone();
+    let pid = process.child.id();
     note(&tree).await;
     if let Some(mut wire) = wire {
         if let Some(goodbye) = goodbye {
@@ -363,8 +398,9 @@ async fn end(
     })
     .await;
     crate::child_env::kill_group(pid);
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    process.ended = true;
+    let _ = process.child.kill().await;
+    let _ = process.child.wait().await;
 }
 
 /* ————— the card of a call that changes files ————— */

@@ -825,15 +825,16 @@ pub fn enforcement(env: &Envelope, cwd: Option<&Path>) -> Enforcement {
 pub fn profile_enforcement(env: &Envelope) -> Enforcement {
     let mut notes = vec![
         "Codex's own sandbox is always on. Commands read only the working folder, the writable \
-         paths, the system's own files and your git settings — so tools kept in your home folder \
-         (a Rust or Node version manager's, for example) don't run."
+         paths, the system's and Homebrew's programs and your git settings — so tools kept in \
+         your home folder (a Rust or Node version manager's, for example) don't run."
             .to_string(),
-        "An approved change of files isn't held by that sandbox: Hearthloom checks each file it \
-         names."
+        "An approved change of files isn't held by that sandbox: Hearthloom checks where each \
+         file it names really is, before it asks you and again after you answer."
             .to_string(),
         "Commands can't use a git repository deeper in the working folder, nor read a .claude, \
-         .codex or .agents folder there. Git run there acts on the repository around it. To work in such a repository, \
-         make it the working folder."
+         .codex, .agents or .gemini folder there. Git run there acts on the repository around it. \
+         To work in such a repository, make it the working folder. Testing the agent says where \
+         git won't work."
             .to_string(),
         "It has no web search and no page reader: it reaches hosts only with commands.".to_string(),
     ];
@@ -1221,7 +1222,7 @@ pub fn run_env(env: &Envelope) -> Vec<(String, String)> {
 }
 
 /// How one tool call is judged against the envelope.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Judgement {
     /// The classes it is decided under (strictest wins); the first is the
     /// one an approval records.
@@ -1230,14 +1231,16 @@ pub struct Judgement {
     pub why: Option<String>,
     /// Refused before any policy: the envelope forbids it outright.
     pub refuse: Option<String>,
+    /// A change of files: where each file it names lands, links resolved,
+    /// in the order named (`judge_edit`). What a yes is given for.
+    pub lands: Vec<PathBuf>,
 }
 
 impl Judgement {
     fn one(class: &'static str) -> Judgement {
         Judgement {
             classes: vec![class],
-            why: None,
-            refuse: None,
+            ..Judgement::default()
         }
     }
 }
@@ -1259,6 +1262,7 @@ pub fn judge_bash(
             classes: vec!["other", "files"],
             why: Some("a command Hearthloom couldn't read".into()),
             refuse: None,
+            lands: Vec::new(),
         };
     };
     let leaves = input["dangerouslyDisableSandbox"] == json!(true);
@@ -1282,6 +1286,7 @@ pub fn judge_bash(
                     "one of its read commands (`{entry}`), the whole command as you wrote it"
                 )),
                 refuse: None,
+                lands: Vec::new(),
             };
         }
     }
@@ -1312,6 +1317,7 @@ pub fn judge_bash(
         classes,
         why: Some(why.join("; ")),
         refuse: None,
+        lands: Vec::new(),
     }
 }
 
@@ -1715,6 +1721,7 @@ pub fn judge_edit(
         classes: vec!["files"],
         why: None,
         refuse: Some(why.to_string()),
+        lands: Vec::new(),
     };
     let untold = "it asked to change a file without saying which, or Hearthloom can't tell where \
                   that file is";
@@ -1787,30 +1794,59 @@ pub fn judge_edit(
         return refuse(trusted);
     }
     let mut why = Vec::new();
-    if !landed
+    let outside: Vec<&(PathBuf, PathBuf)> = landed
         .iter()
-        .all(|(named, at)| roots.iter().any(|r| at.starts_with(r)) && !dotted(named))
-    {
-        why.push(if allowed.is_empty() {
-            "it changes files outside the working folder"
-        } else {
-            "it changes files outside the working folder and the paths its envelope allows"
-        });
+        .filter(|(named, at)| !roots.iter().any(|r| at.starts_with(r)) || dotted(named))
+        .collect();
+    if !outside.is_empty() {
+        why.push(format!(
+            "it changes files outside the working folder{}: {}",
+            if allowed.is_empty() {
+                ""
+            } else {
+                " and the paths its envelope allows"
+            },
+            landings(&outside)
+        ));
     }
     if found.contains('d') {
-        why.push("it changes a whole folder, with everything in it");
+        why.push("it changes a whole folder, with everything in it".into());
     }
     if found.contains('l') {
-        why.push("a file it changes also has another name elsewhere, which changes with it");
-    }
-    if why.is_empty() {
-        return Judgement::one("files");
+        why.push("a file it changes also has another name elsewhere, which changes with it".into());
     }
     Judgement {
-        classes: vec!["other", "files"],
-        why: Some(why.join("; ")),
+        classes: if why.is_empty() {
+            vec!["files"]
+        } else {
+            vec!["other", "files"]
+        },
+        why: (!why.is_empty()).then(|| why.join("; ")),
         refuse: None,
+        lands: landed.into_iter().map(|(_, at)| at).collect(),
     }
+}
+
+/// Where files land, for a card: each as named, and the file it really is
+/// when a link leads it elsewhere. The first ten; the rest counted.
+fn landings(files: &[&(PathBuf, PathBuf)]) -> String {
+    const SHOWN: usize = 10;
+    let show = |p: &Path| hearthloom_core::unseen::reveal(&p.display().to_string()).into_owned();
+    let mut out: Vec<String> = files
+        .iter()
+        .take(SHOWN)
+        .map(|(named, at)| {
+            if named == at {
+                show(at)
+            } else {
+                format!("{} is really {}", show(named), show(at))
+            }
+        })
+        .collect();
+    if files.len() > SHOWN {
+        out.push(format!("and {} more", files.len() - SHOWN));
+    }
+    out.join(", ")
 }
 
 /// The path an edit names: as it is, from the home folder (`~`), or a
@@ -1929,6 +1965,7 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                         "it writes in another run's own folder, or where Hearthloom can't tell"
                             .to_string(),
                     ),
+                    lands: Vec::new(),
                 };
             }
             // NOR THE FOLDER'S OWN CLAUDE CODE SETTINGS, whatever Claude
@@ -1950,6 +1987,7 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                          can't tell whether it does)"
                             .to_string(),
                     ),
+                    lands: Vec::new(),
                 };
             }
         }
@@ -1976,6 +2014,7 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                     classes: vec!["files"],
                     why: None,
                     refuse: Some("a fetch task writes only in its own scratch folder".to_string()),
+                    lands: Vec::new(),
                 };
             }
             return Judgement {
@@ -1985,6 +2024,7 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                         .to_string(),
                 ),
                 refuse: None,
+                lands: Vec::new(),
             };
         }
     }
@@ -2002,6 +2042,7 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                 classes: vec![base],
                 why: None,
                 refuse: Some(why),
+                lands: Vec::new(),
             };
         }
     }
@@ -2014,6 +2055,7 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
             classes: vec![base],
             why: None,
             refuse: Some(why),
+            lands: Vec::new(),
         };
     }
     if tool != "Bash" {
@@ -2031,6 +2073,7 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                  its scratch folder here"
                     .to_string(),
             ),
+            lands: Vec::new(),
         };
     }
     // a charter that can't be read names no read command (fail closed)

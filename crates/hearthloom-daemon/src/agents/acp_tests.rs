@@ -37,7 +37,9 @@ while IFS= read -r line; do
       else
         printf '{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission",'
       fi
-      printf '"params":{"sessionId":"s1","toolCall":{"toolCallId":"c1","name":"write_file","kind":"edit","rawInput":{"Path":"x.txt"}},"options":[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}\n'
+      file=x.txt
+      if [ "$mode" = "linked" ]; then file=link/x.txt; fi
+      printf '"params":{"sessionId":"s1","toolCall":{"toolCallId":"c1","name":"write_file","kind":"edit","rawInput":{"Path":"'"$file"'"}},"options":[{"optionId":"always","name":"Always","kind":"allow_always"},{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}\n'
       IFS= read -r answer
       chosen=$(printf '%s' "$answer" | sed -n 's/.*"optionId":"\([a-z]*\)".*/\1/p')
       [ -n "$chosen" ] || chosen=cancelled
@@ -503,7 +505,7 @@ fn fresh() -> (AppState, tempfile::TempDir) {
 /// a session without the read-only mode, `switch` leaves it mid-turn,
 /// `execute` asks to run a command outside its sandbox, `permissions` asks
 /// for whole-turn permissions, `orphan` starts a process in a session of its
-/// own and ends its turn. It writes its environment to `env.txt` and
+/// own and ends its turn (`hold`: goes on with it). It writes its environment to `env.txt` and
 /// `prompted` when the task reaches it.
 const FAKE_HELD: &str = r##"#!/bin/sh
 mode=$(cat mode.txt 2>/dev/null)
@@ -556,9 +558,10 @@ while IFS= read -r line; do
           [ -n "$chosen" ] || chosen=cancelled
           chunk "permission: $chosen"
           printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
-        orphan)
+        orphan|hold)
           /usr/bin/perl -e 'use POSIX (); POSIX::setsid() or die; exec "sleep", "30"' >/dev/null 2>&1 </dev/null &
           echo $! > orphan.pid
+          if [ "$mode" = hold ]; then sleep 30; fi
           sleep 1
           chunk "started"
           printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
@@ -854,6 +857,103 @@ async fn test_a_process_orphaned_mid_run_dies_with_the_run() {
         unsafe { libc::kill(pid, libc::SIGKILL) };
     }
     assert!(gone, "a process orphaned mid-run outlived the run");
+}
+
+/// An edit outside the folder is approved for the file its card names, where
+/// that really is: a link changed while the owner read leads it somewhere
+/// else, and it is refused.
+#[tokio::test]
+async fn test_an_edit_lands_where_its_card_said() {
+    use std::os::unix::fs::symlink;
+    let (state, tmp) = state();
+    let script = fake(tmp.path());
+    let agent = agent_with(&state, tmp.path(), &script);
+    state
+        .store
+        .set_policy(
+            &owner(),
+            &agent.id,
+            &json!({"modes": {"files": "auto", "other": "ask"}, "taint_guard": false}),
+        )
+        .unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    for dir in ["first", "second"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let link = root.join("work/link");
+    for moved in [false, true] {
+        let _ = std::fs::remove_file(&link);
+        symlink(root.join("first"), &link).unwrap();
+        let task = running_task(&state, &agent);
+        let yes = async {
+            loop {
+                let pending = state.store.pending_approvals(true).unwrap();
+                if let Some(card) = pending.first() {
+                    let shown = card["detail"]["harness"].as_str().unwrap();
+                    let lands = root.join("first/x.txt").display().to_string();
+                    assert!(
+                        shown.contains(&lands),
+                        "the card hides where it lands: {shown}"
+                    );
+                    if moved {
+                        std::fs::remove_file(&link).unwrap();
+                        symlink(root.join("second"), &link).unwrap();
+                    }
+                    let id = card["id"].as_str().unwrap();
+                    decide_approval(&state, id, true, "human:test").unwrap();
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        };
+        let held = profile(&["linked"]);
+        let (out, ()) = tokio::join!(acp::run(&state, &agent, &task, &held), yes);
+        let want = if moved {
+            "permission: deny"
+        } else {
+            "permission: allow"
+        };
+        assert_eq!(out.unwrap(), want);
+    }
+}
+
+/// A run that is dropped ends its harness and everything it started too.
+#[tokio::test]
+async fn test_a_dropped_run_leaves_nothing_behind() {
+    let (state, tmp) = fresh();
+    let agent = held_agent(&state, tmp.path(), "hold");
+    everything_auto(&state, &agent);
+    let task = running_task(&state, &agent);
+    let file = tmp.path().join("work/orphan.pid");
+    let pid = async {
+        loop {
+            let said = std::fs::read_to_string(&file).unwrap_or_default();
+            if let Ok(pid) = said.trim().parse::<i32>() {
+                // long enough to be in a session of its own
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                return pid;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    };
+    let pid = tokio::select! {
+        out = held_run(&state, &agent, &task) => panic!("it ended: {out:?}"),
+        pid = pid => pid,
+    };
+    let mut gone = false;
+    for _ in 0..40 {
+        // SAFETY: signal 0 only asks whether the process is there
+        gone = unsafe { libc::kill(pid, 0) } != 0;
+        if gone {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    if !gone {
+        // SAFETY: the test's own leftover process
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+    assert!(gone, "what the harness started outlived the dropped run");
 }
 
 /// A mode change that arrives while a model is being chosen ends the run

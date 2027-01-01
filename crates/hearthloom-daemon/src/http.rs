@@ -16061,6 +16061,9 @@ async fn agents_envelope_set(
                 .map_err(|e| bad_request(format!("{e:#}")))?,
         ),
     };
+    if let (Some(envelope), true) = (&checked, crate::agents::own_sandbox(&agent)) {
+        fits_folder(envelope, &agent.config).await?;
+    }
     let value = checked
         .as_ref()
         .map(serde_json::to_value)
@@ -16074,6 +16077,25 @@ async fn agents_envelope_set(
         "agent": {"id": saved.id, "name": saved.name},
         "envelope": crate::agents::envelope::view(&state, &saved),
     })))
+}
+
+/// Refuse an envelope and a working folder that can't go together in a
+/// harness's own sandbox (`codex_profile::holds_folder`), whichever of the
+/// two is being saved.
+async fn fits_folder(
+    envelope: &crate::agents::envelope::Envelope,
+    config: &Value,
+) -> Result<(), ApiError> {
+    let Some(folder) = crate::agents::workdir(config) else {
+        return Ok(());
+    };
+    let envelope = envelope.clone();
+    let why = tokio::task::spawn_blocking(move || {
+        crate::agents::codex_profile::holds_folder(&envelope, &folder)
+    })
+    .await
+    .map_err(|e| bad_request(e.to_string()))?;
+    why.map_or(Ok(()), |why| Err(bad_request(why)))
 }
 
 /// The run secrets this node holds — names only, and which agents name
@@ -17283,6 +17305,14 @@ async fn agents_mutate(
         "save" => {
             let input = body.agent.as_ref().ok_or_else(|| bad_request("agent details are required"))?;
             let input = crate::agents::normalize_input(input);
+            // its envelope stays as set, and has to go with this folder
+            if let Some(mut agent) = body.id.as_deref().map(|id| state.store.agent(id)).transpose()?.flatten() {
+                agent.harness = input.harness.clone();
+                if crate::agents::own_sandbox(&agent) {
+                    let envelope = crate::agents::envelope::Envelope::of(&agent);
+                    fits_folder(&envelope, &input.config).await?;
+                }
+            }
             let saved = state.store.save_agent(&actor, body.id.as_deref(), &input).map_err(refuse)?;
             // named here only where the directory names this node (or
             // nothing): an edit never takes back an agent this node let go
@@ -17350,7 +17380,7 @@ async fn agents_mutate(
                     }
                 }
             }
-            json!({"test": agents_test(&agent).await})
+            json!({"test": agents_test(&state, &agent).await})
         }
         "pool" => {
             let change = body.pool.as_ref().ok_or_else(|| bad_request("which change to the Claude account pool?"))?;
@@ -17468,9 +17498,9 @@ async fn agents_mutate(
 
 /// A connectivity check, nothing more: can Hearthloom reach the harness?
 /// Each harness's bridge knows how (`HarnessBridge::check`).
-async fn agents_test(agent: &hearthloom_core::store::AgentRow) -> Value {
+async fn agents_test(state: &AppState, agent: &hearthloom_core::store::AgentRow) -> Value {
     match crate::agents::harness_of(agent) {
-        Some(h) => h.bridge.check(agent).await,
+        Some(h) => h.bridge.check(state, agent).await,
         None => json!({"ok": false, "error": format!("no bridge for {:?} yet", agent.harness)}),
     }
 }

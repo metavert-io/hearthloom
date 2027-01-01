@@ -1392,8 +1392,13 @@ call; each goes through `tool_permission`, and the thread's reported
 settings are checked before the task is sent and whenever they change. The
 record and the tool bridge are handed over in the thread's start, never in
 an argument, a variable or a file. The process side (starting, reading
-lines, the stop and the deadline, ending all it started) is
-`agents/stdio.rs`, shared with the ACP bridge.
+lines, the stop and the deadline, ending all it started, also when the run
+is dropped) is `agents/stdio.rs`, shared with the ACP bridge.
+
+An approved change of files is written outside that sandbox, so the yes is
+for where each file lands, links resolved: the landings are kept with the
+judgement the card shows, worked out again after the owner answers, and
+anything different is refused. The ACP bridge's edits go the same way.
 
 ### Agents: tool servers and skills in runs
 

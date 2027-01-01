@@ -2045,7 +2045,9 @@ the design log 2026-07-14.
   agent unconfined there, and its later migration grandfathering Ask).
   It must also publish `roles.agent_memory_opt_in` (v77): an older build
   reads a missing clearance as `all`, and its later migration would keep
-  that; `roles.agent_stop` (v80) and `roles.agent_sees` (v87).
+  that; `roles.agent_stop` (v80) and `roles.agent_sees` (v87); for a
+  Codex agent also `roles.agent_codex_envelope` (`CODEX_ENVELOPE_ROLE`: an
+  older build runs Codex and looks at no envelope).
   `unpack` opens the sealed secrets and settles the clearance and charter
   BEFORE it installs the agent, and undoes the install if a later step
   fails, so a failed move never leaves the agent on both nodes. Envelope
@@ -2708,12 +2710,22 @@ the design log 2026-07-14.
   runs outside the sandbox. What would open the disk, the home folder, the
   data home, Codex's home or the install refuses the run before anything
   starts (`too_wide`), and `clear_of` looks once more at the finished
-  rules. `.git`, `.codex`, `.claude` and `.agents` are denied by pattern at
-  every depth below a folder's own (`keep`), and in the temp folder (from
-  where one could be moved in). Never list the ones that exist as readable:
+  rules. Of Homebrew and `/usr/local`, only program folders and certificates
+  are read (`PROGRAMS`, `CERTIFICATES`), never `var` or the rest of `etc`.
+  The names of `envelope::NEVER_EDITED` (ONE LIST for edits and commands)
+  and `.codex…` are denied by pattern at every depth below a folder's own
+  (`keep`), and in the temp folder (from where one could be moved in).
+  A RULE BY PATH IS A RULE FOR WHERE THE PATH LEADS: a repository can carry
+  `.claude` as a link to anywhere, and `read` on it would open that — a
+  link that leads out is denied by pattern instead. Never list the ones that exist as readable:
   a pattern beats a path in Codex, so the pattern would have to go and a
   new one could be made. The price: commands can't use a repository inside
-  the folder.
+  the folder, and a writable path that HOLDS the working folder is refused
+  (`holds_folder`: when either is saved, and when a run starts). A LINKED
+  WORKTREE's repository is opened for a commit's own files only, and only
+  when git made the two name each other; a submodule's isn't. The agent's
+  test makes the same plan a run does, and says what git can't do there
+  (`Plan::notes`).
   Hosts are named only with `features.network_proxy` on.
   THE THREAD is `trust_level = untrusted`; never name an approval policy or
   a sandbox mode, in config.toml or the thread: either one replaces the
@@ -2727,7 +2739,17 @@ the design log 2026-07-14.
   judged by `envelope::judge_edit` on the paths of its `item/started` (an
   approved one is applied by Codex OUTSIDE the profile, so this is all
   that holds it), in the folder the run started in, whatever harness its
-  agent is on by then; judged again right before the answer.
+  agent is on by then. THE YES IS FOR WHERE EACH FILE LANDS
+  (`Judgement::lands`): the card names it when it is outside, and
+  `decide_tool` judges again after the yes — anything but the very same
+  landings is refused (an ACP harness's edits too).
+  A YES IS FOR ONE NAMED ACTION, ONCE: no item id, no approval; an item is
+  asked about once, and one that begins again, runs again or runs another
+  command ends the run. What arrives before `turn/start` is answered waits
+  for the answer (`Talk::early`: the real one does begin first); another
+  turn's requests are refused and its words ignored.
+  A RUN DROPPED INSTEAD OF ENDED (stdio.rs `Process`) still ends all it
+  started, for both runners: never hold a harness's process outside it.
   TOKENS go in `thread/start`, over stdin, never an argument, a variable
   or a file. A run is never made twice.
   ONLY THE VETTED FILES RUN: both pinned files are hashed against

@@ -904,17 +904,29 @@ tool call is decided by Hearthloom, inside the agent's envelope.
 - **The envelope** becomes a permission profile sent with the thread
   (`agents/codex_profile.rs`). It denies the whole disk, then opens the
   working folder, the folders the envelope lets it write, the system's
-  programs and a temp folder of the run's own. A working folder or
+  programs (of Homebrew and `/usr/local` the program folders and the
+  certificates, never the services' data in `var` or their settings in
+  `etc`) and a temp folder of the run's own. A working folder or
   writable path that is, holds or lies in the disk's root, your home
   folder itself, Hearthloom's data, Codex's home or its install refuses
-  the run. `.git` hooks and settings, `.codex`, `.claude` and `.agents`
-  are never writable, at any depth; what a commit writes in the folder's
-  own `.git` is. Commands can't use a repository deeper in the folder: make
-  it the working folder instead. Network `none`
+  the run; so does a writable path that holds the working folder, which
+  isn't saved either. `.git` hooks and settings, `.codex`, `.claude`,
+  `.agents`, `.agent`, `.gemini`, `_agents` and `_agent` are never
+  writable, at any depth (an edit there is refused too); what a commit
+  writes in the folder's own `.git` is. One of those names that is a link
+  out of the folder can't be read. Network `none`
   is off; named hosts and `open` go through Codex's own proxy, so only
   programs that use a proxy get through, and never to this machine or the
   local network. Run secrets reach commands, never Codex itself. An agent
   whose envelope you never set has no network.
+- **Git**: commands can't use a repository deeper in the folder: make it
+  the working folder instead. In a linked worktree (`git worktree add`)
+  git works: the repository it belongs to is read, commits and branches are
+  written there, its hooks and settings are not. In a submodule, or a
+  worktree that was moved by hand, git doesn't work. Your `~/.gitconfig` is
+  read, also when it is a link to a file kept elsewhere; files it includes
+  are not, since people keep tokens in them, and git stops with an error
+  where one applies. The agent's test says which of these hold.
 - **The thread** is started with the folder untrusted, so Codex asks
   before every command. Before the task is sent, Hearthloom checks that
   the thread reports exactly that, its own profile, you as the reviewer
@@ -924,7 +936,9 @@ tool call is decided by Hearthloom, inside the agent's envelope.
   ends.
 - **Deciding**: a command is judged as a Claude Code `Bash` call is, a
   file change (`FileChange`) by every path it names, where a renamed file
-  goes included, and a tool call by its tool. The answer is for that once.
+  goes included, and a tool call by its tool. The answer is for that once:
+  a request without the action's id, or about one already decided, is
+  refused, and an action that runs again or differently ends the run.
   A refusal is "decline", and Codex goes on with its turn. A request of a
   kind Hearthloom doesn't know, or for more than one action, is refused.
 - **Your record and tool servers**: Hearthloom's `/mcp` (with the agent's
@@ -933,17 +947,23 @@ tool call is decided by Hearthloom, inside the agent's envelope.
 - **Limits**: a used-up limit or an expired sign-in ends the run in plain
   words, with when it can go on. A run is never started a second time.
   Tokens are recorded like any agent's.
+- **Moving** it to another of your machines needs a Hearthloom there that
+  holds Codex to its envelope (`roles.agent_codex_envelope`).
 - **Not yet**: fetch tasks, approved procedures and adopted skills are
   refused for Codex agents.
 - **Not available** on a hosted node or anywhere but an Apple silicon Mac.
 - **An approved file change** is made by Codex itself, outside its
-  sandbox. Hearthloom judges where each path leads before you are asked
-  and again just before it answers; a link swapped in the moment after
-  that isn't seen.
+  sandbox. Hearthloom works out where each path leads before you are asked,
+  shows it on the card when it is outside the folders allowed, and refuses
+  the change if any leads somewhere else by the time you say yes. A link
+  swapped in the moment after that isn't seen. (Antigravity's edits are
+  checked the same way.)
 
 The Agents page's **test** lists each finding on its own line: the pinned
-files, the wrapper, Codex's home, and the sign-in, proven by asking OpenAI
-for the plan's limits. Updating Codex means vetting the new versions, then
+files, the wrapper, Codex's home, whether its sandbox can hold its envelope
+in its folder (the same plan a run makes, so what would refuse every run
+fails here), what git can't do there, and the sign-in, proven by asking
+OpenAI for the plan's limits. Updating Codex means vetting the new versions, then
 changing the pins in `codex.rs` and the install script together, then the
 supervised first run on the real install (`cargo test -p hearthloom-daemon
 first_supervised_codex -- --ignored --nocapture`).

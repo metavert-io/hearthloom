@@ -191,6 +191,7 @@ pub fn judge(
             classes: vec!["other"],
             why: Some("Hearthloom couldn't read which harness asked".into()),
             refuse: None,
+            lands: Vec::new(),
         });
     };
     let (kind, name) = rest.split_once(':').unwrap_or((rest, ""));
@@ -302,6 +303,7 @@ pub fn judge_with(profile: &Profile, kind: &str, name: &str) -> Option<super::en
                  grants: it would let later actions skip asking",
                 profile.label
             )),
+            lands: Vec::new(),
         });
     }
     if profile.unsandboxed_kinds.contains(&kind) {
@@ -309,6 +311,7 @@ pub fn judge_with(profile: &Profile, kind: &str, name: &str) -> Option<super::en
             classes: vec!["other"],
             why: Some(profile.unsandboxed_note.to_string()),
             refuse: None,
+            lands: Vec::new(),
         });
     }
     None
