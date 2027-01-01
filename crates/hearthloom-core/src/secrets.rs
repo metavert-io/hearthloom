@@ -19,8 +19,9 @@
 //! what the RLM redaction guard below is for.
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use chacha20poly1305::aead::{Aead, AeadCore, KeyInit, OsRng};
@@ -83,6 +84,94 @@ fn master_key() -> Option<(Key, &'static str)> {
     None
 }
 
+/// Write a secret's file, readable by this user alone before anything is in it.
+pub fn write_private(path: &Path, body: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = (options.open(path)).with_context(|| format!("opening {}", path.display()))?;
+    // it may have been there, open to others
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .with_context(|| format!("closing {} to others", path.display()))?;
+    file.write_all(body)?;
+    Ok(())
+}
+
+/// How long the keychain may take: it can be asking the owner to unlock it.
+const KEYCHAIN_WAIT: Duration = Duration::from_secs(120);
+
+/// Put a secret in the macOS keychain. It goes to the tool on stdin: what is
+/// on a command line, every process of this user can read.
+pub fn keychain_add(options: &[&str], secret: &str) -> Result<()> {
+    use std::io::{Read, Write};
+    let line = keychain_line(options, secret)?;
+    let mut tool = Command::new("/usr/bin/security")
+        .arg("-i")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("running security")?;
+    let sent = tool
+        .stdin
+        .take()
+        .map(|mut to| to.write_all(line.as_bytes()));
+    let until = Instant::now() + KEYCHAIN_WAIT;
+    let status = loop {
+        if let Some(status) = tool.try_wait()? {
+            break status;
+        }
+        if Instant::now() > until {
+            let _ = tool.kill();
+            let _ = tool.wait();
+            bail!("the keychain didn't answer");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    if !status.success() {
+        let mut why = String::new();
+        if let Some(mut from) = tool.stderr.take() {
+            let _ = from.read_to_string(&mut why);
+        }
+        bail!(
+            "the keychain didn't take it: {}",
+            why.lines().next().unwrap_or("no reason given")
+        );
+    }
+    sent.transpose().context("writing to security")?;
+    Ok(())
+}
+
+/// The tool reads a line in pieces of 4096 bytes, and would run the rest of a
+/// longer one as another command, and print it.
+const KEYCHAIN_LINE: usize = 4000;
+
+/// The secret as hex, so nothing in it can end the line or a quote.
+fn keychain_line(options: &[&str], secret: &str) -> Result<String> {
+    if secret.is_empty() {
+        bail!("there is no secret to keep");
+    }
+    let mut line = String::from("add-generic-password");
+    for option in options {
+        if option
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == '\\')
+        {
+            bail!("a name the keychain can't take");
+        }
+        line.push_str(&format!(" \"{option}\""));
+    }
+    let hex: String = secret.bytes().map(|b| format!("{b:02x}")).collect();
+    line.push_str(&format!(" -X {hex}\n"));
+    if line.len() > KEYCHAIN_LINE {
+        bail!("too long for the keychain");
+    }
+    Ok(line)
+}
+
 /// Create a fresh random master key in the macOS login keychain (only
 /// called when there are plaintext secrets to seal and no key exists —
 /// the door locks itself the first time it can). ACL restricted to the
@@ -92,26 +181,17 @@ fn create_keychain_key() -> Result<(Key, &'static str)> {
     use chacha20poly1305::aead::rand_core::RngCore;
     OsRng.fill_bytes(&mut raw);
     let material: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-    let out = Command::new("/usr/bin/security")
-        .args([
-            "add-generic-password",
+    keychain_add(
+        &[
             "-s",
             KEYCHAIN_SERVICE,
             "-a",
             KEYCHAIN_ACCOUNT,
-            "-w",
-            &material,
             "-T",
             "/usr/bin/security",
-        ])
-        .output()
-        .context("running security add-generic-password")?;
-    if !out.status.success() {
-        bail!(
-            "keychain key creation failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
+        ],
+        &material,
+    )?;
     Ok((derive_key(&material), "keychain"))
 }
 
@@ -293,12 +373,7 @@ pub fn set_env_vars(home_root: &Path, updates: &[(&str, &str)]) -> Result<()> {
             let _ = shred(&plain_path);
         }
     } else {
-        std::fs::write(&plain_path, &body)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&plain_path, std::fs::Permissions::from_mode(0o600));
-        }
+        write_private(&plain_path, body.as_bytes())?;
     }
     Ok(())
 }
@@ -472,6 +547,38 @@ pub fn redact_secrets(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// One line for the keychain's tool, whatever is in the secret.
+    #[test]
+    fn test_a_secret_cant_end_its_line() {
+        let line = keychain_line(&["-s", "a service"], "xy\"\n-A \\").unwrap();
+        assert_eq!(
+            line,
+            "add-generic-password \"-s\" \"a service\" -X 7879220a2d41205c\n"
+        );
+        for name in ["a\"b", "a\\b", "a\nb"] {
+            assert!(keychain_line(&["-a", name], "x").is_err(), "{name:?}");
+        }
+        assert!(keychain_line(&[], "").is_err());
+        assert!(keychain_line(&[], &"x".repeat(1900)).is_ok());
+        assert!(keychain_line(&[], &"x".repeat(2000)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_secrets_file_is_closed_to_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (new, old) = (tmp.path().join("new"), tmp.path().join("old"));
+        std::fs::write(&old, "longer than what comes").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        for path in [&new, &old] {
+            write_private(path, b"invented").unwrap();
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(std::fs::read(path).unwrap(), b"invented");
+        }
+    }
+
     #[test]
     fn test_a_new_plaintext_env_merges_into_the_sealed_one() {
         let existing = "ANTHROPIC_API_KEY=sk-old\n# a comment\nGMAIL_IMAP_USER=me@example.com\n";
