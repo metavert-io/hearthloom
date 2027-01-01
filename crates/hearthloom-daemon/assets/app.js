@@ -1,7 +1,7 @@
 // Hearthloom dashboard — hash-routed, dependency-free (three.js is the
 // one vendored library, loaded only on the constellation view).
 
-import { unsavedConfiguration, leaveConfiguration, configurationVaultChanged, vaultEpoch } from "/assets/configuration.js";
+import { unsavedConfiguration, leaveConfiguration, configurationVaultChanged, watchVault, vaultEpoch } from "/assets/configuration.js";
 import { containDialog } from "/assets/dialogs.js";
 import { loadError, zoneHead } from "/assets/supervision.js";
 import { openGive, proposalBody } from "/assets/handoff.js";
@@ -9,6 +9,9 @@ import { handOver, openLinks, openExternal } from "/assets/ember-shell.js";
 import {
   NEW_BOARD, agentChecker, planBoardChoice, planClean, planSteps, planText, postPlan,
 } from "/assets/plan.js";
+
+/* a short notice at the foot of the page (the Desk's) */
+const toast = (text) => import("/assets/desk.js").then((m) => m.toast(text)).catch(() => {});
 
 const API = "";
 const SOURCE_HUES = {
@@ -3518,9 +3521,11 @@ async function renderWelcome() {
     if (!out || !out.hidden) return; // already shown
     const to = new Date().toISOString().slice(0, 10);
     const from = new Date(Date.now() - 7 * 864e5).toISOString().slice(0, 10);
+    const epoch = vaultEpoch();
     const data = await api(`/v1/recall?from=${from}&to=${to}&detail=summary`).catch(() => null);
     const eps = (data?.episodes || []).slice(0, 5);
-    if (!eps.length) return;
+    if (!eps.length || epoch !== vaultEpoch()) return;
+    watchVault(out, () => { out.replaceChildren(); out.hidden = true; });
     out.hidden = false;
     out.innerHTML = `
       <p class="meta" style="margin-top:var(--s2)"><b>Your own last week, already recalled:</b></p>
@@ -3705,7 +3710,12 @@ async function renderWelcome() {
    WHOLE dashboard, so this block must stay above its first use) ————— */
 const vaultButton = document.getElementById("vault-toggle");
 let vaultLocked = true;
-function paintVault(status) {
+// Something was typed on this page since it was opened.
+let typedHere = false;
+view.addEventListener("input", () => { typedHere = true; }, true);
+window.addEventListener("hashchange", () => { typedHere = false; });
+// `noticed`: the 30s poll saw the change; nobody asked for it on this page.
+function paintVault(status, noticed = false) {
   const flipped = vaultLocked !== status.locked;
   vaultLocked = status.locked;
   // Every route to a lock change lands here (this button, the Privacy
@@ -3717,8 +3727,15 @@ function paintVault(status) {
     refreshChips();
     // Configuration views refresh only their gated regions; issued credentials stay put.
     if (!/^#\/(settings|integrations|privacy|apikeys|peering|monitor|spend|welcome|network)(?:[/?#]|$)/.test(location.hash)) {
-      view.replaceChildren();
-      route();
+      // an unlock elsewhere never takes what is being typed here; a lock
+      // must clear the page, and says so
+      const typed = noticed && typedHere;
+      if (status.locked || !typed) {
+        typedHere = false;
+        view.replaceChildren();
+        route();
+        if (typed) toast("The vault locked, so this page was loaded again without what you typed.");
+      }
     }
   }
   if (flipped && status.locked) {
@@ -3740,7 +3757,7 @@ function paintVault(status) {
 async function refreshVault() {
   try {
     const status = await api("/v1/vault");
-    paintVault(status);
+    paintVault(status, true);
   } catch { /* daemon warming up */ }
 }
 vaultButton.onclick = async () => {

@@ -29,7 +29,7 @@ export function connectedRows(states) {
   };
   const ai = states.ai;
   if (ai?.active || ai?.configured) add("ai", "AI providers", ai.blocked ? "Provider needs attention" : ai.active ? `${ai.active_provider || "AI"} active` : "Waiting for restart", "This node", null, !!ai.blocked || !ai.active, ai.blocked || !ai.active ? "Check setup" : "Manage");
-  if (ai && !ai.active && !ai.configured) add("ai", "AI providers", "Not set up · most features are waiting", "This node", null, true, "Set up AI");
+  if (ai && !ai.active && !ai.configured) add("ai", "AI providers", states.imports?.llm_delegated ? "Your other node does the thinking" : "Not set up · most features are waiting", "This node", null, !states.imports?.llm_delegated, "Set up AI");
   const emb = states.embeddings;
   if (emb && (emb.active || emb.present || emb.downloading || emb.error)) add("embeddings", "Semantic search", emb.error ? "Download failed" : emb.active ? "Active" : emb.downloading ? "Downloading" : "Waiting for restart", "This node", null, !!emb.error);
   for (const mb of states.gmail?.mailboxes || []) {

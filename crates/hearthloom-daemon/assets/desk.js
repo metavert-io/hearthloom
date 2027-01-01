@@ -98,13 +98,13 @@ const TOAST_LINES = [
   "the record grows",
   "warmth earned",
 ];
-function toast(text) {
+export function toast(text) {
   const el = document.createElement("div");
   el.className = "desk-toast";
   el.textContent = text;
   document.body.appendChild(el);
   requestAnimationFrame(() => el.classList.add("in"));
-  setTimeout(() => { el.classList.remove("in"); setTimeout(() => el.remove(), 400); }, 2600);
+  setTimeout(() => { el.classList.remove("in"); setTimeout(() => el.remove(), 400); }, Math.max(2600, text.length * 80)); // long enough to read
 }
 
 /* — a freshly-added task floats in at the top of the list: it grows from

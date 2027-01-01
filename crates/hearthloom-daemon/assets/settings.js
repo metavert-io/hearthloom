@@ -124,12 +124,12 @@ export async function loadDirectoryStates(api, set) {
   const epoch = vaultEpoch();
   const value = (id, text, attention = false) => { if (epoch === vaultEpoch()) set(id, text, attention); };
   const read = async (id, path, describe) => {
-    try { const data = await api(path); const [text, attention] = describe(data); value(id, text, attention); }
+    try { const data = await api(path); const [text, attention] = await describe(data); value(id, text, attention); }
     catch { /* A directory remains useful when a state check fails. */ }
   };
   await Promise.all([
     read("privacy", "/v1/vault", (s) => [s.locked ? "Vault locked" : "Vault open"]),
-    read("ai", CONNECTION_PATHS.ai, (s) => [s.blocked ? "Needs attention" : s.active ? s.active_provider || "Active" : s.configured ? "Waiting for restart" : "Not set up", !!s.blocked || !s.active]),
+    read("ai", CONNECTION_PATHS.ai, async (s) => !s.active && !s.configured && (await api(CONNECTION_PATHS.imports).catch(() => null))?.llm_delegated ? ["On your other node", false] : [s.blocked ? "Needs attention" : s.active ? s.active_provider || "Active" : s.configured ? "Waiting for restart" : "Not set up", !!s.blocked || !s.active]),
     read("background", "/v1/settings/automations", (s) => {
       const active = s.automations.filter((a) => a.enabled);
       const running = active.filter((a) => a.running).length;

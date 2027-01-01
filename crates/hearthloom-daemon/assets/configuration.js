@@ -116,11 +116,13 @@ export async function leaveConfiguration(host, confirmDanger) {
 let vaultRevision = 0;
 const vaultViews = new Map();
 export const vaultEpoch = () => vaultRevision;
-export function watchVault(host, change) { vaultViews.set(host, change); }
+/// No host (its page couldn't be loaded): nothing of it to clear.
+export function watchVault(host, change) { if (host) vaultViews.set(host, change); }
 export function configurationVaultChanged(status) {
   vaultRevision++;
   for (const [host, change] of vaultViews) {
     if (!host.isConnected) vaultViews.delete(host);
-    else change(status);
+    else try { Promise.resolve(change(status)).catch(() => {}); }
+      catch { host.replaceChildren(); } // one that fails keeps nothing, and stops no other
   }
 }

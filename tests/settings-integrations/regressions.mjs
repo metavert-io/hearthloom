@@ -93,7 +93,7 @@ for (const [name, first, second] of [["talk", ".agent-talk", ".agent-board"], ["
   for (const hash of ["#/apikeys", "#/settings/keys", "#/integrations/phone", "#/integrations/apps", "#/spend", "#/monitor", "#/settings/costs", "#/settings/health", "#/settings/vault", "#/privacy", "#/desk", "#/agents", "#/network"]) {
     let cleared = false, routed = 0, notified = 0;
     const button = { classList: { add: noop, remove: noop } };
-    const deps = { view: { replaceChildren: () => { cleared = true; } }, location: { hash }, route: () => routed++,
+    const deps = { view: { replaceChildren: () => { cleared = true; } }, typedHere: false, toast: noop, location: { hash }, route: () => routed++,
       vaultButton: button, bodyCache: new Map(), configurationVaultChanged: () => notified++, refreshChips: noop,
       askVaultChanged: async () => {}, document: { querySelectorAll: () => [] }, confirmOverlay: { hidden: true } };
     const paint = new Function(...Object.keys(deps), `let vaultLocked=false;${paintSource}\nreturn paintVault;`)(...Object.values(deps));
@@ -107,6 +107,23 @@ for (const [name, first, second] of [["talk", ".agent-talk", ".agent-board"], ["
   const epoch = config.vaultEpoch(); config.configurationVaultChanged({ locked: true });
   assert.equal(privateRegion.innerHTML, ""); assert.equal(config.vaultEpoch(), epoch + 1);
   assert.equal(issued.value, "synthetic one-time credential"); assert.equal(draft.value, "half typed");
+  // a page that never loaded, or whose refresh fails, stops no other's
+  let after = 0; const broken = element(); broken.innerHTML = "private";
+  config.watchVault(null, noop);
+  config.watchVault(broken, () => { throw Error("no such region"); });
+  config.watchVault(element(), () => { after++; });
+  config.configurationVaultChanged({ locked: true });
+  assert.equal(after, 1); assert.equal(broken.innerHTML, "");
+  // noticed by the poll: an unlock keeps what is being typed, a lock never does
+  for (const locked of [true, false]) {
+    let cleared = false, told = 0;
+    const deps = { view: { replaceChildren: () => { cleared = true; } }, toast: () => told++, location: { hash: "#/tend" }, route: noop,
+      vaultButton: { classList: { add: noop, remove: noop } }, bodyCache: new Map(), configurationVaultChanged: noop, refreshChips: noop,
+      askVaultChanged: async () => {}, document: { querySelectorAll: () => [] }, confirmOverlay: { hidden: true } };
+    const paint = new Function(...Object.keys(deps), `let vaultLocked=${!locked},typedHere=true;${paintSource}\nreturn paintVault;`)(...Object.values(deps));
+    paint({ locked, seconds_remaining: 60 }, true);
+    assert.equal(cleared, locked); assert.equal(told, Number(locked));
+  }
   privateRegion.isConnected = false;
   config.configurationVaultChanged({ locked: false });
   for (const [file, selector] of [["spend.js", "#spend-body"], ["monitor.js", "usageHost"], ["settings-privacy.js", "#vault-card"]]) {
@@ -203,6 +220,8 @@ for (const file of ["CLAUDE.md", "architecture.md"]) assert.doesNotMatch(fs.read
   }
   field.value="no such setting";field.oninput();assert.match(output.innerHTML, /No matches.*Open the directory/);
   assert.equal(index.connectionCatalog().find((r)=>r.id === "calendar").group, "Mail, calendars & messages");
+  const away = index.connectedRows({ai:{},imports:{llm_delegated:true}}).find((r)=>r.id === "ai");
+  assert.equal(away.attention, false); assert.match(away.state, /other node/);
   assert.equal(index.connectedRows({ai:{},slack:{channels:[{name:"Slack",channel:{status:"no_tokens"}}]}})[0].id,"ai");
 }
 

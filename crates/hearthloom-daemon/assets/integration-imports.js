@@ -593,8 +593,7 @@ export async function mountImport(host, id, helpers) {
       btn.disabled = running || !!interp?.pending;
       btn.textContent = running ? "Importing…" : interp?.pending ? "Interpreting…" : "Run now";
     }
-    const line = host.querySelector(".imp-interp");
-    if (line) line.innerHTML = interp ? interpLine(interp, now, key) : "";
+    statusHost.innerHTML = importStatusLine(entry, now);
     return running || !!interp?.pending;
   };
   host.onclick = async (ev) => {
@@ -608,13 +607,11 @@ export async function mountImport(host, id, helpers) {
     const poll = async () => {
       if (!host.isConnected) return;
       try {
+        const epoch = vaultEpoch();
         const now = await api("/v1/integrations/imports");
         if (!host.isConnected) return;
-        if (update(now)) setTimeout(poll, 5000);
-        else {
-          refreshNote.innerHTML = `<button class="btn btn-quiet">Refresh import status</button>`;
-          refreshNote.querySelector("button").onclick = REMOUNT;
-        }
+        // read before the vault changed: read again
+        if (epoch !== vaultEpoch() || update(now)) setTimeout(poll, 5000);
       } catch { loadError(refreshNote, "import status", poll); }
     };
     setTimeout(poll, 5000);
