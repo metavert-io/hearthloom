@@ -6,7 +6,7 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
-## Unreleased
+## 0.5.113 — 2027-01-01
 
 ### Changed
 - **Codex agents run under the same controls as Claude Code ones.** Hearthloom
