@@ -22,12 +22,13 @@
 //!   This needs no grant and shows nothing of the owner's list.
 
 use anyhow::{anyhow, bail, Result};
-use hearthloom_core::store::is_agent_todo;
+use hearthloom_core::store::{is_agent_todo, NewTask, NoteWriter, TaskNote, TaskRow};
 use serde_json::{json, Value};
 
 use crate::agents::clearance::{KeyAccess, KeyReads};
 use crate::agents::{agent_log, handoff, own_tasks};
 use crate::http::AuthInfo;
+use crate::task_words::TaskReach;
 use crate::AppState;
 
 pub const NAME: &str = "tasks";
@@ -39,6 +40,10 @@ const LISTED: usize = 50;
 pub const GUIDANCE: &str = "tasks is the owner's to-do list and the work handed to their agents: list shows whose turn each one is.";
 /// ...and an agent's key.
 pub const AGENT_GUIDANCE: &str = "tasks shows what the owner gave you to do and what you left yourself: call it with mode list when you start, then report done or not_done. Use mode add for work that is left, not for every step.";
+
+/// What an answer says when a to-do's words were more than a line.
+pub const MOVED: &str =
+    "a to-do is one short line: the rest of what you wrote is in its note, word for word";
 
 /// Who is calling, as far as this tool goes.
 #[derive(Debug, Clone, PartialEq)]
@@ -148,7 +153,12 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                 field(
                     "text",
                     "string",
-                    "add: the to-do, in plain words; #tags and @[Name] mentions work",
+                    "add: the to-do in one short line, up to 120 characters; #tags and @[Name] mentions work",
+                );
+                field(
+                    "note",
+                    "string",
+                    "add: everything longer than that line: details, steps, links. It is kept as the to-do's note",
                 );
             }
             if *caller == Caller::Owner {
@@ -169,9 +179,9 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                 );
                 fields["decides"] = json!({"type": "string", "enum": ["agent", "me", "file"],
                     "description": "give: who says it is done: the agent (default), the owner (\"me\"), or a file being there"});
-                "The owner's to-do list, and the work handed to agents. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do), `with_agents` (handed over, with who has it and how it stands), `agents_own` (what agents are settling with each other) and `agents_own_tasks` (tasks agents made for themselves, for each other, or to propose to the owner; \"done\" ends one, \"take_back\" makes it the owner's). \"get\" shows one; \"add\" adds one for the owner; \"done\" ticks one off; \"give\" hands one to an agent, which waits for the owner's OK in Hearthloom before anything runs; \"take_back\" stops the agent and returns it. A to-do is asked for here and stays until it is done."
+                "The owner's to-do list, and the work handed to agents. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do), `with_agents` (handed over, with who has it and how it stands), `agents_own` (what agents are settling with each other) and `agents_own_tasks` (tasks agents made for themselves, for each other, or to propose to the owner; \"done\" ends one, \"take_back\" makes it the owner's). \"get\" shows one, with its note as `details`; \"add\" adds one for the owner; \"done\" ticks one off; \"give\" hands one to an agent, which waits for the owner's OK in Hearthloom before anything runs; \"take_back\" stops the agent and returns it. A to-do is asked for here and stays until it is done."
             } else {
-                "The owner's to-do list. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do) and `with_agents` (someone else is on it, and how it stands). \"get\" shows one. With write access, \"add\" adds one for the owner and \"done\" ticks one off."
+                "The owner's to-do list. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do) and `with_agents` (someone else is on it, and how it stands). \"get\" shows one, with its note as `details` if you may read notes. With write access, \"add\" adds one for the owner and \"done\" ticks one off. Add only what the owner should do: work meant for one of their agents is proposed, with propose_memory and kind \"assignment\", never put on their list."
             }
         }
     };
@@ -228,24 +238,27 @@ pub fn call(
         bail!("scoped keys can't read while the vault is open; try again once it relocks");
     }
     let actor = crate::http::write_actor(auth, "agent:mcp".into());
+    let reach = TaskReach::of(auth, access);
     match mode {
-        "list" => list(state, caller),
-        "get" => one(state, caller, text(args, "id")?),
+        "list" => list(state, caller, &reach),
+        "get" => one(state, caller, &reach, text(args, "id")?),
         "add" => {
-            let id = state.store.add_task(
+            let made = state.store.add_task_text(
                 &actor,
-                "plain",
-                text(args, "text")?,
-                None,
-                None,
-                "one-time",
-                "personal",
-                None,
-                None,
-                &[],
+                &state.home,
+                &NewTask {
+                    text: text(args, "text")?,
+                    note: args.get("note").and_then(|n| n.as_str()),
+                    ..Default::default()
+                },
             )?;
             crate::bus::touch(state, "operational.changed");
-            Ok(json!({"id": id, "added": "to the owner's to-do list"}))
+            let mut out = json!({"id": made.id, "text": made.line,
+                                 "added": "to the owner's to-do list"});
+            if made.split {
+                out["moved"] = json!(MOVED);
+            }
+            Ok(out)
         }
         "done" => {
             let id = text(args, "id")?;
@@ -254,7 +267,7 @@ pub fn call(
                 return Ok(json!({"id": id, "done": true}));
             }
             // only one this caller may see
-            one(state, caller, id)?;
+            one(state, caller, &reach, id)?;
             state.store.complete_task(&actor, &state.home, id, None)?;
             if *caller == Caller::Owner {
                 handoff::ticked(state, id);
@@ -354,8 +367,9 @@ fn for_agent(
 
 /// A to-do as this caller may see it: a key learns that an agent has it and
 /// how it stands, never which agent or what it said.
-fn row(caller: &Caller, task: &hearthloom_core::store::TaskRow, with: &Value) -> Value {
-    let mut out = json!({"id": task.id, "text": task.description, "tags": task.tags,
+fn row(caller: &Caller, task: &TaskRow, with: &Value) -> Value {
+    let text = hearthloom_core::store::task_line(&task.description);
+    let mut out = json!({"id": task.id, "text": text, "tags": task.tags,
                          "due": task.remind_at, "repeats": task.frequency, "status": task.status});
     if !with.is_null() && with["state"] != "taken_back" {
         out["with_agent"] = if *caller == Caller::Owner {
@@ -380,7 +394,35 @@ fn made_by_agent(task: &Value) -> Value {
     out
 }
 
-fn one(state: &AppState, caller: &Caller, id: &str) -> Result<Value> {
+/// What a to-do says beyond its line, for a model: words the owner didn't
+/// write are fenced, as an agent's are.
+fn details(state: &AppState, reach: &TaskReach, task: &TaskRow, out: &mut Value) -> Result<()> {
+    let words = reach.words(state, task)?;
+    let note = match words.note {
+        TaskNote::Here(note) if note.writer != NoteWriter::Owner => {
+            let text = crate::fence::outside(&note.text, &["message"]);
+            out["details_by"] = json!("not written by the owner");
+            Some(format!("<message>\n{text}\n</message>"))
+        }
+        TaskNote::Here(note) => Some(note.text),
+        TaskNote::Hidden if reach.owner => {
+            out["details_gone"] = json!("its note is in the owner's vault");
+            None
+        }
+        TaskNote::Missing if reach.owner => {
+            out["details_gone"] = json!("its note isn't on this computer yet");
+            None
+        }
+        _ => None,
+    };
+    let said: Vec<String> = [words.rest, note].into_iter().flatten().collect();
+    if !said.is_empty() {
+        out["details"] = json!(said.join("\n\n"));
+    }
+    Ok(())
+}
+
+fn one(state: &AppState, caller: &Caller, reach: &TaskReach, id: &str) -> Result<Value> {
     let view = handoff::view(state)?;
     if *caller == Caller::Owner && is_agent_todo(id) {
         return ["own_tasks", "own_ended"]
@@ -395,20 +437,29 @@ fn one(state: &AppState, caller: &Caller, id: &str) -> Result<Value> {
         .store
         .task(id)?
         .ok_or_else(|| anyhow!("no such to-do: {id}"))?;
-    Ok(row(caller, &task, &view["tasks"][id]))
+    let mut out = row(caller, &task, &view["tasks"][id]);
+    details(state, reach, &task, &mut out)?;
+    Ok(out)
 }
 
-fn list(state: &AppState, caller: &Caller) -> Result<Value> {
+fn list(state: &AppState, caller: &Caller, reach: &TaskReach) -> Result<Value> {
     let view = handoff::view(state)?;
     let open = state.store.list_tasks(Some("open"), 500)?;
     let (with, mine): (Vec<_>, Vec<_>) = open
         .iter()
         .partition(|t| view["tasks"][&t.id]["side"] == "agent");
-    let rows = |tasks: &[&hearthloom_core::store::TaskRow]| -> Vec<Value> {
+    let marks = reach.marks(state, &open)?;
+    let rows = |tasks: &[&TaskRow]| -> Vec<Value> {
         tasks
             .iter()
             .take(LISTED)
-            .map(|t| row(caller, t, &view["tasks"][&t.id]))
+            .map(|t| {
+                let mut out = row(caller, t, &view["tasks"][&t.id]);
+                if !marks[&t.id].is_null() {
+                    out["has_note"] = json!(true);
+                }
+                out
+            })
             .collect()
     };
     let mut out = json!({
