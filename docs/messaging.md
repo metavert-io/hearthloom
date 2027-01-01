@@ -168,9 +168,9 @@ channel**.
 - **The agent itself isn't started to answer.** Hearthloom answers for it, with
   the AI provider of the node that sends, wherever the agent lives.
 - **When it doesn't answer.** If the agent is stopped or switched off, you are
-  told so, and only `remember:` still works. A channel that two agents share, or
-  that all of them write to, is nobody's own: there Ask answers, in the bot's
-  threads. A connected app is asked in its own app.
+  told so, and only `remember:` and `undo` still work. A channel that two agents
+  share, or that all of them write to, is nobody's own: there Ask answers, in the
+  bot's threads. A connected app is asked in its own app.
 
 In a shell:
 
