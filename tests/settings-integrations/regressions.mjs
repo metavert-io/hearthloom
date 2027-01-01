@@ -85,6 +85,22 @@ for (const [name, first, second] of [["talk", ".agent-talk", ".agent-board"], ["
   const seal = new Function("apiPost", "body", "note", "CustomEvent", `${read("agents.js").slice(start,end)}\nreturn post;`)(async()=>({name:"TEST"}),{},noop,CustomEvent);
   await seal("/v1/agents/secrets",{name:"TEST",value:"synthetic input"},{closest:()=>runtime});
   assert.equal(secretValue.value,"");assert.equal(hosts.value,"example.test");assert.equal(runtime.marker.hidden,false);
+  // a Codex agent's envelope has no sandbox box: what was saved is shown as saved
+  for (const boxed of [true, false]) {
+    const none = new Field(".env-network", "none"), open = new Field(".env-network", "open"), lists = new Field(".env-hosts");
+    const writes = new Field(".env-writes", "/srv/build/"), sandbox = new Field(".env-sandbox"), row = { hidden: false };
+    const fields = [none, open, lists, writes, ...(boxed ? [sandbox] : [])];
+    const form = new Group("runtime", fields); let said = "";
+    form.querySelectorAll = (selector) => selector.startsWith("input") ? fields : fields.filter((el) => el.matches(selector));
+    form.querySelector = (selector) => selector === ".env-hosts-row" ? row : fields.find((el) => el.matches(selector)) || (selector.startsWith(".env-") ? null : form.marker);
+    wire(form); writes.value = "/srv/build"; change(form);
+    const answer = { envelope: { envelope: { network: "none", hosts: [], write_paths: ["/srv/build"], secrets: [], sandbox: true } } };
+    const keep = new Function("apiPost", "body", "note", "CustomEvent", `${read("agents.js").slice(start, end)}\nreturn post;`)(async () => answer, {}, (_, text) => { said = text; }, CustomEvent);
+    assert.ok(await keep("/v1/agents/envelope", {}, { closest: () => form }), said);
+    assert.equal(said, ""); assert.equal(none.checked, true); assert.equal(open.checked, false); assert.equal(row.hidden, true);
+    assert.equal(form.marker.hidden, true, "what was saved is no longer marked unsaved");
+    if (boxed) assert.equal(sandbox.checked, true);
+  }
 }
 
 // B4/B5: every path into a lock flip uses the same synchronous scrub; credential routes stay mounted.

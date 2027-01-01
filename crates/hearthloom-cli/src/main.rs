@@ -1134,7 +1134,7 @@ enum AgentsCmd {
         #[arg(long)]
         ask: Option<String>,
     },
-    /// A Claude Code agent's environment on this node: network, the
+    /// A Claude Code or Codex agent's environment on this node: network, the
     /// further paths it may write, the run secrets it gets, and the
     /// sandbox. With no agent, lists every one. Needs the vault unlocked.
     Envelope {
@@ -1198,7 +1198,7 @@ enum AgentsCmd {
         #[command(subcommand)]
         command: Option<ChecksCmd>,
     },
-    /// Tool servers your Claude Code agents may use through Hearthloom,
+    /// Tool servers your Claude Code and Codex agents may use through Hearthloom,
     /// which decides every call (0.5.102). Changing them needs the vault open.
     Tools {
         #[command(subcommand)]

@@ -1,34 +1,38 @@
-//! CODEX (OpenAI) THROUGH THE ACP BRIDGE — RUNS ONLY THE VETTED FILES.
+//! CODEX (OpenAI): ITS INSTALL, AND THE VETTED FILES IT RUNS FROM. (How a
+//! run is spoken to and held is codex_app.rs; its sandbox, codex_profile.rs.)
 //!
-//! The harness is `@agentclientprotocol/codex-acp` (a Node script) starting
-//! OpenAI's `codex app-server`. Both were vetted at exact versions; a run
-//! (and the Agents page's test) uses them only when every file still is
-//! what was vetted:
+//! The harness is OpenAI's own `codex app-server`, vetted at an exact
+//! version; a run (and the Agents page's test) uses it only when every file
+//! still is what was vetted:
 //!
 //! - ONE INSTALL FOLDER (`adapter_dir`, by default
 //!   `~/.local/lib/hearthloom-codex/current`, which
 //!   `scripts/install-codex-acp.sh` points at a read-only, versioned
-//!   folder) holding the adapter's `dist/index.js`, the Codex binary and
-//!   the wrapper `codex-app-server` — two lines that run that binary with
-//!   `--strict-config`, so a settings file Codex can't read stops it
-//!   instead of falling back to its defaults;
-//! - before each start the script and the binary are hashed (off the
-//!   runtime: they are large) and must match `PINS`, and the wrapper's text
-//!   must be exactly what the script writes (`wrapper_text`);
-//! - Node runs by its ABSOLUTE path (`node_path`, else the usual Homebrew
-//!   places): the daemon's PATH is launchd's short one, and the script's
-//!   `#!/usr/bin/env node` would find nothing;
+//!   folder) holding the Codex binary and the wrapper `codex-app-server` —
+//!   two lines that run that binary with `--strict-config`, so a settings
+//!   file Codex can't read stops it instead of falling back to its defaults.
+//!   It also holds the ACP adapter Hearthloom used before (0.5.102 to
+//!   0.5.112): nothing runs it now, but the install is vetted whole;
+//! - before each start the files are hashed (off the runtime: they are
+//!   large) and must match `PINS`, and the wrapper's text must be exactly
+//!   what the script writes (`wrapper_text`);
 //! - Codex's own home (`codex_home`, by default `~/.codex-hearthloom`) must
-//!   exist with its `config.toml` — the ONLY place Codex's settings can go,
-//!   analytics, plugins and web search off among them — and must hold none
-//!   of `HOME_REFUSED`;
+//!   exist with its `config.toml` — analytics, plugins, hooks and web search
+//!   off among its settings — and must hold none of `HOME_REFUSED`. What
+//!   differs between runs (the folder, the envelope, the tool servers) is
+//!   handed over when a run opens its thread, never written there;
+//! - TWO LINES ARE RETIRED (`RETIRED`): `approval_policy` and `sandbox_mode`.
+//!   Codex's strict approval policy can't be named in a config any more — it
+//!   follows from naming none for a folder marked untrusted — and a
+//!   `sandbox_mode` would stand in for the permission profile. An install
+//!   from before has both taken out by Hearthloom (`retire_old_lines`),
+//!   and only when the rest of the file is the vetted one;
 //! - its environment is `child_env::inherited()` plus exactly `env`, never a
-//!   run's secrets, and none of `FORBIDDEN_ENV` (acp.rs drops them whatever
-//!   adds them).
+//!   run's secrets, and none of `FORBIDDEN_ENV`.
 //!
 //! On a hosted node an agent's own program paths are ignored
 //! (`acp::find_program`'s rule), so Codex isn't available there at all.
-//! Updating means vetting the new versions again and changing `PINS` and
+//! Updating means vetting the new version again and changing `PINS` and
 //! the install script together — never letting either float.
 
 use std::path::{Path, PathBuf};
@@ -36,7 +40,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Result};
 use hearthloom_core::store::AgentRow;
 
-/// The vetted versions and the sha256 of the two files that run.
+/// The vetted versions and the sha256 of the two large files.
 pub struct Pins {
     pub adapter_version: &'static str,
     /// sha256 of `ADAPTER_SCRIPT`
@@ -59,12 +63,25 @@ pub const PINS: Pins = Pins {
     apple_silicon_only: true,
 };
 
-/// The mode a Codex session must report after `session/new` (and is asked
-/// for with `INITIAL_AGENT_MODE`): every turn `on-request`, its reviewer the
-/// user, a read-only sandbox. An unknown or missing mode would fall back to
-/// the adapter's "Auto review", where a model approves in Hearthloom's
-/// place — so acp.rs refuses to prompt unless this one is reported.
-pub const MODE: &str = "read-only";
+/// What an agent's Codex must match: `PINS`, always. (Tests: a stand-in
+/// install's own.)
+pub fn pins_for(agent: &AgentRow) -> &'static Pins {
+    #[cfg(test)]
+    if let Some(pins) = stand_ins().lock().unwrap().get(&agent.id) {
+        return pins;
+    }
+    let _ = agent;
+    &PINS
+}
+
+#[cfg(test)]
+pub(crate) fn stand_ins(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, &'static Pins>> {
+    static PINNED: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, &'static Pins>>,
+    > = std::sync::OnceLock::new();
+    PINNED.get_or_init(Default::default)
+}
 
 /// Inside the install folder.
 pub const ADAPTER_SCRIPT: &str = "adapter/package/dist/index.js";
@@ -72,27 +89,18 @@ pub const CODEX_BINARY: &str = "codex/package/vendor/aarch64-apple-darwin/bin/co
 pub const WRAPPER: &str = "codex-app-server";
 const DEFAULT_DIR: &str = ".local/lib/hearthloom-codex/current";
 const DEFAULT_HOME: &str = ".codex-hearthloom";
-/// Where Node is looked for when the agent names none (first that exists).
-pub const NODES: &[&str] = &[
-    "/opt/homebrew/opt/node@22/bin/node",
-    "/opt/homebrew/bin/node",
-    "/usr/local/bin/node",
-];
-
 /// Entries in Codex's home that refuse a run: its `.env` is loaded into
 /// the process (names kept out of the environment could come back that
 /// way), `rules/` holds allow rules that skip approval and the sandbox, and
 /// `AGENTS.md` is instructions nobody reviewed. The home stays bare.
 pub const HOME_REFUSED: &[&str] = &[".env", "rules", "AGENTS.md"];
 
-/// What the adapter must never be handed (acp.rs drops them from the
-/// environment whatever adds them): settings or an auth request through
-/// the environment, another model provider, a log of its requests, API keys.
+/// What Codex must never be handed (`stdio::run_env` drops them whatever
+/// adds them): settings through the environment, another model provider,
+/// API keys that would be billed instead of the owner's plan.
 pub const FORBIDDEN_ENV: &[&str] = &[
     "CODEX_CONFIG",
-    "DEFAULT_AUTH_REQUEST",
     "MODEL_PROVIDER",
-    "APP_SERVER_LOGS",
     "CODEX_API_KEY",
     "OPENAI_API_KEY",
 ];
@@ -172,30 +180,9 @@ fn home_dir() -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("HOME isn't set, so Hearthloom can't find Codex's install"))
 }
 
-/// Node: the agent's `node_path`, else the first of `NODES` that exists.
-fn node(agent: &AgentRow) -> Result<PathBuf> {
-    if let Some(p) = named(agent, "node_path")? {
-        if !p.is_file() {
-            bail!("node_path {} isn't a program here", p.display());
-        }
-        return Ok(p);
-    }
-    NODES
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.is_file())
-        .ok_or_else(|| {
-            anyhow!(
-                "Node isn't installed where Hearthloom looks ({}): install node@22 with Homebrew, \
-                 or set the agent's node_path",
-                NODES.join(", ")
-            )
-        })
-}
-
 /// The install folder and Codex's home as this agent names them (not yet
 /// looked at).
-fn places(agent: &AgentRow) -> Result<(PathBuf, PathBuf)> {
+pub fn places(agent: &AgentRow) -> Result<(PathBuf, PathBuf)> {
     let dir = match named(agent, "adapter_dir")? {
         Some(p) => p,
         None => home_dir()?.join(DEFAULT_DIR),
@@ -207,6 +194,25 @@ fn places(agent: &AgentRow) -> Result<(PathBuf, PathBuf)> {
     Ok((dir, home))
 }
 
+/// The folders no run may change or read: the install and Codex's home
+/// (`envelope::judge_edit`). One that can't be named: everything (fail
+/// closed).
+pub fn own_folders(agent: &AgentRow) -> Vec<PathBuf> {
+    match places(agent) {
+        Ok((dir, home)) => vec![dir, home],
+        Err(_) => vec![PathBuf::from("/")],
+    }
+}
+
+/// Whether Codex, and so its sandbox, can run on this machine.
+pub fn support() -> super::envelope::Support {
+    let here = available(&PINS);
+    super::envelope::Support {
+        sandbox: here.is_ok(),
+        why: here.err().map(|e| e.to_string()),
+    }
+}
+
 /// One finding about the install, as the Agents page's test shows it.
 #[derive(Debug, Clone)]
 pub struct Line {
@@ -214,7 +220,7 @@ pub struct Line {
     pub text: String,
 }
 
-fn line(ok: bool, text: impl Into<String>) -> Line {
+pub fn line(ok: bool, text: impl Into<String>) -> Line {
     Line {
         ok,
         text: text.into(),
@@ -226,14 +232,11 @@ fn line(ok: bool, text: impl Into<String>) -> Line {
 /// could be resolved.
 struct Survey {
     dir: Option<PathBuf>,
-    adapter_ok: bool,
     lines: Vec<Line>,
 }
 
 /// Look at the install folder: both files hashed against `pins`, and the
-/// wrapper's text. Each finding is a line; `adapter_ok` only when the
-/// script is the vetted one (nothing runs it otherwise, not even
-/// `--version`).
+/// wrapper's text. Each finding is a line.
 fn survey_install(dir: &Path, pins: &Pins) -> Survey {
     let mut lines = Vec::new();
     // a folder on a mount that stopped answering would hold the thread
@@ -245,11 +248,7 @@ fn survey_install(dir: &Path, pins: &Pins) -> Survey {
                 dir.display()
             ),
         ));
-        return Survey {
-            dir: None,
-            adapter_ok: false,
-            lines,
-        };
+        return Survey { dir: None, lines };
     }
     let dir = match std::fs::canonicalize(dir) {
         Ok(d) if d.is_dir() => d,
@@ -261,11 +260,7 @@ fn survey_install(dir: &Path, pins: &Pins) -> Survey {
                     dir.display()
                 ),
             ));
-            return Survey {
-                dir: None,
-                adapter_ok: false,
-                lines,
-            };
+            return Survey { dir: None, lines };
         }
     };
     if !plain_path(&dir) {
@@ -277,11 +272,7 @@ fn survey_install(dir: &Path, pins: &Pins) -> Survey {
                 dir.display()
             ),
         ));
-        return Survey {
-            dir: None,
-            adapter_ok: false,
-            lines,
-        };
+        return Survey { dir: None, lines };
     }
     let file_line = |what: &str, rel: &str, want: &str, version: &str| -> Line {
         let path = dir.join(rel);
@@ -310,14 +301,12 @@ fn survey_install(dir: &Path, pins: &Pins) -> Survey {
             ),
         }
     };
-    let adapter = file_line(
-        "the adapter",
+    lines.push(file_line(
+        "the adapter (not used any more)",
         ADAPTER_SCRIPT,
         pins.adapter_sha256,
         pins.adapter_version,
-    );
-    let adapter_ok = adapter.ok;
-    lines.push(adapter);
+    ));
     lines.push(file_line(
         "Codex",
         CODEX_BINARY,
@@ -356,7 +345,6 @@ fn survey_install(dir: &Path, pins: &Pins) -> Survey {
     });
     Survey {
         dir: Some(dir),
-        adapter_ok,
         lines,
     }
 }
@@ -365,6 +353,81 @@ fn survey_install(dir: &Path, pins: &Pins) -> Survey {
 /// Codex's own safety settings live only there, so a run needs the live one
 /// to hold every one of them (`config_holds`).
 pub const VETTED_CONFIG: &str = include_str!("codex-config.toml");
+
+/// Settings the vetted file held until 0.5.112, and their values then.
+/// Nothing may set them now: what a run is asked about and held to comes
+/// from its thread (codex_app.rs).
+const RETIRED: &[(&str, &str)] = &[
+    ("approval_policy", "\"on-request\""),
+    ("sandbox_mode", "\"read-only\""),
+];
+
+/// The config without its retired lines, if it holds one. Only whole lines
+/// above the first section, each with exactly the value it had: anything
+/// else is left for `config_holds` to refuse.
+pub fn without_retired(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let (mut top, mut found) = (true, false);
+    for raw in text.split_inclusive('\n') {
+        let line = raw.trim();
+        top &= !line.starts_with('[');
+        let setting = top
+            .then(|| line.split_once('='))
+            .flatten()
+            .map(|(k, v)| (k.trim(), v.split('#').next().unwrap_or("").trim()));
+        if setting.is_some_and(|s| RETIRED.contains(&s)) {
+            found = true;
+        } else {
+            out.push_str(raw);
+        }
+    }
+    found.then_some(out)
+}
+
+/// AN INSTALL FROM BEFORE KEEPS WORKING: take the retired lines out of its
+/// `config.toml`, when it is a plain file and what is left is the vetted
+/// config. Any other file stays as it is, and the look at the home says
+/// what is wrong with it. Written beside it and renamed over it, so Codex
+/// never reads half a file.
+pub fn retire_old_lines(home: &Path) -> Result<bool> {
+    use std::io::{Read, Write};
+    let config = home.join("config.toml");
+    let Ok(meta) = std::fs::symlink_metadata(&config) else {
+        return Ok(false);
+    };
+    if !meta.is_file() || meta.len() > 1024 * 1024 {
+        return Ok(false);
+    }
+    let mut text = String::new();
+    std::fs::File::open(&config)?
+        .take(1024 * 1024)
+        .read_to_string(&mut text)?;
+    let Some(new) = without_retired(&text).filter(|t| config_holds(t).is_ok()) else {
+        return Ok(false);
+    };
+    let beside = home.join(format!(".config-{}.tmp", uuid::Uuid::new_v4().simple()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&beside).and_then(|mut f| {
+        f.write_all(new.as_bytes())?;
+        f.sync_all()?;
+        std::fs::rename(&beside, &config)
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&beside);
+        bail!(
+            "Codex's config.toml in {} holds two lines Codex no longer takes (approval_policy and \
+             sandbox_mode), and Hearthloom couldn't take them out: {e}",
+            home.display()
+        );
+    }
+    Ok(true)
+}
 
 /// Settings the owner may set otherwise, and to what.
 const OWNERS_CHOICE: &[(&str, &[&str])] =
@@ -463,10 +526,11 @@ pub fn config_holds(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Look at Codex's home: there, with `config.toml`, holding none of
-/// `HOME_REFUSED` (each looked for without following a link). Signed in or
-/// not is `auth.json` EXISTING — never opened or read.
-fn survey_home(home: &Path) -> (Vec<Line>, bool) {
+/// Look at Codex's home: there, with `config.toml` (its retired lines taken
+/// out first), holding none of `HOME_REFUSED` (each looked for without
+/// following a link). Whether it is signed in is asked of Codex itself
+/// (codex_app.rs), never read off a file here.
+fn survey_home(home: &Path) -> Vec<Line> {
     let mut lines = Vec::new();
     if !crate::virtual_source::mount_alive(home) || !home.is_dir() {
         lines.push(line(
@@ -476,7 +540,10 @@ fn survey_home(home: &Path) -> (Vec<Line>, bool) {
                 home.display()
             ),
         ));
-        return (lines, false);
+        return lines;
+    }
+    if let Err(e) = retire_old_lines(home) {
+        lines.push(line(false, e.to_string()));
     }
     let config = home.join("config.toml");
     lines.push(
@@ -516,7 +583,7 @@ fn survey_home(home: &Path) -> (Vec<Line>, bool) {
         },
     );
     for name in HOME_REFUSED {
-        match super::acp::present(&home.join(name)) {
+        match super::stdio::present(&home.join(name)) {
             Some(false) => {}
             Some(true) => lines.push(line(
                 false,
@@ -531,8 +598,7 @@ fn survey_home(home: &Path) -> (Vec<Line>, bool) {
             )),
         }
     }
-    let signed_in = std::fs::symlink_metadata(home.join("auth.json")).is_ok();
-    (lines, signed_in)
+    lines
 }
 
 /// The sign-in line the owner runs in their own terminal.
@@ -545,13 +611,10 @@ pub fn sign_in_line(dir: &Path, home: &Path) -> String {
 }
 
 /// The environment Codex is given on top of `child_env::inherited()`.
-pub fn env(dir: &Path, home: &Path) -> Vec<(String, String)> {
+pub fn env(home: &Path) -> Vec<(String, String)> {
     [
         ("CODEX_HOME", home.display().to_string()),
-        ("CODEX_PATH", dir.join(WRAPPER).display().to_string()),
-        ("INITIAL_AGENT_MODE", MODE.to_string()),
         ("NO_BROWSER", "1".to_string()),
-        ("CODEX_ACP_PROMPT_SUGGESTIONS", "false".to_string()),
         (
             "CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED",
             "1".to_string(),
@@ -562,129 +625,67 @@ pub fn env(dir: &Path, home: &Path) -> Vec<(String, String)> {
     .collect()
 }
 
-/// What starts a Codex run, once every file is the vetted one and its
-/// home is in order: Node by its absolute path, the adapter's script, and
-/// Codex's environment. Err in plain words otherwise.
-pub async fn start(agent: &AgentRow, pins: &'static Pins) -> Result<super::acp::Start> {
-    available(pins)?;
-    let node = node(agent)?;
-    let (dir, home) = places(agent)?;
-    let found = tokio::task::spawn_blocking(move || {
-        let install = survey_install(&dir, pins);
-        let (home_lines, _signed_in) = survey_home(&home);
-        (install, home_lines, home)
-    })
-    .await
-    .map_err(|_| anyhow!("the check of Codex's install didn't finish"))?;
-    let (install, home_lines, home) = found;
-    if let Some(bad) = install.lines.iter().chain(&home_lines).find(|l| !l.ok) {
-        bail!("{}", bad.text);
-    }
-    let dir = install
-        .dir
-        .ok_or_else(|| anyhow!("the Codex install couldn't be read"))?;
-    Ok(super::acp::Start {
-        program: node,
-        args: vec![dir.join(ADAPTER_SCRIPT).display().to_string()],
-        env: env(&dir, &home),
-    })
+/// A Codex install that may be run: every file the vetted one, its home in
+/// order.
+#[derive(Debug, Clone)]
+pub struct Install {
+    /// Links resolved.
+    pub dir: PathBuf,
+    /// Codex's home, as the agent names it.
+    pub home: PathBuf,
 }
 
-/// The Agents page's test of Codex: each finding as a plain line, the
-/// adapter's own `--version` (run only when its script is the vetted one),
-/// and whether it is signed in. (ok, the adapter's version, the lines)
-pub async fn check(agent: &AgentRow, pins: &'static Pins) -> (bool, Option<String>, Vec<Line>) {
-    if let Err(e) = available(pins) {
-        return (false, None, vec![line(false, e.to_string())]);
+impl Install {
+    /// What starts `codex app-server`: the wrapper, by its absolute path.
+    pub fn start(&self) -> super::stdio::Start {
+        super::stdio::Start {
+            program: self.dir.join(WRAPPER),
+            args: vec!["app-server".into()],
+            env: env(&self.home),
+        }
     }
-    let mut lines = Vec::new();
-    let node = match node(agent) {
-        Ok(p) => {
-            lines.push(line(true, format!("Node: {}", p.display())));
-            Some(p)
-        }
-        Err(e) => {
-            lines.push(line(false, e.to_string()));
-            None
-        }
-    };
+}
+
+/// Look at the whole install: each finding as a plain line, and the install
+/// when every one is good.
+pub async fn survey(agent: &AgentRow, pins: &'static Pins) -> (Vec<Line>, Option<Install>) {
+    let bad = |e: String| (vec![line(false, e)], None);
+    if let Err(e) = available(pins) {
+        return bad(e.to_string());
+    }
     let (dir, home) = match places(agent) {
         Ok(p) => p,
-        Err(e) => {
-            lines.push(line(false, e.to_string()));
-            return (false, None, lines);
-        }
+        Err(e) => return bad(e.to_string()),
     };
-    let want = format!("@agentclientprotocol/codex-acp {}", pins.adapter_version);
-    let node_found = node.is_some();
-    let found = tokio::task::spawn_blocking(move || {
+    let looked = tokio::task::spawn_blocking(move || {
         let install = survey_install(&dir, pins);
-        let mut version = None;
-        if let (Some(node), Some(dir), true) = (&node, &install.dir, install.adapter_ok) {
-            let mut command = std::process::Command::new(node);
-            command
-                .arg(dir.join(ADAPTER_SCRIPT))
-                .arg("--version")
-                .current_dir(dir)
-                .env_clear()
-                .envs(crate::child_env::inherited());
-            version =
-                crate::child_env::run_within(command, None, std::time::Duration::from_secs(15))
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .map(|o| {
-                        String::from_utf8_lossy(&o.stdout)
-                            .chars()
-                            .take(200)
-                            .collect::<String>()
-                            .trim()
-                            .to_string()
-                    });
-        }
-        let (home_lines, signed_in) = survey_home(&home);
-        (install, version, home_lines, signed_in, home)
+        (install, survey_home(&home), home)
     })
     .await;
-    let Ok((install, version, home_lines, signed_in, home)) = found else {
-        lines.push(line(false, "the check of Codex's install didn't finish"));
-        return (false, None, lines);
+    let Ok((install, home_lines, home)) = looked else {
+        return bad("the check of Codex's install didn't finish".into());
     };
-    lines.extend(install.lines);
-    if install.adapter_ok {
-        lines.push(match &version {
-            Some(v) if *v == want => line(true, format!("the adapter says: {v}")),
-            Some(v) => line(false, format!("the adapter says {v:?}, not {want:?}")),
-            None if node_found => line(false, "the adapter didn't answer --version"),
-            None => line(
-                false,
-                "the adapter's --version wasn't run: Node wasn't found",
-            ),
-        });
-    }
-    let home_ok = home_lines.iter().all(|l| l.ok);
+    let mut lines = install.lines;
     lines.extend(home_lines);
-    if home_ok {
-        lines.push(if signed_in {
-            line(true, "signed in to Codex")
-        } else {
-            line(
-                false,
-                match &install.dir {
-                    Some(dir) => format!(
-                        "not signed in to Codex yet — run this in your own terminal: {}",
-                        sign_in_line(dir, &home)
-                    ),
-                    None => "not signed in to Codex yet".to_string(),
-                },
-            )
-        });
-    }
-    let ok = lines.iter().all(|l| l.ok);
-    (ok, version.filter(|v| *v == want), lines)
+    let good = lines.iter().all(|l| l.ok);
+    let found = install.dir.filter(|_| good);
+    (lines, found.map(|dir| Install { dir, home }))
+}
+
+/// The install a run may start from. Err in plain words otherwise.
+pub async fn ready(agent: &AgentRow, pins: &'static Pins) -> Result<Install> {
+    let (lines, install) = survey(agent, pins).await;
+    install.ok_or_else(|| {
+        let why = lines.into_iter().find(|l| !l.ok).map(|l| l.text);
+        anyhow!(
+            "{}",
+            why.unwrap_or_else(|| "the Codex install couldn't be read".into())
+        )
+    })
 }
 
 #[cfg(test)]
-mod config_tests {
+pub(crate) mod config_tests {
     use super::*;
 
     #[test]
@@ -700,12 +701,26 @@ mod config_tests {
             config_holds(&format!("model = \"gpt-x\"\n{VETTED_CONFIG}")),
             Ok(())
         );
-        // a weaker sandbox, a missing switch, an added server: refused
-        let weaker = VETTED_CONFIG.replace(
-            "sandbox_mode = \"read-only\"",
+        // a weaker setting, a missing switch, an added server: refused
+        let weaker = VETTED_CONFIG.replace("inherit = \"core\"", "inherit = \"all\"");
+        assert!(config_holds(&weaker)
+            .unwrap_err()
+            .contains("shell_environment_policy.inherit"));
+        let hooks = VETTED_CONFIG.replace("\nhooks = false", "\nhooks = true");
+        assert!(config_holds(&hooks).unwrap_err().contains("features.hooks"));
+        // nor a sandbox or an approval policy of its own, whatever it says
+        for line in [
             "sandbox_mode = \"danger-full-access\"",
-        );
-        assert!(config_holds(&weaker).unwrap_err().contains("sandbox_mode"));
+            "sandbox_mode = \"read-only\"",
+            "approval_policy = \"never\"",
+            "approval_policy = \"on-request\"",
+            "default_permissions = \":workspace\"",
+        ] {
+            let key = line.split(' ').next().unwrap();
+            assert!(config_holds(&format!("{line}\n{VETTED_CONFIG}"))
+                .unwrap_err()
+                .contains(key));
+        }
         let missing = VETTED_CONFIG.replace("request_permissions_tool = false\n", "");
         assert!(config_holds(&missing)
             .unwrap_err()
@@ -717,5 +732,66 @@ mod config_tests {
         // what can't be read can't pass; a key twice can't either
         assert!(config_holds(&format!("{VETTED_CONFIG}\nnotify = [\n\"a\"\n]\n")).is_err());
         assert!(config_holds(&format!("web_search = \"live\"\n{VETTED_CONFIG}")).is_err());
+    }
+
+    /// The vetted file as 0.5.112 installed it.
+    pub(crate) fn before() -> String {
+        VETTED_CONFIG.replacen(
+            "approvals_reviewer = \"user\"\n",
+            "approval_policy = \"on-request\"           # \"untrusted\" is refused by Codex 0.172\n\
+             approvals_reviewer = \"user\"\nsandbox_mode = \"read-only\"\n",
+            1,
+        )
+    }
+
+    #[test]
+    fn test_an_install_from_before_loses_its_two_retired_lines_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        let old = before();
+        assert!(config_holds(&old).is_err());
+        // the owner's own choices stay
+        let own = format!("model = \"gpt-x\"\n{old}").replace("\"file\" ", "\"keyring\" ");
+        std::fs::write(&config, &own).unwrap();
+        assert!(retire_old_lines(dir.path()).unwrap());
+        let now = std::fs::read_to_string(&config).unwrap();
+        assert_eq!(config_holds(&now), Ok(()));
+        let lost: Vec<&str> = own.lines().filter(|l| !now.contains(l)).collect();
+        assert_eq!(lost.len(), 2, "{lost:?}");
+        assert_eq!(now.lines().count() + 2, own.lines().count());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&config).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // once is enough, and nothing is left beside it
+        assert!(!retire_old_lines(dir.path()).unwrap());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        // a file that isn't the vetted one otherwise, or sets them to
+        // anything else, is left exactly as it is
+        for other in [
+            old.replace("\"on-request\"", "\"never\""),
+            old.replace("\"read-only\"", "\"danger-full-access\""),
+            old.replace("\nhooks = false", "\nhooks = true"),
+            format!("{old}\n[mcp_servers.x]\ncommand = \"x\"\n"),
+            format!("{VETTED_CONFIG}\n[profiles.x]\nsandbox_mode = \"read-only\"\n"),
+        ] {
+            std::fs::write(&config, &other).unwrap();
+            assert!(!retire_old_lines(dir.path()).unwrap());
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), other);
+            assert!(config_holds(&other).is_err());
+        }
+        // never through a link
+        #[cfg(unix)]
+        {
+            let real = dir.path().join("elsewhere");
+            std::fs::write(&real, &old).unwrap();
+            std::fs::remove_file(&config).unwrap();
+            std::os::unix::fs::symlink(&real, &config).unwrap();
+            assert!(!retire_old_lines(dir.path()).unwrap());
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), old);
+        }
     }
 }

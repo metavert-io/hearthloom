@@ -346,7 +346,7 @@ pub fn grant(
 ) -> Result<Value> {
     if !super::has_envelope(agent) {
         bail!(
-            "only Claude Code agents use tool servers through Hearthloom (it can't see inside the others)"
+            "only Claude Code and Codex agents use tool servers through Hearthloom (it can't see inside the others)"
         );
     }
     let mut bridge = bridge_of(agent);
@@ -878,6 +878,7 @@ pub fn judge(
         classes: vec!["other"],
         why: None,
         refuse: Some(why),
+        lands: Vec::new(),
     };
     let Some((server_name, _)) = rest.split_once('/') else {
         return Some(refuse("not a tool Hearthloom offers".into()));
@@ -922,6 +923,7 @@ pub fn judge(
             format!("a tool of {server_name}, which runs outside any sandbox")
         }),
         refuse: None,
+        lands: Vec::new(),
     })
 }
 
@@ -1382,7 +1384,7 @@ pub fn grant_skill(
     id: &str,
     give: bool,
 ) -> Result<Bridge> {
-    if !super::has_envelope(agent) {
+    if !super::takes_skills(agent) {
         bail!("only Claude Code agents are handed skills by Hearthloom");
     }
     let mut bridge = bridge_of(agent);

@@ -6,6 +6,32 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## 0.5.113 — 2027-01-01
+
+### Changed
+- **Codex agents run under the same controls as Claude Code ones.** Hearthloom
+  speaks to Codex directly, without the adapter or Node. Every command, file
+  change and tool call is decided by your rules, a refusal lets it go on, and
+  Codex's own sandbox holds its commands to the agent's envelope: its folder,
+  the folders it may write, its network and its secrets. Git works there in a
+  linked worktree too.
+- A Codex agent can read your record and use tool servers, as its access
+  allows, and its tokens are recorded. A used-up limit or an expired sign-in is
+  said in plain words, and testing the agent proves the sign-in.
+- An existing Codex install keeps working. Until you set its envelope, a Codex
+  agent has no network. Fetch tasks, approved procedures and adopted skills
+  aren't for Codex agents yet.
+
+### Security
+- A Codex agent's commands can no longer read the whole disk: only its folder,
+  the folders you allow and the system's programs. Tools kept in your home
+  folder, and repositories inside the working folder, are out of their reach.
+- An edit an agent asks to make outside its folder (Codex, Antigravity) says on
+  its card which file it really is, and is refused if a link leads it anywhere
+  else by the time you approve.
+- A Codex agent moves only to a machine whose Hearthloom holds it to its
+  envelope.
+
 ## 0.5.112 — 2027-01-01
 
 ### Changed

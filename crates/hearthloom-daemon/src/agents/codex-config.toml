@@ -1,11 +1,10 @@
-# Hearthloom's Codex home: codex-acp 2.12.1 + Codex 0.172.0, read with --strict-config.
+# Hearthloom's Codex home: Codex 0.172.0, read with --strict-config.
 cli_auth_credentials_store = "file"      # the sign-in lives in auth.json here
 
-# Defaults for threads the adapter opens without a mode (its title thread).
-# Each turn's own mode comes from INITIAL_AGENT_MODE=read-only.
-approval_policy = "on-request"           # "untrusted" is refused by Codex 0.172
+# No approval_policy and no sandbox_mode here: Hearthloom opens each thread with
+# its folder untrusted (so Codex asks about everything) and its own permission
+# profile, and checks both before the prompt.
 approvals_reviewer = "user"
-sandbox_mode = "read-only"
 
 web_search = "disabled"
 allow_login_shell = false

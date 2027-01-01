@@ -33,6 +33,10 @@ pub mod claude_code;
 pub mod claude_pool;
 pub mod clearance;
 pub mod codex;
+pub mod codex_app;
+pub mod codex_profile;
+#[cfg(test)]
+mod codex_tests;
 pub mod connections;
 #[cfg(test)]
 mod connections_tests;
@@ -62,6 +66,7 @@ mod recipe_tests;
 pub mod recipes;
 #[cfg(test)]
 mod sees_tests;
+pub mod stdio;
 pub mod supervision;
 #[cfg(test)]
 mod supervision_tests;
@@ -96,9 +101,17 @@ pub struct Harness {
     pub good_for: &'static [&'static str],
     pub blurb: &'static str,
     /// Its runs are governed by an envelope (working folder, network, write
-    /// paths, run secrets, sandbox — envelope.rs): only such an agent keeps
-    /// a procedure or fetches under the fetch envelope.
+    /// paths, run secrets, sandbox — envelope.rs). Only such an agent is
+    /// given tool servers.
     pub envelope: bool,
+    /// That envelope is held by the harness's OWN sandbox, which is always
+    /// on (codex_profile.rs), not by Claude Code's settings. One that was
+    /// never set is the strictest there is, not an open one.
+    pub own_sandbox: bool,
+    /// It fetches under the fetch envelope and keeps a procedure.
+    pub presets: bool,
+    /// Its runs are handed the skills the owner grants (tools.rs).
+    pub skills: bool,
     /// Its runs take a seat on the Claude account pool (claude_pool.rs).
     pub account_pool: bool,
     /// A run ends when the harness reports back, not when the call that
@@ -155,6 +168,7 @@ pub trait HarnessBridge: Sync {
     /// …}`.
     fn check<'a>(
         &'a self,
+        state: &'a AppState,
         agent: &'a AgentRow,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>>;
 }
@@ -201,6 +215,7 @@ impl HarnessBridge for ClaudeCodeBridge {
 
     fn check<'a>(
         &'a self,
+        _state: &'a AppState,
         agent: &'a AgentRow,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
@@ -245,6 +260,7 @@ impl HarnessBridge for HermesBridge {
 
     fn check<'a>(
         &'a self,
+        _state: &'a AppState,
         agent: &'a AgentRow,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
         Box::pin(probe_server(agent, "/v1/models", false))
@@ -263,6 +279,7 @@ impl HarnessBridge for OpenClawBridge {
 
     fn check<'a>(
         &'a self,
+        _state: &'a AppState,
         agent: &'a AgentRow,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
         // its gateway has no page at the root: a 404 still means it's there
@@ -288,6 +305,7 @@ impl HarnessBridge for AcpBridge {
 
     fn check<'a>(
         &'a self,
+        _state: &'a AppState,
         agent: &'a AgentRow,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
@@ -298,6 +316,31 @@ impl HarnessBridge for AcpBridge {
                 }
             }
         })
+    }
+}
+
+struct CodexBridge;
+impl HarnessBridge for CodexBridge {
+    fn run<'a>(
+        &'a self,
+        run: BridgeRun<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
+    {
+        Box::pin(codex_app::run(
+            run.state,
+            run.agent,
+            run.task,
+            run.token,
+            codex::pins_for(run.agent),
+        ))
+    }
+
+    fn check<'a>(
+        &'a self,
+        state: &'a AppState,
+        agent: &'a AgentRow,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
+        Box::pin(codex_app::check(state, agent, codex::pins_for(agent)))
     }
 }
 
@@ -322,6 +365,7 @@ impl HarnessBridge for ConnectionBridge {
 
     fn check<'a>(
         &'a self,
+        _state: &'a AppState,
         agent: &'a AgentRow,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
         Box::pin(async move {
@@ -337,10 +381,26 @@ pub fn harness_of(agent: &AgentRow) -> Option<&'static Harness> {
     harness(&agent.harness)
 }
 
-/// Is this agent's run governed by an envelope (only then does it keep a
-/// procedure, fetch under the fetch envelope, or show an envelope)?
+/// Is this agent's run governed by an envelope (only then does it show one,
+/// or is it given tool servers)?
 pub fn has_envelope(agent: &AgentRow) -> bool {
     harness_of(agent).is_some_and(|h| h.envelope)
+}
+
+/// Is its envelope held by its harness's own sandbox (`Harness::own_sandbox`)?
+pub fn own_sandbox(agent: &AgentRow) -> bool {
+    harness_of(agent).is_some_and(|h| h.own_sandbox)
+}
+
+/// Can it fetch under the fetch envelope and keep a procedure
+/// (`Harness::presets`)?
+pub fn takes_presets(agent: &AgentRow) -> bool {
+    harness_of(agent).is_some_and(|h| h.presets)
+}
+
+/// Is it handed the skills it is granted (`Harness::skills`)?
+pub fn takes_skills(agent: &AgentRow) -> bool {
+    harness_of(agent).is_some_and(|h| h.skills)
 }
 
 pub const CATALOG: &[Harness] = &[
@@ -353,6 +413,9 @@ pub const CATALOG: &[Harness] = &[
         blurb: "Research, writing and work on files. Every action it wants to take comes back to \
                 Hearthloom for a decision.",
         envelope: true,
+        own_sandbox: false,
+        presets: true,
+        skills: true,
         account_pool: true,
         reports_later: false,
         stop_reach: None,
@@ -370,6 +433,9 @@ pub const CATALOG: &[Harness] = &[
         blurb: "A general assistant that learns skills and reaches your chat apps. Hearthloom \
                 decides whether a task is sent, and the commands Hermes flags as dangerous.",
         envelope: false,
+        own_sandbox: false,
+        presets: false,
+        skills: false,
         account_pool: false,
         reports_later: false,
         stop_reach: Some(
@@ -391,6 +457,9 @@ pub const CATALOG: &[Harness] = &[
                 whether a task is sent; inside OpenClaw its own approval settings apply. Install \
                 skills only from sources you trust — its public skill market has carried malware.",
         envelope: false,
+        own_sandbox: false,
+        presets: false,
+        skills: false,
         account_pool: false,
         reports_later: true,
         stop_reach: Some(
@@ -416,6 +485,9 @@ pub const CATALOG: &[Harness] = &[
                 asks permission for comes back to Hearthloom; what it reads, and its own hooks, it \
                 does without asking — so every action of its tasks asks you first.",
         envelope: false,
+        own_sandbox: false,
+        presets: false,
+        skills: false,
         account_pool: false,
         reports_later: false,
         stop_reach: None,
@@ -424,31 +496,31 @@ pub const CATALOG: &[Harness] = &[
         acp: Some(&acp::ANTIGRAVITY),
         connected_app: false,
     },
-    // Codex (OpenAI) through the same bridge, from its vetted install only
-    // (codex.rs). Partial like Antigravity: in its required read-only mode
-    // it runs ordinary commands unasked inside its own read-only, no-network
-    // sandbox — which can read any file the account can — and asks only for
-    // edits, network use and leaving the sandbox (decided as `other`).
+    // Codex (OpenAI), spoken to directly (codex_app.rs) from its vetted
+    // install only (codex.rs). Full: under its strict approval policy every
+    // command, change of files and tool call is asked about, and its own
+    // sandbox holds the envelope (codex_profile.rs).
     Harness {
         id: "codex",
         label: "Codex (OpenAI)",
-        depth: "partial",
+        depth: "full",
         runs: "on this Mac, in a folder you choose",
-        good_for: &["read", "files"],
+        good_for: &["read", "write_record", "files", "web"],
         blurb:
-            "OpenAI's Codex coding agent, through the Agent Client Protocol, from a vetted install \
-                (scripts/install-codex-acp.sh). Every file change, network use and command outside \
-                its sandbox comes back to Hearthloom; other commands run without asking inside \
-                Codex's read-only, no-network sandbox, which can read any file your account can — \
-                so its tasks count as having read outside words from the start, and every action \
-                asks you first.",
-        envelope: false,
+            "OpenAI's Codex coding agent, from a vetted install (scripts/install-codex-acp.sh). \
+                Every command, change of files and tool call it wants comes back to Hearthloom for \
+                a decision, and its commands run inside Codex's own sandbox, held to the envelope \
+                you set: no network until you allow it.",
+        envelope: true,
+        own_sandbox: true,
+        presets: false,
+        skills: false,
         account_pool: false,
         reports_later: false,
         stop_reach: None,
         local_folder: true,
-        bridge: &AcpBridge,
-        acp: Some(&acp::CODEX),
+        bridge: &CodexBridge,
+        acp: None,
         connected_app: false,
     },
     // A CONNECTED APP (connections.rs): ChatGPT, Claude, Claude Code, Codex
@@ -467,6 +539,9 @@ pub const CATALOG: &[Harness] = &[
                 what its clearance allows through Hearthloom's MCP endpoint, and what it offers \
                 waits for your yes. Hearthloom never hands it work.",
         envelope: false,
+        own_sandbox: false,
+        presets: false,
+        skills: false,
         account_pool: false,
         reports_later: false,
         stop_reach: None,
@@ -725,6 +800,9 @@ pub fn publish_self(state: &AppState) {
         "agent_sees": true,
         // keeps how an agent communicates (v88, `COMMS_ROLE`)
         "agent_comms": true,
+        // holds a Codex agent to its envelope, in Codex's own sandbox
+        // (`CODEX_ENVELOPE_ROLE`)
+        "agent_codex_envelope": true,
         // keeps a task's acceptance checks and runs its file checks when a
         // run ends (v82, checks.rs `CHECKS_ROLE`)
         "agent_checks": true,
@@ -806,6 +884,13 @@ pub const MEMORY_OPT_IN_ROLE: &str = "agent_memory_opt_in";
 /// one. An older build drops it — what the owner closed would be open
 /// there, by the roads the agent always had — so neither is handed to it.
 pub const SEES_ROLE: &str = "agent_sees";
+
+/// The roles flag a node publishes when it holds a Codex agent to its
+/// envelope (codex_profile.rs). An older build runs Codex through its
+/// adapter and looks at no envelope: an agent moved there would have a disk
+/// its envelope closes, and hosts and secrets it doesn't name — so a Codex
+/// agent is never moved to one.
+pub const CODEX_ENVELOPE_ROLE: &str = "agent_codex_envelope";
 
 /// A node not seen for this long doesn't hold up what needs every node
 /// (repair.rs uses the same span).
@@ -972,7 +1057,9 @@ pub fn host_announces(state: &AppState, agent_id: &str, role: &str) -> bool {
 /// doesn't hold, or that sent no id (an older build), doesn't. Nor one
 /// that doesn't keep the owner's stop switch (`supervision::STOP_ROLE`,
 /// v80): it would run the agent while it is stopped. Nor one that doesn't
-/// keep what the owner lets it see (`SEES_ROLE`, v87).
+/// keep what the owner lets it see (`SEES_ROLE`, v87). Nor, for an agent in
+/// its harness's own sandbox, one that doesn't hold it to its envelope
+/// (`CODEX_ENVELOPE_ROLE`).
 pub fn move_refusal(
     state: &AppState,
     agent: &AgentRow,
@@ -986,7 +1073,13 @@ pub fn move_refusal(
                 && node_announces(state, node, supervision::STOP_ROLE)
                 && node_announces(state, node, SEES_ROLE) =>
         {
-            None
+            (own_sandbox(agent) && !node_announces(state, node, CODEX_ENVELOPE_ROLE)).then(|| {
+                format!(
+                    "{to_name} runs a Hearthloom too old to hold {} to its envelope (Codex would \
+                     run there without it) — update it, let the nodes sync, then move the agent",
+                    agent.name
+                )
+            })
         }
         Some(node)
             if node_announces(state, node, CHARTERS_ROLE)
@@ -1318,8 +1411,16 @@ pub fn classify_tool(tool: &str) -> &'static str {
             "read"
         }
         "WebFetch" => "web",
-        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Bash" | "BashOutput" | "KillShell"
-        | "KillBash" | "PowerShell" => "files",
+        "Write"
+        | "Edit"
+        | "MultiEdit"
+        | "NotebookEdit"
+        | "Bash"
+        | "BashOutput"
+        | "KillShell"
+        | "KillBash"
+        | "PowerShell"
+        | envelope::FILE_CHANGE => "files",
         "mcp__hearthloom__propose_memory" => "write_record",
         // the coordination tools (v79): a message is sent to someone; a
         // board write changes what Hearthloom holds. (Both are decided again
@@ -2368,20 +2469,75 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
     }
     // judged by the agent's ENVELOPE (envelope.rs): a Bash call by what it
     // could cross, decided under the strictest of its classes
-    // (an ACP harness's off the runtime: it can name many files, each looked
-    // up in a child process)
-    let judgement = if tool.starts_with("acp:") {
-        let (state, task) = (state.clone(), task.clone());
-        let (tool, input) = (tool.to_string(), input.clone());
-        let judged =
-            tokio::task::spawn_blocking(move || envelope::judge(&state, &task, &tool, &input));
-        match judged.await {
-            Ok(judgement) => judgement,
-            Err(_) => return (false, "the action could not be checked".into()),
+    // (an edit that names its files off the runtime: there can be many, each
+    // looked up in a child process)
+    let apart = tool.starts_with("acp:") || tool == envelope::FILE_CHANGE;
+    let judgement = if apart {
+        match judge_apart(state, &task, tool, input).await {
+            Some(judgement) => judgement,
+            None => return (false, "the action could not be checked".into()),
         }
     } else {
         envelope::judge(state, &task, tool, input)
     };
+    let (allowed, reason) = decide_judged(state, &task, tool, input, judgement.clone()).await;
+    if !allowed || judgement.lands.is_empty() {
+        return (allowed, reason);
+    }
+    // THE YES WAS FOR THE FILES AS THEY WERE: the owner may have read for
+    // minutes, and a link changed meanwhile would lead the edit somewhere
+    // the card never said. Judged once more; anything but the very same is
+    // refused.
+    if judge_apart(state, &task, tool, input).await.as_ref() == Some(&judgement) {
+        return (true, reason);
+    }
+    let why = "where a file it changes leads, or what it may change, was different once it was \
+               allowed";
+    let _ = state.store.add_approval(
+        task_id,
+        "tool",
+        judgement.classes.first().copied(),
+        &action_summary(tool, input),
+        &json!({"tool": tool, "input": input, "reason": why}),
+        "denied",
+        Some("system:governance"),
+    );
+    (false, why.into())
+}
+
+/// `envelope::judge`, off the runtime. None when it didn't finish.
+async fn judge_apart(
+    state: &AppState,
+    task: &AgentTaskRow,
+    tool: &str,
+    input: &Value,
+) -> Option<envelope::Judgement> {
+    let (state, task) = (state.clone(), task.clone());
+    let (tool, input) = (tool.to_string(), input.clone());
+    tokio::task::spawn_blocking(move || envelope::judge(&state, &task, &tool, &input))
+        .await
+        .ok()
+}
+
+/// A one-line title for an action (notifications, lists). The card shows
+/// the whole input from `detail` — every unseen character revealed (store
+/// `shown_input`), so the part that matters can't sit past a cut.
+fn action_summary(tool: &str, input: &Value) -> String {
+    format!(
+        "{tool}: {}",
+        hearthloom_core::unseen::reveal(&input.to_string().chars().take(300).collect::<String>())
+    )
+}
+
+/// One judged action against the policy, asking the owner where it says so.
+async fn decide_judged(
+    state: &AppState,
+    task: &AgentTaskRow,
+    tool: &str,
+    input: &Value,
+    judgement: envelope::Judgement,
+) -> (bool, String) {
+    let task_id = task.id.as_str();
     let class = judgement.classes.first().copied().unwrap_or("other");
     let classes: Vec<String> = judgement.classes.iter().map(|c| c.to_string()).collect();
     let policy = match state.store.effective_policy(task.agent_id.as_deref()) {
@@ -2392,13 +2548,7 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
         .store
         .bump_agent_task_actions(task_id)
         .unwrap_or(i64::MAX);
-    // A one-line title (notifications, lists). The card shows the whole
-    // input from `detail` — every unseen character revealed (store
-    // `shown_input`), so the part that matters can't sit past a cut.
-    let summary = format!(
-        "{tool}: {}",
-        hearthloom_core::unseen::reveal(&input.to_string().chars().take(300).collect::<String>())
-    );
+    let summary = action_summary(tool, input);
     let mut detail = json!({"tool": tool, "input": input});
     if classes.len() > 1 {
         detail["classes"] = json!(classes);
@@ -2896,6 +3046,11 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let token = issue_token(&task.id);
     let mut failure: Option<procedure::Failure> = None;
     let outcome = match &seat {
+        // kept from when it ran on Claude Code (orders.rs takes no new one)
+        _ if procedure_run && has_envelope(&agent) && !takes_presets(&agent) => Err(anyhow!(
+            "a {} agent can't run an approved procedure yet: only Claude Code agents keep one",
+            harness_of(&agent).map_or("", |h| h.label)
+        )),
         _ if procedure_run => match procedure::run(&state, &agent, &task).await {
             Ok(report) => Ok(match &report.json {
                 Some(_) => format!("```json\n{}\n```", report.text),

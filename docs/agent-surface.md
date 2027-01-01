@@ -340,7 +340,7 @@ subscription counts at what the same tokens would cost through the API —
 the price table's figure for its model, from what the run reported,
 shown as "estimated (subscription)" — while the Spend page and the
 machine's own budget still count it as $0), the commands that
-count as reading for a Claude Code agent, and **whether Ask may use it**.
+count as reading for a Claude Code or Codex agent, and **whether Ask may use it**.
 Ask hands work only to agents with that switch on — a request that names
 another is refused with a task card saying so — and its prompt lists only
 those, with their roles and strengths, so it can pick one by what it is
@@ -355,7 +355,8 @@ back on), and moving the agent keeps whichever charter is newer. A
 charter can be set only once the machine the agent lives on runs a
 version that keeps charters — update it first.
 
-A Claude Code agent runs inside an **envelope** on its own machine
+A Claude Code agent runs inside an **envelope** on its own machine (so does
+a Codex one, held by Codex's own sandbox: see "Codex (OpenAI)")
 (`hearthloom agents envelope`): the network (`none`, an `allowlist` of
 hosts, or `open`), the folders it may write besides its working folder,
 which of the machine's run secrets its runs get (`hearthloom agents secret
@@ -796,7 +797,7 @@ its budget line then names no spend (`spent_usd` null); the budget line
 and the month count the same month, from one read. For an agent on another
 machine the envelope is what that machine last said, with when
 (`from_host`, `as_of`, `host_live`): each node reads the envelopes of the
-Claude Code agents it hosts and publishes a summary — network, set, held
+Claude Code and Codex agents it hosts and publishes a summary — network, set, held
 there, when; never hosts, paths or secrets — in its entry of the synced
 node list (`roles.agent_envelopes`, which the node list at `GET /v1/nodes`
 shows only with the vault open); until it has said, the card says so
@@ -834,7 +835,7 @@ All of these are the owner's (`require_owner`), off the ember read list,
 and in no key's table: no agent, ember, friend, peer or scoped key reaches
 them.
 
-## Agents through the Agent Client Protocol (Antigravity, Codex)
+## Agents through the Agent Client Protocol (Antigravity)
 
 An agent of harness `antigravity` runs Google's Gemini coding agent on this
 machine through the Agent Client Protocol (`agy acp --disable-telemetry
@@ -852,7 +853,7 @@ the PATH). A run:
   under `acp:<kind>:<tool>`: the kind the agent gives the call decides
   its class (`read`/`search`/`think`/`edit`/`delete`/`move`/`execute` →
   files, `fetch` → web, anything else → other), unless the harness's
-  profile says more (Codex, below), and the answer is the agent's own
+  profile says more, and the answer is the agent's own
   "allow once" or "reject once" option, never an "always" one;
 - offers no file or terminal methods of the client's own;
 - ends the same way every time — its turn finished, a stop, the time
@@ -867,78 +868,105 @@ dispatch judges every kind of action it can take. There is no envelope.
 
 ### Codex (OpenAI)
 
-An agent of harness `codex` runs OpenAI's Codex through
-`@agentclientprotocol/codex-acp`, a Node script that starts `codex
-app-server`. Hearthloom runs it only from a vetted, pinned install
-(daemon `agents/codex.rs`):
+An agent of harness `codex` runs OpenAI's Codex. Hearthloom starts `codex
+app-server` itself and speaks to it over stdin and stdout (daemon
+`agents/codex_app.rs`), from a vetted, pinned install only
+(`agents/codex.rs`). Its depth is **full**: every command, file change and
+tool call is decided by Hearthloom, inside the agent's envelope.
 
 - **Install**: `scripts/install-codex-acp.sh` downloads exactly
   `@agentclientprotocol/codex-acp` 2.12.1 and `@openai/codex` 0.172.0 for
-  Apple silicon, checks each tarball's sha512, the sha256 of the two files
-  that run and the binary's signature (OpenAI's TeamIdentifier
+  Apple silicon, checks each tarball's sha512, the sha256 of the two
+  pinned files and the binary's signature (OpenAI's TeamIdentifier
   `2DC432GLL2`), unpacks them into a read-only, versioned folder under
   `~/.local/lib/hearthloom-codex/` (with `current` pointing at it), writes
   the wrapper `codex-app-server` (the binary with `--strict-config`, so a
   settings file Codex can't read stops it instead of falling back to its
   defaults), creates `~/.codex-hearthloom` (mode 0700) with the vetted
   `config.toml` if it has none, and prints the one sign-in command you run
-  yourself (`CODEX_HOME=… <codex> login --device-auth`). The sign-in is
-  kept in `~/.codex-hearthloom/auth.json`; Hearthloom only checks that it
-  exists.
-- **Config**: `workdir` (required), `timeout_secs`, `model` (Codex wants
-  the form `model[effort]`; a plain name is refused and Codex keeps its
-  default), and three paths you normally leave unset: `node_path` (else
-  the first of `/opt/homebrew/opt/node@22/bin/node`,
-  `/opt/homebrew/bin/node`, `/usr/local/bin/node`), `adapter_dir` (else
-  `~/.local/lib/hearthloom-codex/current`) and `codex_home` (else
+  yourself (`CODEX_HOME=… <codex> login --device-auth`). The adapter and
+  Node are no longer used; the adapter's file is still checked. An install
+  from before needs nothing: the two settings this version no longer
+  allows in `config.toml` are taken out the first time Codex runs or is
+  tested, when the rest of the file is the vetted one.
+- **Config**: `workdir` (required), `timeout_secs`, `model` (a name, or
+  `model[effort]`), and two paths you normally leave unset: `adapter_dir`
+  (else `~/.local/lib/hearthloom-codex/current`) and `codex_home` (else
   `~/.codex-hearthloom`).
-- **Before every start** the adapter's script and the Codex binary are
-  hashed against the pinned versions and the wrapper's text is checked;
-  Codex's home must exist with its `config.toml` and hold no `.env`,
-  `rules` or `AGENTS.md`; the working folder must hold no `.codex` (looked
-  for without following a link — the adapter trusts every session's
-  folder, so a `.codex` there would bring its own rules, hooks and MCP
-  servers). Any of these failing refuses the run.
+- **Before every start** the pinned files are hashed and the wrapper's
+  text is checked; Codex's home must hold the vetted `config.toml` and no
+  `.env`, `rules` or `AGENTS.md`; the working folder must hold no
+  `.codex`. Any of these failing refuses the run.
 - **Environment**: what any child may inherit plus exactly `CODEX_HOME`,
-  `CODEX_PATH` (the wrapper), `INITIAL_AGENT_MODE=read-only`,
-  `NO_BROWSER=1`, `CODEX_ACP_PROMPT_SUGGESTIONS=false` and
-  `CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED=1`. `CODEX_CONFIG`,
-  `DEFAULT_AUTH_REQUEST`, `MODEL_PROVIDER`, `APP_SERVER_LOGS`,
-  `CODEX_API_KEY` and `OPENAI_API_KEY` never reach it.
-- **Mode**: the session must open in Codex's `read-only` mode (every turn
-  asks the user, never Codex's automatic reviewer) or the run ends before
-  the task is sent; reporting another mode later ends it at once.
-- **What asks, what doesn't**: in that mode every file change, network
-  use and command outside Codex's sandbox comes back to Hearthloom. Other
-  commands run **without asking** inside Codex's read-only, no-network
-  sandbox, which can read any file your account can — their output goes to
-  OpenAI. Approving a command card runs that command **outside** the
-  sandbox, with network and write access, so `acp:execute:*` is decided as
-  `other` for Codex and the card says so. Codex's whole-turn permission
-  request (`acp:other:request_permissions`) is refused before any policy.
-- **A refusal ends the task**: Codex offers no "no, go on" for a command
-  or an edit, only an abort, so when Hearthloom refuses one Codex ends its
-  turn. The task stops there, and its result names the request that was
-  refused and what Codex had said by then. Give a Codex task one step that
-  needs approval at a time.
-- **Not available** on a hosted node (an agent's own program paths are
-  ignored there) or anywhere but an Apple silicon Mac.
-- **Still traffic you can't turn off**: Codex's account lookup at start, a
-  model-list refresh every few minutes, token refresh, and a hidden title
-  request after the first turn (the first 4,000 characters of the brief).
-  Transcripts are kept in `~/.codex-hearthloom/sessions/`.
-- **Not added**: Codex's optional deny-read permission profile (which
-  would keep folders such as `~/.hearthloom` and `~/.ssh` unreadable even
-  to unasked commands) needs a supervised test first.
+  `NO_BROWSER` and `CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED`.
+  `CODEX_API_KEY`, `OPENAI_API_KEY`, `CODEX_CONFIG` and `MODEL_PROVIDER`
+  never reach it.
+- **The envelope** becomes a permission profile sent with the thread
+  (`agents/codex_profile.rs`). It denies the whole disk, then opens the
+  working folder, the folders the envelope lets it write, the system's
+  programs (of Homebrew and `/usr/local` the program folders and the
+  certificates, never the services' data in `var` or their settings in
+  `etc`) and a temp folder of the run's own. A working folder or
+  writable path that is, holds or lies in the disk's root, your home
+  folder itself, Hearthloom's data, Codex's home or its install refuses
+  the run; so does a writable path that holds the working folder, which
+  isn't saved either. `.git` hooks and settings, `.codex`, `.claude`,
+  `.agents`, `.agent`, `.gemini`, `_agents` and `_agent` are never
+  writable, at any depth (an edit there is refused too); what a commit
+  writes in the folder's own `.git` is. One of those names that is a link
+  out of the folder can't be read. Network `none`
+  is off; named hosts and `open` go through Codex's own proxy, so only
+  programs that use a proxy get through, and never to this machine or the
+  local network. Run secrets reach commands, never Codex itself. An agent
+  whose envelope you never set has no network.
+- **Git**: commands can't use a repository deeper in the folder: make it
+  the working folder instead. In a linked worktree (`git worktree add`)
+  git works: the repository it belongs to is read, commits and branches are
+  written there, its hooks and settings are not. In a submodule, or a
+  worktree that was moved by hand, git doesn't work. Your `~/.gitconfig` is
+  read, also when it is a link to a file kept elsewhere; files it includes
+  are not, since people keep tokens in them, and git stops with an error
+  where one applies. The agent's test says which of these hold.
+- **The thread** is started with the folder untrusted, so Codex asks
+  before every command. Before the task is sent, Hearthloom checks that
+  the thread reports exactly that, its own profile, you as the reviewer
+  and no instruction files; anything else ends the run, then or later.
+  Typing into terminals, sub-agents, web search, image viewing, hooks and
+  permission grants for a whole turn are off, and a run that uses one
+  ends.
+- **Deciding**: a command is judged as a Claude Code `Bash` call is, a
+  file change (`FileChange`) by every path it names, where a renamed file
+  goes included, and a tool call by its tool. The answer is for that once:
+  a request without the action's id, or about one already decided, is
+  refused, and an action that runs again or differently ends the run.
+  A refusal is "decline", and Codex goes on with its turn. A request of a
+  kind Hearthloom doesn't know, or for more than one action, is refused.
+- **Your record and tool servers**: Hearthloom's `/mcp` (with the agent's
+  key) and `/mcp/tools` (with the task's token) are handed over in the
+  thread's start, over stdin, in no argument, variable or file.
+- **Limits**: a used-up limit or an expired sign-in ends the run in plain
+  words, with when it can go on. A run is never started a second time.
+  Tokens are recorded like any agent's.
+- **Moving** it to another of your machines needs a Hearthloom there that
+  holds Codex to its envelope (`roles.agent_codex_envelope`).
+- **Not yet**: fetch tasks, approved procedures and adopted skills are
+  refused for Codex agents.
+- **Not available** on a hosted node or anywhere but an Apple silicon Mac.
+- **An approved file change** is made by Codex itself, outside its
+  sandbox. Hearthloom works out where each path leads before you are asked,
+  shows it on the card when it is outside the folders allowed, and refuses
+  the change if any leads somewhere else by the time you say yes. A link
+  swapped in the moment after that isn't seen. (Antigravity's edits are
+  checked the same way.)
 
-The Agents page's **test** lists each finding on its own line: Node, both
-files matching their pins, the wrapper, the adapter's own `--version`
-(run only when its script matched), Codex's home, and whether it is
-signed in. Updating Codex means vetting the new versions, then changing
-the pins in `codex.rs` and the install script together, then the
+The Agents page's **test** lists each finding on its own line: the pinned
+files, the wrapper, Codex's home, whether its sandbox can hold its envelope
+in its folder (the same plan a run makes, so what would refuse every run
+fails here), what git can't do there, and the sign-in, proven by asking
+OpenAI for the plan's limits. Updating Codex means vetting the new versions, then
+changing the pins in `codex.rs` and the install script together, then the
 supervised first run on the real install (`cargo test -p hearthloom-daemon
-first_supervised_codex -- --ignored --nocapture`): a read, a write and a
-network command, each in a throwaway task with every approval denied.
+first_supervised_codex -- --ignored --nocapture`).
 
 ## Tool servers and skills in runs
 

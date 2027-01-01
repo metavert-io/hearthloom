@@ -1642,7 +1642,7 @@ async fn test_a_moved_agents_charter_settles_by_its_own_stamp() {
 }
 
 /// A request through the whole router: its status and JSON body.
-async fn call_json(
+pub(super) async fn call_json(
     app: &axum::Router,
     method: &str,
     uri: &str,

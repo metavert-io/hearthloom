@@ -122,9 +122,9 @@ pub fn propose(
     }
     let fetcher = find_agent(state, fetch_agent)?;
     let actor_agent = find_agent(state, act_agent)?;
-    if !super::has_envelope(&fetcher) {
+    if !super::takes_presets(&fetcher) {
         return Err(anyhow!(
-            "{} can't fetch under the fetch envelope: only Claude Code agents run inside one",
+            "{} can't fetch under the fetch envelope: only Claude Code agents run inside one so far",
             fetcher.name
         ));
     }
