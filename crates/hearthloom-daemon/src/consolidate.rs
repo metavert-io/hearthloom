@@ -3374,33 +3374,7 @@ async fn compose_digest(
     activity: &[&hearthloom_core::store::EpisodeRow],
 ) -> anyhow::Result<bool> {
     let digest_id = hearthloom_core::ids::episode_id("consolidation", &source_ref);
-    let mut listing = String::new();
-    for episode in activity.iter().take(120) {
-        listing.push_str(&format!(
-            "- {} [{}/{}] ({}) {}\n",
-            episode
-                .event_time
-                .as_deref()
-                .map(|t| &t[..10])
-                .unwrap_or("????-??-??"),
-            episode.source,
-            episode.kind,
-            episode.scope,
-            episode.title.chars().take(110).collect::<String>(),
-        ));
-    }
-    let system = "You are the sleep-time consolidation process of Hearthloom, the user's \
-        local second brain. You compress recent episodic memory into durable semantic \
-        memory. Be specific and factual; never invent activity that is not in the input.";
-    let prompt = format!(
-        "Recent episodes (newest first):\n\n{listing}\n\
-         Write two sections in plain markdown:\n\
-         ## Activity digest\n5-10 bullets compressing this into semantic facts \
-         (projects worked on and what changed, people interacted with, decisions made). \
-         Prefer patterns over single events.\n\
-         ## Self-model notes\n2-4 bullets on what this activity suggests about the \
-         user's current focus and priorities. Mark inferences as inferences."
-    );
+    let (system, prompt) = digest_prompt(activity);
     let digest = crate::llm::call(
         store,
         llm,
@@ -3440,6 +3414,48 @@ async fn compose_digest(
         store.record_summary_inputs(&digest_id, &read)?;
     }
     Ok(report.episodes_new > 0)
+}
+
+/// What the daily digest is asked. A note, a to-do or anything else kept as
+/// words alone may be a plan: the record saying that work was assigned is no
+/// sign that anyone began it, so each is marked and the rule is said.
+fn digest_prompt(activity: &[&hearthloom_core::store::EpisodeRow]) -> (&'static str, String) {
+    let mut listing = String::new();
+    for episode in activity.iter().take(120) {
+        let plan = match (episode.source.as_str(), episode.kind.as_str()) {
+            ("memory", "task") => "PLANNED, not known to be started: ",
+            ("memory" | "notes", _) => "WRITTEN DOWN: ",
+            _ => "",
+        };
+        listing.push_str(&format!(
+            "- {} [{}/{}] ({}) {plan}{}\n",
+            episode
+                .event_time
+                .as_deref()
+                .map(|t| &t[..10])
+                .unwrap_or("????-??-??"),
+            episode.source,
+            episode.kind,
+            episode.scope,
+            episode.title.chars().take(110).collect::<String>(),
+        ));
+    }
+    let system = "You are the sleep-time consolidation process of Hearthloom, the user's \
+        local second brain. You compress recent episodic memory into durable semantic \
+        memory. Be specific and factual; never invent activity that is not in the input. \
+        A note, a to-do, a plan or an assignment shows only that it was written down. Call \
+        something under way, in progress or done only when another entry shows the work itself \
+        (a commit, a report, a meeting, a message about it); otherwise say it is planned.";
+    let prompt = format!(
+        "Recent episodes (newest first):\n\n{listing}\n\
+         Write two sections in plain markdown:\n\
+         ## Activity digest\n5-10 bullets compressing this into semantic facts \
+         (projects worked on and what changed, people interacted with, decisions made). \
+         Prefer patterns over single events.\n\
+         ## Self-model notes\n2-4 bullets on what this activity suggests about the \
+         user's current focus and priorities. Mark inferences as inferences."
+    );
+    (system, prompt)
 }
 
 /// Summaries rewritten per cycle after a retirement (one LLM call each).
@@ -3704,6 +3720,39 @@ mod tests {
             .contains("Activity digest"));
         // Same day, nothing new → no second digest.
         assert!(!semantic_summary(&store, &home, &MockLlm).await.unwrap());
+    }
+
+    /// A saved assignment is told as planned, never as work going on.
+    #[test]
+    fn test_the_digest_is_told_what_is_only_a_plan() {
+        let episode =
+            |source: &str, kind: &str, title: &str| -> hearthloom_core::store::EpisodeRow {
+                serde_json::from_value(json!({
+                    "id": "ep_1", "source": source, "source_ref": "r", "kind": kind, "title": title,
+                    "actor": "a", "event_time": null, "tz_offset_minutes": null,
+                    "time_uncertainty": "day", "ingest_time": "2027-01-01T00:00:00Z",
+                    "trust": "user", "scope": "work", "content_ref": null, "content_hash": "h",
+                    "derivation": "declared",
+                }))
+                .unwrap()
+            };
+        let rows = [
+            episode("memory", "task", "Plan the campaign"),
+            episode("memory", "memory", "Build the campaign"),
+            episode("notes", "note", "Launch the campaign"),
+            episode("git", "commit", "Write the landing page"),
+        ];
+        let (system, prompt) = digest_prompt(&rows.iter().collect::<Vec<_>>());
+        assert!(system.contains("only when another entry shows the work itself"));
+        assert!(
+            prompt.contains("PLANNED, not known to be started: Plan the campaign"),
+            "{prompt}"
+        );
+        for words in ["Build the campaign", "Launch the campaign"] {
+            let said = format!("(work) WRITTEN DOWN: {words}");
+            assert!(prompt.contains(&said), "{prompt}");
+        }
+        assert!(prompt.contains("(work) Write the landing page"), "{prompt}");
     }
 
     /// Answers any prompt with fixed text (the review's body).

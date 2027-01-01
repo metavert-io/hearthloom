@@ -460,6 +460,30 @@ async fn test_ask_reads_the_live_job_not_the_old_plan() {
     assert!(history.contains("finished"), "{history}");
 }
 
+/// Every id a search of agents gives opens with `fetch`: an agent's own as
+/// well as its jobs', each the one asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_agent_found_by_search_opens_by_its_id() {
+    let w = world();
+    let (_, key) = w.connect("helper", "all", json!({})).await;
+    let all = w.state.store.agents().unwrap();
+    assert!(all.len() > 1);
+    for agent in &all {
+        let one = w.tool(&key, "fetch", json!({"id": agent.id})).await;
+        assert_eq!(one["isError"], false, "{one}");
+        assert_eq!(one["structuredContent"]["id"], agent.id, "{one}");
+        assert!(one.to_string().contains(&agent.name), "{one}");
+    }
+    let none = w.tool(&key, "fetch", json!({"id": "ag_madeup"})).await;
+    assert_eq!(none["isError"], true, "{none}");
+    // with agents off it is refused
+    let (_, shut) = w
+        .connect("shut", "all", json!({"sees": {"agents": "off"}}))
+        .await;
+    let off = w.tool(&shut, "fetch", json!({"id": all[0].id})).await;
+    assert_eq!(off["isError"], true, "{off}");
+}
+
 /// STATUS ONLY: where jobs stand, never what agents said — nor the saved
 /// reports.
 #[tokio::test(flavor = "multi_thread")]

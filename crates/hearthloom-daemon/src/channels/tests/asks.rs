@@ -165,6 +165,48 @@ fn root_of_last(fake: &Fake) -> String {
     root.unwrap().into()
 }
 
+/// The record knows its owner by this name.
+fn marked_as_me(state: &AppState, name: &str) {
+    let (store, me) = (&state.store, owner());
+    store
+        .claim_identity(&me, name, "email", "ada@harbor.example", Some("personal"))
+        .unwrap();
+    let person = store.entity_by_name(name).unwrap().unwrap();
+    store
+        .add_relationship(&me, &person.id, "me", "declared", &[], None, None)
+        .unwrap();
+}
+
+/// WHO ASKS IS KNOWN: only the person paired is heard, so Ask is told that it
+/// is the record's owner, by the name the record has for them.
+#[tokio::test]
+async fn test_ask_knows_it_talks_with_the_owner() {
+    let (state, fake, model, _tmp) = answering().await;
+    model.answers("In March.");
+    asks(&state, &fake, "when do I renew my berth?").await;
+    marked_as_me(&state, "Ada Heron");
+    model.answers("In March.");
+    asks(&state, &fake, "and my insurance?").await;
+    // in the vault meanwhile: not even her name
+    (state
+        .store
+        .set_entity_scope(&owner(), "Ada Heron", "private", false))
+    .unwrap();
+    model.answers("In March.");
+    asks(&state, &fake, "and the mooring?").await;
+    let asked = model.asked();
+    assert!(asked[1].contains("[Asked by Ada Heron, the owner of this record.]"));
+    for nameless in [&asked[0], &asked[2]] {
+        assert!(nameless.contains("[Asked by the owner of this record.]"));
+        assert!(!nameless.contains("Ada Heron"));
+    }
+    for prompt in asked {
+        assert!(prompt.contains("YOU ARE TALKING WITH THE PERSON WHOSE RECORD THIS IS"));
+        assert!(prompt.contains("You answer that person's own question"));
+        assert!(!prompt.contains("a question from an app or agent"));
+    }
+}
+
 /// THE WHOLE WAY: a sign in the question's thread, then the answer as a
 /// message of its own (a changed one rings no phone) and the sign gone; looked up as a restricted ask, counted as the channel's, and written down
 /// in Ask's history alone.
@@ -614,6 +656,28 @@ async fn test_what_went_into_the_vault_keeps_the_answer() {
         .store
         .set_episode_scopes(&owner(), &[id], "private")
         .unwrap();
+    model.through.add_permits(1);
+    dealt_with(&state, &ts, &ts).await;
+    let said = said(&fake);
+    assert!(
+        said.len() == 1 && said[0].contains("changed while"),
+        "{said:?}"
+    );
+}
+
+/// So does the owner's own name, when it was told that.
+#[tokio::test]
+async fn test_a_name_gone_into_the_vault_keeps_the_answer() {
+    let (state, fake, model, _tmp) = answering().await;
+    marked_as_me(&state, "Ada Heron");
+    model.hold();
+    model.answers("It renews in March, Ada.");
+    let ts = fake.writes(OWNER, DM, "when does the berth contract renew?", None);
+    until("the model", || model.script.seen_len() == 1).await;
+    (state
+        .store
+        .set_entity_scope(&owner(), "Ada Heron", "private", false))
+    .unwrap();
     model.through.add_permits(1);
     dealt_with(&state, &ts, &ts).await;
     let said = said(&fake);

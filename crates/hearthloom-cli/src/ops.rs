@@ -128,7 +128,8 @@ pub async fn auth_login(base_url: &str, email: Option<String>) -> Result<()> {
     if !res.status().is_success() {
         let msg: Value = res.json().await.unwrap_or_default();
         bail!(
-            "{}",
+            "{}\n(if you open this node from its host's page, that page's password isn't this \
+             node's. Make an admin key at {base_url}/#/settings/keys and run `auth login --key`)",
             msg.get("error")
                 .and_then(|e| e.as_str())
                 .unwrap_or("sign-in refused")
@@ -188,9 +189,56 @@ pub async fn auth_login(base_url: &str, email: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Keep a key the owner made on the node's own page, once the node has taken
+/// it as an owner's. Typed or piped in, never an argument.
+pub async fn auth_keep_key(base_url: &str) -> Result<()> {
+    use std::io::{IsTerminal, Read};
+    let key = if std::io::stdin().is_terminal() {
+        prompt_secret(&format!("admin key from {base_url}/#/settings/keys"))?
+    } else {
+        let mut given = String::new();
+        std::io::stdin().take(4096).read_to_string(&mut given)?;
+        given.trim().to_string()
+    };
+    check_owner_key(base_url, &key).await?;
+    store_key(base_url, &key)?;
+    println!("✓ signed in — the key is kept for this node (revoke it any time in ☰ → API Keys)");
+    Ok(())
+}
+
+/// Whether the node takes `key` as an owner's. No error quotes it.
+async fn check_owner_key(base_url: &str, key: &str) -> Result<()> {
+    if !key.starts_with("hl_") || key.contains(char::is_whitespace) {
+        bail!("that isn't a key of Hearthloom's: it begins with hl_");
+    }
+    let res = reqwest::Client::builder()
+        // the key goes to the address given, and no further
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(60))
+        .build()?
+        // only a key that may manage keys gets this list
+        .get(format!("{base_url}/v1/keys"))
+        .bearer_auth(key)
+        .send()
+        .await
+        .with_context(|| format!("couldn't reach {base_url}"))?;
+    match res.status().as_u16() {
+        200..=299 => {
+            let list: Value = res.json().await.unwrap_or_default();
+            if !list["keys"].is_array() {
+                bail!("{base_url} isn't a Hearthloom node: give the address the node itself has");
+            }
+            Ok(())
+        }
+        300..=399 => bail!("{base_url} leads on to another address: give that one, with https"),
+        401 => bail!("the node doesn't know that key: copy it again, or make another"),
+        403 => bail!("that key isn't an owner's: make one with `admin` ticked"),
+        other => bail!("the node answered {other}"),
+    }
+}
+
 pub async fn auth_status(client: &Client) -> Result<()> {
-    let has_key =
-        stored_key(client.base_url()).is_some() || std::env::var("HEARTHLOOM_API_KEY").is_ok();
+    let has_key = client.key().is_some();
     match client.get("/v1/stats", &[]).await {
         Ok(_) => println!(
             "✓ {} answers and accepts this shell's credentials ({})",
@@ -1749,4 +1797,54 @@ pub fn secret_list(home: &hearthloom_core::Home) -> Result<()> {
         println!("{n}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Something that answers one request with `status` and `body`.
+    async fn answers(status: &'static str, body: &'static str) -> String {
+        let listens = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", listens.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = listens.accept().await.unwrap();
+            let _ = s.read(&mut [0; 2048]).await;
+            let size = body.len();
+            let answer = format!("HTTP/1.1 {status}\r\ncontent-length: {size}\r\n\r\n{body}");
+            let _ = s.write_all(answer.as_bytes()).await;
+        });
+        at
+    }
+
+    /// Only a key the node takes as its owner's is kept, and no refusal
+    /// shows it.
+    #[tokio::test]
+    async fn test_a_key_is_kept_only_when_it_is_the_owners() {
+        let key = "hl_made-up-for-this-test";
+        let node = answers("200 OK", r#"{"keys": []}"#).await;
+        check_owner_key(&node, key).await.unwrap();
+        for (status, body, says) in [
+            ("401 Unauthorized", "{}", "doesn't know that key"),
+            ("403 Forbidden", "{}", "isn't an owner's"),
+            ("500 Internal Server Error", "{}", "answered 500"),
+            // a web site says 200 to anything
+            ("200 OK", "<html></html>", "isn't a Hearthloom node"),
+            ("200 OK", r#"{"status": "ok"}"#, "isn't a Hearthloom node"),
+            (
+                "301 Moved Permanently\r\nlocation: https://brain.example.com/v1/keys",
+                "",
+                "leads on to another address",
+            ),
+        ] {
+            let node = answers(status, body).await;
+            let refused = check_owner_key(&node, key).await.unwrap_err();
+            assert!(refused.to_string().contains(says), "{refused}");
+            assert!(!format!("{refused:#}").contains(key));
+        }
+        // a password pasted by mistake goes nowhere
+        let refused = check_owner_key("http://127.0.0.1:1", "my password").await;
+        assert!(refused.unwrap_err().to_string().contains("begins with hl_"));
+    }
 }

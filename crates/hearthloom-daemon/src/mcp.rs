@@ -256,7 +256,7 @@ fn offer_live(tools: &mut [Value], access: Option<&crate::agents::clearance::Key
             Some("fetch") => {
                 let said = tool["description"].as_str().unwrap_or_default();
                 tool["description"] = json!(format!(
-                    "{said} It opens what search {{in}} gave by its id too, as it is now: a job with its history, a note, a to-do."
+                    "{said} It opens what search {{in}} gave by its id too, as it is now: an agent, a job with its history, a note, a to-do."
                 ));
             }
             _ => {}

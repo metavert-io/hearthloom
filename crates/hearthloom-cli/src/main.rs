@@ -379,10 +379,16 @@ enum SecretCmd {
 
 #[derive(Subcommand)]
 enum AuthCmd {
-    /// Password sign-in; mints + stores a CLI key for this node.
+    /// Password sign-in; mints + stores a CLI key for this node. A hosted
+    /// node you open from its host's page has no password of yours: use
+    /// --key.
     Login {
         #[arg(long)]
         email: Option<String>,
+        /// Keep an admin key you made on the node's API keys page instead. It
+        /// asks for it, or reads it from stdin.
+        #[arg(long, conflicts_with = "email")]
+        key: bool,
     },
     /// Can this shell reach the node?
     Status,
@@ -2530,13 +2536,18 @@ async fn main() -> Result<()> {
             );
         }
         Cmd::Auth { command } => match command {
-            AuthCmd::Login { email } => {
+            AuthCmd::Login { email, key } => {
                 let base = match url.clone() {
                     Some(url) => url,
                     // this machine's daemon, wherever its config puts it
                     None => Client::with_url(home.clone(), None)?.base_url().to_string(),
                 };
-                ops::auth_login(base.trim_end_matches('/'), email).await?;
+                let base = base.trim_end_matches('/');
+                if key {
+                    ops::auth_keep_key(base).await?;
+                } else {
+                    ops::auth_login(base, email).await?;
+                }
             }
             AuthCmd::Status => {
                 let client = Client::with_url(home, url.clone())?;

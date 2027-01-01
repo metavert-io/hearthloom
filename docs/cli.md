@@ -14,7 +14,8 @@ If no local daemon is running, one is spawned on demand.
 **Authentication.** On an auth-locked node, run `auth login` once: it
 stores a CLI key in your login keychain, and every command sends it
 automatically afterward. `HEARTHLOOM_API_KEY` in the environment
-overrides the stored key.
+overrides the stored key. Set in `~/.hearthloom/.env` instead, it opens the
+node on this computer only and is never sent to another one.
 
 Commands, alphabetically:
 
@@ -29,7 +30,11 @@ hearthloom auth setup-code              # a node with no login yet: its one-time
 hearthloom auth status
 hearthloom auth logout
 hearthloom --url https://my-node.example.com auth login
+hearthloom --url https://my-node.example.com auth login --key   # an admin key from its API keys page
 ```
+
+A hosted node that you open from its host's page has no password of yours:
+make a key with `admin` ticked on its API keys page, and use `--key`.
 
 `login` opens a session just long enough to mint an admin API key named
 `cli:<hostname>`, stores it in the macOS login keychain (service

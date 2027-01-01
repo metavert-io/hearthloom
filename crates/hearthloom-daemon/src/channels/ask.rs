@@ -362,6 +362,7 @@ pub(super) fn hear(
         m,
         may_have_sign: false,
         not_before: None,
+        told_name: None,
     };
     if !place_in_line.counted {
         // too many at once: said, and that is the end of it
@@ -433,6 +434,8 @@ struct Asked {
     may_have_sign: bool,
     /// The provider was busy with the sign: nothing more is sent before this.
     not_before: Option<Instant>,
+    /// The owner's name, when it was told it.
+    told_name: Option<String>,
 }
 
 /// What goes back, and what of it has to be asked again before it does.
@@ -648,13 +651,16 @@ impl Asked {
         );
         let begun = Scoped::new(answer_scope(&access), async move {
             crate::scoped::spawn_blocking(move || {
-                (opening_of(&st, &row, &now, &m), earlier(&st, &row))
+                let name = st.store.owner_name_as_read().ok().flatten();
+                let opening = opening_of(&st, &row, &now, &m, name.as_deref());
+                (opening, earlier(&st, &row), name)
             })
             .await
         });
-        let Ok((opening, mut thread)) = begun.await else {
+        let Ok((opening, mut thread, name)) = begun.await else {
             return Reply::Plain(words(FAILED));
         };
+        self.told_name = name;
         let asked = loop {
             let run = run_ask(
                 &self.state,
@@ -769,9 +775,13 @@ impl Asked {
     /// time: no.
     async fn still_readable(&self, c: &MessagingChannel, answer: &Value) -> bool {
         let now = access_for_answers(&self.state, c);
-        let (st, given) = (self.state.clone(), answer.clone());
+        let (st, given, name) = (self.state.clone(), answer.clone(), self.told_name.clone());
         let asked = Scoped::new(answer_scope(&now), async move {
-            crate::scoped::spawn_blocking(move || answer_still_readable(&st, &now, &given)).await
+            crate::scoped::spawn_blocking(move || {
+                let known = || st.store.owner_name_as_read().ok().flatten();
+                (name.is_none() || name == known()) && answer_still_readable(&st, &now, &given)
+            })
+            .await
         });
         let time = runtime(&self.state).limits.lock().unwrap().checking;
         matches!(tokio::time::timeout(time, asked).await, Ok(Ok(true)))
@@ -929,16 +939,35 @@ fn question_of(m: &Incoming) -> String {
     out
 }
 
+/// Who is asking: only the person paired is heard, and that is the owner, by
+/// the name the record has for them, where this may be read.
+fn asker(name: Option<&str>) -> String {
+    let name: String = (name.unwrap_or_default().chars())
+        .filter(|c| c.is_alphanumeric() || " .'’-".contains(*c))
+        .take(80)
+        .collect();
+    match name.trim() {
+        "" => "Asked by the owner of this record.".into(),
+        name => format!("Asked by {name}, the owner of this record."),
+    }
+}
+
 /// What the question brings with it: the job its thread is about, looked up
 /// under the same access as all the rest.
-fn opening_of(state: &AppState, row: &ChannelAsk, access: &KeyAccess, m: &Incoming) -> AskOpening {
+fn opening_of(
+    state: &AppState,
+    row: &ChannelAsk,
+    access: &KeyAccess,
+    m: &Incoming,
+    name: Option<&str>,
+) -> AskOpening {
     let about = state
         .store
         .outbox_about(&row.channel, &row.place, &row.thread)
         .ok()
         .flatten();
     let mut looks = Vec::new();
-    let mut notes = Vec::new();
+    let mut notes = vec![asker(name)];
     if let Some((thread, lines)) = about {
         if thread.starts_with("at_") {
             looks.push(("jobs", json!({"id": thread})));
@@ -962,7 +991,7 @@ fn opening_of(state: &AppState, row: &ChannelAsk, access: &KeyAccess, m: &Incomi
     AskOpening {
         purpose: Some(format!("ask:{}", row.channel)),
         looks,
-        note: (!notes.is_empty()).then(|| format!("[{}]", notes.join(" "))),
+        note: Some(format!("[{}]", notes.join(" "))),
         search: Some(clip(&m.text, QUESTION_CHARS)),
     }
 }
@@ -1112,6 +1141,7 @@ pub(super) async fn left_over(state: &AppState) {
                 row,
                 may_have_sign: true,
                 not_before: None,
+                told_name: None,
             };
             let reply = Reply::Plain(asked.cut_short());
             if let Err(fault) = asked.attempt(&reply).await {

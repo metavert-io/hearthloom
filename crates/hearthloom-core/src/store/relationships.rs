@@ -374,16 +374,16 @@ impl Store {
         Ok(true)
     }
 
-    /// Inner-circle people whose relationship brief is missing or stale
-    /// (>60 days) — the brief writer's feed. Non-private (cloud pass).
     /// The owner's name as the record knows it: the entity holding the
-    /// `me` relationship (confirmed or inferred by the me detector). None
-    /// until the record has worked out who "you" are.
+    /// `me` relationship (confirmed or inferred by the me detector), never
+    /// one the owner said they aren't. None until the record has worked out
+    /// who "you" are.
     pub fn owner_name(&self) -> Result<Option<String>> {
         let conn = self.lock();
         conn.query_row(
             "SELECT en.name FROM relationships r JOIN entities en ON en.id = r.entity_id
-             WHERE r.kind = 'me' AND en.merged_into IS NULL
+             WHERE r.kind = 'me' AND r.status IN ('confirmed', 'proposed')
+               AND en.merged_into IS NULL
              ORDER BY (r.status = 'confirmed') DESC, r.updated_at DESC LIMIT 1",
             [],
             |row| row.get(0),
@@ -392,6 +392,26 @@ impl Store {
         .map_err(Into::into)
     }
 
+    /// The same for a read that isn't the owner's own: only who the owner
+    /// confirmed, and only where that read may see them.
+    pub fn owner_name_as_read(&self) -> Result<Option<String>> {
+        let guard = self.scope_guard("en.scope");
+        let conn = self.lock();
+        conn.query_row(
+            &format!(
+                "SELECT en.name FROM relationships r JOIN entities en ON en.id = r.entity_id
+                 WHERE r.kind = 'me' AND r.status = 'confirmed' AND en.merged_into IS NULL{guard}
+                 ORDER BY r.updated_at DESC LIMIT 1"
+            ),
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Inner-circle people whose relationship brief is missing or stale
+    /// (>60 days) — the brief writer's feed. Non-private (cloud pass).
     pub fn persons_needing_brief(&self, limit: usize) -> Result<Vec<(String, String)>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
@@ -796,5 +816,52 @@ mod tests {
         let rels = store.relationships_for(&ada.id).unwrap();
         assert_eq!(rels[0].status, "ended");
         assert!(rels[0].t_invalid.is_some());
+    }
+
+    /// WHO "ME" IS: never one the owner said they aren't. A read that isn't
+    /// the owner's own hears only who they confirmed, where it may see them.
+    #[test]
+    fn test_only_who_the_owner_confirmed_is_told_as_me() {
+        let store = Store::open_in_memory().unwrap();
+        let guess = |name: &str| {
+            let email = format!("{name}@harbor.example");
+            store
+                .claim_identity(&actor(), name, "email", &email, Some("work"))
+                .unwrap();
+            let id = store.entity_by_name(name).unwrap().unwrap().id;
+            store
+                .add_relationship(
+                    &actor(),
+                    &id,
+                    "me",
+                    "inferred",
+                    &["ep_x".into()],
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        let resolve = |id: &str, how: &str| store.resolve_relationship(&actor(), id, how).unwrap();
+        let named = || store.owner_name().unwrap();
+        let told = || store.owner_name_as_read().unwrap();
+
+        let ben = guess("Ben");
+        assert_eq!((named().as_deref(), told()), (Some("Ben"), None));
+        resolve(&ben, "reject");
+        assert_eq!((named(), told()), (None, None));
+
+        let ada = guess("Ada");
+        resolve(&ada, "confirm");
+        assert_eq!(told().as_deref(), Some("Ada"));
+        for (area, seen) in [("work", true), ("family", false)] {
+            let _read = crate::store::ReadScope::new("key:k", Some(&[area.to_string()])).enter();
+            assert_eq!(told().is_some(), seen, "{area}");
+        }
+        store
+            .set_entity_scope(&actor(), "Ada", "private", false)
+            .unwrap();
+        assert_eq!((named().as_deref(), told()), (Some("Ada"), None));
+        resolve(&ada, "end");
+        assert_eq!((named(), told()), (None, None));
     }
 }

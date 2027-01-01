@@ -23,8 +23,39 @@ pub struct Client {
     base_url: String,
     /// true = user pointed --url at another node; never auto-spawn
     remote: bool,
+    key: Option<String>,
     http: reqwest::Client,
     home: Home,
+}
+
+/// Which key goes along. The shell's own goes to whatever node is asked; the
+/// one in this install's .env opens the node here, and is sent nowhere else.
+fn key_for(
+    shell: Option<String>,
+    install: Option<String>,
+    here: bool,
+    stored: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    shell.or(install.filter(|_| here)).or_else(stored)
+}
+
+/// What the shell itself says: asked once, before a .env is read into the
+/// environment.
+fn shell_key() -> Option<String> {
+    static KEY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    KEY.get_or_init(key_in_env).clone()
+}
+
+fn key_in_env() -> Option<String> {
+    let key = std::env::var("HEARTHLOOM_API_KEY").ok()?;
+    Some(key.trim().to_string()).filter(|k| !k.is_empty())
+}
+
+/// Is this address on this computer?
+fn is_here(base_url: &str, host: &str) -> bool {
+    let at = reqwest::Url::parse(base_url).ok();
+    let at = at.as_ref().and_then(|u| u.host_str()).unwrap_or_default();
+    matches!(at, "127.0.0.1" | "localhost" | "[::1]") || at == host
 }
 
 impl Client {
@@ -33,10 +64,12 @@ impl Client {
     }
 
     /// `--url` targets any node (the tenant included); a remote target
-    /// is never auto-spawned. Key resolution: HEARTHLOOM_API_KEY env >
-    /// the keychain/file key `hearthloom auth login` stored for this
-    /// exact base URL.
+    /// is never auto-spawned. Key resolution (`key_for`): HEARTHLOOM_API_KEY
+    /// in the shell > for the node here, the one in ~/.hearthloom/.env > the
+    /// keychain/file key `hearthloom auth login` stored for this exact base
+    /// URL.
     pub fn with_url(home: Home, url: Option<String>) -> Result<Self> {
+        let shell = shell_key();
         // Config::load also pulls ~/.hearthloom/.env into the process
         // env — including HEARTHLOOM_API_KEY on bootstrapped installs.
         let config = Config::load(&home.config_dir())?;
@@ -50,18 +83,19 @@ impl Client {
             .map(|u| u.trim_end_matches('/').to_string())
             .unwrap_or_else(|| format!("http://{host}:{}", config.daemon.port));
         let mut headers = reqwest::header::HeaderMap::new();
-        let key = std::env::var("HEARTHLOOM_API_KEY")
-            .ok()
-            .filter(|k| !k.trim().is_empty())
-            .or_else(|| crate::ops::stored_key(&base_url));
-        if let Some(key) = key {
-            if let Ok(value) = format!("Bearer {}", key.trim()).parse() {
+        let here = !remote || is_here(&base_url, host);
+        let key = key_for(shell, key_in_env(), here, || {
+            crate::ops::stored_key(&base_url)
+        });
+        if let Some(key) = &key {
+            if let Ok(value) = format!("Bearer {key}").parse() {
                 headers.insert(reqwest::header::AUTHORIZATION, value);
             }
         }
         Ok(Client {
             base_url,
             remote,
+            key,
             http: reqwest::Client::builder()
                 // Deep queries and big ingests are legitimately slow.
                 .timeout(Duration::from_secs(600))
@@ -84,6 +118,11 @@ impl Client {
         let bytes = resp.bytes().await?;
         std::fs::write(out, &bytes)?;
         Ok(())
+    }
+
+    /// The key every request carries.
+    pub fn key(&self) -> Option<&str> {
+        self.key.as_deref()
     }
 
     pub fn is_remote(&self) -> bool {
@@ -281,6 +320,41 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// THE KEY OF THE NODE HERE NEVER LEAVES THIS COMPUTER, and doesn't stand
+    /// in the way of another node's own.
+    #[test]
+    fn test_each_node_gets_its_own_key() {
+        let key = |k: &str| Some(k.to_string());
+        let stored = || key("kept");
+        assert_eq!(key_for(None, key("env file"), false, stored), key("kept"));
+        assert_eq!(key_for(None, key("env file"), false, || None), None);
+        assert_eq!(
+            key_for(None, key("env file"), true, stored),
+            key("env file")
+        );
+        // said in the shell: that one, wherever
+        assert_eq!(
+            key_for(key("shell"), key("shell"), false, stored),
+            key("shell")
+        );
+
+        for at in [
+            "http://127.0.0.1:43278",
+            "http://localhost:1",
+            "http://[::1]:1",
+        ] {
+            assert!(is_here(at, "127.0.0.1"), "{at}");
+        }
+        assert!(is_here("http://100.64.0.1:43278", "100.64.0.1"));
+        for at in [
+            "https://brain.example.com",
+            "http://127.0.0.1.example.com",
+            "",
+        ] {
+            assert!(!is_here(at, "127.0.0.1"), "{at}");
+        }
+    }
 
     /// A daemon too busy to answer is never taken for none: another would
     /// be started beside it.

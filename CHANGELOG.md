@@ -6,6 +6,24 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## 0.5.115 — 2027-01-01
+
+### Fixed
+- An app that can see your agents can open one by the id its search gave.
+- The daily digest no longer calls work under way when your record holds only
+  the plan for it.
+- Asked in your messaging app, Ask knows that it is you who asks: "my" and "me"
+  are you, and it no longer takes you for someone else in your own record.
+- Someone you said isn't you is no longer used as your name, in a mail draft
+  either.
+- `hearthloom auth login --key` signs in to a hosted node, which has no
+  password of yours.
+
+### Security
+- The key in `~/.hearthloom/.env` opens the node on this computer and is never
+  sent to another one. For those, sign in once with `auth login`, or set
+  `HEARTHLOOM_API_KEY` in the shell.
+
 ## 0.5.114 — 2027-01-01
 
 ### Fixed

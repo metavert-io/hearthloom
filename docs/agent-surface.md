@@ -45,7 +45,7 @@ look up things as they are now, when the owner has switched them on for it:
 |---|---|---|
 | `notes` | live notes | `nt_…` |
 | `tasks` | to-dos and goals | `tk_…`, `in_…` |
-| `agents` | the owner's agents, and where each job stands and why | `at_…` |
+| `agents` | the owner's agents, and where each job stands and why | `ag_…`, `at_…` |
 | `origin` | sources read where they are kept | `or:…` |
 | `usage` | AI usage and estimated cost by month | |
 
