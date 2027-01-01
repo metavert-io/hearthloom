@@ -3,12 +3,12 @@
 # bootstrap immediately after first deploy. One volume = one brain.
 # Base images are pinned by digest (Dependabot proposes updates): a
 # floating tag would build whatever it points at that day.
-FROM rust:1.99.1-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c AS build
+FROM rust:1.101.0-bookworm@sha256:2c873f08f668851095c2df73442a1a3097ba696d5a3ad46b05b52b69cf6b2e19 AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release -p hearthloom-cli
 
-FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl && rm -rf /var/lib/apt/lists/*
 COPY --from=build /src/target/release/hearthloom /usr/local/bin/hearthloom
