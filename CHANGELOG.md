@@ -6,6 +6,18 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+### Security
+- On a Mac, a new key goes to the keychain without being on a command line,
+  where other programs of the same user could read it for a moment.
+- Elsewhere, the file of a new key or setting is closed to other users from the
+  start, not just after it is written.
+- `hearthloom auth login` revokes the key it just made when it can't be kept.
+
+### Fixed
+- Saving a key to a keychain that doesn't answer gives up after two minutes.
+
 ## 0.5.111 — 2026-12-31
 
 ### Fixed
