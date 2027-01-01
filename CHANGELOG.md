@@ -6,6 +6,15 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+### Security
+- On a Mac, a new key goes to the keychain without being on a command line,
+  where other programs of the same user could read it for a moment.
+
+### Fixed
+- A keychain that doesn't answer no longer leaves Hearthloom waiting for good.
+
 ## 0.5.111 — 2026-12-31
 
 ### Fixed

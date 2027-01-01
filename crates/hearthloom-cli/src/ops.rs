@@ -58,25 +58,10 @@ pub fn stored_key(base_url: &str) -> Option<String> {
 fn store_key(base_url: &str, key: &str) -> Result<()> {
     if cfg!(target_os = "macos") {
         // -U updates in place on re-login
-        let out = std::process::Command::new("/usr/bin/security")
-            .args([
-                "add-generic-password",
-                "-U",
-                "-s",
-                KEYCHAIN_SERVICE,
-                "-a",
-                base_url,
-                "-w",
-                key,
-            ])
-            .output()
-            .context("running security add-generic-password")?;
-        if !out.status.success() {
-            bail!(
-                "keychain store failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-        }
+        hearthloom_core::secrets::keychain_add(
+            &["-U", "-s", KEYCHAIN_SERVICE, "-a", base_url],
+            key,
+        )?;
         Ok(())
     } else {
         let path = key_file_path(base_url);
