@@ -6,7 +6,7 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
-## Unreleased
+## 0.5.115 — 2027-01-01
 
 ### Fixed
 - An app that can see your agents can open one by the id its search gave.
