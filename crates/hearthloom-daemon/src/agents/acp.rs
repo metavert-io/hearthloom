@@ -228,12 +228,14 @@ pub fn present(path: &std::path::Path) -> Option<bool> {
 /// more than its kind (`classify_tool`'s `acp:` arm): refused outright
 /// (`refused_tools`), or a kind whose approval runs outside the harness's
 /// sandbox — decided as `other`, the card saying so (`unsandboxed_kinds`).
-/// None: by its kind alone. A call whose agent or harness can't be read is
+/// A call that changes files is held to the files it names too
+/// (`envelope::acp_edit`). None: by its kind alone. A call whose agent or harness can't be read is
 /// `other` (fail closed). `envelope::judge` asks this first.
 pub fn judge(
     state: &AppState,
     task: &AgentTaskRow,
     tool: &str,
+    input: &Value,
 ) -> Option<super::envelope::Judgement> {
     let rest = tool.strip_prefix("acp:")?;
     // the harness the run STARTED on (kept with the task), never the
@@ -262,7 +264,16 @@ pub fn judge(
         });
     };
     let (kind, name) = rest.split_once(':').unwrap_or((rest, ""));
-    judge_with(profile, kind, name)
+    let said = judge_with(profile, kind, name);
+    if said.as_ref().is_some_and(|j| j.refuse.is_some()) || input.get(FILES).is_none() {
+        return said;
+    }
+    // a call that changes files is held to what it names as well, whatever
+    // else its profile says of it
+    match super::envelope::acp_edit(state, task, &input[FILES]) {
+        Some(edit) if edit.refuse.is_some() || said.is_none() => Some(edit),
+        _ => said,
+    }
 }
 
 /// `judge` for a known profile: the call's kind and tool name as decided
@@ -301,9 +312,23 @@ pub fn judge_with(profile: &Profile, kind: &str, name: &str) -> Option<super::en
     None
 }
 
+/// Kinds that change files.
+const EDIT_KINDS: &[&str] = &["edit", "delete", "move"];
+
+/// Where a call that changes files names them (`decided_as`): a list, null
+/// for one Hearthloom couldn't read.
+pub const FILES: &str = "files";
+
 /// What a permission request is decided as: `acp:<kind>:<tool>` (the kind
 /// the agent gives the call — read, edit, delete, move, search, execute,
 /// think, fetch, other) and the call's input.
+///
+/// A CALL THAT CHANGES FILES ALWAYS SAYS WHICH: its input is `files` (every
+/// path it names, in `locations`, its diffs or its own arguments),
+/// `changes` (its diffs) and `call` (its own arguments). An agent may name
+/// the file only in `locations` (Codex does), and a card without it would
+/// ask the owner to approve an edit of they can't see what. `files` is made
+/// here, never taken from the agent's arguments.
 pub fn decided_as(tool_call: &Value) -> (String, Value) {
     let kind = tool_call["kind"]
         .as_str()
@@ -317,12 +342,77 @@ pub fn decided_as(tool_call: &Value) -> (String, Value) {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .take(64)
         .collect();
-    let input = tool_call
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let call = tool_call
         .get("rawInput")
         .or(tool_call.get("args"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+        .filter(|c| !c.is_null());
+    let at: Vec<Value> = list(&tool_call["locations"])
+        .iter()
+        .map(|l| l["path"].clone())
+        .collect();
+    let changes: Vec<Value> = list(&tool_call["content"])
+        .into_iter()
+        .filter(|c| c["type"] == "diff")
+        .collect();
+    let input = if EDIT_KINDS.contains(&kind) || !changes.is_empty() {
+        let mut files = at;
+        files.extend(changes.iter().map(|c| c["path"].clone()));
+        if let Some(call) = call {
+            paths_in(call, 0, &mut files);
+        }
+        let mut seen = std::collections::HashSet::new();
+        files.retain(|f| seen.insert(f.to_string()));
+        let mut input = json!({ FILES: files });
+        if !changes.is_empty() {
+            input["changes"] = json!(changes);
+        }
+        if let Some(call) = call {
+            input["call"] = call.clone();
+        }
+        input
+    } else {
+        match call {
+            Some(call) => call.clone(),
+            None if !at.is_empty() => json!({ "at": at }),
+            None => json!({}),
+        }
+    };
     (format!("acp:{kind}:{name}"), input)
+}
+
+/// Every path a call's own arguments name, by their names (`path`,
+/// `TargetFile`, `destination`…), a few levels down. Erring toward too
+/// many: a path more is only judged more strictly.
+fn paths_in(call: &Value, depth: usize, out: &mut Vec<Value>) {
+    if depth > 4 {
+        return;
+    }
+    match call {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                let key: String = key
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                let names = ["path", "paths", "file", "files", "filename", "uri"]
+                    .iter()
+                    .any(|n| key.ends_with(n))
+                    || ["source", "destination", "target", "from", "to"].contains(&key.as_str());
+                match value {
+                    Value::String(_) if names => out.push(value.clone()),
+                    Value::Array(items) if names => {
+                        out.extend(items.iter().filter(|i| i.is_string()).cloned())
+                    }
+                    _ => {}
+                }
+                paths_in(value, depth + 1, out);
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|i| paths_in(i, depth + 1, out)),
+        _ => {}
+    }
 }
 
 /// The option that answers a decision: allow ONCE, or reject once — never

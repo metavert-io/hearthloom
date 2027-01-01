@@ -1577,6 +1577,93 @@ fn web_tool_outside(tool: &str, input: &Value, env: &Envelope) -> Option<String>
     }
 }
 
+/// Folders an ACP run never changes, wherever they are under its working
+/// folder: what git and the coding agents run or trust without asking (git's
+/// hooks and settings, an agent's own hooks, rules and settings).
+const NEVER_EDITED: &[&str] = &[
+    ".git", ".codex", ".claude", ".agents", ".agent", "_agents", "_agent", ".gemini",
+];
+
+/// HOW AN ACP AGENT'S CHANGE OF FILES IS JUDGED, by the files it names
+/// (`acp::decided_as`): an edit that is approved runs outside the harness's
+/// own sandbox, so nothing else holds it to the working folder. Refused
+/// before any policy: one that names no file, or one Hearthloom can't place;
+/// one in Hearthloom's own data; one in a folder of `NEVER_EDITED`. One
+/// outside the working folder is `other` too, and its card says so — as a
+/// Claude Code write is. None: inside, judged by its kind.
+pub fn acp_edit(state: &AppState, task: &AgentTaskRow, files: &Value) -> Option<Judgement> {
+    let refuse = |why: &str| {
+        Some(Judgement {
+            classes: vec!["files"],
+            why: None,
+            refuse: Some(why.to_string()),
+        })
+    };
+    let untold = "it asked to change a file without saying which, or Hearthloom can't tell where \
+                  that file is";
+    let folder = task
+        .agent_id
+        .as_deref()
+        .and_then(|id| state.store.agent(id).ok().flatten())
+        .and_then(|a| super::workdir(&a.config));
+    let Some(root) = folder.as_deref().and_then(root_at) else {
+        return refuse(untold);
+    };
+    let files = files.as_array().map(Vec::as_slice).unwrap_or_default();
+    // each file as named, and where it lands
+    let landed: Option<Vec<(PathBuf, PathBuf)>> = files
+        .iter()
+        .map(|f| {
+            let named = f.as_str().filter(|f| !f.trim().is_empty())?;
+            let named = named.strip_prefix("file://").unwrap_or(named);
+            if named.contains("://") {
+                return None;
+            }
+            let named = super::expand_home(named);
+            let at = written_at(named.to_str()?, folder.as_deref())?;
+            Some((named, at))
+        })
+        .collect();
+    let Some(landed) = landed.filter(|l| !l.is_empty()) else {
+        return refuse(untold);
+    };
+    let Some(data) = root_at(state.home.root()) else {
+        return refuse(untold);
+    };
+    let inside = |at: &Path| at.starts_with(&root);
+    if landed
+        .iter()
+        .any(|(_, at)| at.starts_with(&data) && !inside(at))
+    {
+        return refuse("it changes Hearthloom's own data");
+    }
+    let kept = |at: &Path| {
+        at.strip_prefix(&root).is_ok_and(|rest| {
+            rest.components().any(|part| {
+                let part = part.as_os_str().to_string_lossy();
+                NEVER_EDITED.iter().any(|n| part.eq_ignore_ascii_case(n))
+            })
+        })
+    };
+    if landed.iter().any(|(_, at)| kept(at)) {
+        return refuse(
+            "it changes what git or a coding agent trusts in the working folder (.git, .codex, \
+             .claude and the like)",
+        );
+    }
+    if landed
+        .iter()
+        .all(|(named, at)| inside(at) && !dotted(named))
+    {
+        return None;
+    }
+    Some(Judgement {
+        classes: vec!["other", "files"],
+        why: Some("it changes files outside the working folder".into()),
+        refuse: None,
+    })
+}
+
 /// How a task's tool call is judged. Only Claude Code agents have
 /// envelopes; any other harness's calls keep `classify_tool`'s class.
 pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -> Judgement {
@@ -1587,7 +1674,7 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
     // an ACP harness's call where its profile says more than the kind it
     // gives: refused outright, or a kind whose approval leaves the
     // harness's own sandbox (acp.rs `judge`)
-    if let Some(acp) = super::acp::judge(state, task, tool) {
+    if let Some(acp) = super::acp::judge(state, task, tool, input) {
         return acp;
     }
     let base = super::classify_call(tool, input);

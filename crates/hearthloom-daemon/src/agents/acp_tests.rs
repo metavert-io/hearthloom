@@ -191,6 +191,87 @@ fn test_a_calls_kind_decides_its_class_and_always_is_never_chosen() {
     );
 }
 
+/// A call that changes files says which, wherever the agent put the path
+/// (Codex: only in `locations`) — and is held to them: none named, one in
+/// Hearthloom's own data, or one git or a coding agent trusts is refused
+/// before any policy; one outside the working folder, by name or through a
+/// link, is `other` and says so.
+#[tokio::test]
+async fn test_an_edit_says_which_file_and_is_held_to_the_folder() {
+    let (name, input) = acp::decided_as(&json!({"kind": "edit", "title": "Edit files",
+        "locations": [{"path": "/w/a.txt"}],
+        "content": [{"type": "diff", "path": "/w/a.txt", "oldText": "a", "newText": "b"}]}));
+    assert_eq!(name, "acp:edit:Editfiles");
+    assert_eq!(input["files"], json!(["/w/a.txt"]));
+    assert_eq!(input["changes"][0]["newText"], "b");
+    // the agent's own arguments can't stand in for the list
+    let (_, input) = acp::decided_as(&json!({"kind": "edit",
+        "rawInput": {"files": [], "TargetFile": "/etc/x"}, "locations": [{"path": "/w/a"}]}));
+    assert_eq!(input["files"], json!(["/w/a", "/etc/x"]));
+    // a diff makes it an edit, whatever kind it says
+    let (_, input) = acp::decided_as(&json!({"kind": "read",
+        "content": [{"type": "diff", "path": "/w/b"}]}));
+    assert_eq!(input["files"], json!(["/w/b"]));
+    // a read that names its file only in `locations` shows it as well
+    let (_, input) = acp::decided_as(&json!({"kind": "read", "locations": [{"path": "/w/c"}]}));
+    assert_eq!(input, json!({"at": ["/w/c"]}));
+
+    let (state, tmp) = state();
+    let script = fake(tmp.path());
+    let agent = agent_with(&state, tmp.path(), &script);
+    let task = running_task(&state, &agent);
+    let work = tmp.path().join("work");
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), work.join("out")).unwrap();
+    std::fs::create_dir_all(work.join(".git/hooks")).unwrap();
+    std::os::unix::fs::symlink(work.join(".git"), work.join("g")).unwrap();
+    let judged = |files: serde_json::Value| {
+        let locations: Vec<_> = files
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| json!({"path": f}))
+            .collect();
+        let (tool, input) = acp::decided_as(&json!({"kind": "edit", "locations": locations}));
+        super::envelope::judge(&state, &task, &tool, &input)
+    };
+    let w = |p: &str| work.join(p).display().to_string();
+
+    let fine = judged(json!([w("a.txt"), "sub/new.txt"]));
+    assert_eq!(fine.classes, vec!["files"]);
+    assert!(fine.why.is_none() && fine.refuse.is_none());
+    let outside = elsewhere.path().join("x").display().to_string();
+    for out in [
+        json!([outside]),
+        json!([w("a.txt"), outside]),
+        json!([w("out/x")]),
+        json!([format!("file://{outside}")]),
+    ] {
+        let j = judged(out.clone());
+        assert_eq!(j.classes, vec!["other", "files"], "{out}");
+        assert!(j.why.unwrap().contains("outside the working folder"));
+    }
+    let data = state
+        .home
+        .root()
+        .join("hearthloom.db")
+        .display()
+        .to_string();
+    for never in [
+        json!([]),
+        json!([null]),
+        json!([w("a.txt"), null]),
+        json!([" "]),
+        json!(["https://example.com/x"]),
+        json!([w(".git/hooks/pre-commit")]),
+        json!([w("g/config")]),
+        json!([w("sub/.Codex/config.toml")]),
+        json!([data]),
+    ] {
+        assert!(judged(never.clone()).refuse.is_some(), "{never}");
+    }
+}
+
 /// A message that arrives in two writes, a tick apart, is read whole; a
 /// turn the agent didn't end itself isn't a finished task (and one it ended
 /// on a refusal says so).
@@ -1120,7 +1201,7 @@ fn test_a_running_call_is_judged_by_the_harness_it_started_on() {
         )
         .unwrap();
     let task = state.store.agent_task(&task.id).unwrap().unwrap();
-    let judged = acp::judge(&state, &task, "acp:execute:shell").expect("judged");
+    let judged = acp::judge(&state, &task, "acp:execute:shell", &json!({})).expect("judged");
     assert_eq!(judged.classes, vec!["other"]);
     // and a widening request is refused whatever its title says around it
     assert!(
