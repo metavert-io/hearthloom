@@ -6,6 +6,15 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+### Fixed
+- **Answers in Slack** wait as long as Slack asks for, also when it was
+  "Looking…" that Slack was too busy to take.
+- An answer that may or may not have arrived, in a thread Slack doesn't let the
+  app look through, now ends with a word in the thread; "Looking…" could stay
+  there for good.
+
 ## 0.5.110 — 2026-12-31
 
 ### Added
