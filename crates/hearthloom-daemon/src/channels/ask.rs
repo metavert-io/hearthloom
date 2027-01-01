@@ -929,6 +929,21 @@ fn question_of(m: &Incoming) -> String {
     out
 }
 
+/// Who is asking: only the person paired is heard, and that is the owner, by
+/// the name the record has for them (the person marked as "me").
+fn asker(state: &AppState) -> String {
+    let name = state.store.owner_name().ok().flatten().unwrap_or_default();
+    let name: String = name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || " .'’-".contains(*c))
+        .take(80)
+        .collect();
+    match name.trim() {
+        "" => "Asked by the owner of this record.".into(),
+        name => format!("Asked by {name}, the owner of this record."),
+    }
+}
+
 /// What the question brings with it: the job its thread is about, looked up
 /// under the same access as all the rest.
 fn opening_of(state: &AppState, row: &ChannelAsk, access: &KeyAccess, m: &Incoming) -> AskOpening {
@@ -938,7 +953,7 @@ fn opening_of(state: &AppState, row: &ChannelAsk, access: &KeyAccess, m: &Incomi
         .ok()
         .flatten();
     let mut looks = Vec::new();
-    let mut notes = Vec::new();
+    let mut notes = vec![asker(state)];
     if let Some((thread, lines)) = about {
         if thread.starts_with("at_") {
             looks.push(("jobs", json!({"id": thread})));
@@ -962,7 +977,7 @@ fn opening_of(state: &AppState, row: &ChannelAsk, access: &KeyAccess, m: &Incomi
     AskOpening {
         purpose: Some(format!("ask:{}", row.channel)),
         looks,
-        note: (!notes.is_empty()).then(|| format!("[{}]", notes.join(" "))),
+        note: Some(format!("[{}]", notes.join(" "))),
         search: Some(clip(&m.text, QUESTION_CHARS)),
     }
 }

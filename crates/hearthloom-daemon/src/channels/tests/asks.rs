@@ -165,6 +165,35 @@ fn root_of_last(fake: &Fake) -> String {
     root.unwrap().into()
 }
 
+/// WHO ASKS IS KNOWN: only the person paired is heard, so Ask is told that it
+/// is the record's owner, by the name the record has for them.
+#[tokio::test]
+async fn test_ask_knows_it_talks_with_the_owner() {
+    let (state, fake, model, _tmp) = answering().await;
+    model.answers("In March.");
+    asks(&state, &fake, "when do I renew my berth?").await;
+    let email = "ada@harbor.example";
+    state
+        .store
+        .claim_identity(&owner(), "Ada Heron", "email", email, Some("personal"))
+        .unwrap();
+    let her = state.store.entity_by_name("Ada Heron").unwrap().unwrap();
+    state
+        .store
+        .add_relationship(&owner(), &her.id, "me", "declared", &[], None, None)
+        .unwrap();
+    model.answers("In March.");
+    asks(&state, &fake, "and my insurance?").await;
+    let asked = model.asked();
+    assert!(asked[0].contains("[Asked by the owner of this record.]"));
+    assert!(asked[1].contains("[Asked by Ada Heron, the owner of this record.]"));
+    for prompt in asked {
+        assert!(prompt.contains("YOU ARE TALKING WITH THE PERSON WHOSE RECORD THIS IS"));
+        assert!(prompt.contains("You answer that person's own question"));
+        assert!(!prompt.contains("a question from an app or agent"));
+    }
+}
+
 /// THE WHOLE WAY: a sign in the question's thread, then the answer as a
 /// message of its own (a changed one rings no phone) and the sign gone; looked up as a restricted ask, counted as the channel's, and written down
 /// in Ask's history alone.

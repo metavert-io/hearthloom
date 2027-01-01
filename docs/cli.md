@@ -29,7 +29,11 @@ hearthloom auth setup-code              # a node with no login yet: its one-time
 hearthloom auth status
 hearthloom auth logout
 hearthloom --url https://my-node.example.com auth login
+hearthloom --url https://my-node.example.com auth login --key   # an admin key from its API keys page
 ```
+
+A hosted node that you open from its host's page has no password of yours:
+make a key with `admin` ticked on its API keys page, and use `--key`.
 
 `login` opens a session just long enough to mint an admin API key named
 `cli:<hostname>`, stores it in the macOS login keychain (service

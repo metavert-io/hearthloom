@@ -80,7 +80,8 @@ pub const LOOKS: &[Look] = &[
     Look {
         handle: "agents",
         kind: "agents",
-        usage: "agents {} which agents they have, where each runs and what it is on",
+        usage: "agents {} which agents they have, where each runs and what it is on; agents {id} \
+                one (ag_…)",
     },
     Look {
         handle: "messages",
@@ -150,6 +151,7 @@ pub fn by_id(id: &str) -> Option<&'static Look> {
     let handle = match id.split_once(['_', ':'])?.0 {
         "nt" => "notes",
         "tk" | "in" => "tasks",
+        "ag" => "agents",
         "at" => "jobs",
         "al" => "messages",
         "or" => "origin",
@@ -830,13 +832,16 @@ fn hits(words: &[String], text: &str) -> usize {
 /// Which agents there are, where each runs and what it is on.
 fn agents(state: &AppState, args: &Value) -> Result<Found> {
     let words = words_in(args);
+    let id = arg(args, "id");
     let hosts = Hosts::default();
     let mut found = Found {
         note: jobs::freshness(state, true),
         ..Default::default()
     };
     for (agent, _) in super::all_agents(state) {
-        if !words.is_empty() && hits(&words, &agent.name) == 0 {
+        if id.is_some_and(|id| id != agent.id)
+            || (!words.is_empty() && hits(&words, &agent.name) == 0)
+        {
             continue;
         }
         let open = state.store.agent_open_tasks(&agent.id, false, 0)?;
