@@ -143,21 +143,16 @@ async fn test_the_page_says_why_it_doesnt_answer() {
     has(&state, &app, json!(ITS)).await;
     assert_eq!(why(&state, &app), "Lantern answers in its own app.");
     assert_eq!(why(&state, &scout), Value::Null);
+    let now = json!("It can't answer there now: you aren't in #scout.");
     for (place, says) in [
-        (Some("C0PIER"), Value::Null),
-        (
-            Some(ITS),
-            json!("It can't answer there now: someone else reads it."),
-        ),
-        (
-            None,
-            json!("It can't answer there now: someone else reads it."),
-        ),
+        (Some("C0PIER"), &Value::Null),
+        (Some(ITS), &now),
+        (None, &now),
     ] {
-        let (host, reason) = (here(&state), "someone else reads it.");
+        let (host, reason) = (here(&state), "you aren't in #scout");
         let store = &state.store;
         (store.channel_problem("slack", &host, reason, place, false)).unwrap();
-        assert_eq!(why(&state, &scout), says, "{place:?}");
+        assert_eq!(why(&state, &scout), *says, "{place:?}");
     }
     // no look at the agents more than a channel without any such place takes
     let looks = |state: &AppState| {

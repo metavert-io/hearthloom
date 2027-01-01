@@ -107,7 +107,12 @@ pub(in crate::channels) fn why_not_it(
         return Some(format!("It is {is}, so it doesn't answer."));
     }
     let problem = c.problem.as_ref().filter(|p| p.holds(place));
-    problem.map(|p| format!("It can't answer there now: {}", p.why))
+    problem.map(|p| {
+        format!(
+            "It can't answer there now: {}.",
+            p.why.trim_end_matches('.')
+        )
+    })
 }
 
 /// What an answer there may read.
