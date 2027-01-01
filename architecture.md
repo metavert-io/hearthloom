@@ -1450,6 +1450,22 @@ reader ──inbox / board──▶ labels read again ─▶ flow_check ─▶ s
                                                       reaches only the board's readers)
 ```
 
+- **What the owner told an agent** (`agent_guidance`, v91; daemon
+  `agents/memory.rs`): a row per thing said, in the owner's words, with when
+  and where. It is on the operational mirror (LWW by `updated_at`), so what is
+  said on two nodes at once is all kept; changing one is a new row that
+  replaces the old, and taking one back is a state, not a delete.
+
+```
+owner + vault open ─▶ agent_guidance ─▶ mirrored to every node
+                                            │ read as each run starts
+stored brief + inbox ─▶ <from_the_owner> ─▶ <your_report> ─▶ the harness
+                         what it is for,  └─▶ agent_tasks.told = {n, newest}
+                         then what it was told
+```
+
+  The section is never stored with the job and carries no labels. Fetch runs
+  and procedures get none. Nothing that decides access reads the table.
 - **What agents tell the owner** (`agent_log`, v88): a line per moment of a
   run, written by the transaction that changes its status, plus an agent's
   own capped notes. It syncs on `/v1/sync/agent_log` (LWW by `updated_at`,
@@ -1766,7 +1782,7 @@ and `/brain`, with the `friend` scope.
   view pages action approvals and held messages through the existing owner-only
   list APIs (`offset`), links every waiting board, and includes every pending
   owner check. Approval privacy filtering precedes pagination and counting. Agent routes have
-  Work, Results, Access & rules and Setup, with separate routes for schedules,
+  Work, Results, Messages, Memory, Access & rules and Setup, with separate routes for schedules,
   messages, runs, recipes/tools, global rules and adding an
   agent. Connected apps now live at `#/integrations/apps` (the Agents link
   and former route still lead there). Access & rules uses five closed

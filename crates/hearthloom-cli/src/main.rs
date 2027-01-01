@@ -3,6 +3,7 @@
 //! and pretty-printing.
 
 mod accounts;
+mod agent_memory;
 mod bench;
 mod calendar;
 mod channels;
@@ -1112,6 +1113,25 @@ enum AgentsCmd {
         agent: String,
         #[command(flatten)]
         change: messages::Comms,
+    },
+    /// Tell an agent something to remember, in your own words: how you like
+    /// things done, or what it should know. It follows it from its next job
+    /// on, and the newer of two that disagree counts. It never changes what
+    /// the agent may read or do. Needs the vault unlocked.
+    Tell {
+        agent: String,
+        /// What it should remember, in quotes.
+        words: String,
+        /// The one these words take the place of (gd_…).
+        #[arg(long)]
+        instead_of: Option<String>,
+    },
+    /// What you told an agent, newest first, and what you took back. Needs
+    /// the vault unlocked.
+    Memory {
+        agent: String,
+        #[command(flatten)]
+        change: agent_memory::Change,
     },
     /// What each agent is for: role, strengths, a monthly budget, the
     /// commands that count as reading (Claude Code), and whether Ask may
@@ -3046,6 +3066,23 @@ async fn main() -> Result<()> {
         } => {
             let client = Client::with_url(home, url.clone())?;
             messages::comms(&client, &agent, &change, as_json).await?;
+        }
+        Cmd::Agents {
+            command:
+                AgentsCmd::Tell {
+                    agent,
+                    words,
+                    instead_of,
+                },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            agent_memory::tell(&client, &agent, &words, instead_of.as_deref(), as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Memory { agent, change },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            agent_memory::memory(&client, &agent, &change, as_json).await?;
         }
         Cmd::Agents {
             command:

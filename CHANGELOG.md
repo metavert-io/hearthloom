@@ -6,6 +6,23 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+### Added
+- **Tell an agent something once, and it remembers.** Each agent's page has a
+  Memory tab: say how you like things done, or what it should know, and it
+  follows that from its next job on. If two things disagree, the newer one
+  counts. You can change or remove each one, and undo a removal. It never
+  changes what the agent may read or do, and only you can add to it. A job's
+  result says how much of it the agent had. What the agent is for, as set on its
+  Setup tab, now reaches its jobs too. From the shell:
+  `hearthloom agents tell` and `hearthloom agents memory`. Schema v91:
+  `agent_guidance`, `agent_tasks.told`.
+
+### Changed
+- The note on style under "How it communicates" shows only where you wrote one,
+  as an earlier note. New ones go in Memory.
+
 ## 0.5.115 — 2027-01-01
 
 ### Fixed

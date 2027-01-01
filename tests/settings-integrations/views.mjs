@@ -135,11 +135,11 @@ const entry = {agent:{id:"ag_demo",name:"Research assistant",harness:"claude_cod
   overrides:{modes:{web:"auto"}},envelope:{workdir:"/work/research",envelope:{network:"open",sandbox:false},enforcement:{sandbox:false,notes:[]}}};
 const body={innerHTML:"",querySelectorAll:()=>[],querySelector:()=>null};
 const target={querySelector:()=>body,classList:{add(){}},innerHTML:""};
-const deps={...supervision,...config,...access,seesSection:()=>"",wireSees(){},connectionsSection:()=>"",wireConnections(){},wireLog(){},wireComms(){},CSS:{escape:(s)=>s}};
+const deps={...supervision,...config,...access,seesSection:()=>"",wireSees(){},connectionsSection:()=>"",wireConnections(){},wireLog(){},wireComms(){},memorySection:()=>"",toldLine:()=>"",wireMemory(){},CSS:{escape:(s)=>s}};
 const agent = new Function(...Object.keys(deps),"target",`${source("agents.js")}\nreturn {agentCard,rules,paint,state:(d)=>{data=d;view=target;routePath="ag_demo/access";ui.openAgent="ag_demo";}};`)(...Object.values(deps),target);
 agent.state({policy,classes:Object.keys(policy.modes),presets:[],catalog:[],agents:[entry],elsewhere:[],errors:[],roster:{agents:[{id:"ag_demo",name:entry.agent.name}]},node:{name:"Demo"},run_secrets:[],boards:[],messages:[]});
 const agentHTML=agent.agentCard(entry);
-const accessCounts=visible(`<h1>Agents</h1><a>All agents</a><a>Decisions</a><nav><a>Overview</a><a>Results</a><a>Messages</a><a>Access & rules</a><a>Setup</a></nav>${agentHTML}`);
+const accessCounts=visible(`<h1>Agents</h1><a>All agents</a><a>Decisions</a><nav><a>Overview</a><a>Results</a><a>Messages</a><a>Memory</a><a>Access & rules</a><a>Setup</a></nav>${agentHTML}`);
 assert.ok(accessCounts.words<=250,JSON.stringify(accessCounts));assert.ok(accessCounts.controls<=20,JSON.stringify(accessCounts));
 for(const key of ["record","sees","talk","runtime","actions"]) assert.match(agentHTML,new RegExp(`data-group="${key}"`));
 assert.match(agentHTML,/all-agent rules/);assert.match(agentHTML,/Unrestricted network/);assert.match(agentHTML,/sandbox not enforced/);

@@ -482,10 +482,14 @@ has the details.
   on the Desk. An order can also be kept as a **procedure**: a script from
   the agent's git repository that runs on schedule with no model call,
   always the exact commit you approved.
+- **What you tell them.** On an agent's Memory tab, say once how you like
+  things done or what it should know, and it follows that in every job from
+  then on. Only you can add to it, and it never changes what the agent may
+  read or do.
 - **What they tell you.** Agents → Messages says when a run finished,
   didn't finish or needs you, with the start of its report. On each agent's
-  page you choose how it communicates: how much detail, which moments, and
-  what to always include. They can also reach you in your own Slack, through
+  page you choose how it communicates: how much detail and which moments.
+  They can also reach you in your own Slack, through
   an app you make yourself, and you can ask questions there:
   `docs/messaging.md`.
 - **Messages and boards.** Agents never talk to each other directly. Each

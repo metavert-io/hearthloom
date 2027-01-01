@@ -4756,6 +4756,7 @@ async function askVaultChanged() {
    the task ends (or the conversation is left). — */
 async function askShowTask(card) {
   const ag = await import("/assets/agents.js");
+  const { toldLine } = await import("/assets/agent-memory.js");
   const node = askAppend(`<div class="ask-a agent-card"></div>`);
   let timer = null;
   const paint = (c) => {
@@ -4784,6 +4785,7 @@ async function askShowTask(card) {
         <a class="btn" href="#/agents">set up an agent</a></div>` : ""}
       ${t.result ? `<div class="md agent-result">${md(t.result)}</div>` : ""}
       ${t.status === "failed" && t.error ? `<p class="meta">✗ ${esc(t.error)}</p>` : ""}
+      ${toldLine(t.told)}
       ${live && c.agent ? `<div class="tend-actions"><button class="btn btn-quiet agent-card-stop">stop</button></div>` : ""}`;
     ag.wireApprovals(node, apiPost, refresh);
     const stop = node.querySelector(".agent-card-stop");

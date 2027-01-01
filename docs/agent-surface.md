@@ -131,7 +131,7 @@ see whether it was sent. The agent's policy for adding to Hearthloom must
 not be `never`; an agent may do it 5 times in a run and 20 times in 24 hours.
 
 The owner can say how an agent communicates: how much detail, which moments
-they want, and a note on style and what to always include. A run's brief then
+they want, and a note on style if they wrote one before Memory. A run's brief then
 ends with `<your_report>`, about how to write the final answer. It gives no
 access, allows no action, and names no one to send anything to.
 
@@ -145,6 +145,25 @@ job's report now, its own jobs included. Messages are kept 30 days.
 The shell has the same list (`hearthloom task`, docs/cli.md), and so does
 HTTP: `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`,
 `/take-back`, `/dismiss` (a task an agent made), `/complete`, `/uncomplete`.
+
+### What the owner told an agent
+
+The owner can tell an agent how they like things done and what it should
+know. A run's brief then has `<from_the_owner>` in it: what the agent is for,
+and what it was told, newest first, each with its day. Where two disagree, the
+newer holds, and it holds over an earlier note in `<your_report>`. It gives no
+access, allows no action and approves nothing. A fetch task and a procedure
+get none of it. An agent can't write it, and no tool reads or changes it:
+what an agent learned belongs in its report.
+
+HTTP, owner only, vault open: `GET /v1/agents/guidance?id=<agent>`,
+`POST /v1/agents/guidance` (`{id, words, replaces?}`, `replaces` being the
+`gd_…` id these words take the place of), and
+`POST /v1/agents/guidance/remove` and `/restore` (`{id: "gd_…"}`). Each
+answers with everything the agent goes by now (`told`), what was taken back
+(`removed`) and the limits (`most`). `host_keeps_it: false` means that the
+node the agent lives on is too old to follow it yet. A run's `told`
+(`{n, newest}`) says how much it had in front of it, never the words.
 
 ## CAN / MAY / WILL-ENFORCE
 

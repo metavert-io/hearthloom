@@ -120,7 +120,16 @@ function commsLine(comms) {
   return `${DETAIL[comms.detail]} detail · ${on.join(", ") || "only its own notes"}${comms.note ? " · your note" : ""}`;
 }
 
-/// HOW AN AGENT COMMUNICATES: its owner's three choices.
+/// The note on style from before Memory: shown only while it has words, and gone once saved empty.
+function noteRow(comms, id) {
+  const memory = `<a href="#/agents/${encodeURIComponent(id)}/memory">Memory</a>`;
+  if (!comms.note) return `<p class="meta comms-note">How should it write? Tell it in ${memory}.</p>`;
+  return `<div class="comms-row comms-note"><label><span>An earlier note</span>
+      <textarea class="comms-text" rows="3" maxlength="${Number(comms.choices.note_chars)}">${esc(comms.note)}</textarea></label>
+      <p class="meta">To tell it more, use ${memory}.</p></div>`;
+}
+
+/// HOW AN AGENT COMMUNICATES: its owner's choices.
 export function commsSection(comms, id) {
   if (!comms) return "";
   const c = comms.choices;
@@ -130,8 +139,7 @@ export function commsSection(comms, id) {
       `<option value="${esc(d)}" ${d === comms.detail ? "selected" : ""}>${esc(DETAIL[d] || d)}</option>`).join("")}</select></label>
     <fieldset class="comms-row"><legend>Tell me when it</legend>${c.moments.map((m) =>
       `<label><input type="checkbox" class="comms-moment" value="${esc(m.id)}" ${comms.moments.includes(m.id) ? "checked" : ""}> ${esc(m.label.toLowerCase())}</label>`).join("")}</fieldset>
-    <label class="comms-row comms-note"><span>Style, and what to always include</span>
-      <textarea class="comms-text" rows="3" maxlength="${Number(c.note_chars)}" placeholder="Plain words. Always say what it cost.">${esc(comms.note)}</textarea></label>
+    ${noteRow(comms, id)}
     <button class="btn comms-save">Save</button>
     <p class="meta">It shapes how reports are written, never what the agent may do.</p>
     <p class="meta comms-said" role="status" hidden></p></details>`;
@@ -143,15 +151,17 @@ export function wireComms(body, { apiPost }) {
     const said = el.querySelector(".comms-said");
     button.onclick = async () => {
       button.disabled = true;
+      const note = el.querySelector(".comms-text");
       try {
         const saved = await apiPost("/v1/agents/comms", { id: el.dataset.commsOf, comms: {
           detail: el.querySelector(".comms-detail").value,
           moments: [...el.querySelectorAll(".comms-moment:checked")].map((b) => b.value),
-          note: el.querySelector(".comms-text").value,
+          ...(note ? { note: note.value } : {}),
         } });
         said.textContent = "Saved. It follows this from its next run.";
         said.hidden = false;
         el.querySelector(".comms-sum").textContent = commsLine(saved.comms);
+        if (!saved.comms.note) el.querySelector(".comms-note").outerHTML = noteRow(saved.comms, el.dataset.commsOf);
       } catch (err) { said.textContent = err.message; said.hidden = false; }
       button.disabled = false;
     };

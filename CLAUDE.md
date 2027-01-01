@@ -110,7 +110,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v90**: v90 the owner asks in a messaging channel
+  **currently v91**: v91 what the owner told an agent (`agent_guidance`, on
+  the operational mirror; `agent_tasks.told`, JSON `{n, newest}`, how much of
+  it a run had) — see WHAT THE OWNER TOLD AN AGENT, v90 the owner asks in a messaging channel
   (`channels.ask_since` + `sees`, `channel_asks`) — see MESSAGING CHANNELS, v89 messaging channels (`channels`, `channel_outbox`)
   — see MESSAGING CHANNELS, v88 what agents tell the owner (`agent_log`) and how each
   communicates (`governance.comms` + `comms_at`, its own LWW) — see WHAT
@@ -731,7 +733,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
   [--settles]`, `board [list|show [--before]|new --compartment|add [--section]|decide
   <entry> approve|refuse|posted|dismissed|trim [--before]]` (v79, cli
   coordinate.rs — the owner's side of coordination through the HTTP API;
-  `--json` everywhere), `agents roster [--json]`, `agents recipes list|new|draft|run` and
+  `--json` everywhere), `agents roster [--json]`, `agents tell <agent> "…"
+  [--instead-of gd_…]|memory <agent> [--remove|--restore gd_…]` (v91, cli
+  agent_memory.rs — owner + vault open, reading too), `agents recipes list|new|draft|run` and
   `agents checks [answer]` (0.5.102, cli recipes.rs — a run as an order
   needs the vault open), `agents tools [list|add|remove|grant|revoke]`
   and `agents skills grant|revoke` (0.5.102, cli tools.rs — reads owner,
@@ -852,7 +856,7 @@ or overdue (`#today` assigns a date); undated tasks follow due work.
 Agents opens with decisions and one roster. `#/agents/decisions` pages through
 action approvals and held messages; the existing owner-only list APIs accept
 an offset. Approval privacy filtering precedes the page limit and count. Its `#/agents/<id>` routes have
-Work, Results, Access & rules and Setup; separate named routes hold schedules,
+Work, Results, Messages, Memory, Access & rules and Setup; separate named routes hold schedules,
 messages, runs, recipes/tools, connected apps, global rules and adding agents.
 `supervision.js` renders bounded summaries without deciding or marking them
 seen. `dialogs.js` contains dialog focus and returns it on close.
@@ -1041,6 +1045,36 @@ mode `add` with an agent's key; ids start `ao_`:
   approvals waiting on the task in the same transaction.
 - THE OWNER'S TASK AND THE END are one transaction (`agent_todo_take`), and
   an agent's words are never read for #tags.
+
+WHAT THE OWNER TOLD AN AGENT (v91; core `store/guidance.rs` the table
+`agent_guidance`, daemon `agents/memory.rs`, `assets/agent-memory.js`; "guidance"
+in code, "Memory" on the page): how it is to work and what it is to know, in
+front of every run.
+- ONLY THE OWNER'S OWN WORDS. Nothing an agent, app, document or other person
+  wrote gets in, which is why the section needs no labels and no flow check.
+  An agent's own notes, if they ever come, get a table of their own.
+- IT GRANTS NOTHING, and says so: nothing that decides access, approval or a
+  recipient may read it.
+- READ AS EACH RUN STARTS (`with_memory`, before `with_comms`), never stored
+  with the job: what was said while a job waited counts, what was taken back
+  doesn't. The job keeps HOW MUCH it had (`agent_tasks.told`), never the words.
+  None for a fetch run (it has the web) or a procedure (no model).
+- THE OWNER WITH THE VAULT OPEN for all of it, reading too: on a node without a
+  login a program on this computer passes for the owner, and an agent's shell
+  could give itself lasting orders.
+- REMOVAL IS A STATE with a later stamp, never a DELETE; a changed one is a new
+  row (`replaces`). Rows go only with the agent (`forget_all`).
+- THE NEWER HOLDS, by `created_at`, when it was said. Limits are counted in the
+  insert's transaction.
+- An older host gets it all once updated (role flag `GUIDANCE_ROLE`); until
+  then it is kept and the page says so. Connected apps never run here, so they
+  have none.
+- THE PAGE keeps what is typed in memory only, across repaints and failed
+  saves, and drops it with the lock. The server sends the words as they were
+  typed (Edit needs them so), and the page marks what can't be seen: its
+  `UNSEEN` is the set of core `unseen.rs`; change both.
+- `governance.comms.note` is the older box for the same wish: shown only while
+  it has words. Don't give it new uses.
 
 WHAT AGENTS TELL THE OWNER (v88; core `store/agent_log.rs` the table
 `agent_log`, daemon `agents/agent_log.rs`, `assets/messages.js`): one line per

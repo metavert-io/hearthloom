@@ -2508,9 +2508,30 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .comms-row legend { float: left; padding: 0; }
 .comms-row label { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; }
 .comms-note { display: block; }
-.comms-note textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 6px; font: 400 16px/1.4 var(--font-body); }
+.comms-note label { display: block; }
+.comms-note textarea, .memory-box { display: block; width: 100%; box-sizing: border-box; margin-top: 6px; font: 400 16px/1.4 var(--font-body); }
+.comms-note .meta { margin: 6px 0 0; }
 .log-line .log-went { margin-top: 6px; }
 .log-went.is-failed { color: var(--bad); }
+
+/* what you told an agent (agent-memory.js) */
+.agent-memory { max-width: 72ch; overflow-wrap: anywhere; }
+.memory-tell { display: block; color: var(--ink); scroll-margin-top: 80px; }
+/* as tall as its words where the browser can, so a change is made with all of them in sight */
+.memory-box { field-sizing: content; min-height: 88px; max-height: 45vh; }
+.memory-save { display: flex; flex-wrap: wrap; gap: var(--s2); margin: var(--s2) 0; }
+.memory-save .btn { min-height: 44px; }
+.agent-memory p { margin: 6px 0; }
+.memory-said:empty { display: none; }
+.memory-said.is-failed, .memory-left.is-failed { color: var(--bad); }
+.agent-memory h3 { margin: var(--s4) 0 var(--s2); }
+.agent-memory .linkish { min-height: 44px; padding: 0 8px; color: var(--accent); }
+.memory-row { padding: var(--s2) 0 0; border-top: 1px solid var(--line); }
+.memory-row[hidden], .memory-save .btn[hidden] { display: none; }
+.agent-memory .memory-words { color: var(--ink); line-height: 1.5; white-space: pre-wrap; }
+.memory-words mark.unseen { background: var(--chart-3, #d9a441); color: #000; border-radius: 2px; padding: 0 1px; }
+.memory-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; min-height: 44px; }
+.told-line { margin: 6px 0 0; }
 
 /* messaging channels (channels.js) */
 #int-channels { scroll-margin-top: 96px; }
