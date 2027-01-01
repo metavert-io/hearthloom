@@ -695,7 +695,13 @@ impl Store {
                                 )
                                 .optional()?;
                             if let Some(mine) = mine {
-                                if canonical(obj) <= canonical(&mine) {
+                                // a field added lately that one copy lacks
+                                // was never known where it was made: the
+                                // copy that has it stays, on every node
+                                let has = |row: &serde_json::Map<String, serde_json::Value>| {
+                                    row.values().filter(|v| !v.is_null()).count()
+                                };
+                                if (has(obj), canonical(obj)) <= (has(&mine), canonical(&mine)) {
                                     continue;
                                 }
                             }
@@ -1673,6 +1679,53 @@ mod tests {
         let mut export = a.export_operational(&a_home).unwrap();
         export["intents"][0]["from_a_newer_build"] = serde_json::json!("x");
         assert_eq!(b.apply_operational(&b_home, &export).unwrap(), 1);
+    }
+
+    /// A node that held a task before it knew `handoff` sends it as unset
+    /// once it is upgraded, under the same stamp: that takes nothing back.
+    #[test]
+    fn test_a_field_one_copy_never_knew_isnt_lost_to_a_tie() {
+        let (a, a_home, _ta) = seeded();
+        let (b, b_home, _tb) = seeded();
+        let (owner, what) = (Actor::new("human:t"), "count the boats");
+        let id = a
+            .add_task(
+                &owner,
+                "plain",
+                what,
+                None,
+                None,
+                "one-time",
+                "work",
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let handed = r#"{"to":"ag_1"}"#;
+        a.lock()
+            .execute(
+                "UPDATE tasks SET handoff = ?2 WHERE id = ?1",
+                rusqlite::params![id, handed],
+            )
+            .unwrap();
+        let whole = a.export_operational(&a_home).unwrap();
+        let mut old = whole.clone();
+        old["tasks"][0]["handoff"] = serde_json::Value::Null;
+        let held = |s: &Store| -> Option<String> {
+            s.lock()
+                .query_row("SELECT handoff FROM tasks WHERE id = ?1", [&id], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        a.apply_operational(&a_home, &old).unwrap();
+        assert_eq!(held(&a).as_deref(), Some(handed));
+        // and the other takes the copy that has it
+        b.apply_operational(&b_home, &old).unwrap();
+        assert_eq!(held(&b), None);
+        b.apply_operational(&b_home, &whole).unwrap();
+        assert_eq!(held(&b).as_deref(), Some(handed));
     }
 
     #[test]
