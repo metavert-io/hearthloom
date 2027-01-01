@@ -3655,7 +3655,7 @@ async function refreshVault() {
     const status = await api("/v1/vault");
     const flipped = vaultLocked !== status.locked;
     paintVault(status);
-    if (flipped && /^#\/(desk|agents)(?:[\/#]|$)/.test(location.hash || "#/desk")) {
+    if (flipped && /^#\/(desk|agents|ask)(?:[\/#]|$)/.test(location.hash || "#/desk")) {
       bodyCache.clear();
       refreshChips();
       route();
