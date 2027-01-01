@@ -59,6 +59,8 @@ hearthloom channels set slack --agents ag_1a2b3c,ag_4d5e6f
 hearthloom channels set slack --quiet 22:00-07:00 --tz Europe/Paris
 hearthloom channels places slack                    # private channels with the bot in them
 hearthloom channels set slack --place dm --agent-place ag_1a2b3c=C0123
+hearthloom channels answer slack on                  # answer what you ask the bot there (and off)
+hearthloom channels answer slack --on notes --off agents
 hearthloom channels test slack
 hearthloom channels pause slack                     # and resume, unpair, disconnect
 ```
