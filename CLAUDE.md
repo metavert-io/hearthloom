@@ -2688,7 +2688,10 @@ the design log 2026-07-14.
   `other`) — never by its tool's name; the answer is the agent's own `allow_once`
   or `reject_once` option (`option_for` — never an `*_always`, which would
   let later calls skip Hearthloom; a reject falls back to `reject_always`,
-  an allow to nothing: cancelled). Its depth is `partial` (it reads and
+  an allow to nothing: cancelled). The model can ask for a command OUTSIDE
+  `--sandbox` by an argument the request's title doesn't show
+  (`BypassSandbox`): `Profile::refused_args` refuses it before any policy
+  (0.5.114). Its depth is `partial` (it reads and
   runs its own hooks unasked): tainted from the start (`taint_if_unseen`)
   and judged at dispatch on everything it can do (`dispatch_classes`). It has
   NO ENVELOPE, so it doesn't go through `run_plan` (the envelope's planner):

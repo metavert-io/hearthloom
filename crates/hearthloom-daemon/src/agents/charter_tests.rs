@@ -638,6 +638,47 @@ async fn test_a_write_lands_where_its_card_said() {
     }
 }
 
+/// What a write tool is told about a file that isn't what it seems: one in
+/// the home folder by `~`, one with another name elsewhere, and one outside
+/// named among many inside.
+#[tokio::test]
+async fn test_a_write_tools_files_are_what_they_seem() {
+    let (state, tmp) = state();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let away = elsewhere.path().canonicalize().unwrap();
+    let hand = new_agent(&state, "Hand", "claude_code", json!({"workdir": work}));
+    let task = running_task(&state, &hand);
+    let judged = |input: Value| envelope::judge(&state, &task, "Write", &input);
+
+    for named in ["~/.zshrc", " ~/.zshrc", "~"] {
+        let of_home = judged(json!({"file_path": named}));
+        assert_ne!(of_home.classes, ["files"], "{named}: {of_home:?}");
+    }
+
+    std::fs::write(away.join("kept"), "a").unwrap();
+    std::fs::hard_link(away.join("kept"), work.join("linked")).unwrap();
+    std::fs::write(work.join("plain"), "a").unwrap();
+    let linked = judged(json!({"file_path": "linked"}));
+    assert_eq!(linked.classes, ["other", "files"]);
+    assert!(linked.why.unwrap().contains("another name"));
+    assert_eq!(judged(json!({"file_path": "plain"})).classes, ["files"]);
+
+    let target = away.join("target");
+    let mut many = json!({"file_path": target.display().to_string()});
+    for i in 0..12 {
+        many[format!("a{i}_path")] = json!("plain");
+    }
+    let why = judged(many.clone()).why.unwrap();
+    assert!(why.contains(&target.display().to_string()), "{why}");
+    assert!(!why.contains("plain"), "{why}");
+    for i in 12..30 {
+        many[format!("a{i}_path")] = json!("plain");
+    }
+    assert!(judged(many).refuse.is_some());
+}
+
 /// The bridge hands Claude Code the envelope: the settings file (the
 /// sandbox, its paths and hosts, never auto-allowing, no way out of the
 /// sandbox, WebFetch denied with the network shut) and an environment of

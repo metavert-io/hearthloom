@@ -36,8 +36,9 @@
 //!   entries (`refused_entries`, looked for without following a link, in a
 //!   child process), decide kinds whose approval runs OUTSIDE the harness's
 //!   own sandbox as `other` with a note on the card (`unsandboxed_kinds`),
-//!   and refuse some calls before any policy (`refused_tools`) — all in
-//!   `judge`, which `envelope::judge` asks first.
+//!   and refuse some calls before any policy (`refused_tools`, and
+//!   `refused_args`: an argument that takes a command out of the harness's
+//!   sandbox) — all in `judge`, which `envelope::judge` asks first.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -70,6 +71,10 @@ pub struct Profile {
     /// Tool names (the part after the kind, compared without case or
     /// punctuation) refused before any policy, whatever kind they come with.
     pub refused_tools: &'static [&'static str],
+    /// Arguments (compared without case or punctuation, wherever they are in
+    /// the call's input) that take a call out of the harness's sandbox: a
+    /// call that sets one is refused before any policy.
+    pub refused_args: &'static [&'static str],
     /// It gives a diff for every file it changes, before it asks: an edit
     /// it asks about without one is refused (`decided_as`).
     pub gives_every_diff: bool,
@@ -99,6 +104,8 @@ pub const ANTIGRAVITY: Profile = Profile {
     unsandboxed_kinds: &[],
     unsandboxed_note: "",
     refused_tools: &[],
+    // the model's own switch on a command (`run_command`)
+    refused_args: &["BypassSandbox"],
     gives_every_diff: false,
     forbidden_env: &[],
 };
@@ -199,6 +206,17 @@ pub fn judge(
     if said.as_ref().is_some_and(|j| j.refuse.is_some()) {
         return said;
     }
+    if sets_one(input, profile.refused_args, 0) {
+        return Some(super::envelope::Judgement {
+            classes: vec!["other"],
+            why: None,
+            refuse: Some(format!(
+                "{} asked to run this outside its sandbox, which Hearthloom never allows",
+                profile.label
+            )),
+            lands: Vec::new(),
+        });
+    }
     let Some(files) = input.get(FILES) else {
         return said;
     };
@@ -279,15 +297,38 @@ pub fn started_in(task_id: &str, folder: &std::path::Path) -> RunFolder {
     RunFolder(task_id.to_string())
 }
 
+/// A name without its case and punctuation.
+fn squash(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Whether a call's input sets one of `names` to anything but false or null,
+/// at any depth; one nested too deep to read counts as setting it. A card's
+/// field carries the argument's name after a word of ours (`files_card`), so
+/// a name is matched by its end.
+fn sets_one(input: &Value, names: &[&str], depth: usize) -> bool {
+    if names.is_empty() {
+        return false;
+    }
+    match input {
+        Value::Object(_) | Value::Array(_) if depth > ARGS_DEPTH => true,
+        Value::Object(fields) => fields.iter().any(|(key, value)| {
+            let key = squash(key);
+            let off = matches!(value, Value::Null | Value::Bool(false));
+            (!off && names.iter().any(|n| key.ends_with(&squash(n))))
+                || sets_one(value, names, depth + 1)
+        }),
+        Value::Array(items) => items.iter().any(|i| sets_one(i, names, depth + 1)),
+        _ => false,
+    }
+}
+
 /// `judge` for a known profile: the call's kind and tool name as decided
 /// (`decided_as`).
 pub fn judge_with(profile: &Profile, kind: &str, name: &str) -> Option<super::envelope::Judgement> {
-    let squash = |s: &str| {
-        s.chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .map(|c| c.to_ascii_lowercase())
-            .collect::<String>()
-    };
     // the name is the agent's (often a free-text title): any name that
     // carries a refused tool's name counts
     if profile

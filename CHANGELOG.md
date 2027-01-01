@@ -15,7 +15,10 @@ pin release tags, never a branch.
 ### Security
 - A Claude Code agent's edit is checked again after you approve it, as the other
   agents' are: one a link has led anywhere else meanwhile is refused. The card
-  says where a file outside its folder really is.
+  says where a file outside its folder really is, including one written with
+  `~` or reached through a second name for the same file.
+- An Antigravity agent's command that asks to run outside its sandbox is
+  refused, whatever your rules say.
 
 ## 0.5.113 — 2027-01-01
 

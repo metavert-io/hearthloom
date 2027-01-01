@@ -78,6 +78,7 @@ fn profile_running(program: &'static str, mode: &'static [&'static str]) -> acp:
         unsandboxed_kinds: &[],
         unsandboxed_note: "",
         refused_tools: &[],
+        refused_args: &[],
         gives_every_diff: false,
         forbidden_env: &[],
     }
@@ -192,6 +193,43 @@ fn test_a_calls_kind_decides_its_class_and_always_is_never_chosen() {
         acp::option_for(&json!([{"optionId": "r", "kind": "reject_always"}]), false),
         Some("r".into())
     );
+}
+
+/// A command that asks to leave Antigravity's sandbox is refused whatever the
+/// policy says, wherever the switch is; one that says it stays is decided as
+/// any other.
+#[test]
+fn test_a_command_never_leaves_antigravitys_sandbox() {
+    let (state, tmp) = fresh();
+    let agent = agent_with(&state, tmp.path(), &tmp.path().join("agy"));
+    everything_auto(&state, &agent);
+    let task = running_task(&state, &agent);
+    acp::judged_by_for_test(&task.id, &acp::ANTIGRAVITY);
+    let refused = |call: serde_json::Value| {
+        let (tool, input) = acp::decided_as(&call, false);
+        acp::judge(&state, &task, &tool, &input).and_then(|j| j.refuse)
+    };
+    let run = |args: serde_json::Value| json!({"name": "run_command", "args": args});
+    for args in [
+        json!({"BypassSandbox": true, "CommandLine": "ls"}),
+        json!({"bypass_sandbox": "yes", "CommandLine": "ls"}),
+        json!({"CommandLine": "ls", "options": [{"BypassSandbox": 1}]}),
+    ] {
+        let why = refused(run(args.clone())).unwrap_or_else(|| panic!("let through: {args}"));
+        assert!(why.contains("outside its sandbox"), "{why}");
+    }
+    // one that gives its files too carries the switch in the card's fields
+    assert!(refused(json!({"kind": "edit", "name": "run_command",
+        "locations": [{"path": tmp.path().join("work/a").display().to_string()}],
+        "args": {"BypassSandbox": true, "CommandLine": "ls"}}))
+    .is_some_and(|why| why.contains("outside its sandbox")));
+    for args in [
+        json!({"CommandLine": "echo BypassSandbox"}),
+        json!({"BypassSandbox": false, "CommandLine": "ls"}),
+        json!({"BypassSandbox": null, "CommandLine": "ls"}),
+    ] {
+        assert_eq!(refused(run(args)), None);
+    }
 }
 
 /// A call that changes files says which, wherever the agent put the path,
@@ -586,6 +624,7 @@ static HELD: acp::Profile = acp::Profile {
     unsandboxed_kinds: &["execute"],
     unsandboxed_note: "approving this runs the command outside its sandbox",
     refused_tools: &["request_permissions"],
+    refused_args: &[],
     gives_every_diff: true,
     forbidden_env: &["OPENAI_API_KEY"],
 };

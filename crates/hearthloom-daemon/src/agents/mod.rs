@@ -2469,17 +2469,9 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
     }
     // judged by the agent's ENVELOPE (envelope.rs): a Bash call by what it
     // could cross, decided under the strictest of its classes
-    // (an edit that names its files off the runtime: there can be many, each
-    // looked up in a child process)
-    let apart = tool.starts_with("acp:") || tool == envelope::FILE_CHANGE;
-    let look = || async {
-        if apart {
-            judge_apart(state, &task, tool, input).await
-        } else {
-            Some(envelope::judge(state, &task, tool, input))
-        }
-    };
-    let Some(judgement) = look().await else {
+    // (off the runtime: the files a call names, and the folder's settings,
+    // are each looked up in a child process)
+    let Some(judgement) = judge_apart(state, &task, tool, input).await else {
         return (false, "the action could not be checked".into());
     };
     let (allowed, reason) = decide_judged(state, &task, tool, input, judgement.clone()).await;
@@ -2490,7 +2482,7 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
     // minutes, and a link changed meanwhile would lead the edit somewhere
     // the card never said. Judged once more; anything but the very same is
     // refused.
-    if look().await.as_ref() == Some(&judgement) {
+    if judge_apart(state, &task, tool, input).await.as_ref() == Some(&judgement) {
         return (true, reason);
     }
     let why = "where a file it changes leads, or what it may change, was different once it was \
@@ -2516,9 +2508,15 @@ async fn judge_apart(
 ) -> Option<envelope::Judgement> {
     let (state, task) = (state.clone(), task.clone());
     let (tool, input) = (tool.to_string(), input.clone());
-    tokio::task::spawn_blocking(move || envelope::judge(&state, &task, &tool, &input))
-        .await
-        .ok()
+    #[cfg(test)]
+    let pretend = envelope::pretended();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        pretend();
+        envelope::judge(&state, &task, &tool, &input)
+    })
+    .await
+    .ok()
 }
 
 /// A one-line title for an action (notifications, lists). The card shows

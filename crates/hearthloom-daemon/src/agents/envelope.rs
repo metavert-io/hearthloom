@@ -1160,16 +1160,28 @@ pub fn fetch_reads(settings: &mut Value, data_home: &Path, scratch: &Path) {
 /// EVERY PATH A TOOL CALL NAMES: its `path` and every `…_path` field
 /// (`file_path`, `notebook_path`…), whichever of them the tool acts on — a
 /// call can carry an in-bounds decoy beside the path it writes. None for
-/// one that isn't text (where it lands can't be told).
-fn named_paths(input: &Value) -> Vec<Option<&str>> {
+/// one that isn't text (where it lands can't be told). `~` is the home
+/// folder, as it is to the tool that gets the path: taken as a name, it
+/// would be a folder inside the working one.
+fn named_paths(input: &Value) -> Vec<Option<String>> {
     input
         .as_object()
         .into_iter()
         .flatten()
         .filter(|(key, v)| (*key == "path" || key.ends_with("_path")) && !v.is_null())
-        .map(|(_, v)| v.as_str())
+        .map(|(_, v)| {
+            let p = v.as_str()?;
+            Some(if p.trim_start().starts_with('~') {
+                super::expand_home(p).to_str()?.to_string()
+            } else {
+                p.to_string()
+            })
+        })
         .collect()
 }
+
+/// The most paths one call to a write tool may name (its own take one).
+const PATHS_NAMED: usize = 20;
 
 /// Why a fetch task's tool call reaches outside its scratch folder, or
 /// None. Every path a call names (`named_paths`: `file_path`,
@@ -1183,7 +1195,7 @@ fn fetch_reaches_out(tool: &str, input: &Value, base: &Path, scratch: &Path) -> 
     let outside = "a fetch task reads and writes only in its own scratch folder";
     for path in named_paths(input) {
         match path {
-            Some(p) if inside(p, base, scratch) => {}
+            Some(p) if inside(&p, base, scratch) => {}
             _ => return Some(outside.to_string()),
         }
     }
@@ -1426,6 +1438,22 @@ printf '%s' "$at""#;
 thread_local! {
     static WALK_FOR_TEST: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Tests: what this thread pretends, to be taken up by the one a judgement
+/// is made on (`judge_apart`).
+#[cfg(test)]
+pub(crate) fn pretended() -> impl FnOnce() + Send {
+    let (walk, support, settings) = (
+        WALK_FOR_TEST.with(|s| s.get()),
+        SUPPORT_FOR_TEST.with(|s| s.get()),
+        SETTINGS_READ_FOR_TEST.with(|s| s.get()),
+    );
+    move || {
+        walk_for_test(walk);
+        pretend_sandbox_for_test(support);
+        settings_read_for_test(settings);
+    }
 }
 
 /// Tests: run this script for the walk instead (None: the real one). Per
@@ -1935,12 +1963,20 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
         // EVERY PATH THE CALL NAMES is judged, whichever field the tool
         // writes to (`named_paths`): one in bounds never hides another
         let paths = named_paths(input);
+        if paths.len() > PATHS_NAMED {
+            return Judgement {
+                classes: vec!["files"],
+                why: None,
+                refuse: Some("it names too many files at once to check".to_string()),
+                lands: Vec::new(),
+            };
+        }
         // a relative path is the process's own folder's
         let base_dir = run.as_ref().map(|r| r.cwd.clone()).or_else(|| cwd.clone());
         // where each lands, walked once, in a child process (`written_at`)
         let landed: Vec<Option<PathBuf>> = paths
             .iter()
-            .map(|p| p.and_then(|p| written_at(p, base_dir.as_deref())))
+            .map(|p| written_at(p.as_deref()?, base_dir.as_deref()))
             .collect();
         // ANOTHER RUN'S FOLDER IS NEVER WRITTEN, whatever the policy: a
         // procedure runs its approved commit's files from its run folder, so
@@ -2003,15 +2039,17 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                 .chain(env.write_paths.iter().map(|p| super::expand_home(p)))
                 .collect()
         };
+        let roots: Vec<Option<PathBuf>> = roots.iter().map(|r| root_at(r)).collect();
+        let held = |p: &Option<String>, at: &Option<PathBuf>| match p {
+            Some(p) => roots
+                .iter()
+                .any(|root| lands_inside(at.as_deref(), p, root.as_deref())),
+            None => false,
+        };
         // every path it names inside (none named: it can't be told)
         let within = base_dir.is_some()
             && !paths.is_empty()
-            && paths.iter().zip(&landed).all(|(p, at)| match (p, at) {
-                (Some(p), Some(_)) => roots
-                    .iter()
-                    .any(|root| lands_inside(at.as_deref(), p, root_at(root).as_deref())),
-                _ => false,
-            });
+            && paths.iter().zip(&landed).all(|(p, at)| held(p, at));
         if !within {
             if fetch {
                 return Judgement {
@@ -2022,11 +2060,13 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                 };
             }
             // by its name alone, a file reached through a link would look
-            // like one inside
+            // like one inside. Only those outside: others named beside them
+            // could fill the card
             let files: Vec<(PathBuf, PathBuf)> = paths
                 .iter()
                 .zip(&landed)
-                .filter_map(|(p, at)| Some((base_dir.as_ref()?.join((*p)?), at.clone()?)))
+                .filter(|(p, at)| !held(p, at))
+                .filter_map(|(p, at)| Some((base_dir.as_ref()?.join(p.as_ref()?), at.clone()?)))
                 .collect();
             let mut why = "it writes outside the working folder and the paths its envelope allows"
                 .to_string();
@@ -2041,6 +2081,27 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
             };
         }
         lands = landed.into_iter().flatten().collect();
+        // a file with another name elsewhere (a hard link) may change there
+        // too, and its landing doesn't say so
+        let at: Vec<&Path> = lands.iter().map(PathBuf::as_path).collect();
+        match look_at(&at) {
+            Some(found) if !found.contains('l') => {}
+            found => {
+                return Judgement {
+                    classes: vec!["other", "files"],
+                    why: Some(
+                        if found.is_some() {
+                            "the file also has another name elsewhere, which may change with it"
+                        } else {
+                            "Hearthloom can't tell whether the file has another name elsewhere"
+                        }
+                        .to_string(),
+                    ),
+                    refuse: None,
+                    lands,
+                };
+            }
+        }
     }
     // a fetch reads only its scratch folder (`fetch_reads`): any call that
     // names a path outside it is refused before any policy — Read, Glob,
