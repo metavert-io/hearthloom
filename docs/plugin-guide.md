@@ -46,7 +46,7 @@ my-plugin/
   ui/…                  static pages/assets for your UI contributions
 ```
 
-Users install it from **☰ → Integrations → embers** (folder path or
+Users install it from **☰ → Integrations → Add a connection → Embers** (folder path or
 zip upload), with `hearthloom ember install <name>` from the
 **ember registry** you configured, or with `hearthloom ember install
 <folder-or-zip>` for one you built (see "Installing from the command
@@ -696,7 +696,7 @@ The node handles this for you:
    `/v1/plugins/self/kv/*`.
 3. Drop an `index.html` in `ui/` that loads `/assets/ember.js`.
 4. `hearthloom ember install ./my-ember` → review → `y` (or
-   `☰ → Integrations → embers →` your folder). After each change, run
+   `☰ → Integrations → Add a connection → Embers →` your folder). After each change, run
    the same command again: an upgrade keeps your key and settings.
 5. `hearthloom ember logs my-ember -f` (the log is
    `~/.hearthloom/plugins/<name>/plugin.log`).

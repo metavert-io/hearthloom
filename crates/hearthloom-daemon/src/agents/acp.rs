@@ -67,6 +67,9 @@ pub struct Profile {
     /// Tool names (the part after the kind, compared without case or
     /// punctuation) refused before any policy, whatever kind they come with.
     pub refused_tools: &'static [&'static str],
+    /// It gives a diff for every file it changes, before it asks: an edit
+    /// it asks about without one is refused (`decided_as`).
+    pub gives_every_diff: bool,
     /// Environment names the harness is never given, whatever adds them.
     pub forbidden_env: &'static [&'static str],
 }
@@ -107,6 +110,7 @@ pub const ANTIGRAVITY: Profile = Profile {
     unsandboxed_kinds: &[],
     unsandboxed_note: "",
     refused_tools: &[],
+    gives_every_diff: false,
     forbidden_env: &[],
 };
 
@@ -130,6 +134,7 @@ pub const CODEX: Profile = Profile {
     unsandboxed_note: "approving this runs the command outside Codex's sandbox, with network \
                        access and write access everywhere your account can write",
     refused_tools: &["request_permissions"],
+    gives_every_diff: true,
     forbidden_env: super::codex::FORBIDDEN_ENV,
 };
 
@@ -228,12 +233,15 @@ pub fn present(path: &std::path::Path) -> Option<bool> {
 /// more than its kind (`classify_tool`'s `acp:` arm): refused outright
 /// (`refused_tools`), or a kind whose approval runs outside the harness's
 /// sandbox — decided as `other`, the card saying so (`unsandboxed_kinds`).
-/// None: by its kind alone. A call whose agent or harness can't be read is
+/// A call that changes files is held to the files it names too
+/// (`envelope::acp_edit`), under every class that applies. None: by its
+/// kind alone. A call whose agent or harness can't be read is
 /// `other` (fail closed). `envelope::judge` asks this first.
 pub fn judge(
     state: &AppState,
     task: &AgentTaskRow,
     tool: &str,
+    input: &Value,
 ) -> Option<super::envelope::Judgement> {
     let rest = tool.strip_prefix("acp:")?;
     // the harness the run STARTED on (kept with the task), never the
@@ -262,7 +270,64 @@ pub fn judge(
         });
     };
     let (kind, name) = rest.split_once(':').unwrap_or((rest, ""));
-    judge_with(profile, kind, name)
+    let said = judge_with(profile, kind, name);
+    if said.as_ref().is_some_and(|j| j.refuse.is_some()) {
+        return said;
+    }
+    let Some(files) = input.get(FILES) else {
+        return said;
+    };
+    // a call that changes files is held to the files it names as well, and
+    // decided under every class that applies, whatever kind it gives
+    let whole = kind == "delete" || kind == "move";
+    let mut edit = super::envelope::acp_edit(state, run_folder(&task.id).as_deref(), files, whole);
+    if edit.refuse.is_some() {
+        return Some(edit);
+    }
+    let (classes, why) = match said {
+        Some(said) => (said.classes, said.why),
+        None => (vec![super::classify_tool(tool)], None),
+    };
+    for class in classes {
+        if !edit.classes.contains(&class) {
+            edit.classes.push(class);
+        }
+    }
+    edit.why = match (edit.why, why) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    };
+    Some(edit)
+}
+
+/// The folder each ACP run was STARTED in, by its task: what its edits are
+/// held to while it runs, whatever the agent's setting says by then.
+fn run_folders() -> &'static std::sync::Mutex<std::collections::HashMap<String, PathBuf>> {
+    static RUNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>> =
+        std::sync::OnceLock::new();
+    RUNS.get_or_init(Default::default)
+}
+
+fn run_folder(task_id: &str) -> Option<PathBuf> {
+    let runs = run_folders().lock().unwrap_or_else(|p| p.into_inner());
+    runs.get(task_id).cloned()
+}
+
+/// Forgets a run's folder when the run ends, however it ends.
+pub struct RunFolder(String);
+
+impl Drop for RunFolder {
+    fn drop(&mut self) {
+        let mut runs = run_folders().lock().unwrap_or_else(|p| p.into_inner());
+        runs.remove(&self.0);
+    }
+}
+
+/// Record the folder a run is started in (`run`, before it starts it).
+pub fn started_in(task_id: &str, folder: &std::path::Path) -> RunFolder {
+    let mut runs = run_folders().lock().unwrap_or_else(|p| p.into_inner());
+    runs.insert(task_id.to_string(), folder.to_path_buf());
+    RunFolder(task_id.to_string())
 }
 
 /// `judge` for a known profile: the call's kind and tool name as decided
@@ -301,28 +366,296 @@ pub fn judge_with(profile: &Profile, kind: &str, name: &str) -> Option<super::en
     None
 }
 
+/// Kinds that change files.
+const EDIT_KINDS: &[&str] = &["edit", "delete", "move"];
+
+/// Where a call that changes files names them (`decided_as`): a list, null
+/// for one Hearthloom couldn't read. The card shows it under this name.
+pub const FILES: &str = "Files changed";
+
+/// The most tool calls of a turn kept until they are asked about (`Calls`),
+/// and the most parts (diffs, places) of one.
+const CALLS_KEPT: usize = 64;
+const CALL_PARTS: usize = 400;
+
+/// WHAT THE AGENT SAID OF EACH CALL BEFORE ASKING ABOUT IT. A permission
+/// request may carry less than the `tool_call` update before it: Codex's
+/// adapter gives an edit's diffs — and where a renamed file goes — only
+/// there. A request is decided with both.
+#[derive(Default)]
+pub struct Calls(std::collections::VecDeque<(String, Value)>);
+
+impl Calls {
+    /// Note a `tool_call` or `tool_call_update`; any other update is none.
+    pub fn note(&mut self, update: &Value) {
+        let start = match update["sessionUpdate"].as_str() {
+            Some("tool_call") => true,
+            Some("tool_call_update") => false,
+            _ => return,
+        };
+        let Some(id) = update["toolCallId"].as_str() else {
+            return;
+        };
+        let at = self.0.iter().position(|(known, _)| known == id);
+        if matches!(update["status"].as_str(), Some("completed" | "failed")) {
+            if let Some(at) = at {
+                self.0.remove(at);
+            }
+            return;
+        }
+        match at {
+            Some(at) => self.0[at].1 = joined(&self.0[at].1, update),
+            None if start => {
+                if self.0.len() >= CALLS_KEPT {
+                    self.0.pop_front();
+                }
+                self.0
+                    .push_back((id.to_string(), joined(&json!({}), update)));
+            }
+            None => {}
+        }
+    }
+
+    /// The call a request asks about, with what was said of it before.
+    pub fn with(&self, request: &Value) -> Value {
+        let known = request["toolCallId"]
+            .as_str()
+            .and_then(|id| self.0.iter().find(|(known, _)| known == id));
+        match known {
+            Some((_, known)) => joined(known, request),
+            None => request.clone(),
+        }
+    }
+}
+
+/// `later` over `earlier`: its fields where it has them, the places and the
+/// diffs of both (each once). One with too many parts to keep names a file
+/// that can't be told (null), so it is refused.
+fn joined(earlier: &Value, later: &Value) -> Value {
+    let mut out = earlier.as_object().cloned().unwrap_or_default();
+    for (key, value) in later.as_object().into_iter().flatten() {
+        if value.is_null() {
+            continue;
+        }
+        let both = match (out.get(key), value) {
+            (Some(Value::Array(had)), Value::Array(has))
+                if key == "locations" || key == "content" =>
+            {
+                let mut all = had.clone();
+                for part in has {
+                    if !all.contains(part) {
+                        all.push(part.clone());
+                    }
+                }
+                Value::Array(all)
+            }
+            _ => value.clone(),
+        };
+        out.insert(key.clone(), both);
+    }
+    let parts = |key: &str| out.get(key).and_then(Value::as_array).map_or(0, Vec::len);
+    if parts("content") > CALL_PARTS || parts("locations") > CALL_PARTS {
+        out.remove("content");
+        out.insert("locations".into(), json!([null]));
+    }
+    Value::Object(out)
+}
+
 /// What a permission request is decided as: `acp:<kind>:<tool>` (the kind
 /// the agent gives the call — read, edit, delete, move, search, execute,
-/// think, fetch, other) and the call's input.
-pub fn decided_as(tool_call: &Value) -> (String, Value) {
-    let kind = tool_call["kind"]
+/// think, fetch, other) and the call's input. `call` is the request with
+/// what was said of it before (`Calls::with`).
+///
+/// A CALL THAT CHANGES FILES ALWAYS SAYS WHICH: its input is `FILES` (every
+/// path it names: its places, its diffs, its own arguments), then each diff
+/// and each of its arguments in a field of its own, so the card shows them
+/// with their lines. An agent may give the file nowhere but in `locations`
+/// (Codex), and a card without it would ask the owner to approve an edit of
+/// they can't see what. So is a call that gives no kind but a place.
+///
+/// `every_diff`: the agent gives a diff for every file it changes, so a
+/// place without one is a change that wasn't given whole — a rename's other
+/// end would be missing (`Profile::gives_every_diff`).
+pub fn decided_as(call: &Value, every_diff: bool) -> (String, Value) {
+    let given = call["kind"]
         .as_str()
-        .filter(|k| k.chars().all(|c| c.is_ascii_alphabetic() || c == '_'))
-        .unwrap_or("other");
-    let name: String = tool_call["name"]
+        .filter(|k| k.chars().all(|c| c.is_ascii_alphabetic() || c == '_'));
+    let kind = given.unwrap_or("other");
+    let name: String = call["name"]
         .as_str()
-        .or(tool_call["title"].as_str())
+        .or(call["title"].as_str())
         .unwrap_or("tool")
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .take(64)
         .collect();
-    let input = tool_call
+    let tool = format!("acp:{kind}:{name}");
+    let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+    let args = call
         .get("rawInput")
-        .or(tool_call.get("args"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    (format!("acp:{kind}:{name}"), input)
+        .filter(|a| !a.is_null())
+        .or(call.get("args"))
+        .filter(|a| !a.is_null());
+    // a place is `{path}`, or the path itself (Codex's adapter)
+    let places: Vec<Value> = list(&call["locations"])
+        .into_iter()
+        .map(|l| if l.is_string() { l } else { l["path"].clone() })
+        .collect();
+    let diffs: Vec<Value> = list(&call["content"])
+        .into_iter()
+        .filter(|c| c["type"] == "diff")
+        .collect();
+    let edits = EDIT_KINDS.contains(&kind)
+        || !diffs.is_empty()
+        || (given.is_none_or(|k| k == "other") && !places.is_empty());
+    if !edits {
+        let input = match args {
+            Some(args) => args.clone(),
+            None if !places.is_empty() => json!({ "at": places }),
+            None => json!({}),
+        };
+        return (tool, input);
+    }
+    let unique = |files: &mut Vec<Value>| {
+        let mut seen = std::collections::HashSet::new();
+        files.retain(|f| seen.insert(f.to_string()));
+    };
+    let mut changed: Vec<Value> = diffs.iter().map(|d| d["path"].clone()).collect();
+    unique(&mut changed);
+    let mut files = places;
+    unique(&mut files);
+    let missing = every_diff && (changed.is_empty() || changed.len() < files.len());
+    files.append(&mut changed);
+    if let Some(args) = args {
+        paths_in(args, kind == "move", 0, &mut files);
+    }
+    unique(&mut files);
+    // a move names two ends
+    if missing || (kind == "move" && files.len() < 2) {
+        files.push(Value::Null);
+    }
+    let mut input = serde_json::Map::new();
+    input.insert(FILES.into(), json!(files));
+    let width = diffs.len().to_string().len();
+    let mut texts: Vec<&str> = Vec::new();
+    for (n, diff) in diffs.iter().enumerate() {
+        let n = format!("change {:0width$}", n + 1);
+        for (key, value) in diff.as_object().into_iter().flatten() {
+            let label = match key.as_str() {
+                "type" => continue,
+                "path" => "file",
+                "oldText" => "before",
+                "newText" => "after",
+                other => other,
+            };
+            texts.extend(value.as_str().filter(|t| key != "path" && t.len() > 200));
+            input.insert(format!("{n}, {label}"), value.clone());
+        }
+    }
+    // its own arguments, a long text already shown in a diff not repeated
+    let mut args = args.cloned().unwrap_or_else(|| json!({}));
+    shorten(&mut args, &texts, 0);
+    match args {
+        Value::Object(fields) => {
+            for (key, value) in fields {
+                input.insert(format!("its {key}"), value);
+            }
+        }
+        other => {
+            input.insert("its input".into(), other);
+        }
+    }
+    (tool, Value::Object(input))
+}
+
+/// Every text in `value` that is one of `shown`, replaced by a note.
+fn shorten(value: &mut Value, shown: &[&str], depth: usize) {
+    match value {
+        Value::String(s) if shown.contains(&s.as_str()) => {
+            *s = "(the same text as in a change shown here)".into()
+        }
+        Value::Array(items) if depth < 8 => {
+            items.iter_mut().for_each(|i| shorten(i, shown, depth + 1))
+        }
+        Value::Object(fields) if depth < 8 => fields
+            .values_mut()
+            .for_each(|i| shorten(i, shown, depth + 1)),
+        _ => {}
+    }
+}
+
+/// How deep a call's own arguments are read for paths.
+const ARGS_DEPTH: usize = 8;
+
+/// Every path a call's own arguments name, by their names (`path`,
+/// `TargetFile`…; for a move `source`, `to` and the like too, which in an
+/// edit are often the text to replace) or as the keys of a map. Arguments
+/// nested too deep to read name a file that can't be told (null).
+fn paths_in(args: &Value, moves: bool, depth: usize, out: &mut Vec<Value>) {
+    if depth > ARGS_DEPTH {
+        out.push(Value::Null);
+        return;
+    }
+    // an empty optional field names nothing
+    let text = |v: &Value| v.as_str().is_some_and(|t| !t.trim().is_empty());
+    match args {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                let key: String = name
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect();
+                let names = [
+                    "path",
+                    "paths",
+                    "file",
+                    "files",
+                    "filename",
+                    "dir",
+                    "directory",
+                    "folder",
+                    "uri",
+                ]
+                .iter()
+                .any(|n| key.ends_with(n))
+                    || (moves
+                        && [
+                            "source",
+                            "src",
+                            "destination",
+                            "dest",
+                            "dst",
+                            "target",
+                            "from",
+                            "to",
+                            "oldname",
+                            "newname",
+                            "old",
+                            "new",
+                        ]
+                        .contains(&key.as_str()));
+                match value {
+                    Value::String(_) if names && text(value) => out.push(value.clone()),
+                    Value::Array(items) if names => {
+                        out.extend(items.iter().filter(|i| text(i)).cloned())
+                    }
+                    _ => {}
+                }
+                if name.contains('/') {
+                    out.push(json!(name));
+                }
+                if value.is_object() || value.is_array() {
+                    paths_in(value, moves, depth + 1, out);
+                }
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .filter(|i| i.is_object() || i.is_array())
+            .for_each(|i| paths_in(i, moves, depth + 1, out)),
+        _ => {}
+    }
 }
 
 /// The option that answers a decision: allow ONCE, or reject once — never
@@ -492,6 +825,7 @@ pub async fn run(
         bail!("{why}");
     }
     let start = start_for(agent, profile).await?;
+    let _folder = started_in(&task.id, &workdir);
     let mut command = tokio::process::Command::new(&start.program);
     command
         .args(&start.args)
@@ -741,6 +1075,7 @@ async fn converse(
     // the last request Hearthloom refused: Codex offers no "no, go on" for
     // a command or an edit, only an abort, so a refusal ends its turn
     let mut refused: Option<String> = None;
+    let mut calls = Calls::default();
     let ended = loop {
         let line = match watch.next_line(lines).await {
             Ok(line) => line,
@@ -752,7 +1087,10 @@ async fn converse(
         if let Some(method) = message.get("method").and_then(|m| m.as_str()) {
             match message.get("id").cloned() {
                 Some(id) => {
-                    match answer_request(&watch, task, wire, method, id, &message["params"]).await {
+                    let params = &message["params"];
+                    let call = calls.with(&params["toolCall"]);
+                    let asked = decided_as(&call, profile.gives_every_diff);
+                    match answer_request(&watch, task, wire, method, id, params, asked).await {
                         Ok(Some(what)) => refused = Some(what),
                         Ok(None) => {}
                         Err(e) => break Err(e),
@@ -772,6 +1110,7 @@ async fn converse(
                                 }
                             }
                         }
+                        calls.note(update);
                         note_update(update, &mut reply);
                     }
                 }
@@ -898,6 +1237,7 @@ async fn answer_request(
     method: &str,
     id: Value,
     params: &Value,
+    (tool, input): (String, Value),
 ) -> Result<Option<String>> {
     if method != "session/request_permission" {
         wire.send(&json!({"jsonrpc": "2.0", "id": id,
@@ -905,7 +1245,6 @@ async fn answer_request(
             .await?;
         return Ok(None);
     }
-    let (tool, input) = decided_as(&params["toolCall"]);
     let decided = tokio::time::timeout_at(
         watch.deadline,
         super::tool_permission(watch.state, &task.id, &tool, &input),

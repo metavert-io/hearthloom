@@ -1,3 +1,5 @@
+import { watchVault, vaultEpoch, region } from "/assets/configuration.js";
+import { loadError } from "/assets/supervision.js";
 // owned.js — "this source is mine" (v68, core store/owned.rs). The
 // owner's list of repositories and publications whose text counts as
 // their own words, and the inline "This is mine" control shown where a
@@ -137,28 +139,24 @@ export function mountForEpisode(host, ownable, helpers, refresh) {
 export async function mountList(host, helpers) {
   const paint = async () => {
     const data = await helpers.api("/v1/owned-sources").catch((err) => ({ error: err.message }));
-    if (data.error) { host.innerHTML = `<p class="meta">${esc(data.error)}</p>`; return; }
+    if (data.error) { loadError(host, "trusted sources", paint); return; }
     const sources = data.sources || [];
     const ids = data.identities || [];
     host.innerHTML = `
-      <p class="meta">Text from a repository's history or a publication counts as
-        <b>outside text</b> — others can write it — so reading it closes Ask's way
-        to your friends and makes agents ask you before they act. Mark the ones
-        that are yours: Ask may then message friends and agents may act under your
-        normal rules after reading them. Adding needs the vault unlocked.</p>
+      <p class="meta">Mark sources you control so eligible text counts as your own words. Agents may then act under your normal rules after reading it; adding a source needs the vault unlocked.</p>
       <div id="owned-entries">
         ${(data.entries || []).map((e) => `
           <div class="task-row" style="align-items:baseline; gap:var(--s2)">
             <span class="task-tag plain-tag">${esc(e.source)}</span>
             <b>${esc(e.key)}</b>
-            <span class="meta">since ${esc((e.created_at || "").slice(0, 10))} · ${esc(e.set_by)} · ${esc(storedNote((data.stored || {})[e.id]))}</span>
+            <span class="meta">since ${esc((e.created_at || "").slice(0, 10))} · ${esc(e.set_by)} · <span class="owned-stored" data-owned="${esc(e.id)}">${esc(storedNote((data.stored || {})[e.id]))}</span></span>
             <button class="btn btn-quiet tiny owned-rm" data-id="${esc(e.id)}">not mine</button>
-          </div>`).join("") || `<p class="meta" style="color:var(--ink-faint)">nothing marked as yours yet.</p>`}
+          </div>`).join("") || `<p class="meta" style="color:var(--ink-mute)">nothing marked as yours yet.</p>`}
       </div>
-      <p class="meta">${ids.length
+      <div class="owned-refresh"></div><details><summary>Which text counts as yours</summary><p class="meta">${ids.length
         ? `A repository's commits count when their author is one of your addresses: ${ids.map(esc).join(", ")} — not merges, commits co-written with anyone else, commits with one of your agents at work anywhere between when they were first written and their last rewrite, or commits (and posts) an earlier version of Hearthloom imported. Git doesn't check author addresses, so mark only repositories whose history you control.`
         : `<b>None of your addresses is known yet</b>, so no commit counts as yours.`}
-        Your addresses come from ${esc(ADDRESSES_FROM)}. While a repository is marked, adding an address needs the vault unlocked.</p>
+        Your addresses come from ${esc(ADDRESSES_FROM)}. While a repository is marked, adding an address needs the vault unlocked.</p></details>
       <div class="searchbar" style="flex-wrap:wrap">
         <select id="owned-source">${sources.map((s) =>
           `<option value="${esc(s.source)}">${esc(s.source)} — ${esc(s.names)}</option>`).join("")}</select>
@@ -167,13 +165,23 @@ export async function mountList(host, helpers) {
       </div>
       <p class="meta" id="owned-hint"></p>
       <p class="meta" id="owned-note" hidden></p>
-      <details><summary class="meta">sources that can't be marked, and why</summary>
+      <details><summary class="meta">Sources that can't be marked, and why</summary>
         <ul>${(data.not_ownable || []).map((n) =>
           `<li class="meta"><b>${esc(n.source)}</b>: ${esc(n.why)}</li>`).join("")}</ul></details>
-      ${(data.history || []).length ? `<details><summary class="meta">recent changes</summary>
+      ${(data.history || []).length ? `<details><summary class="meta">Recent changes</summary>
         <ul>${data.history.map((h) => `<li class="meta">${esc((h.ts || "").slice(0, 16).replace("T", " "))}
           ${historyLine(h)}
-          <span style="color:var(--ink-faint)">(${esc(h.actor)})</span></li>`).join("")}</ul></details>` : ""}`;
+          <span style="color:var(--ink-mute)">(${esc(h.actor)})</span></li>`).join("")}</ul></details>` : ""}`;
+    watchVault(host.querySelector("#owned-entries"), () => {
+      host.querySelectorAll(".owned-stored").forEach((el) => { el.textContent = ""; });
+      const epoch = vaultEpoch();
+      region(host.querySelector(".owned-refresh"), "source counts", async () => {
+        const fresh = await helpers.api("/v1/owned-sources");
+        if (epoch !== vaultEpoch()) return;
+        host.querySelectorAll(".owned-stored").forEach((el) => { el.textContent = storedNote(fresh.stored?.[el.dataset.owned]); });
+        host.querySelector(".owned-refresh").replaceChildren();
+      });
+    });
     const sel = host.querySelector("#owned-source");
     const hint = host.querySelector("#owned-hint");
     const showHint = () => {

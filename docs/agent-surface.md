@@ -186,7 +186,7 @@ Every write that does land (from any actor) carries identity —
 ## Connected apps and how they sign in
 
 A chat app or coding agent you connect (ChatGPT, Claude, Claude Code,
-Codex, any MCP client: ☰ → Agents → Connected apps, or `hearthloom
+Codex, any MCP client: ☰ → Integrations → Add a connection → Apps using Hearthloom, or `hearthloom
 connections add`) is an agent of harness `connection` that Hearthloom
 never runs: it is only told of a to-do you give it when it next looks at
 its `tasks`, no standing order names it, Ask
@@ -1156,7 +1156,13 @@ it.
 
 ## What's watchable today
 
-The Integrations page's **agent access** card aggregates the existing
+Settings → Privacy & access links to keys, trusted sources and agent access. In an agent's
+**Access & rules** tab, **Memories & key** controls memory access; **What else it can see**
+controls other information. Each group keeps unsaved edits when another form saves,
+and leaving unsaved rules asks first. A vault relock clears private regions while
+leaving newly issued credentials and pairing codes available to copy.
+
+Integrations → **API access & activity** (`#/integrations/access`) aggregates the existing
 records: minted keys and their scopes, recent friend-key reads
 (`network_accesses`), pending quarantined proposals, and recent Ask runs
 (`ask_log`, which traces every RLM run start-to-finish, failures included).

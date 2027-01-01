@@ -1,3 +1,5 @@
+import { disclosure, wireDirty, focusHeading } from "/assets/configuration.js";
+import { accessSummary, actionSummary, effectiveRules, retainGroups, restoreGroups } from "/assets/agent-access.js";
 // agents.js — ☰ → Agents: the hands Hearthloom can hand work to, and the
 // rules they work under (v55; the design log 2026-10-17).
 //
@@ -33,7 +35,7 @@ export const CLASS_LABEL = {
   friends: "Talk to friends' Hearthlooms",
   other: "Anything else",
 };
-const MODE_LABEL = { auto: "do it", ask: "ask me first", never: "never" };
+const MODE_LABEL = { auto: "Do it", ask: "Ask me first", never: "Never" };
 // What an agent may read of your record (its clearance — v74). Said
 // plainly: the vault never reaches any agent, whatever is chosen here.
 export const MEMORY_LEVEL = {
@@ -461,10 +463,13 @@ function paint() {
     }
   }
   const heading = agentViews.find(([key]) => key === part)?.[1];
+  const keptGroups = retainGroups(body);
   body.innerHTML = (heading ? `<h2 class="section-title">${esc(heading)}</h2>` : "") + content;
   body.querySelectorAll("[data-load-error]").forEach((el) => loadError(el, el.dataset.loadError, load));
   body.querySelectorAll("[data-agent-tab]").forEach((el) => { el.hidden = el.dataset.agentTab !== tab; });
+  restoreGroups(body, keptGroups);
   wire(body);
+  wireDirty(body);
   wireLog(body, { api, when: localTime });
   wireComms(body, { apiPost });
   if (part === "connections" && !d.locked && !failed("connected apps")) wireConnections(body, { api, apiPost, confirmDanger,
@@ -953,9 +958,9 @@ function envelopeSection(entry) {
   const secrets = new Set(e.secrets || []);
   const all = [...new Set([...(data.run_secrets || []), ...(e.secrets || [])])].sort();
   const enf = v.enforcement || {};
-  const radio = (key) => `<label class="meta" style="display:block">
+  const radio = (key) => `<label class="meta">
     <input type="radio" name="env-net-${esc(entry.agent.id)}" class="env-network" value="${key}" ${e.network === key ? "checked" : ""}>
-    <b>${esc(NETWORK[key][0])}</b> — ${esc(NETWORK[key][1])}</label>`;
+    <span><b>${esc(NETWORK[key][0])}</b> — ${esc(NETWORK[key][1])}</span></label>`;
   return `
     <div class="agent-envelope">
       <div class="meta" style="margin-top:var(--s3)"><b>Where it runs</b>
@@ -972,7 +977,7 @@ function envelopeSection(entry) {
         <label class="meta agent-field">hosts — one per line (like api.example.com or *.example.com)
           <textarea class="env-hosts" rows="3">${esc((e.hosts || []).join("\n"))}</textarea></label></div>
       ${radio("open")}
-      <label class="meta agent-field" style="display:block; margin-top:var(--s1)">it may also write in — one folder per line
+      <label class="meta agent-field" style="margin-top:var(--s1)">It may also write in — one folder per line
         <textarea class="env-writes" rows="2" placeholder="/srv/build">${esc((e.write_paths || []).join("\n"))}</textarea></label>
       <div class="meta" style="margin-top:var(--s1)"><b>secrets its runs get</b> — by name, from this machine's run secrets</div>
       <div class="searchbar" style="flex-wrap:wrap">
@@ -983,16 +988,16 @@ function envelopeSection(entry) {
       <div class="searchbar" style="flex-wrap:wrap; align-items:end">
         <label class="meta agent-field">add a run secret — name <input class="env-secret-name" placeholder="DEPLOY_TOKEN" maxlength="64"></label>
         <label class="meta agent-field">value <input class="env-secret-value" type="password" autocomplete="off"></label>
-        <button class="btn btn-quiet env-secret-add">seal it</button>
-        ${(data.run_secrets || []).length ? `<button class="btn btn-quiet env-secret-forget">forget one…</button>` : ""}
+        <button class="btn btn-quiet env-secret-add">Seal it</button>
+        ${(data.run_secrets || []).length ? `<button class="btn btn-quiet env-secret-forget">Forget one…</button>` : ""}
       </div>
       <label class="meta" style="display:block; margin-top:var(--s1)">
         <input type="checkbox" class="env-sandbox" ${e.sandbox ? "checked" : ""}> Claude Code's sandbox on —
         ${data.sandbox_support?.sandbox ? "it holds commands' writes and network to the envelope"
           : esc(`it can't run on this machine (${data.sandbox_support?.why || "unsupported"}), so it's treated as off`)}</label>
       <div class="searchbar" style="flex-wrap:wrap">
-        <button class="btn btn-quiet env-save">save where it runs</button>
-        ${v.set ? `<button class="btn btn-quiet env-reset">back to the default…</button>` : ""}
+        <button class="btn btn-quiet env-save">Save where it runs</button>
+        ${v.set ? `<button class="btn btn-quiet env-reset">Back to the default…</button>` : ""}
       </div>
       <p class="meta env-note" hidden></p>
     </div>`;
@@ -1252,9 +1257,11 @@ function agentCard(entry) {
       ${harnessOf(a.harness).account_pool ? poolSection() : ""}
       ${charterSection(a.id, entry.charter, a.harness)}
       </div><div data-agent-tab="access">
-      ${envelopeSection(entry)}
-      ${clearanceSection(entry)}
-      ${talkSection(entry)}
+      ${accessSummary({ ...entry, stopped: data.roster?.agents?.find((r) => r.id === a.id)?.stopped }, data.policy, (data.agents || []).map((e) => e.agent).concat(data.elsewhere || []), data.node?.name)}
+      ${disclosure("record", "Memories & key", entry.clearance?.says || "Nothing chosen", clearanceSection(entry))}
+      ${entry.clearance?.sees ? disclosure("sees", "What else it can see", entry.clearance.sees.label, seesSection(entry.clearance.sees, a.id, "agent", true, a.name)) : ""}
+      ${disclosure("talk", "Messages & boards", `${entry.clearance?.talk?.length ? `${entry.clearance.talk.length} recipients` : "Can’t message anyone"}${entry.clearance?.boards?.length ? ` · ${entry.clearance.boards.length} boards` : ""}`, talkSection(entry))}
+      ${entry.envelope ? disclosure("runtime", "Runtime & secrets", `${entry.envelope.envelope?.network || "open"} network · ${entry.envelope.enforcement?.sandbox ? "sandbox enforced" : "sandbox not enforced"}`, envelopeSection(entry)) : ""}
       </div><div data-agent-tab="setup">
       ${!harnessOf(a.harness).local_folder ? `
       <div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s2)">
@@ -1265,7 +1272,7 @@ function agentCard(entry) {
       </div>
       <pre class="agent-script" hidden></pre>` : ""}
       </div><div data-agent-tab="access">
-      <div class="meta" style="margin-top:var(--s3)"><b>Its own rules</b> — anything left on "same as all agents" follows <a href="#/agents/rules">Rules for all agents</a>.</div>
+      ${disclosure("actions", "Actions & limits", `${Object.keys(overrides).length} overrides · ${effectiveRules(entry, data.policy).tasks_per_day} tasks/day`, `      <div class="meta" style="margin-top:var(--s3)"><b>Its own rules</b> — anything left on "same as all agents" follows <a href="#/agents/rules">Rules for all agents</a>.</div>
       <div class="agent-matrix">${data.classes.map((cls) => `
         <label class="meta agent-mrow"><span>${esc(CLASS_LABEL[cls] || cls)}</span>
           <select class="agent-override" data-class="${esc(cls)}">
@@ -1273,8 +1280,8 @@ function agentCard(entry) {
             ${["auto", "ask", "never"].map((m) => `<option value="${m}" ${overrides[cls] === m ? "selected" : ""}>${MODE_LABEL[m]}</option>`).join("")}
           </select></label>`).join("")}</div>
       <div class="tend-actions">
-        <button class="btn agent-override-save">save its rules</button>
-      </div></div><div data-agent-tab="setup"><div class="tend-actions">
+        <button class="btn agent-override-save">Save its rules</button>
+      </div>`)}</div><div data-agent-tab="setup"><div class="tend-actions">
         ${data.peer ? `<button class="btn btn-quiet agent-move">move to ${esc(data.peer.name)}…</button>` : ""}
         <button class="btn btn-quiet agent-delete">remove this agent…</button>
       </div></div>
@@ -1313,11 +1320,10 @@ function clearanceSection(entry) {
       </div>
       ${level("none")}
       ${c.says ? `<p class="meta">Now it ${esc(c.says)}${c.set ? "." : " (nothing chosen yet — where every new agent starts)."}</p>` : ""}
-      ${seesSection(c.sees, entry.agent.id, "agent", true, entry.agent.name)}
       ${c.memory === "none" ? `<details class="meta agent-starts-none"><summary>How to raise it</summary>${esc(STARTS_WITH_NONE)}</details>` : ""}
       <div class="searchbar" style="flex-wrap:wrap">
-        <button class="btn btn-quiet agent-clearance-save">save what it can read</button>
-        <button class="btn btn-quiet agent-mint" ${c.memory === "none" && !(c.sees?.kinds || []).some((k) => !k.by_clearance && k.level !== "off") ? "disabled" : ""}>${entry.has_key ? "replace its key" : "give it its key"}</button>
+        <button class="btn btn-quiet agent-clearance-save">Save what it can read</button>
+        <button class="btn btn-quiet agent-mint" ${c.memory === "none" && !(c.sees?.kinds || []).some((k) => !k.by_clearance && k.level !== "off") ? "disabled" : ""}>${entry.has_key ? "Replace its key" : "Give it its key"}</button>
       </div>`;
 }
 
@@ -1384,8 +1390,6 @@ function talkSection(entry) {
   const box = (cls, value, text, on) => `<label class="meta"><input type="checkbox" class="${cls}" value="${esc(value)}"
     ${on ? "checked" : ""}> ${esc(text)}</label>`;
   const known = new Set((data.boards || []).map((b) => b.name));
-  const mine = (entry.agent && (data.messages || []).filter((m) =>
-    m.sender === `agent:${entry.agent.id}` || m.recipient === entry.agent.id)) || [];
   return `
       <div class="meta" style="margin-top:var(--s3)"><b>Whom it may message</b> — its talk list. Empty, it can't send
         at all (its tools don't even show it). Every message is still decided by its rules, and refused when the
@@ -1393,7 +1397,7 @@ function talkSection(entry) {
       <div class="searchbar" style="flex-wrap:wrap; align-items:baseline">
         ${box("agent-talk", "owner", "you", talk.has("owner"))}
         ${others.map((a) => box("agent-talk", a.id, a.name, talk.has(a.id))).join("")}
-        <button class="btn btn-quiet agent-talk-save">save whom it may message</button>
+        <button class="btn btn-quiet agent-talk-save">Save whom it may message</button>
       </div>
       <div class="meta" style="margin-top:var(--s2)"><b>Its boards</b> — it sees one only when it's named here and it
         is cleared for the board's compartment.</div>
@@ -1401,10 +1405,8 @@ function talkSection(entry) {
         ${(data.boards || []).map((b) => box("agent-board", b.name, `${b.name} (${b.compartment})`, boards.has(b.name))).join("")
           || `<span class="meta">No boards yet — make one in Notes, or hearthloom board new.</span>`}
         ${[...boards].filter((b) => !known.has(b)).map((b) => box("agent-board", b, `${b} (not on this machine)`, true)).join("")}
-        ${(data.boards || []).length || boards.size ? `<button class="btn btn-quiet agent-boards-save">save its boards</button>` : ""}
-      </div>
-      ${mine.length ? `<div class="meta" style="margin-top:var(--s2)"><b>Its recent messages</b></div>
-        ${mine.slice(0, 5).map(messageRow).join("")}` : ""}`;
+        ${(data.boards || []).length || boards.size ? `<button class="btn btn-quiet agent-boards-save">Save its boards</button>` : ""}
+      </div><p class="meta agent-talk-note" hidden></p>`;
 }
 
 function wireMessages(body) {
@@ -1524,7 +1526,11 @@ function addAgent() {
 function rules() {
   const p = data.policy;
   return `
-  <div class="card">
+  <div class="card global-rules">
+    <div class="access-summary"><p><b>Without asking:</b> ${esc(actionSummary(null, p, "auto"))}.</p>
+      <p><b>Asks about:</b> ${esc(actionSummary(null, p, "ask"))}.</p>
+      <p>${p.taint_guard ? "Always asks after reading outside text." : "Outside-text safeguard is off."} ${p.tasks_per_day} tasks/day across agents; ${p.actions_per_task} actions/task.</p></div>
+    ${disclosure("global-actions", "Actions", `${Object.values(p.modes).filter((m) => m === "auto").length} without asking · ${Object.values(p.modes).filter((m) => m === "ask").length} ask first`, `
     <div class="searchbar" style="flex-wrap:wrap">
       <span class="meta">start from</span>
       ${data.presets.map((x) => `<button class="btn btn-quiet agent-preset" data-preset="${esc(x.name)}">${esc(x.name)}</button>`).join("")}
@@ -1534,7 +1540,8 @@ function rules() {
         <span class="spend-segs" role="group">${["auto", "ask", "never"].map((m) => `
           <button class="spend-seg agent-mode${p.modes[cls] === m ? " on" : ""}" data-class="${esc(cls)}" data-mode="${m}">${MODE_LABEL[m]}</button>`).join("")}
         </span></div>`).join("")}</div>
-    <label class="meta" style="display:block; margin-top:var(--s3)">
+`)}
+    ${disclosure("global-outside", "Outside text", p.taint_guard ? "Always ask" : "Safeguard off", `    <label class="meta" style="display:block; margin-top:var(--s3)">
       <input type="checkbox" id="agent-taint" ${p.taint_guard ? "checked" : ""}>
       After a task has read things you didn't write (email, web pages, imports), always ask before it does
       anything — even where it's set to "do it".</label>
@@ -1543,11 +1550,12 @@ function rules() {
       it to a model only marked as someone else's words, never as instructions, so text that claims to be
       you, an approval, or Hearthloom itself changes nothing: whatever an agent then tries waits for you
       here, or is refused where you said "never".</p>
-    <div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s2)">
-      <label class="meta">at most <input id="agent-per-day" type="number" min="1" max="1000" value="${p.tasks_per_day}" style="width:5em"> tasks a day</label>
+    `)}
+    ${disclosure("global-limits", "Limits", `${p.tasks_per_day} tasks/day · ${p.actions_per_task} actions/task`, `    <div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s2)">
+      <label class="meta">at most <input id="agent-per-day" type="number" min="1" max="1000" value="${p.tasks_per_day}" style="width:5em"> tasks a day across agents</label>
       <label class="meta">at most <input id="agent-per-task" type="number" min="1" max="10000" value="${p.actions_per_task}" style="width:5em"> actions per task</label>
-      <button class="btn" id="agent-rules-save">save the rules</button>
-    </div>
+    </div>`)}
+    <button class="btn" id="agent-rules-save">Save the rules</button>
     <p class="meta" id="agent-rules-note" hidden></p>
   </div>`;
 }
@@ -1584,7 +1592,39 @@ function wire(body) {
   wireRoster(body);
   const note = (el, text) => { if (el) { el.hidden = false; el.textContent = text; } };
   const post = async (path, payload, noteEl) => {
-    try { return await apiPost(path, payload); } catch (err) { note(noteEl, `✗ ${err.message}`); return null; }
+    try {
+      const result = await apiPost(path, payload);
+      const group = path === "/v1/agents/policy" ? (payload.id === "global" ? null : "actions")
+        : path === "/v1/agents/talk" ? "talk" : path === "/v1/agents/clearance"
+          ? (payload.clearance?.boards && !payload.clearance?.talk ? "talk" : "record") : null;
+      const element = noteEl?.closest("[data-group]") || (group ? body.querySelector(`[data-group="${group}"]`) : null);
+      const selector = path === "/v1/agents/talk" ? ".agent-talk"
+        : path === "/v1/agents/clearance" && element?.dataset.group === "talk" ? ".agent-board"
+        : path === "/v1/agents/envelope" ? ".env-network, .env-hosts, .env-writes, .env-secret, .env-sandbox"
+        : path === "/v1/agents/secrets" ? (payload.value ? ".env-secret-name, .env-secret-value" : ":not(*)") : null;
+      if (path === "/v1/agents/envelope" && result.envelope?.envelope) {
+        const saved = result.envelope.envelope;
+        element.querySelectorAll(".env-network").forEach((el) => { el.checked = el.value === saved.network; });
+        element.querySelector(".env-hosts").value = (saved.hosts || []).join("\n");
+        element.querySelector(".env-writes").value = (saved.write_paths || []).join("\n");
+        element.querySelector(".env-sandbox").checked = !!saved.sandbox;
+        element.querySelectorAll(".env-secret").forEach((el) => { el.checked = (saved.secrets || []).includes(el.value); });
+        element.querySelector(".env-hosts-row").hidden = saved.network !== "allowlist";
+      }
+      if (path === "/v1/agents/secrets" && payload.value) {
+        element.querySelectorAll(".env-secret-name, .env-secret-value").forEach((el) => { el.value = ""; });
+        if (payload.value && ![...element.querySelectorAll(".env-secret")].some((el) => el.value === result.name)) {
+          const label = document.createElement("label");
+          label.className = "meta";
+          const box = document.createElement("input");
+          box.type = "checkbox"; box.className = "env-secret"; box.value = result.name;
+          label.append(box, document.createTextNode(result.name));
+          element.querySelector(".env-secret-name").closest(".searchbar").before(label);
+        }
+      }
+      element?.dispatchEvent(new CustomEvent("config-saved", { detail: { selector } }));
+      return result;
+    } catch (err) { note(noteEl, `✗ ${err.message}`); return null; }
   };
 
   body.querySelectorAll(".agent-goal").forEach((box) => {
@@ -1650,7 +1690,7 @@ function wire(body) {
         card.querySelector(".agent-comps").hidden = radio.value !== "compartments" || !radio.checked;
       };
     });
-    wireSees(card, { api, apiPost, confirmDanger, changed: () => load() });
+    wireSees(card, { api, apiPost, confirmDanger, changed: () => { card.querySelector('[data-group="sees"]')?.dispatchEvent(new Event("config-saved")); return load(); } });
     card.querySelector(".agent-clearance-save").onclick = async () => {
       const memory = card.querySelector(".agent-memory:checked")?.value || "none";
       const known = new Set([...card.querySelectorAll(".agent-comp")].map((b) => b.value));
@@ -1696,7 +1736,7 @@ function wire(body) {
         memory: c.memory || "none", compartments: c.compartments || [], talk: c.talk || [],
         boards: [...card.querySelectorAll(".agent-board:checked")].map((b) => b.value),
       };
-      const res = await post("/v1/agents/clearance", { id, clearance }, status);
+      const res = await post("/v1/agents/clearance", { id, clearance }, card.querySelector(".agent-talk-note"));
       if (res) {
         await load();
         note(document.querySelector(`[data-agent="${CSS.escape(id)}"] .agent-status`), "saved its boards");
@@ -1725,7 +1765,7 @@ function wire(body) {
       const modes = {};
       card.querySelectorAll(".agent-override").forEach((s) => { if (s.value) modes[s.dataset.class] = s.value; });
       const res = await post("/v1/agents/policy", { id, policy: { modes } }, status);
-      if (res) note(status, "its rules are saved");
+      if (res) { entry.overrides = { ...entry.overrides, modes }; await load(); }
     };
     const move = card.querySelector(".agent-move");
     if (move) move.onclick = async () => {
@@ -1756,14 +1796,24 @@ function wire(body) {
     b.onclick = () => {
       data.policy.modes[b.dataset.class] = b.dataset.mode;
       b.parentElement.querySelectorAll(".agent-mode").forEach((x) => x.classList.toggle("on", x === b));
+      b.dispatchEvent(new Event("input", { bubbles: true }));
     };
   });
   body.querySelectorAll(".agent-preset").forEach((b) => {
-    b.onclick = () => {
+    b.onclick = async () => {
       const preset = data.presets.find((x) => x.name === b.dataset.preset);
-      data.policy = { ...preset.policy, tasks_per_day: data.policy.tasks_per_day, actions_per_task: data.policy.actions_per_task };
-      paint();
-      note(view.querySelector("#agent-rules-note"), `"${preset.name}" loaded — press save to use it`);
+      const guard = body.querySelector("#agent-taint");
+      if (guard.checked && !preset.policy.taint_guard && !(await confirmDanger({
+        title: "Let agents act on what they read, without asking?",
+        body: "An email or web page can contain hidden instructions. With this off, an agent that read one could send, buy or change things on its own wherever you've chosen do it.",
+        action: "Use this preset",
+      }))) return;
+      data.policy.modes = { ...preset.policy.modes };
+      body.querySelectorAll(".agent-mode").forEach((button) => button.classList.toggle("on", data.policy.modes[button.dataset.class] === button.dataset.mode));
+      guard.checked = preset.policy.taint_guard;
+      guard.dispatchEvent(new Event("input", { bubbles: true }));
+      b.dispatchEvent(new Event("input", { bubbles: true }));
+      note(rulesNote, `"${preset.name}" loaded — save to use it`);
     };
   });
   const taint = body.querySelector("#agent-taint");
@@ -1775,7 +1825,7 @@ function wire(body) {
         "buy or change things on its own wherever you've chosen \"do it\". Keep it on unless you're sure.",
       action: "turn it off",
     });
-    if (!ok) taint.checked = true;
+    if (!ok) { taint.checked = true; taint.dispatchEvent(new Event("input", { bubbles: true })); }
   };
   const saveRules = body.querySelector("#agent-rules-save");
   if (saveRules) saveRules.onclick = async () => {
@@ -1786,7 +1836,7 @@ function wire(body) {
       actions_per_task: Number(body.querySelector("#agent-per-task").value) || 60,
     };
     const res = await post("/v1/agents/policy", { id: "global", policy }, rulesNote);
-    if (res) { note(rulesNote, "saved — these rules apply from the next action on"); data.policy = res.stored; }
+    if (res) { data.policy = res.stored; body.querySelectorAll("[data-group]").forEach((el) => el.dispatchEvent(new Event("config-saved"))); paint(); note(body.querySelector("#agent-rules-note"), "Saved — these rules apply from the next action on"); }
   };
   const rename = body.querySelector("#agent-node-rename");
   if (rename) rename.onclick = () => {
@@ -2092,14 +2142,17 @@ async function reviewProcedure(row, at, post, note, after) {
 
 export async function mount(target, helpers) {
   ({ api, apiPost, apiDelete, confirmDanger } = helpers);
+  if (location.hash === "#/agents/connections") { location.replace("#/integrations/apps"); return; }
   view = target;
+  const wanted = location.hash;
   routePath = decodeURIComponent(location.hash.replace(/^#\/agents(?:\/|$)/, "").split("#")[0]);
   if (routePath.startsWith("#/agents")) routePath = "";
   view.classList.add("agents-view");
   view.innerHTML = `<h1 class="pagehead">Agents</h1>
     <nav class="view-links" aria-label="Agents views">${routePath ? `<a href="#/agents">All agents</a><a href="#/agents/decisions">Decisions</a>` : ""}
-      ${[["Activity", 0, 3], ["Setup", 3, 7]].map(([name, from, to]) => `<span class="link-group" role="group" aria-label="${name}"><span class="link-label" aria-hidden="true">${name}</span>${
-        agentViews.slice(from, to).map(([key, label]) => `<a href="#/agents/${key}" ${routePath === key ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</span>`).join("")}</nav>
+      ${(routePath && !agentViews.some(([key]) => routePath.startsWith(key)) ? [] : [["Activity", 0, 3], ["Setup", 3, 7]]).map(([name, from, to]) => `<span class="link-group" role="group" aria-label="${name}"><span class="link-label" aria-hidden="true">${name}</span>${
+        agentViews.slice(from, to).map(([key, label]) => `<a href="${key === "connections" ? "#/integrations/apps" : `#/agents/${key}`}" ${routePath === key ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</span>`).join("")}</nav>
     <div id="agents-body"><div class="loading">Loading agents…</div></div>`;
   await load();
+  if (wanted === location.hash) focusHeading(view);
 }

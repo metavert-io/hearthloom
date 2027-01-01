@@ -1,3 +1,5 @@
+import { watchVault, vaultEpoch } from "/assets/configuration.js";
+import { loadError } from "/assets/supervision.js";
 // keys.js — ☰ → API Keys. Two kinds of key:
 //  · ordinary — coarse scopes, blanket reach (trusted integrations);
 //  · SCOPED — per-class grants on a default-deny route table, optional
@@ -67,13 +69,18 @@ function keyCard(k) {
 }
 
 async function paintActivity(card) {
+  const epoch = vaultEpoch();
   const host = card.querySelector(".key-activity-host");
   if (host.dataset.open) { host.innerHTML = ""; delete host.dataset.open; return; }
   host.dataset.open = "1";
   host.innerHTML = `<p class="meta"><span class="spinner"></span> reading what it wrote…</p>`;
   const id = card.dataset.key;
   let res;
-  try { res = await api(`/v1/keys/${id}/activity`); } catch (e) { host.innerHTML = `<p class="meta">✗ ${esc(e.message)}</p>`; return; }
+  try {
+    if ((await api("/v1/vault")).locked) { host.textContent = "Unlock the vault to see key activity."; return; }
+    res = await api(`/v1/keys/${id}/activity`);
+  } catch { loadError(host, "key activity", () => { delete host.dataset.open; return paintActivity(card); }); return; }
+  if (epoch !== vaultEpoch() || !host.isConnected) return;
   const items = res.items || [];
   host.innerHTML = items.length ? `<table class="spend-table" style="margin-top:var(--s2)"><tbody>${items.map((i) => `
       <tr><td style="text-align:left">${esc(i.ts.slice(0, 16).replace("T", " "))}</td>
@@ -107,19 +114,23 @@ function keyListHtml(keys) {
 }
 
 export async function mount(view, helpers) {
+  view.classList.add("configuration");
   api = helpers.api; apiPost = helpers.apiPost;
   const paint = async () => {
-    const [{ keys, scopes }, pending] = await Promise.all([
-      api("/v1/keys"), api("/v1/keys/requests").catch(() => ({ requests: [] })),
+    const [keyData, pending] = await Promise.all([
+      api("/v1/keys").catch(() => null), api("/v1/keys/requests").catch(() => null),
     ]);
-    const requests = pending.requests || [];
+    if (!keyData) { loadError(view, "API keys", paint); return; }
+    const { keys, scopes } = keyData;
+    const requests = pending?.requests || [];
     view.innerHTML = `
       <span class="eyebrow">api keys</span>
       <h1 class="pagehead">Keys to the record</h1>
       <p class="subhead">Tokens for integrations and agents. A secret is shown <b>once</b>, at creation —
         the record keeps only its fingerprint.</p>
 
-      ${requests.length ? `<div class="section-title">waiting for your answer</div>
+      <div id="key-requests-error"></div>
+      ${requests.length ? `<h2 class="section-title">waiting for your answer</h2>
         ${requests.map((r) => `<div class="card" style="border-color:var(--accent)" data-req="${esc(r.id)}">
           <div class="task-row" style="align-items:baseline;gap:var(--s3);flex-wrap:wrap">
             <b>${esc(r.name)}</b> <span class="meta" style="flex:1">is asking for: ${esc(describeGrants(r.grants))}${
@@ -130,19 +141,19 @@ export async function mount(view, helpers) {
           <div class="meta">asked ${esc(r.created_at.slice(11, 16))} UTC — lapses 10 minutes after asking</div>
         </div>`).join("")}` : ""}
 
-      <div class="section-title">mint a scoped key</div>
+      <h2 class="section-title">mint a scoped key</h2>
       <div class="card">
         <p class="meta">Reaches only what you grant, and nothing else. It never reads while the vault is open.</p>
         <div class="searchbar" style="flex-wrap:wrap;gap:var(--s3)">
           <input id="sk-name" placeholder="who will hold it? — e.g. claude-code" style="flex:1.5;min-width:220px">
-          <select id="sk-life">${LIFETIMES.map((l) => `<option value="${l.secs}" ${l.secs === 30 * 86400 ? "selected" : ""}>${l.label}</option>`).join("")}</select>
+          <select id="sk-life" aria-label="Key lifetime">${LIFETIMES.map((l) => `<option value="${l.secs}" ${l.secs === 30 * 86400 ? "selected" : ""}>${l.label}</option>`).join("")}</select>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:var(--s4);margin:var(--s3) 0">
-          ${CLASSES.map((c) => `<label class="meta" title="${esc(c.hint || "")}">${c.label}
-            <select class="sk-class" data-class="${c.key}">${c.levels.map((l) => `<option>${l}</option>`).join("")}</select></label>`).join("")}
-          <label class="meta" title="may run Ask — each question spends model tokens"><input type="checkbox" id="sk-ask"> Ask</label>
-          <label class="meta" title="write-only: may add a captured thought, can read nothing"><input type="checkbox" id="sk-capture"> Capture</label>
-          <label class="meta" title="only for a key that stays on one of YOUR devices (your phone's capture, a Shortcut you run): what it writes counts as your own words, fully trusted. Never for a key an app or service holds."><input type="checkbox" id="sk-own"> My own device</label>
+          ${CLASSES.map((c) => `<label class="meta">${c.label}
+            <select class="sk-class" data-class="${c.key}">${c.levels.map((l) => `<option>${l}</option>`).join("")}</select>${c.hint ? `<small style="display:block">${esc(c.hint)}</small>` : ""}</label>`).join("")}
+          <label class="meta"><input type="checkbox" id="sk-ask"><span>Ask<small style="display:block">Each question spends model tokens.</small></span></label>
+          <label class="meta"><input type="checkbox" id="sk-capture"><span>Capture<small style="display:block">May add a thought. Grants no read access.</small></span></label>
+          <label class="meta"><input type="checkbox" id="sk-own"><span>My own device<small style="display:block">Only for your phone or a Shortcut you run. Its writes count as your own words, fully trusted. Never for an app or service.</small></span></label>
           <label class="meta">writes/hour <input id="sk-wph" type="number" min="1" placeholder="no cap" style="width:80px"></label>
           <label class="meta">questions/day <input id="sk-apd" type="number" min="1" placeholder="no cap" style="width:80px"></label>
         </div>
@@ -163,8 +174,9 @@ export async function mount(view, helpers) {
         </div></details>
 
       <div id="key-fresh" hidden></div>
-      <div class="section-title">keys</div>
+      <h2 class="section-title">keys</h2>
       <div id="key-list">${keyListHtml(keys)}</div>`;
+    if (!pending) loadError(view.querySelector("#key-requests-error"), "key requests", paint);
 
     const showSecret = (res) => {
       const fresh = view.querySelector("#key-fresh");
@@ -201,8 +213,9 @@ export async function mount(view, helpers) {
       return true;
     };
     const refreshList = async () => {
-      const { keys: fresh } = await api("/v1/keys");
-      view.querySelector("#key-list").innerHTML = keyListHtml(fresh);
+      const result = await api("/v1/keys").catch(() => null);
+      if (!result) { loadError(view.querySelector("#key-list"), "API keys", refreshList); return; }
+      view.querySelector("#key-list").innerHTML = keyListHtml(result.keys);
       wireCards();
     };
     const pickedAreas = () => [...view.querySelectorAll(".sk-area:checked")].map((c) => c.value);
@@ -260,4 +273,7 @@ export async function mount(view, helpers) {
     wireCards();
   };
   await paint();
+  watchVault(view.querySelector("#key-list"), () => {
+    view.querySelectorAll(".key-activity-host").forEach((host) => { host.replaceChildren(); delete host.dataset.open; });
+  });
 }

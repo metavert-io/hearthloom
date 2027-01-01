@@ -6,7 +6,20 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
-## Unreleased
+## 0.5.112 — 2027-01-01
+
+### Changed
+- **Settings** is one list you can search in everyday words (backup, money),
+  with the state of each thing beside it and a page for each. Background work
+  is grouped by what it is for, and a pass that waits says for what.
+- **Integrations** opens with what is connected and what needs you. "Add a
+  connection" holds the whole list, every import included.
+- **Access & rules**, of an agent and of all agents, opens with what applies
+  now; the settings are in closed groups below. Saving one group keeps what you
+  changed in the others, and leaving with unsaved changes asks first.
+- Long explanations are folded away under a name. Old links keep working.
+- What couldn't be loaded says so, with Retry, and when the vault locks the
+  private parts of every settings page go, while a key or code shown once stays.
 
 ### Security
 - On a Mac, a new key goes to the keychain without being on a command line,
@@ -14,9 +27,16 @@ pin release tags, never a branch.
 - Elsewhere, the file of a new key or setting is closed to other users from the
   start, not just after it is written.
 - `hearthloom auth login` revokes the key it just made when it can't be kept.
+- **Codex and Antigravity agents**: the card for a file change says which files,
+  a rename's new place included, and shows the change when the agent gives it.
+  One that doesn't say which files, or that touches `.git`, a coding agent's
+  own settings or Hearthloom's data, is refused; one outside the working folder,
+  or of a whole folder, is marked as that.
 
 ### Fixed
 - Saving a key to a keychain that doesn't answer gives up after two minutes.
+- Connecting Slack with a bot token it refuses says which token, and where to
+  copy it again.
 
 ## 0.5.111 — 2026-12-31
 

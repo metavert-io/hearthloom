@@ -1,3 +1,5 @@
+import { watchVault, vaultEpoch, region } from "/assets/configuration.js";
+import { loadError } from "/assets/supervision.js";
 // network.js — the Network page (☰ → Network): connections to other
 // brains and what this record shares with each. Two directions on one
 // page: brains I can ask (outbound, their grant — with an abbreviated
@@ -58,7 +60,8 @@ function effSummary(eff) {
 /* ————— brains I can ask (outbound) ————— */
 
 async function paintFriends(host) {
-  const data = await api("/v1/friends").catch(() => ({ friends: [] }));
+  const data = await api("/v1/friends").catch(() => null);
+  if (!data) { loadError(host, "friends", () => paintFriends(host)); return; }
   const rows = (data.friends || []).map((f) => `
     <div class="card" data-friend="${esc(f.name)}">
       <div class="task-row" style="align-items:baseline">
@@ -150,15 +153,14 @@ async function paintFriends(host) {
 /* ————— my calling card ————— */
 
 async function paintMyCard(host) {
-  // one shared editor (app.js) — the same card lives on Settings
-  host.innerHTML = `<div class="card"><div id="net-mycard-inner"></div></div>`;
-  window.mountProfileCard?.(host.querySelector("#net-mycard-inner"));
+  host.innerHTML = `<a class="section-link" href="#/settings/profile">Edit your profile & identities</a>`;
 }
 
 /* ————— the default sharing template ————— */
 
 async function paintDefault(host, onChange) {
-  const tpl = await api("/v1/grants/default").catch(() => ({}));
+  const tpl = await api("/v1/grants/default").catch(() => null);
+  if (!tpl) { loadError(host, "sharing defaults", () => paintDefault(host, onChange)); return; }
   const eff = resolveEff(tpl, {});
   host.innerHTML = `
     <div class="card" style="border-color:var(--line)">
@@ -217,12 +219,33 @@ function triLabel(v, inherited) {
   return `inherit (${inherited ? "on" : "off"})`;
 }
 
+function sharesMarkup(shares) {
+  return shares.length ? `<div class="meta" style="margin-top:var(--s1)">pinned to them:
+        ${shares.map((s) => `<span class="task-tag plain-tag" title="shared ${esc(s.shared_at.slice(0, 10))}${s.collaborate ? " · collaborative" : ""}">
+          ${KIND_ICON[s.kind] || ""} ${esc(s.kind)} ${esc(s.item_id.slice(0, 12))}…
+          <button class="linkish gr-unshare" data-kind="${esc(s.kind)}" data-item="${esc(s.item_id)}" title="un-share">×</button></span>`).join(" ")}</div>` : "";
+}
+
+function wireShares(host) {
+  host.querySelectorAll(".gr-unshare").forEach((btn) => {
+    btn.onclick = async () => {
+      const friend = btn.closest(".card").dataset.grant;
+      await apiPost("/v1/sharing", {
+        actor: ACTOR, action: "unshare",
+        kind: btn.dataset.kind, item_id: btn.dataset.item, friend,
+      }).catch(() => {});
+      paintGrants(host);
+    };
+  });
+}
+
 async function paintGrants(host) {
   const [data, tpl, allShares] = await Promise.all([
-    api("/v1/grants").catch(() => ({ grants: [] })),
-    api("/v1/grants/default").catch(() => ({})),
-    api("/v1/sharing").catch(() => ({ shares: [] })),
+    api("/v1/grants").catch(() => null),
+    api("/v1/grants/default").catch(() => null),
+    api("/v1/sharing").catch(() => null),
   ]);
+  if (!data || !tpl || !allShares) { loadError(host, "sharing grants", () => paintGrants(host)); return; }
   const grants = (data.grants || []).filter((g) => g.friend !== "__default__");
   const rows = grants.map((g) => {
     const over = g.sharing || {};
@@ -241,10 +264,7 @@ async function paintGrants(host) {
           : `<button class="btn btn-quiet gr-edit">sharing…</button>
              <button class="btn btn-quiet gr-revoke">revoke…</button>`}
       </div>
-      ${shares.length ? `<div class="meta" style="margin-top:var(--s1)">pinned to them:
-        ${shares.map((s) => `<span class="task-tag plain-tag" title="shared ${esc(s.shared_at.slice(0, 10))}${s.collaborate ? " · collaborative" : ""}">
-          ${KIND_ICON[s.kind] || ""} ${esc(s.kind)} ${esc(s.item_id.slice(0, 12))}…
-          <button class="linkish gr-unshare" data-kind="${esc(s.kind)}" data-item="${esc(s.item_id)}" title="un-share">×</button></span>`).join(" ")}</div>` : ""}
+      <div class="gr-shares">${sharesMarkup(shares)}</div>
       <div class="gr-matrix" hidden></div>
     </div>`;
   }).join("");
@@ -262,8 +282,21 @@ async function paintGrants(host) {
         <button class="btn" id="gr-invite">share &amp; mint their key</button>
       </div>
       <div id="gr-fresh" hidden></div>
-      <p class="meta" id="gr-note" hidden></p>
+      <p class="meta" id="gr-note" hidden></p><div class="gr-refresh"></div>
     </div>`;
+  watchVault(host, () => {
+    host.querySelectorAll(".gr-shares").forEach((el) => el.replaceChildren());
+    const epoch = vaultEpoch();
+    region(host.querySelector(".gr-refresh"), "shared items", async () => {
+      const fresh = await api("/v1/sharing");
+      if (epoch !== vaultEpoch()) return;
+      host.querySelectorAll("[data-grant]").forEach((card) => {
+        card.querySelector(".gr-shares").innerHTML = sharesMarkup((fresh.shares || []).filter((s) => s.friend === card.dataset.grant));
+      });
+      wireShares(host);
+      host.querySelector(".gr-refresh").replaceChildren();
+    });
+  });
   const note = host.querySelector("#gr-note");
   host.querySelector("#gr-invite").onclick = async () => {
     const friend = host.querySelector("#gr-friend").value.trim();
@@ -289,16 +322,7 @@ async function paintGrants(host) {
     fresh.querySelector("#gr-secret").addEventListener("click", (e) => e.currentTarget.select());
     fresh.querySelector("#gr-copy").onclick = () => navigator.clipboard?.writeText(res.secret);
   };
-  host.querySelectorAll(".gr-unshare").forEach((btn) => {
-    btn.onclick = async () => {
-      const friend = btn.closest(".card").dataset.grant;
-      await apiPost("/v1/sharing", {
-        actor: ACTOR, action: "unshare",
-        kind: btn.dataset.kind, item_id: btn.dataset.item, friend,
-      }).catch(() => {});
-      paintGrants(host);
-    };
-  });
+  wireShares(host);
   host.querySelectorAll(".gr-edit").forEach((btn) => {
     btn.onclick = () => {
       const card = btn.closest(".card");
@@ -464,7 +488,7 @@ function groupEff(sharing) {
 
 async function paintGroups(host) {
   const data = await api("/v1/groups").catch(() => null);
-  if (!data) { host.innerHTML = `<p class="meta">groups are unavailable right now.</p>`; return; }
+  if (!data) { loadError(host, "sharing groups", () => paintGroups(host)); return; }
   const groups = data.groups || [];
   const connections = data.connections || [];
   const repaint = () => paintGroups(host);
@@ -600,7 +624,14 @@ function paintGroupPanel(panel, group, connections, act, repaint) {
 }
 
 async function paintAccesses(host) {
-  const data = await api("/v1/network/accesses").catch(() => ({ accesses: [] }));
+  const epoch = vaultEpoch();
+  watchVault(host, () => { host.replaceChildren(); paintAccesses(host); });
+  const vault = await api("/v1/vault").catch(() => null);
+  if (!vault) { loadError(host, "vault status", () => paintAccesses(host)); return; }
+  if (vault.locked) { host.textContent = "Unlock the vault to see the access ledger."; return; }
+  const data = await api("/v1/network/accesses").catch(() => null);
+  if (!data) { loadError(host, "access ledger", () => paintAccesses(host)); return; }
+  if (epoch !== vaultEpoch()) return;
   const rows = (data.accesses || []).slice(0, 20).map((a) => `
     <div class="meta" style="padding:2px 0">${esc(a.ts.slice(0, 16).replace("T", " "))} —
       <b>${esc(a.payload?.friend || "?")}</b> ${esc(a.payload?.op || a.payload?.surface || "")}
@@ -610,6 +641,7 @@ async function paintAccesses(host) {
 }
 
 export async function mount(view, helpers) {
+  view.classList.add("configuration");
   ({ api, apiPost, confirmDanger } = helpers);
   view.innerHTML = `
     <span class="eyebrow">network</span>
@@ -617,18 +649,18 @@ export async function mount(view, helpers) {
     <p class="subhead">Connections are consent-governed in both directions: a default you
       set once, per-friend overrides when someone's different, and per-item shares that
       punch through. Every access is on the record — literally.</p>
-    <div class="section-title">brains I can ask</div>
+    <h2 class="section-title">brains I can ask</h2>
     <div id="net-friends"><div class="loading">…</div></div>
-    <div class="section-title" style="margin-top:var(--s5)">my calling card</div>
+    <h2 class="section-title" style="margin-top:var(--s5)">my calling card</h2>
     <div id="net-mycard"><div class="loading">…</div></div>
-    <div class="section-title" style="margin-top:var(--s5)">what I share</div>
+    <h2 class="section-title" style="margin-top:var(--s5)">what I share</h2>
     <div id="net-default"><div class="loading">…</div></div>
     <div id="net-grants"><div class="loading">…</div></div>
-    <div class="section-title" style="margin-top:var(--s5)">groups
-      <span class="meta" style="font-weight:400">— share with several connections at once</span></div>
+    <h2 class="section-title" style="margin-top:var(--s5)">groups
+      <span class="meta" style="font-weight:400">— share with several connections at once</span></h2>
     <div id="net-groups"><div class="loading">…</div></div>
-    <div class="section-title" style="margin-top:var(--s5)">who asked my brain
-      <span class="meta" style="font-weight:400">— the transparency ledger</span></div>
+    <h2 class="section-title" style="margin-top:var(--s5)">who asked my brain
+      <span class="meta" style="font-weight:400">— the transparency ledger</span></h2>
     <div id="net-accesses"><div class="loading">…</div></div>`;
   await paintFriends(view.querySelector("#net-friends"));
   await paintMyCard(view.querySelector("#net-mycard"));

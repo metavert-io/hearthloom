@@ -217,6 +217,35 @@ pub async fn asset(Path(name): Path<String>) -> Response {
         "keys.js" => (include_bytes!("../assets/keys.js"), "text/javascript"),
         "about.js" => (include_bytes!("../assets/about.js"), "text/javascript"),
         "settings.js" => (include_bytes!("../assets/settings.js"), "text/javascript"),
+        "configuration.js" => (
+            include_bytes!("../assets/configuration.js"),
+            "text/javascript",
+        ),
+        "settings-profile.js" => (
+            include_bytes!("../assets/settings-profile.js"),
+            "text/javascript",
+        ),
+        "settings-background.js" => (
+            include_bytes!("../assets/settings-background.js"),
+            "text/javascript",
+        ),
+        "settings-privacy.js" => (
+            include_bytes!("../assets/settings-privacy.js"),
+            "text/javascript",
+        ),
+        "integrations-index.js" => (
+            include_bytes!("../assets/integrations-index.js"),
+            "text/javascript",
+        ),
+        "integration-imports.js" => (
+            include_bytes!("../assets/integration-imports.js"),
+            "text/javascript",
+        ),
+        "agent-access.js" => (
+            include_bytes!("../assets/agent-access.js"),
+            "text/javascript",
+        ),
+
         "vendor/world-land-110m.json" => (
             include_bytes!("../assets/vendor/world-land-110m.json"),
             "application/json",
@@ -720,6 +749,8 @@ mod tests {
         let mut missing = Vec::new();
         for (at, _) in app.match_indices(IMPORT) {
             let rest = &app[at + IMPORT.len()..];
+            // A canvas import must not borrow a later page's mount(view).
+            let rest = rest.split("\n}\n").next().unwrap_or(rest);
             let module = &rest[..rest.find('"').unwrap()];
             let Some(call) = rest.find("mount(view") else {
                 continue;
@@ -800,6 +831,12 @@ mod tests {
     #[test]
     fn test_desk_and_agents_keep_bounded_summaries_and_complete_consent() {
         node_script("tests/desk-agents/views.mjs");
+    }
+
+    #[test]
+    fn test_configuration_routes_drafts_and_vault_regions() {
+        node_script("tests/settings-integrations/views.mjs");
+        node_script("tests/settings-integrations/regressions.mjs");
     }
 
     /// Run a script under tests/ in Node; it fails the test by exiting
