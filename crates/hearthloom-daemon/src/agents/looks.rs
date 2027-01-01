@@ -54,6 +54,54 @@ pub struct Live {
     /// The life areas its notes, tasks and goals keep to (None = every one
     /// but the vault).
     pub areas: Option<CompartmentFilter>,
+    /// An agent answers with this, in its own channel.
+    pub answering: Option<Box<Answering>>,
+}
+
+/// AN AGENT THAT ANSWERS THE OWNER in its own channel (`clearance::
+/// answers_as`). Its own jobs and messages go by what the channel may show
+/// alone: cleared for nothing, it could otherwise not tell of its own work.
+/// Any other agent's go by both limits, as all else it reads does.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answering {
+    pub agent: String,
+    /// What the channel may show.
+    pub channel: KeyAccess,
+    /// What both may.
+    pub others: KeyAccess,
+}
+
+impl KeyAccess {
+    /// WHOSE LIMITS an agent's jobs and messages go by (`Answering`); for
+    /// anyone else who reads them, the reader's own.
+    fn for_work_of(&self, agent: Option<&str>) -> &KeyAccess {
+        match &self.live.answering {
+            None => self,
+            Some(a) if agent == Some(a.agent.as_str()) => &a.channel,
+            Some(a) => &a.others,
+        }
+    }
+
+    /// Does any of them show? To a reader let to the kind at all, yes; not to
+    /// an agent in its own channel that isn't let to another's.
+    pub(super) fn sees_work_of(&self, agent: Option<&str>) -> bool {
+        self.live.answering.is_none() || self.for_work_of(agent).live.sees.on("agents")
+    }
+}
+
+/// What an agent in its own channel is told of the work it isn't shown, in
+/// its instructions and with each such lookup.
+pub fn others_work_kept(access: &KeyAccess) -> Option<&'static str> {
+    let a = access.live.answering.as_ref()?;
+    let its = a.channel.live.sees.level("agents");
+    match a.others.live.sees.level("agents") {
+        others if others == its => None,
+        "off" => Some(
+            "Only your own jobs and messages show here. What their other agents do is switched \
+             off for you: they can turn it on in Hearthloom, on your page under Agents.",
+        ),
+        _ => Some("Of their other agents only where jobs stand shows, not what they reported."),
+    }
 }
 
 /// One lookup: its handle, the kind of data it reads, and how it is called.
@@ -313,7 +361,7 @@ pub fn areas_of(clearance: &Clearance, reads: &KeyReads) -> Option<CompartmentFi
 
 /// Where the owner turns kinds on, for this agent.
 pub fn where_to_turn_on(state: &AppState, agent: &str) -> &'static str {
-    if agent.starts_with("channel:") {
+    if agent.starts_with(super::clearance::CHANNEL) {
         return "in Hearthloom, under Integrations";
     }
     let app = state
@@ -331,12 +379,35 @@ pub fn where_to_turn_on(state: &AppState, agent: &str) -> &'static str {
 
 /// What is said when these kinds are off.
 pub fn off_words(state: &AppState, access: &KeyAccess, kinds: &[&str]) -> String {
+    let mut by_setting: Vec<(&str, Vec<&str>)> = Vec::new();
+    for kind in kinds {
+        let whose = whose_setting(access, kind);
+        match by_setting.iter_mut().find(|(w, _)| *w == whose) {
+            Some((_, its)) => its.push(kind),
+            None => by_setting.push((whose, vec![kind])),
+        }
+    }
+    let said: Vec<String> = (by_setting.iter())
+        .map(|(whose, kinds)| these_are_off(state, access, whose, kinds))
+        .collect();
+    said.join(" ")
+}
+
+/// Whose setting keeps this kind from this reader: its own, or for an agent
+/// in its own channel the agent's, where the channel would show it.
+fn whose_setting<'a>(access: &'a KeyAccess, kind: &str) -> &'a str {
+    match &access.live.answering {
+        Some(a) if a.channel.live.on(kind) => &a.agent,
+        _ => access.agent.as_deref().unwrap_or(""),
+    }
+}
+
+fn these_are_off(state: &AppState, access: &KeyAccess, whose: &str, kinds: &[&str]) -> String {
     let names: Vec<&str> = kinds
         .iter()
         .filter_map(|k| seen_kind(k))
         .map(|k| k.name)
         .collect();
-    let agent = access.agent.as_deref().unwrap_or("");
     let why = access
         .live
         .kinds()
@@ -348,7 +419,7 @@ pub fn off_words(state: &AppState, access: &KeyAccess, kinds: &[&str]) -> String
         None => format!(
             "This connection can't see {}: that is switched off. The owner can turn it on {}.",
             and_list(&names),
-            where_to_turn_on(state, agent)
+            where_to_turn_on(state, whose)
         ),
     }
 }
@@ -356,6 +427,13 @@ pub fn off_words(state: &AppState, access: &KeyAccess, kinds: &[&str]) -> String
 /* ————— what was refused ————— */
 
 const REFUSED_KEY: &str = "agents.sees.refused.";
+
+/// `note_refused`, for whoever's setting it is.
+pub fn note_off(state: &AppState, access: &KeyAccess, kinds: &[&str]) {
+    for kind in kinds {
+        note_refused(state, whose_setting(access, kind), &[kind]);
+    }
+}
 
 /// Remember that this agent wanted a kind that is off (how often, and when
 /// last) — for its card. This node only; never what it asked.
@@ -587,21 +665,29 @@ pub fn look(
 ) -> std::result::Result<Found, Refused> {
     let look = by_handle(handle)
         .ok_or_else(|| Refused::Failed(anyhow!("there is no lookup {handle:?}")))?;
-    if let KeyReads::Refused(why) = &access.reads {
+    // an agent's own work is read as its channel may show it; what shows of
+    // each job or message is then decided by whose it is (`for_work_of`)
+    let (widest, scope) = match &access.live.answering {
+        Some(a) if look.kind == "agents" => {
+            (&a.channel, super::clearance::answer_scope(&a.channel))
+        }
+        _ => (access, hearthloom_core::store::capture_read_scope()),
+    };
+    if let KeyReads::Refused(why) = &widest.reads {
         return Err(Refused::Failed(anyhow!("{why}")));
     }
     if access.agent.is_none() || !access.live.on(look.kind) {
         return Err(Refused::Off(look.kind));
     }
     // the rows that carry only a life area keep to this reader's areas
-    let _areas = hearthloom_core::store::capture_read_scope()
-        .within(access.live.areas.clone())
+    let _areas = scope
+        .within(widest.live.areas.clone())
         .not_the_owner()
         .enter();
     let mut found = match handle {
         "notes" => notes(state, access, args)?,
         "tasks" => tasks(state, access, args)?,
-        "agents" => agents(state, args)?,
+        "agents" => agents(state, access, args)?,
         "jobs" => jobs_of(state, access, args)?,
         "messages" => messages(state, access, args)?,
         "origin" => origin(state, access, args)?,
@@ -609,6 +695,9 @@ pub fn look(
         _ => return Err(anyhow!("there is no lookup {handle:?}").into()),
     };
     found.kind = look.kind;
+    if let Some(kept) = others_work_kept(access).filter(|_| look.kind == "agents") {
+        found.note = format!("{} {kept}", found.note);
+    }
     Ok(found)
 }
 
@@ -686,6 +775,15 @@ fn in_areas(access: &KeyAccess, area: Option<&str>) -> bool {
     }
 }
 
+/// May this reader be told whom a to-do was given to?
+fn sees_given(state: &AppState, access: &KeyAccess, kept: &Value) -> bool {
+    // where Ask chose the agent, its job says which
+    let its = |job: &str| state.store.agent_task(job).ok().flatten();
+    access.sees_work_of(kept["to"].as_str())
+        || (kept["job"].as_str().and_then(its))
+            .is_some_and(|job| access.sees_work_of(job.agent_id.as_deref()))
+}
+
 fn tasks(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
     let mut found = Found {
         note: jobs::freshness(state, access.live.on("agents")),
@@ -745,7 +843,8 @@ fn tasks(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
             says.push(format!("for the goal {}", line(&goal.name, 80)));
         }
         if let Some(agents) = &given {
-            if let Some(kept) = state.store.task_handoff(&t.id)? {
+            let kept = state.store.task_handoff(&t.id)?;
+            if let Some(kept) = kept.filter(|kept| sees_given(state, access, kept)) {
                 let to = kept["to"].as_str().unwrap_or("");
                 let name = agents.get(to).map(|(a, _)| line(&a.name, 60));
                 says.push(match (name, kept["job"].as_str()) {
@@ -830,7 +929,7 @@ fn hits(words: &[String], text: &str) -> usize {
 }
 
 /// Which agents there are, where each runs and what it is on.
-fn agents(state: &AppState, args: &Value) -> Result<Found> {
+fn agents(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
     let words = words_in(args);
     let id = arg(args, "id");
     let hosts = Hosts::default();
@@ -839,7 +938,8 @@ fn agents(state: &AppState, args: &Value) -> Result<Found> {
         ..Default::default()
     };
     for (agent, _) in super::all_agents(state) {
-        if id.is_some_and(|id| id != agent.id)
+        if !access.sees_work_of(Some(&agent.id))
+            || id.is_some_and(|id| id != agent.id)
             || (!words.is_empty() && hits(&words, &agent.name) == 0)
         {
             continue;
@@ -983,7 +1083,7 @@ fn jobs_of(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> 
             let task = state
                 .store
                 .agent_task(id)?
-                .filter(|t| !t.sensitive)
+                .filter(|t| !t.sensitive && access.sees_work_of(t.agent_id.as_deref()))
                 .ok_or_else(|| anyhow!("no job with that id"))?;
             (vec![Job::of(state, &hosts, &agents, task)?], false)
         }
@@ -994,13 +1094,15 @@ fn jobs_of(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> 
             } else {
                 jobs::LOOK_BACK
             };
-            jobs::narrowed(state, &hosts, &agents, args, false, most)?
+            let listed = |agent: Option<&str>| access.sees_work_of(agent);
+            jobs::narrowed(state, &hosts, &agents, args, false, most, listed)?
         }
     };
     found.more = more;
     let mut ranked: Vec<(usize, Item)> = Vec::new();
     for job in listed {
-        let (request, report) = job_words(state, access, &areas, &job)?;
+        let by = access.for_work_of(job.task.agent_id.as_deref());
+        let (request, report) = job_words(state, by, &areas, &job)?;
         let title = if request {
             line(&job.task.request, if one.is_some() { 1200 } else { 160 })
         } else {
@@ -1085,6 +1187,12 @@ impl<'a> LineReader<'a> {
         })
     }
 
+    /// May it know of this line at all? (Whose words aren't for it, it can
+    /// still be told that there is one.)
+    pub(super) fn knows_of(&self, row: &AgentLogRow) -> bool {
+        self.access.sees_work_of(Some(&row.agent))
+    }
+
     /// (what it is about, its words), for a line anyone but the owner may
     /// read at all; `labels`: what its words carry now. A line about a job
     /// shows as much of it as the job itself would (`job_words`); one about
@@ -1094,7 +1202,8 @@ impl<'a> LineReader<'a> {
         row: &AgentLogRow,
         labels: &[ContentLabel],
     ) -> Result<(bool, bool)> {
-        let (state, access) = (self.state, self.access);
+        let state = self.state;
+        let access = self.access.for_work_of(Some(&row.agent));
         let (about, said) = match &row.task {
             Some(task) => match state.store.agent_task(task)? {
                 Some(task) => {
@@ -1120,15 +1229,14 @@ impl<'a> LineReader<'a> {
         let inbox = row.of.as_deref().is_some_and(|of| of.starts_with("am_"));
         Ok((
             about && !inbox && !row.about.is_empty(),
-            said && row.of.is_none() && !row.text.is_empty() && self.takes(labels),
+            said && row.of.is_none() && !row.text.is_empty() && Self::takes(access, labels),
         ))
     }
 
     /// May it take words that carry these? What an agent wrote is judged, for
     /// a reader of no memory, by the areas its other kinds keep to
     /// (core `agent_words_under`).
-    fn takes(&self, labels: &[ContentLabel]) -> bool {
-        let access = self.access;
+    fn takes(access: &KeyAccess, labels: &[ContentLabel]) -> bool {
         let reader = super::clearance::resolved_for_key(
             access.agent.as_deref().unwrap_or("key"),
             &access.reads,
@@ -1159,7 +1267,12 @@ fn messages(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found>
     let rows = match one {
         Some(id) => state.store.agent_log_entry(id)?.into_iter().collect(),
         None => {
-            let which = agent_log::filter_of(state, args)?;
+            let mut which = agent_log::filter_of(state, args)?;
+            // where only its own show, the others' don't use up the look back
+            let alone = |a: &&Answering| !a.others.live.sees.on("agents");
+            if let Some(a) = access.live.answering.as_deref().filter(alone) {
+                which.agent.get_or_insert_with(|| a.agent.clone());
+            }
             state.store.agent_log(&which, false, LOOK_BACK, 0)?
         }
     };
@@ -1486,7 +1599,7 @@ pub fn still_shown(state: &AppState, access: &KeyAccess, shown: &Value) -> bool 
         let Some(id) = id.as_str() else { return false };
         // an agent's name and state: with the kind
         if id.starts_with("ag_") {
-            return true;
+            return access.sees_work_of(Some(id));
         }
         let Some(by) = by_id(id).filter(|l| l.kind == kind) else {
             return false;

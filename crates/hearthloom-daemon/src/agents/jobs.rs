@@ -482,7 +482,7 @@ pub fn for_owner(state: &AppState, args: &Value) -> Result<String> {
         lines.extend(show(&job, true));
         return Ok(lines.join("\n"));
     }
-    let (listed, more) = narrowed(state, &hosts, &agents, args, open, 15)?;
+    let (listed, more) = narrowed(state, &hosts, &agents, args, open, 15, |_| true)?;
     let mut lines = vec![freshness(state, true)];
     if listed.is_empty() {
         lines.push("no job matches".into());
@@ -499,7 +499,8 @@ pub fn for_owner(state: &AppState, args: &Value) -> Result<String> {
 
 /// The newest jobs `args` asks for (`agent`: a name or id, `state`: one of
 /// `STATES`), at most `most` — and whether there may be more: another that
-/// fits, or jobs older than it goes through (`LOOK_BACK`).
+/// fits, or jobs older than it goes through (`LOOK_BACK`). `listed`: may this
+/// agent's be listed at all?
 pub fn narrowed(
     state: &AppState,
     hosts: &Hosts,
@@ -507,6 +508,7 @@ pub fn narrowed(
     args: &Value,
     sensitive: bool,
     most: usize,
+    listed: impl Fn(Option<&str>) -> bool,
 ) -> Result<(Vec<Job>, bool)> {
     let text = |k: &str| args[k].as_str().map(str::trim).filter(|v| !v.is_empty());
     let wanted = text("state");
@@ -519,6 +521,9 @@ pub fn narrowed(
     let mut more = tasks.len() > LOOK_BACK;
     tasks.truncate(LOOK_BACK);
     for task in tasks {
+        if !listed(task.agent_id.as_deref()) {
+            continue;
+        }
         if let Some(named) = &named {
             let id = task.agent_id.as_deref().unwrap_or("");
             let name = agents.get(id).map(|(a, _)| a.name.to_lowercase());

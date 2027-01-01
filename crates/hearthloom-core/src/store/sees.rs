@@ -1009,7 +1009,9 @@ mod tests {
             assert_eq!(hidden, ["desk", "agent"]);
             let asked = both.with_kind_of("agents", &a);
             assert_eq!(asked.level("agents"), "reports");
-            assert!(!asked.with_kind_of("agents", &Sees::default()).decided("agents"));
+            assert!(!asked
+                .with_kind_of("agents", &Sees::default())
+                .decided("agents"));
         }
         // one that can't be read opens nothing, and hides the copies
         let odd = Sees::from_stored("not json");
@@ -1018,7 +1020,10 @@ mod tests {
             assert_eq!(both.hides_saved(None), Sees::nothing().hides_saved(None));
         }
         assert!(!Sees::default().and(&Sees::everything()).any());
-        assert_eq!(Sees::default().and(&Sees::everything()).hides_saved(None), None);
+        assert_eq!(
+            Sees::default().and(&Sees::everything()).hides_saved(None),
+            None
+        );
     }
 
     /// THE LABEL NAMES WHAT IS OFF, and says "everything but the vault"

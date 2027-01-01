@@ -173,11 +173,11 @@ fn test_the_newest_stay_when_it_was_told_too_much() {
         updated_at: "2027-01-20T10:00:00Z".into(),
     };
     let rows: Vec<Guidance> = (0..9).map(row).collect();
-    let (text, n) = listed(&rows);
+    let (text, n) = listed(&rows, false);
     assert_eq!(n, GUIDANCE_ALL_CHARS / GUIDANCE_CHARS);
     assert!(text.starts_with("- (2027-01-20) 0x"), "{text}");
     assert!(text.ends_with("- and 3 older, left out for room\n"));
-    let (all, n) = listed(&rows[..2]);
+    let (all, n) = listed(&rows[..2], false);
     assert!(n == 2 && !all.contains("left out"), "{all}");
 }
 

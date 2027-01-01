@@ -39,10 +39,10 @@ const REMOVED_SHOWN: usize = 20;
 /// The words of the section's tag.
 const TAG: &[&str] = &["from", "the", "owner"];
 
-/// What it was told as a list, and how many of `rows` (the newest first) are
-/// in it. Said on two nodes at once it can be more than an agent keeps in
-/// mind: then the oldest are left out, which the list says.
-pub(super) fn listed(rows: &[Guidance]) -> (String, usize) {
+/// What it was told as a list, `numbered` or not, and how many of `rows` (the
+/// newest first) are in it. Said on two nodes at once it can be more than an
+/// agent keeps in mind: then the oldest are left out, which the list says.
+pub(super) fn listed(rows: &[Guidance], numbered: bool) -> (String, usize) {
     let mut out = String::new();
     let mut room = GUIDANCE_ALL_CHARS;
     let fit = rows.iter().take_while(|row| {
@@ -52,17 +52,47 @@ pub(super) fn listed(rows: &[Guidance]) -> (String, usize) {
         fits
     });
     let fit = fit.count();
-    for row in &rows[..fit] {
+    for (i, row) in rows[..fit].iter().enumerate() {
         // a list item, its further lines under it
         let words = crate::fence::outside(row.words.trim(), TAG).replace('\n', "\n  ");
         let day = row.created_at.get(..10).unwrap_or_default();
-        out.push_str(&format!("- ({day}) {words}\n"));
+        let mark = match numbered {
+            true => format!("{}.", i + 1),
+            false => "-".into(),
+        };
+        out.push_str(&format!("{mark} ({day}) {words}\n"));
     }
     if fit < rows.len() {
         let left = rows.len() - fit;
         out.push_str(&format!("- and {left} older, left out for room\n"));
     }
     (out, fit)
+}
+
+/// What the agent is for and what it was told, the newest first.
+fn kept_in_mind(state: &AppState, agent: &AgentRow) -> (String, Vec<Guidance>) {
+    let role = (state.store.agent_charter(&agent.id))
+        .map(|c| hearthloom_core::one_line(&c.role))
+        .unwrap_or_default();
+    let rows = state.store.agent_guidance(&agent.id).unwrap_or_default();
+    (role, rows)
+}
+
+/// THE SAME FOR AN ANSWER in the agent's own channel, with what it was told as
+/// the numbers in it count.
+pub(crate) fn as_itself(
+    state: &AppState,
+    agent: &AgentRow,
+) -> (crate::rlm::Persona, Vec<Guidance>) {
+    let (role, mut rows) = kept_in_mind(state, agent);
+    let (told, n) = listed(&rows, true);
+    rows.truncate(n);
+    let persona = crate::rlm::Persona {
+        name: hearthloom_core::one_line(&agent.name),
+        role,
+        told,
+    };
+    (persona, rows)
 }
 
 /// In front of a run: what the agent is for and what it was told. A fetch has
@@ -73,10 +103,7 @@ pub fn with_memory(state: &AppState, agent: &AgentRow, mut task: AgentTaskRow) -
     if super::envelope::is_fetch(&task) || task.preset.as_deref() == Some(PRESET_PROCEDURE) {
         return task;
     }
-    let role = (state.store.agent_charter(&agent.id))
-        .map(|c| hearthloom_core::one_line(&c.role))
-        .unwrap_or_default();
-    let rows = state.store.agent_guidance(&agent.id).unwrap_or_default();
+    let (role, rows) = kept_in_mind(state, agent);
     if role.is_empty() && rows.is_empty() {
         return task;
     }
@@ -86,7 +113,7 @@ pub fn with_memory(state: &AppState, agent: &AgentRow, mut task: AgentTaskRow) -
         task.brief.push_str(&format!("What you are for: {role}\n"));
     }
     if let Some(newest) = rows.first() {
-        let (told, n) = listed(&rows);
+        let (told, n) = listed(&rows, false);
         task.brief.push_str(&format!(
             "What the owner has told you, the newest first. Go by it in everything you do. Where \
              two disagree, the newer holds.\n{told}"

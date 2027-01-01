@@ -1797,6 +1797,61 @@ pub fn propose_with(
     hand_over(state, &actor, &agent, &task, sensitive)
 }
 
+/// WORK THE OWNER ASKED AN AGENT FOR IN ITS OWN CHANNEL (`channels/ask/
+/// persona.rs`): a job of that agent's. IT ALWAYS WAITS FOR THE OWNER'S OK in
+/// Hearthloom, whatever the agent's rules would let start: it was asked for
+/// through another company's service, and a model put it in words (`wanted`:
+/// `task`, `needs`). A rule that says never still refuses it. Its brief passes
+/// the flow check as Ask's does, or is the owner's own words.
+pub(crate) fn propose_from_channel(
+    state: &AppState,
+    agent_id: &str,
+    ask_id: &str,
+    channel: &str,
+    asked: &crate::http::AskedInChannel,
+    wanted: &Value,
+) -> Result<Value> {
+    let task = wanted["task"].as_str().unwrap_or("").trim();
+    if task.is_empty() {
+        return Err(anyhow!("it didn't say what the job is"));
+    }
+    let agent = (all_agents(state).into_iter())
+        .map(|(a, _)| a)
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| anyhow!("that agent isn't there any more"))?;
+    if let Some(why) = handoff::cannot_take(state, &agent) {
+        return Err(anyhow!("{why}"));
+    }
+    let mut needs: Vec<String> = (wanted["needs"].as_array().into_iter().flatten())
+        .filter_map(|n| n.as_str().map(String::from))
+        .collect();
+    if needs.is_empty() {
+        needs.push("other".into());
+    }
+    let (request, reads, sensitive) = (&asked.request, &asked.reads, asked.sensitive);
+    let brief = clearance::brief_for(state, &agent, request, task, reads, sensitive);
+    let tainted = asked.tainted.as_deref();
+    let outside = tainted.map_or(&[][..], |_| &reads.taint_labels);
+    let actor = Actor::new("system:ask");
+    let job = state.store.create_agent_task_labelled(
+        &actor,
+        Some(ask_id),
+        Some(&agent.id),
+        request,
+        &brief.text,
+        &needs,
+        tainted,
+        sensitive,
+        outside,
+        brief.limited.as_deref(),
+        &brief.labels,
+    )?;
+    let why = format!("you asked for it in {channel}: work asked for there always waits for you");
+    let card = hand_over_held(state, &actor, &agent, &job, sensitive, Some(&why))?;
+    crate::bus::touch(state, "operational.changed");
+    Ok(card)
+}
+
 /// THE HAND-OVER: a task made for its agent goes to the dispatch decision
 /// (`dispatch` → `decide_all`), and its card comes back. Ask's delegates
 /// (`propose_with`) and standing orders' runs (`orders::fire`) both come

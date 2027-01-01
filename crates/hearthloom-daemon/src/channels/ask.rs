@@ -1,6 +1,7 @@
 //! THE OWNER ASKS, where their messages go: a direct message to the bot, or a
 //! reply in one of its threads, is a question to Ask, answered in that thread.
-//! Off until the owner turns it on.
+//! Off until the owner turns it on. In the place that is one agent's own, all
+//! they write is for that agent, which answers as itself (`persona.rs`).
 //!
 //! WHO IS HEARD: the person paired, by the provider's own ids, in a place the
 //! channel uses, a few minutes ago at most and since it was turned on. Anyone
@@ -9,8 +10,9 @@
 //! WHAT AN ANSWER READS: restricted Ask (`rlm::AskReach::Restricted`) under
 //! what the channel is cleared for and the kinds of data turned on for it
 //! (`clearance::access_for_answers`), the vault never. It changes nothing and
-//! hands nothing on. What others wrote, quoted or forwarded with a question,
-//! is fenced as theirs.
+//! hands nothing on, but for what the owner tells an agent in its own place
+//! or asks it for there. What others wrote, quoted or forwarded with a
+//! question, is fenced as theirs.
 //!
 //! ASKED AGAIN BEFORE IT GOES: that the channel stands as it did, that what
 //! the answer was made from may still be shown, and who reads the place, at
@@ -35,6 +37,9 @@
 //! WHAT IS KEPT: the question and its answer in Ask's history, as any, for
 //! `KEEP_DAYS` after the last in the thread. Nowhere else, and in no log.
 
+mod persona;
+pub(super) use persona::why_not_it;
+
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,8 +55,9 @@ use super::{
     here, runtime, theirs_alone, tokens_of, Adapter, Fault, Incoming, Message, Runtime, Tokens,
 };
 use crate::agents::clearance::{access_for_answers, answer_scope, KeyAccess};
+use crate::agents::memory::as_itself;
 use crate::http::{answer_still_readable, run_ask, AskError, AuthInfo};
-use crate::rlm::{AskLimits, AskOpening, SHARED};
+use crate::rlm::{with_shared, AskLimits, AskOpening};
 use crate::scoped::Scoped;
 use crate::AppState;
 
@@ -74,8 +80,11 @@ const LASTING: (u32, Duration) = (3, Duration::from_secs(60));
 const LOOK_AGAIN: Duration = Duration::from_secs(300);
 /// How long questions and answers are kept.
 pub(super) const KEEP_DAYS: i64 = 7;
-/// How many of a thread's messages are looked up with a question in it.
+/// How many of a thread's jobs, and of its messages, are looked up with a
+/// question in it.
 const LINES: usize = 3;
+/// Why they are.
+const THIS_THREAD: &str = "what this thread is about";
 
 const LOOKING: &str = "Looking…";
 /// In place of the sign, when it can't be taken away.
@@ -292,8 +301,8 @@ fn thread_of(m: &Incoming) -> &str {
     m.root.as_deref().unwrap_or(&m.id)
 }
 
-/// In a private channel only a reply in a thread of the bot's is for it: the
-/// channel's own conversation isn't.
+/// In a private channel that is no agent's own only a reply in a thread of the
+/// bot's is for it: the channel's own conversation isn't.
 fn in_a_thread_of_ours(state: &AppState, c: &MessagingChannel, m: &Incoming) -> Result<bool> {
     if m.direct {
         return Ok(true);
@@ -302,7 +311,8 @@ fn in_a_thread_of_ours(state: &AppState, c: &MessagingChannel, m: &Incoming) -> 
         return Ok(false);
     };
     let store = &state.store;
-    if store.outbox_about(&c.id, &m.place, root)?.is_some() {
+    let (threads, lines) = store.outbox_about(&c.id, &m.place, root)?;
+    if !(threads.is_empty() && lines.is_empty()) {
         return Ok(true);
     }
     let noted = store.channel_asks_in(&c.id, &m.place, root)?;
@@ -319,15 +329,24 @@ pub(super) fn hear(
     m: Incoming,
 ) {
     let rt = runtime(state);
-    let taken = || -> Result<Option<(MessagingChannel, InLine)>> {
+    let taken = || -> Result<Option<(MessagingChannel, ChannelAsk, InLine)>> {
         let Some(c) = state.store.channel(id)?.filter(|c| theirs(state, c, &m)) else {
             return Ok(None);
         };
         let age = chrono::Utc::now().timestamp() - m.at;
-        if !(-AHEAD..=OLD).contains(&age)
-            || m.text.trim().is_empty()
-            || !in_a_thread_of_ours(state, &c, &m)?
-        {
+        if !(-AHEAD..=OLD).contains(&age) || m.text.trim().is_empty() {
+            return Ok(None);
+        }
+        let row = ChannelAsk {
+            channel: c.id.clone(),
+            place: m.place.clone(),
+            message: m.id.clone(),
+            thread: thread_of(&m).into(),
+            state: "open".into(),
+            agent: persona::whose(state, &c, &m.place).map(|agent| agent.id),
+            ..Default::default()
+        };
+        if row.agent.is_none() && !in_a_thread_of_ours(state, &c, &m)? {
             return Ok(None);
         }
         // before it is taken: what is taken and in no line is left over
@@ -335,23 +354,14 @@ pub(super) fn hear(
         let Some(line) = InLine::join(&rt, key) else {
             return Ok(None);
         };
-        let taken = (state.store).channel_ask_take(&c, &m.place, &m.id, thread_of(&m))?;
-        Ok(taken.then_some((c, line)))
+        let run = persona::ids_that_run(state, &c, &m.place);
+        let taken = (state.store).channel_ask_take(&c, &row, &|id| run.contains(id))?;
+        Ok(taken.then_some((c, row, line)))
     };
-    let (c, place_in_line) = match taken() {
+    let (c, row, place_in_line) = match taken() {
         Ok(Some(taken)) => taken,
         Ok(None) => return,
         Err(e) => return tracing::warn!("channel {id}: {e:#}"),
-    };
-    let row = ChannelAsk {
-        channel: c.id.clone(),
-        place: m.place.clone(),
-        message: m.id.clone(),
-        thread: thread_of(&m).into(),
-        sign: None,
-        state: "open".into(),
-        ask: None,
-        at: String::new(),
     };
     let mut asked = Asked {
         state: state.clone(),
@@ -442,7 +452,8 @@ struct Asked {
 enum Reply {
     /// Hearthloom's own words: nothing of the record.
     Plain(Message),
-    Answer(Value),
+    /// An answer, and what Hearthloom says under it.
+    Answer(Value, persona::Own),
 }
 
 /// How one attempt at ending it went, when nothing failed.
@@ -469,14 +480,21 @@ fn words_and_way(text: &str, ask: &str, label: &str) -> Message {
 }
 
 fn way_to(ask: &str, label: &str) -> Option<(String, String)> {
-    crate::oauth::public_base().map(|base| (format!("{base}/#/ask/{ask}"), label.to_string()))
+    link_to(&format!("#/ask/{ask}"), label)
+}
+
+/// A page of this node's, where it has an address of its own.
+fn link_to(path: &str, label: &str) -> Option<(String, String)> {
+    crate::oauth::public_base().map(|base| (format!("{base}/{path}"), label.to_string()))
 }
 
 impl Asked {
     /// The channel as it is now, while this question is still to be answered.
     fn stands(&self) -> Option<MessagingChannel> {
         let c = self.state.store.channel(&self.seen.id).ok().flatten()?;
-        (c.claimed_at == self.seen.claimed_at && theirs(&self.state, &c, &self.m)).then_some(c)
+        let same = c.claimed_at == self.seen.claimed_at && theirs(&self.state, &c, &self.m);
+        let whose = || persona::whose(&self.state, &c, &self.m.place).map(|agent| agent.id);
+        (same && whose() == self.row.agent).then_some(c)
     }
 
     fn note(&self) {
@@ -633,31 +651,43 @@ impl Asked {
         tell(&self.state, &self.seen.id, &self.tokens, fault, about);
     }
 
-    /// RUN THE QUESTION: restricted Ask, under what the channel may read now.
+    /// RUN THE QUESTION: restricted Ask, under what the channel may read now,
+    /// and in an agent's own place as that agent.
     async fn look(&mut self, c: &MessagingChannel, limits: AskLimits) -> Reply {
+        let agent = persona::whose(&self.state, c, &self.m.place);
+        if let Some(said) = agent.as_ref().and_then(|agent| self.is_told(c, agent)) {
+            return Reply::Plain(said);
+        }
         if c.clearance.memory == MemoryLevel::None {
             return Reply::Plain(words(SHOWS_NOTHING));
+        }
+        if let Some(said) = agent.as_ref().and_then(|a| persona::rests(&self.state, a)) {
+            return Reply::Plain(said);
         }
         if self.state.llm.is_none() {
             return Reply::Plain(words(crate::agents::ask_elsewhere(&self.state).0));
         }
-        let access = access_for_answers(&self.state, c);
+        let access = persona::access(&self.state, c, self.row.agent.as_deref());
         let question = question_of(&self.m);
-        let (st, row, now, m) = (
+        let (st, row, now, m, who) = (
             self.state.clone(),
             self.row.clone(),
             access.clone(),
             self.m.clone(),
+            agent.clone(),
         );
         let begun = Scoped::new(answer_scope(&access), async move {
             crate::scoped::spawn_blocking(move || {
                 let name = st.store.owner_name_as_read().ok().flatten();
-                let opening = opening_of(&st, &row, &now, &m, name.as_deref());
-                (opening, earlier(&st, &row), name)
+                let mut opening = opening_of(&st, &row, &now, &m, name.as_deref());
+                let itself = who.map(|who| as_itself(&st, &who));
+                let (persona, told) = itself.unzip();
+                opening.persona = persona;
+                (opening, earlier(&st, &row), name, told)
             })
             .await
         });
-        let Ok((opening, mut thread, name)) = begun.await else {
+        let Ok((opening, mut thread, name, told)) = begun.await else {
             return Reply::Plain(words(FAILED));
         };
         self.told_name = name;
@@ -683,7 +713,14 @@ impl Asked {
             Ok(answer) => {
                 self.row.ask = answer["ask_id"].as_str().map(String::from);
                 self.note();
-                Reply::Answer(answer)
+                let own = match &agent {
+                    Some(agent) => {
+                        let (told, extras) = (told.unwrap_or_default(), &answer["extras"]);
+                        self.carried(c, agent, &access, &told, extras).await
+                    }
+                    None => persona::Own::default(),
+                };
+                Reply::Answer(answer, own)
             }
             Err(_) => {
                 // its error can quote the question: the trace has it
@@ -740,10 +777,12 @@ impl Asked {
         };
         let message = match reply {
             Reply::Plain(message) => message.clone(),
-            Reply::Answer(answer) if self.still_readable(&c, answer).await => message_of(answer),
-            Reply::Answer(answer) => {
+            Reply::Answer(answer, own) if self.still_readable(&c, answer).await => {
+                own.under(message_of(answer), true)
+            }
+            Reply::Answer(answer, own) => {
                 let id = answer["ask_id"].as_str().unwrap_or("");
-                words_and_way(CHANGED, id, "Open in Hearthloom")
+                own.under(words_and_way(CHANGED, id, "Open in Hearthloom"), false)
             }
         };
         let mut sent = self.send_end(message).await;
@@ -765,16 +804,20 @@ impl Asked {
 
     /// What is said when the answer itself isn't, or there is none.
     fn cut_short(&self) -> Message {
+        let own = persona::left(&self.state, &self.row);
         match &self.row.ask {
-            Some(ask) => words_and_way(NOT_SENT, ask, "Read it in Hearthloom"),
-            None => words(CUT_OFF),
+            Some(ask) => {
+                let said = words_and_way(NOT_SENT, ask, "Read it in Hearthloom");
+                own.under(said, false)
+            }
+            None => own.alone().unwrap_or_else(|| words(CUT_OFF)),
         }
     }
 
     /// May all it was made from be shown there now? Can't be told, or not in
     /// time: no.
     async fn still_readable(&self, c: &MessagingChannel, answer: &Value) -> bool {
-        let now = access_for_answers(&self.state, c);
+        let now = persona::access(&self.state, c, self.row.agent.as_deref());
         let (st, given, name) = (self.state.clone(), answer.clone(), self.told_name.clone());
         let asked = Scoped::new(answer_scope(&now), async move {
             crate::scoped::spawn_blocking(move || {
@@ -925,18 +968,12 @@ fn clip(text: &str, most: usize) -> String {
     text.trim().chars().take(most).collect()
 }
 
-/// The owner's words, then what others wrote, each in its fence. Nothing in
-/// either can close one.
+/// The owner's words, then what others wrote, as theirs.
 fn question_of(m: &Incoming) -> String {
-    let safe = |text: &str| crate::fence::outside(&clip(text, QUESTION_CHARS), SHARED);
-    let mut out = safe(&m.text);
-    for shared in &m.shared {
-        out.push_str(&format!(
-            "\n\n<shared_text>\n{}\n</shared_text>",
-            safe(shared)
-        ));
-    }
-    out
+    let shared: Vec<String> = (m.shared.iter())
+        .map(|text| clip(text, QUESTION_CHARS))
+        .collect();
+    with_shared(&clip(&m.text, QUESTION_CHARS), &shared)
 }
 
 /// Who is asking: only the person paired is heard, and that is the owner, by
@@ -952,8 +989,8 @@ fn asker(name: Option<&str>) -> String {
     }
 }
 
-/// What the question brings with it: the job its thread is about, looked up
-/// under the same access as all the rest.
+/// What the question brings with it: the jobs its thread is about, and an
+/// agent's own newest, looked up under the same access as all the rest.
 fn opening_of(
     state: &AppState,
     row: &ChannelAsk,
@@ -961,29 +998,32 @@ fn opening_of(
     m: &Incoming,
     name: Option<&str>,
 ) -> AskOpening {
-    let about = state
+    let (threads, lines) = state
         .store
         .outbox_about(&row.channel, &row.place, &row.thread)
-        .ok()
-        .flatten();
+        .unwrap_or_default();
     let mut looks = Vec::new();
     let mut notes = vec![asker(name)];
-    if let Some((thread, lines)) = about {
-        if thread.starts_with("at_") {
-            looks.push(("jobs", json!({"id": thread})));
+    if !(threads.is_empty() && lines.is_empty()) {
+        let whose = match &row.agent {
+            Some(_) => "your",
+            None => "one agent's",
+        };
+        let mut note = format!("This is a reply in the thread of {whose} messages");
+        if !access.live.on("agents") {
+            note.push_str(", and this asker can't see agents and their jobs");
         }
-        for line in lines.into_iter().take(LINES) {
-            looks.push(("messages", json!({"id": line})));
-        }
-        if access.live.on("agents") {
-            notes.push("This is a reply in the thread of one agent's messages.".to_string());
-        } else {
-            notes.push(
-                "This is a reply in the thread of one agent's messages, and this asker can't see \
-                 agents and their jobs."
-                    .into(),
-            );
-        }
+        notes.push(format!("{note}."));
+    }
+    let jobs = threads.iter().filter(|of| of.starts_with("at_"));
+    for job in jobs.take(LINES) {
+        looks.push((THIS_THREAD, "jobs", json!({"id": job})));
+    }
+    for line in lines.iter().take(LINES) {
+        looks.push((THIS_THREAD, "messages", json!({"id": line})));
+    }
+    if let Some(agent) = &row.agent {
+        looks.push(("your newest jobs", "jobs", json!({"agent": agent})));
     }
     if m.files > 0 {
         notes.push("Files came with it, which can't be read here.".into());
@@ -993,17 +1033,22 @@ fn opening_of(
         looks,
         note: Some(format!("[{}]", notes.join(" "))),
         search: Some(clip(&m.text, QUESTION_CHARS)),
+        ..Default::default()
     }
 }
 
-/// The turns of this thread's conversation so far, as this reader sees them.
-/// Whose they are, and what of them may be replayed, is `run_ask`'s to check.
+/// The turns of this thread's conversation so far, as this reader sees them,
+/// with whoever answers now. Whose they are, and what of them may be replayed,
+/// is `run_ask`'s to check.
 fn earlier(state: &AppState, row: &ChannelAsk) -> Vec<String> {
-    let asks = state
-        .store
-        .channel_asks_in(&row.channel, &row.place, &row.thread)
-        .unwrap_or_default();
-    let last = asks.into_iter().find_map(|a| a.ask);
+    let asks = match row.agent.is_some() && row.thread == row.message {
+        true => persona::goes_on_from(state, row),
+        false => (state.store)
+            .channel_asks_in(&row.channel, &row.place, &row.thread)
+            .unwrap_or_default(),
+    };
+    let mut same = asks.into_iter().filter(|a| a.agent == row.agent);
+    let last = same.find_map(|a| a.ask);
     let turns = last.and_then(|id| state.store.ask_thread(&id).ok());
     turns.into_iter().flatten().map(|t| t.id).collect()
 }

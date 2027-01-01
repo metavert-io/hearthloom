@@ -42,8 +42,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use hearthloom_core::store::{
-    kinds_seen, Actor, ChannelPlace, ChannelSenders, Clearance, MemoryLevel, MessagingChannel,
-    OutboxRow, QuietHours, Sees, CHANNEL_WAIT_HOURS,
+    kinds_seen, Actor, AgentRow, ChannelPlace, ChannelSenders, Clearance, MemoryLevel,
+    MessagingChannel, OutboxRow, QuietHours, Sees, CHANNEL_WAIT_HOURS,
 };
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
@@ -157,18 +157,22 @@ pub struct Incoming {
     pub at: i64,
     /// To the bot directly.
     pub direct: bool,
-    /// Their own words.
+    /// Their own words, without what they struck out and the bot's name.
     pub text: String,
+    /// Someone or some place is named in them by a mention, of which only
+    /// `@someone` is left here.
+    pub mentions: bool,
     /// What is there of others: quoted, forwarded, a link's preview.
     pub shared: Vec<String>,
     /// How many files came with it. They aren't read.
     pub files: usize,
 }
 
-/// One message. `title`, `link` and `without_link` are Hearthloom's words;
-/// `about` and `text` can be an agent's or a model's, so an adapter sends them
-/// as plain text: no link, mention or style may come of them, and a long one is
-/// cut to what the provider advises. No title: it begins with its text.
+/// One message. `title`, `note`, `link` and `without_link` are Hearthloom's
+/// words; `about` and `text` can be an agent's or a model's, and a note can
+/// repeat some, so an adapter sends these as plain text: no link, mention or
+/// style may come of them, and a long one is cut to what the provider advises.
+/// No title: it begins with its text.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Message {
     /// The same at every attempt: `Adapter::find` looks for it.
@@ -176,6 +180,8 @@ pub struct Message {
     pub title: String,
     pub about: Option<String>,
     pub text: Option<String>,
+    /// What Hearthloom adds, set apart from the text.
+    pub note: Option<String>,
     /// (address, what it says)
     pub link: Option<(String, String)>,
     /// What stands there when this node has no address to link to.
@@ -1351,7 +1357,14 @@ fn counts(state: &AppState, c: &MessagingChannel) -> Result<(usize, usize)> {
     Ok((of(false), of(true)))
 }
 
-fn channel_view(state: &AppState, rt: &Runtime, c: &MessagingChannel, open: bool) -> Result<Value> {
+/// `agents`: every agent there is, by id.
+fn channel_view(
+    state: &AppState,
+    rt: &Runtime,
+    c: &MessagingChannel,
+    open: bool,
+    agents: &HashMap<String, (AgentRow, String)>,
+) -> Result<Value> {
     let mine = c.host == here(state);
     let (waiting, failed) = counts(state, c)?;
     let last_sent = state.store.outbox_last_sent(&c.id)?;
@@ -1416,7 +1429,9 @@ fn channel_view(state: &AppState, rt: &Runtime, c: &MessagingChannel, open: bool
         "workspace": c.workspace_name,
         "place": {"id": c.place.id, "name": c.place.name, "dm": c.place.id == c.dm},
         "places": c.places.iter().map(|(agent, p)| (agent.clone(), json!({"id": p.id,
-            "name": p.name, "dm": p.id == c.dm}))).collect::<serde_json::Map<_, _>>(),
+            "name": p.name, "dm": p.id == c.dm,
+            "why": ask::why_not_it(state, c, agent, agents)})))
+            .collect::<serde_json::Map<_, _>>(),
         "memory": c.clearance.memory,
         "compartments": open.then_some(&c.clearance.compartments),
         "reads": reads,
@@ -1432,9 +1447,10 @@ pub fn view(state: &AppState) -> Result<Value> {
     let rt = runtime(state);
     let open = !state.store.vault_status().0;
     let held = state.store.channels()?;
-    let mut agents: Vec<(String, String)> = crate::agents::jobs::agents_by_id(state)
-        .into_iter()
-        .map(|(id, (a, _))| (a.name, id))
+    // one look for all that is said of them
+    let all = crate::agents::jobs::agents_by_id(state);
+    let mut agents: Vec<(&str, &str)> = (all.values())
+        .map(|(a, _)| (a.name.as_str(), a.id.as_str()))
         .collect();
     agents.sort();
     let channels = rt
@@ -1446,7 +1462,7 @@ pub fn view(state: &AppState) -> Result<Value> {
                 "id": a.id(), "name": a.name(), "setup": a.setup(),
                 "tokens": a.tokens().iter().map(|t| json!({"id": t.id, "label": t.label,
                     "starts": t.starts, "whence": t.whence})).collect::<Vec<_>>(),
-                "channel": held.map(|c| channel_view(state, &rt, c, open)).transpose()?,
+                "channel": held.map(|c| channel_view(state, &rt, c, open, &all)).transpose()?,
             }))
         })
         .collect::<Result<Vec<_>>>()?;

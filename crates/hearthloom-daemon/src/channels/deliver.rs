@@ -507,6 +507,7 @@ pub(super) fn say(state: &AppState, c: &MessagingChannel, line: &str) -> Result<
         title: title_of(&row),
         about,
         text,
+        note: None,
         link: crate::oauth::public_base().map(|base| (format!("{base}/{path}"), label.into())),
         without_link: format!("{label}."),
         loud: !["started", LOG_NOTE].contains(&row.moment.as_str()),

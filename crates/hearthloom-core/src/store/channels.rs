@@ -932,12 +932,7 @@ impl Store {
             conn.execute(
                 "UPDATE channel_asks SET told = ?4
                  WHERE channel = ?1 AND place = ?2 AND message = ?3",
-                rusqlite::params![
-                    row.channel,
-                    row.place,
-                    row.message,
-                    json!(told).to_string()
-                ],
+                rusqlite::params![row.channel, row.place, row.message, json!(told).to_string()],
             )?;
         }
         conn.commit()?;
@@ -971,6 +966,12 @@ impl Store {
         thread: &str,
     ) -> Result<Vec<ChannelAsk>> {
         asks_in(&self.lock(), channel, place, thread)
+    }
+
+    /// Those of the last day in a place, whatever their thread, the newest
+    /// first.
+    pub fn channel_asks_lately(&self, channel: &str, place: &str) -> Result<Vec<ChannelAsk>> {
+        asks_lately(&self.lock(), channel, place)
     }
 
     /// A message of the bot's own began a thread: a reply there is for it.
@@ -1714,7 +1715,11 @@ mod tests {
         assert_eq!(c.agent_at("room", &anyone), None);
         // what was written there for it isn't taken for anyone else
         let seen = store.channel("chat").unwrap().unwrap();
-        for (agent, taken) in [(None, false), (Some("ag_other"), false), (Some("ag_scout"), true)] {
+        for (agent, taken) in [
+            (None, false),
+            (Some("ag_other"), false),
+            (Some("ag_scout"), true),
+        ] {
             let row = there("room", "1", "1", agent);
             let got = store.channel_ask_take(&seen, &row, &anyone).unwrap();
             assert_eq!(got, taken, "{agent:?}");
@@ -1783,7 +1788,11 @@ mod tests {
         let (told, kept) = s.says("2", "0", Tells::Words("Be brief.", THEN)).unwrap();
         assert_eq!(told, AskTold::Kept(kept.id.clone()));
         assert_eq!(
-            (kept.via.as_str(), kept.place.as_str(), kept.created_at.as_str()),
+            (
+                kept.via.as_str(),
+                kept.place.as_str(),
+                kept.created_at.as_str()
+            ),
             ("chat", "room", THEN)
         );
         let (known, _) = s.says("3", "0", Tells::Words("be brief", THEN)).unwrap();

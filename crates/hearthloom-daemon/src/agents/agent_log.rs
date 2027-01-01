@@ -81,6 +81,7 @@ pub fn shown(state: &AppState, viewer: Viewer, rows: &[AgentLogRow]) -> Result<V
         .map(|(row, stands)| {
             let (about, text) = match &reader {
                 None if open || stands.owner => (true, true),
+                Some(reader) if !reader.knows_of(row) => return Ok(None),
                 Some(reader) if stands.others => reader.may_read(row, &stands.labels)?,
                 Some(_) if told && stands.owner => (false, false),
                 _ => return Ok(None),

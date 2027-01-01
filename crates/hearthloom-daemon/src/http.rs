@@ -3315,7 +3315,7 @@ mod ingest_origin_tests {
             .store
             .ask_start(&Actor::new("human:dashboard"), "what's on the quay?", None)
             .unwrap();
-        let thread = thread_context(&state, &[]);
+        let thread = thread_context(&state, &[], "human:dashboard");
         let transcript = json!([
             {"kind": "tool", "tool": "sql", "result_full": "(2 rows)"},
         ]);
@@ -3381,7 +3381,7 @@ mod ingest_origin_tests {
                 Some(&earlier),
             )
             .unwrap();
-        let thread = thread_context(&state, &[earlier.clone(), mine.clone()]);
+        let thread = thread_context(&state, &[earlier.clone(), mine.clone()], "human:dashboard");
         assert!(thread.turns[0].tainted.is_some(), "may be another's words");
         assert!(thread.turns[1].tainted.is_none());
         let now = state
@@ -14810,8 +14810,9 @@ fn asked_by_owner(actor: &str) -> bool {
 /// record on the new ask. Unknown/locked ids are skipped, not errors. A
 /// turn another key asked — or one recorded before the server named who
 /// asked — may be someone else's words: it taints the conversation (its
-/// answer replays into this one) and never counts as the owner's.
-fn thread_context(state: &AppState, ids: &[String]) -> ThreadContext {
+/// answer replays into this one) and never counts as the owner's. `asker`:
+/// who asks now.
+fn thread_context(state: &AppState, ids: &[String], asker: &str) -> ThreadContext {
     let mut turns = Vec::new();
     let mut root: Option<String> = None;
     let mut seen = Vec::new();
@@ -14827,14 +14828,14 @@ fn thread_context(state: &AppState, ids: &[String]) -> ThreadContext {
         seen.push(record.id.clone());
         transcripts.push(record.transcript.clone());
         // fails closed: an asker that can't be read is no one's
-        let asker = state.store.ask_asked_by(&record.id).ok().flatten();
+        let asked_by = state.store.ask_asked_by(&record.id).ok().flatten();
         let tainted = state
             .store
             .ask_turns_tainted(std::slice::from_ref(&record.id))
             .ok()
             .flatten()
-            .or_else(|| not_the_owners_turn(asker.as_deref()));
-        askers.push(asker);
+            .or_else(|| not_the_owners_turn(asked_by.as_deref(), &record.question, asker));
+        askers.push(asked_by);
         turns.push(crate::rlm::ThreadTurn {
             question: record.question,
             answer: record.answer,
@@ -14851,10 +14852,20 @@ fn thread_context(state: &AppState, ids: &[String]) -> ThreadContext {
     }
 }
 
+/// In a messaging channel's own conversation (`asker`: who asks now) every
+/// question is the owner's, whom the channel knows by its pairing. Only what
+/// was quoted or forwarded with one isn't (`rlm::SHARED`).
+fn of_this_channel(asked_by: Option<&str>, asker: &str) -> bool {
+    asker.starts_with("agent:channel:") && asked_by == Some(asker)
+}
+
 /// Why an earlier turn's question isn't the owner's words, if it isn't:
 /// another key asked it, or nothing records who did.
-fn not_the_owners_turn(asker: Option<&str>) -> Option<String> {
-    match asker {
+fn not_the_owners_turn(asked_by: Option<&str>, question: &str, asker: &str) -> Option<String> {
+    if of_this_channel(asked_by, asker) {
+        return crate::rlm::holds_shared(question).then(|| crate::rlm::SENT_WITH_IT.into());
+    }
+    match asked_by {
         Some(a) if asked_by_owner(a) => None,
         // theirs, but it can hold what others wrote
         Some(a) if a.starts_with("agent:channel:") => {
@@ -14901,13 +14912,17 @@ fn ask_reads(
         .zip(thread.askers.iter().map(Option::as_deref))
         .chain([(question, Some(asker))]);
     for (words, asked_by) in turns {
-        if let Some(why) = not_the_owners_turn(asked_by) {
+        let not_theirs = not_the_owners_turn(asked_by, words, asker);
+        if of_this_channel(asked_by, asker) {
+            owner_words.push(crate::rlm::without_shared(words).to_string());
+        } else if not_theirs.is_none() {
+            owner_words.push(words.to_string());
+        }
+        if let Some(why) = not_theirs {
             let label = hearthloom_core::store::ContentLabel::outside(&why, locked);
             if !evidence.contains(&label) {
                 evidence.push(label);
             }
-        } else {
-            owner_words.push(words.to_string());
         }
     }
     let mut taint_labels = Vec::new();
@@ -14931,6 +14946,53 @@ fn ask_reads(
         evidence,
         taint_labels,
     }
+}
+
+/// WHAT IS BEHIND A JOB the owner asked an agent for in its own channel, as
+/// the conversation up to that question is recorded: their own words, what
+/// was looked up in it, and whether others' words came into it.
+pub(crate) struct AskedInChannel {
+    pub request: String,
+    pub sensitive: bool,
+    pub tainted: Option<String>,
+    pub reads: crate::agents::AskReads,
+}
+
+/// `asker`: the channel, which must have asked every turn. Reads in the scope
+/// of its answers.
+pub(crate) fn asked_in_channel(
+    state: &AppState,
+    ask_id: &str,
+    asker: &str,
+) -> anyhow::Result<AskedInChannel> {
+    let store = &state.store;
+    let askers = store.ask_thread_askers(ask_id)?;
+    if askers.is_empty() || !askers.iter().all(|a| of_this_channel(a.as_deref(), asker)) {
+        return Err(anyhow::anyhow!("that wasn't asked in this channel"));
+    }
+    let mut turns = store.ask_thread(ask_id)?;
+    let at = turns.iter().position(|turn| turn.id == ask_id);
+    let at = at.ok_or_else(|| anyhow::anyhow!("that question is no longer kept"))?;
+    turns.truncate(at + 1);
+    let asked = turns
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("that question is no longer kept"))?;
+    let earlier: Vec<String> = turns.into_iter().map(|turn| turn.id).collect();
+    let tainted = store.ask_turns_tainted(&[ask_id.to_string()])?;
+    Ok(AskedInChannel {
+        request: crate::rlm::without_shared(&asked.question).to_string(),
+        sensitive: store.ask_sensitive(ask_id).unwrap_or(true),
+        reads: ask_reads(
+            state,
+            ask_id,
+            &asked.question,
+            asker,
+            &thread_context(state, &earlier, asker),
+            &asked.transcript,
+            tainted.as_deref(),
+        ),
+        tainted,
+    })
 }
 
 /// `ask_reads`, only when something uses it — the ask was tainted (its
@@ -15125,7 +15187,7 @@ pub(crate) async fn run_ask(
             }
         }
     }
-    let mut thread = thread_context(state, thread_ids);
+    let mut thread = thread_context(state, thread_ids, &actor.actor);
     let mut replayed = thread.ids.clone();
     if let crate::rlm::AskReach::Restricted(access) = &reach {
         let replayable = replayable_turns(state, access, thread.root.as_deref());
@@ -15247,6 +15309,7 @@ pub(crate) async fn run_ask(
     });
     if in_channel.is_some() {
         answer["replayed"] = json!(replayed);
+        answer["extras"] = outcome.extras;
     }
     Ok(answer)
 }
@@ -18556,7 +18619,7 @@ async fn owner_ask(
         return end;
     }
     let actor = Actor::new("human:dashboard");
-    let thread = thread_context(&state, &thread_ids);
+    let thread = thread_context(&state, &thread_ids, &actor.actor);
     // Every ask is traced start-to-finish (QA/improvement loop).
     let ask_id = match state
         .store
