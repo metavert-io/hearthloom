@@ -399,10 +399,9 @@ async fn test_only_the_owner_asking_now_is_heard() {
     // long on, so only its age keeps an old one out
     let ts = asks(&state, &fake, "the one that counts, please").await;
     assert_eq!(model.script.seen_len(), 1);
-    let w = fake.world();
-    assert_eq!(w.posts.len(), 1, "{:#?}", w.posts);
-    assert_eq!(w.posts[0]["thread_ts"], ts.as_str());
-    drop(w);
+    let posts = fake.world().posts.clone();
+    assert_eq!(posts.len(), 1, "{posts:#?}");
+    assert_eq!(posts[0]["thread_ts"], ts.as_str());
     // every one was acknowledged all the same. Each acknowledgement leaves
     // before its message is handed over, but can arrive after the answer
     until("the acknowledgements", || fake.world().acks.len() >= 17).await;

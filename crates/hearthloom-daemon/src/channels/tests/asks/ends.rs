@@ -106,42 +106,28 @@ async fn test_a_busy_slack_is_waited_for() {
     }
 }
 
-/// THE ANSWER'S OWN SENDING WAS LOST, and the app may not look through the
-/// thread: that is the end of it, in words, not "Looking…" for ever. With
-/// tokens that are refused it waits for new ones.
+/// THE ANSWER'S OWN SENDING WAS LOST, and its thread can't be looked through:
+/// it isn't sent again, the page says what is wrong, and once that is put
+/// right the answer is found and the sign goes.
 #[tokio::test]
-async fn test_an_answer_that_cant_be_looked_for_ends_in_words() {
-    for (code, revoked) in [
-        ("missing_scope", false),
-        ("not_allowed_token_type", false),
-        ("token_revoked", true),
-    ] {
+async fn test_an_answer_that_cant_be_looked_for_waits() {
+    for code in ["missing_scope", "not_allowed_token_type", "token_revoked"] {
         let (state, fake, model, _tmp) = answering().await;
         let ts = being_looked_up(&fake, &model).await;
         let refusal = ("conversations.replies".to_string(), code.to_string());
-        {
-            let mut w = fake.world();
-            w.refuses.extend([refusal]);
-            if revoked {
-                (w.refuses).insert("auth.test".into(), code.into());
-            }
-            w.fails.push_back(Fail::Swallow);
-        }
+        fake.world().refuses.extend([refusal]);
+        fake.world().fails.push_back(Fail::Swallow);
         model.through.add_permits(1);
-        until("it to be left or over", || nobody_is_at_it(&state)).await;
-        assert!(!problem(&state).is_null(), "{code}");
-        assert_eq!(is_over(&state, &ts), !revoked, "{code}");
-        let said = said(&fake);
-        assert_eq!(said.len(), 2, "{code}: {said:?}");
-        assert_eq!(said[0] == LOOKING, revoked, "{code}: {said:?}");
-        if revoked {
-            all_well(&fake);
-            later(&state).await;
-            assert!(is_over(&state, &ts));
-            assert_eq!(fake.world().posts.len(), 1);
-        } else {
-            assert!(said[0].contains("can't tell whether"), "{said:?}");
-        }
+        until("it to be left", || nobody_is_at_it(&state)).await;
+        assert_eq!(problem(&state)["tokens"], true, "{code}");
+        later(&state).await;
+        assert!(!is_over(&state, &ts), "{code}");
+        assert_eq!(said(&fake), [LOOKING, SAYS], "{code}");
+        all_well(&fake);
+        later(&state).await;
+        assert!(is_over(&state, &ts), "{code}");
+        assert_eq!(said(&fake), [SAYS], "{code}");
+        assert_eq!(model.script.seen_len(), 1);
     }
 }
 

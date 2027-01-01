@@ -11,9 +11,8 @@ pin release tags, never a branch.
 ### Fixed
 - **Answers in Slack** wait as long as Slack asks for, also when it was
   "Looking…" that Slack was too busy to take.
-- An answer that may or may not have arrived, in a thread Slack doesn't let the
-  app look through, now ends with a word in the thread; "Looking…" could stay
-  there for good.
+- When a thread is too long to tell whether an answer arrived in it, the thread
+  and the card say so, not that it couldn't be sent.
 
 ## 0.5.110 — 2026-12-31
 

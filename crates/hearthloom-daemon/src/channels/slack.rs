@@ -815,19 +815,7 @@ impl Slack {
                 }
                 None => "conversations.history",
             };
-            let body = match self.read(method, token, args).await {
-                Ok(body) => body,
-                // the tokens are good, and it is this that they may not do:
-                // new ones change nothing, so nobody waits for them
-                Err(Fault::Account(why))
-                    if root.is_some() && self.read("auth.test", token, json!({})).await.is_ok() =>
-                {
-                    return Err(Fault::Message(format!(
-                        "Slack doesn't let the app look through this thread: {why}"
-                    )))
-                }
-                Err(fault) => return Err(fault),
-            };
+            let body = self.read(method, token, args).await?;
             for m in body["messages"].as_array().into_iter().flatten() {
                 let ours = m["metadata"]["event_payload"]["key"] == key
                     || m["blocks"]
