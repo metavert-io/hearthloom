@@ -73,7 +73,7 @@ export function proposalBody(p, md) {
 export function handoffControls(task, data) {
   if (task.kind === "workout") return "";
   const h = data?.tasks?.[task.id];
-  const name = esc(task.description.slice(0, 80));
+  const name = esc((task.line ?? task.description).slice(0, 80));
   const give = h && (UNDER_WAY.includes(h.state) || h.state === "done") ? ""
     : `<button class="give-btn" data-give="${esc(task.id)}"
     title="Give this to an agent" aria-label="Give to an agent: ${name}">${agentMark}</button>`;
@@ -159,7 +159,7 @@ const watching = new WeakMap(); // a list drawn again replaces its watcher
 /// is called when one changed hands or finished, so the list can be drawn again.
 export function wireHandoffs(host, tasks, data, { api, apiPost, moved = () => {} }) {
   const byId = new Map(tasks.map((t) => [t.id, t]));
-  let timer;
+  let timer, due = false; // it changed while something typed or opened held it still: drawn again after
   const wire = () => {
     host.querySelectorAll("[data-give]").forEach((b) => {
       b.onclick = async () => {
@@ -195,6 +195,7 @@ export function wireHandoffs(host, tasks, data, { api, apiPost, moved = () => {}
     clearTimeout(timer);
     const states = Object.values(data?.tasks || {}).filter((h) => h.side === "agent").map((h) => h.state);
     if (data?.other?.length || (data?.own_tasks || []).some((t) => t.job) || states.some((s) => s !== "waiting")) timer = setTimeout(refresh, 5000);
+    else if (due) timer = setTimeout(refresh, 5000);
     else if (states.length) timer = setTimeout(refresh, 20000); // a connected app looks when it looks
   };
   const refresh = async () => {
@@ -202,7 +203,8 @@ export function wireHandoffs(host, tasks, data, { api, apiPost, moved = () => {}
     const before = layout(data);
     try { data = await loadHandoffs(api); } catch { /* keep what's shown; the next look tries again */ }
     if (!mine()) return;
-    if (layout(data) !== before && !document.querySelector(".give-card") && !host.querySelector(".editing")) { moved(); return; }
+    due ||= layout(data) !== before;
+    if (due && !document.querySelector(".give-card") && !host.querySelector(".editing, .task-drawer[open]")) { moved(); return; }
     host.querySelectorAll("[data-handoff]").forEach((el) => {
       const html = handoffControls(byId.get(el.dataset.handoff), data);
       const now = document.createElement("template");

@@ -5,10 +5,10 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../crates/hearthloom-daemon/assets");
-const { esc, marked } = await import(pathToFileURL(path.join(assets, "words.js")).href);
+const { esc, linked, marked, report } = await import(pathToFileURL(path.join(assets, "words.js")).href);
 const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
-const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
+const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark, noteMark};`)();
 const sees = new Function(`${source("sees.js")}\nreturn {anySees, changedSees, endsItsKey, seesSection, seesSwitches, setSees, wireSees};`)();
 // the vault's lock as the page sees it: `turn` is a change of it
 const vault = { epoch: 0, watchers: [], vaultEpoch: () => vault.epoch, watchVault: (_, change) => vault.watchers.push(change),
@@ -131,13 +131,27 @@ const element = (key) => {
 };
 const home = {innerHTML: "", classList: {add() {}}, querySelector: (q) => element(q)};
 const handoff = new Function("containDialog", "agentMark", `${source("handoff.js")}\nreturn {EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, proposalBody, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark);
-const deskContext = {...summaries, changed: summaries.changed, window: {}, location: {hash: "#/desk"},
-  sessionStorage: {getItem: () => null}, attachMentionTypeahead() {}, buildNoteEditor() {}, handOver() {}, openLinks() {}, containDialog() {}, ...handoff, MENTION_RE: /never/g};
-const desk = new Function(...Object.keys(deskContext), `${source("desk.js")}\nreturn {mount};`)(...Object.values(deskContext));
+// the notes page's own code, with a server, a clock and a page that are only played
+const server = {answer: null, asked: []}, clock = [], pageEvents = {};
+const tick = async () => { for (const t of clock.splice(0)) t.fire(); await new Promise((r) => setTimeout(r)); };
+const notes = new Function("loadError", "watchVault", "esc", "linked", "marked", "report", "window", "document", "fetch", "setTimeout", "clearTimeout",
+  `${source("notes.js")}\nreturn {MENTION_RE, ownWords, taskDraft, taskLine, taskNote};`)(
+  summaries.loadError, vault.watchVault, esc, linked, marked, report,
+  {addEventListener: (type, fn) => { pageEvents[type] = fn; }}, {addEventListener() {}},
+  async (url, init) => {
+    const body = init && JSON.parse(init.body);
+    server.asked.push(body ? body.note : "read");
+    const [status, said] = await server.answer(body, init);
+    return {ok: status === 200, status, statusText: "", json: async () => said};
+  },
+  (fire) => { const t = {fire}; clock.push(t); return t; }, (t) => { if (clock.includes(t)) clock.splice(clock.indexOf(t), 1); });
+const deskContext = {...summaries, esc, linked, taskDraft: notes.taskDraft, taskLine: notes.taskLine, taskNote: notes.taskNote, watchVault() {}, changed: summaries.changed, window: {}, location: {hash: "#/desk"},
+  sessionStorage: {getItem: () => null}, attachMentionTypeahead() {}, buildNoteEditor() {}, handOver() {}, openLinks() {}, containDialog() {}, ...handoff, MENTION_RE: notes.MENTION_RE};
+const desk = new Function(...Object.keys(deskContext), `${source("desk.js")}\nreturn {addedSays, lineOf, mount, openButton, tooLong};`)(...Object.values(deskContext));
 const fixtures = {
-  "/v1/tasks?status=open&limit=500": {tasks: Array.from({length: 15}, (_, i) => ({id: `t${i}`, kind: "plain", description: `Task ${i}`}))},
+  "/v1/tasks?status=open&limit=500": {tasks: Array.from({length: 15}, (_, i) => ({id: `t${i}`, kind: "plain", description: `Task ${i}\nsecret rest`, line: `Task ${i}`, note: i === 2 ? {state: "here", id: "n"} : i === 3 ? {state: "vault"} : null}))},
   "/v1/projects": {projects: Array.from({length: 12}, (_, i) => ({id: `p${i}`, name: `Project ${i}`}))},
-  "/v1/notes?limit=3": {notes: Array.from({length: 12}, (_, i) => ({id: `n${i}`, title: `Note ${i}`}))},
+  "/v1/notes?limit=3&tasks=no": {notes: Array.from({length: 12}, (_, i) => ({id: `n${i}`, title: `Note ${i}`}))},
   "/v1/agents/digest": digest,
   "/v1/agents/checks": {tasks: checks},
   "/v1/tasks/handoffs": {agents: [], ask: {}, last: null, tasks: {t0: {side: "agent", state: "waiting", agent: "App", pull: true}},
@@ -192,6 +206,10 @@ assert.doesNotMatch(element("#home-tasks").innerHTML, /due |today/i);
 assert.match(element("#home-tasks").innerHTML, /Mine <span class="zone-count">14<[\s\S]*With agents <span class="zone-count">2<[\s\S]*own <span class="zone-count">1</);
 assert.doesNotMatch(element("#home-tasks").innerHTML, /Task 0</, "what an agent has isn't under Mine");
 assert.equal((element("#home-tasks").innerHTML.match(/data-done=/g) || []).length, 5, "tasks can be ticked off on the Desk");
+// a list shows the line, and a mark on the ones with a note
+assert.doesNotMatch(element("#home-tasks").innerHTML, /secret rest/);
+assert.match(element("#home-tasks").innerHTML, /Task 2<[\s\S]*?, has a note<[\s\S]*Task 3<[\s\S]*?, has a note in your vault</);
+assert.equal((element("#home-tasks").innerHTML.match(/has a note/g) || []).length, 2);
 function snapshotHome() {
   let homeHTML = home.innerHTML.replace(/<div id="capture-fields"[\s\S]*?<p id="capture-status"/, '<p id="capture-status"');
 for (const id of ["tasks", "projects", "notes", "decisions", "updates"]) {
@@ -212,6 +230,114 @@ assert.match(element("#home-tasks").innerHTML, /Couldn't load tasks/);
 assert.match(element("#home-tasks").innerHTML, /Retry/);
 assert.doesNotMatch(element("#home-tasks").innerHTML, /No open tasks/);
 console.log("Desk bounds, undated labels and failed-load state passed.");
+
+// A task's line and its own note: escaped, with their links
+{
+  assert.equal(notes.taskLine('say "hi" <b> @[person:Ada & co]'), 'say &quot;hi&quot; &lt;b&gt; <a class="mention" href="#/entity/Ada%20%26%20co">@Ada &amp; co</a>');
+  assert.match(notes.taskLine("see https://example.com/?a=1&b=2"), /href="https:\/\/example\.com\/\?a=1&amp;b=2"/);
+  const own = report("See [[Spring <plan>]] and @[Ada], ![a\"b](/notes-media/a.png) ![x](https://example.com/x.png)", notes.ownWords);
+  assert.match(own, /class="wikilink" href="#" data-title="Spring &lt;plan&gt;"/);
+  assert.match(own, /#\/entity\/Ada/);
+  assert.match(own, /src="\/notes-media\/a\.png" alt="a&quot;b"/);
+  assert.equal((own.match(/<img/g) || []).length, 1, "a picture from elsewhere isn't fetched");
+  assert.doesNotMatch(report("[[Spring plan]] ![a](/notes-media/a.png)"), /wikilink|<img/, "somebody else's words open nothing here");
+  assert.match(desk.openButton({line: 'Order "two" @[Ada]', note: null}), /note-mark none"[\s\S]*aria-label="Open: Order &quot;two&quot; @Ada"/);
+  assert.equal(desk.lineOf({description: "old words", line: "New"}), "New");
+  assert.ok(!desk.tooLong("x".repeat(120) + " #home #today"));
+  assert.ok(desk.tooLong("x".repeat(121)));
+  assert.match(desk.addedSays({id: "a", split: true}), /Task added\. The rest is in its note\.[\s\S]*#\/desk\/tasks\/a[\s\S]*Open task/);
+  assert.doesNotMatch(desk.addedSays({id: "a"}), /its note/);
+}
+// What is written in a task's note is never lost: not by a failure, not by somebody else's change
+{
+  let held = {state: "here", id: "n", text: "Old", version: 3, writer: "owner"};
+  const says = [], works = async (body) => {
+    if (!body) return [200, {note: held}];
+    if ((body.note.version ?? null) !== (held?.version ?? null)) return [409, {error: "changed"}];
+    held = body.note.text === null ? null : {...held, text: body.note.text, version: (held?.version ?? 0) + 1};
+    return [200, {note: held}];
+  };
+  server.answer = works;
+  const d = notes.taskDraft("t");
+  d.say = (text) => says.push(text);
+  await d.look();
+  d.type("Old and new");
+  assert.equal(server.asked.length, 1, "nothing is sent while the typing goes on");
+  await tick();
+  assert.deepEqual([held.text, held.version, d.state, d.typed], ["Old and new", 4, "saved", null]);
+
+  server.answer = async () => [500, {error: "busy"}];
+  d.type("Kept");
+  await tick();
+  assert.deepEqual([d.state, d.typed, held.text], ["failed", "Kept", "Old and new"]);
+  assert.match(says.pop(), /kept on this page/, "said, when its box isn't there to say it");
+  server.answer = works;
+  await tick();
+  assert.deepEqual([d.state, held.text], ["saved", "Kept"], "it tries again by itself");
+  assert.match(says.pop(), /is saved/);
+
+  // the answer was lost, not the words
+  server.answer = async (body) => { if (body) await works(body); server.answer = works; return [503, {error: "gone"}]; };
+  d.type("Arrived");
+  await tick();
+  assert.equal(d.state, "failed");
+  await tick();
+  assert.deepEqual([d.state, d.typed, held.text], ["saved", null, "Arrived"]);
+
+  // only its number moved: sent once more
+  held = {...held, version: 20};
+  d.type("After a new name");
+  await tick();
+  assert.deepEqual([d.state, held.text, held.version], ["saved", "After a new name", 21]);
+
+  // somebody else wrote
+  held = {...held, text: "Theirs", version: 30};
+  d.type("Mine");
+  await tick();
+  assert.deepEqual([d.state, d.typed, d.other.text, held.text], ["changed", "Mine", "Theirs", "Theirs"]);
+  d.type("Mine, more");
+  await tick();
+  pageEvents.hashchange();
+  await tick();
+  assert.equal(held.text, "Theirs", "never written over without being told to");
+  await d.keepMine();
+  assert.deepEqual([d.state, held.text], ["saved", "Mine, more"]);
+  held = {...held, text: "Theirs again", version: 40};
+  d.type("Mine again");
+  await tick();
+  d.takeTheirs();
+  assert.deepEqual([d.typed, d.note.text, held.text], [null, "Theirs again", "Theirs again"]);
+
+  // an empty box may be on its way to another text; left empty, the note goes
+  d.type("");
+  await tick();
+  assert.ok(held);
+  await d.save(true);
+  assert.equal(held, null);
+  d.type("Back");
+  pageEvents.hashchange();
+  await tick();
+  assert.equal(held.text, "Back", "leaving the page saves without the pause");
+
+  // the vault: what was typed is kept, out of sight, and saved when it opens
+  let locked = true;
+  server.answer = async (body) => !locked ? works(body) : body ? [409, {error: "locked"}] : [200, {note: {state: "vault"}}];
+  d.type("Private");
+  vault.turn(true);
+  await tick();
+  assert.deepEqual([d.state, d.typed, d.shut, held.text], ["vault", "Private", true, "Back"]);
+  let asks = 0;
+  pageEvents.beforeunload({preventDefault: () => asks++});
+  assert.equal(asks, 0, "on its way out");
+  await tick();
+  locked = false;
+  vault.turn(false);
+  await tick();
+  assert.deepEqual([d.state, d.typed, held.text], ["saved", null, "Private"]);
+  vault.turn(true);
+  assert.notEqual(notes.taskDraft("t"), d, "a text of the vault isn't kept once it locks");
+}
+console.log("A task's line and note: escaping, saving, failures, changes elsewhere and the vault passed.");
 
 const listeners = new Map();
 const documentMock = {body: {}, activeElement: null,
