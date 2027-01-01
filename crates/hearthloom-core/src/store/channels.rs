@@ -42,7 +42,9 @@ use serde_json::{json, Value};
 use super::charters::takes_stamp;
 use super::clearance::agent_id_shaped;
 use super::guidance::{self, Guidance, NewGuidance, Told};
-use super::{journal_row, record_mutation, Actor, Clearance, Sees, Store};
+use super::{
+    journal_row, record_mutation, Actor, AgentTaskRow, Clearance, NewAgentTask, Sees, Store,
+};
 use crate::one_line;
 use crate::time::now_utc;
 
@@ -223,16 +225,17 @@ pub enum AskTold {
     Unforgot(String),
 }
 
-/// What the owner says about it.
+/// What the owner says about it. In a thread the last three are about what was
+/// done or offered in it; written outside any, in that place within a day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tells<'a> {
     /// Keep these words, said then (RFC 3339, UTC, seconds).
     Words(&'a str, &'a str),
-    /// Yes to what this thread offered last, if that was to keep words (said
-    /// then), or to take one back.
+    /// Yes to what was offered last, if that was to keep words (said then), or
+    /// to take one back.
     Keep(&'a str),
     Forget,
-    /// The newest of these things in this thread is undone, an undoing too.
+    /// The newest of these things is undone, an undoing too.
     Undo,
 }
 
@@ -940,16 +943,30 @@ impl Store {
         Ok(done)
     }
 
-    /// Does the channel stand as the caller saw it, and is the place still
-    /// whose it was? For what is done outside this store's own transactions,
-    /// asked right before it.
-    pub fn channel_ask_stands(
+    /// WORK ASKED FOR IN AN AGENT'S OWN PLACE becomes a job of that agent's
+    /// only while the channel stands as the caller saw it and the place is
+    /// still that agent's. What is behind a job takes a while to read, so this
+    /// is asked in the store operation that makes it. None: no longer.
+    pub fn channel_ask_job(
         &self,
+        actor: &Actor,
         seen: &MessagingChannel,
         row: &ChannelAsk,
         runs: &dyn Fn(&str) -> bool,
-    ) -> Result<bool> {
-        stands(&self.lock(), seen, row, runs)
+        job: &NewAgentTask<'_>,
+    ) -> Result<Option<AgentTaskRow>> {
+        let id = {
+            let mut conn = self.lock();
+            let conn = conn.transaction()?;
+            let its = job.agent_id.is_some() && job.agent_id == row.agent.as_deref();
+            if !its || !stands(&conn, seen, row, runs)? {
+                return Ok(None);
+            }
+            let id = Self::insert_agent_task(&conn, actor, job)?;
+            conn.commit()?;
+            id
+        };
+        self.agent_task(&id)
     }
 
     /// Keep what is known of it since: `sign`, `ask`, `state` and `told` as
@@ -1917,8 +1934,8 @@ mod tests {
         assert!(store.agent_guidance("ag_other").unwrap()[0].live);
     }
 
-    /// Nothing is changed once the channel isn't what it was: switched off,
-    /// someone else's, or the place another agent's.
+    /// Nothing is changed, and no job made, once the channel isn't what it
+    /// was: switched off, someone else's, or the place another agent's.
     #[test]
     fn test_a_place_that_changed_hands_keeps_nothing() {
         let (store, _tmp) = test_store();
@@ -1928,8 +1945,30 @@ mod tests {
         let words = Tells::Words("Be brief.", THEN);
         let tell = |runs: &dyn Fn(&str) -> bool| {
             let told = (store.channel_ask_tells(&owner(), &seen, &row, runs, words)).unwrap();
-            let stands = store.channel_ask_stands(&seen, &row, runs).unwrap();
-            assert_eq!(stands, told.is_some());
+            let before = store.agent_tasks(50, true).unwrap().len();
+            let job = NewAgentTask {
+                agent_id: Some("ag_scout"),
+                request: "count the boats",
+                brief: "Count the boats.",
+                ..Default::default()
+            };
+            let made = (store.channel_ask_job(&owner(), &seen, &row, runs, &job)).unwrap();
+            assert_eq!(made.is_some(), told.is_some());
+            let after = store.agent_tasks(50, true).unwrap().len();
+            assert_eq!(after - before, usize::from(told.is_some()));
+            if let Some(made) = made {
+                assert_eq!(made.status, "proposed");
+                assert_eq!(made.agent_id.as_deref(), Some("ag_scout"));
+                // and never another's than the one whose place it is
+                for agent_id in [Some("ag_other"), None] {
+                    let job = NewAgentTask {
+                        agent_id,
+                        ..job.clone()
+                    };
+                    let none = store.channel_ask_job(&owner(), &seen, &row, runs, &job);
+                    assert!(none.unwrap().is_none());
+                }
+            }
             told
         };
         assert_eq!(tell(&|_| false), None);

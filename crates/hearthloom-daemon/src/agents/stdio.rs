@@ -62,7 +62,7 @@ pub fn run_env(
 }
 
 /// Is there anything at `path` — a file, a folder, a link (never followed,
-/// even one to nowhere)? Asked in a child process given two seconds (the
+/// even one to nowhere)? Asked in a child process given `LOOK_WAIT` (the
 /// path can be on a mount that stopped answering — `mount_alive`): None
 /// when it can't be told. Blocking.
 pub fn present(path: &Path) -> Option<bool> {
@@ -72,7 +72,7 @@ pub fn present(path: &Path) -> Option<bool> {
         .arg(path)
         .env_clear()
         .envs(crate::child_env::inherited());
-    match crate::child_env::run_within(command, None, Duration::from_secs(2)) {
+    match crate::child_env::run_within(command, None, crate::child_env::LOOK_WAIT) {
         Ok(out) => match out.status.code() {
             Some(0) => Some(true),
             Some(1) => Some(false),

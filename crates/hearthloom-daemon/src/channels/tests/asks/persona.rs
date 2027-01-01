@@ -1,7 +1,9 @@
 //! An agent answers in its own channel (`ask/persona.rs`): as itself, with no
 //! more than both may read, told what to go by, and asked for work.
 
-use hearthloom_core::store::{AgentTaskRow, Clearance, NewGuidance, Sees};
+use hearthloom_core::store::{
+    Actor, AgentTaskRow, ChannelAsk, Clearance, NewAgentTask, NewGuidance, Sees,
+};
 
 use super::*;
 use crate::agents::propose_from_channel;
@@ -510,8 +512,8 @@ async fn test_work_it_may_never_do_is_refused() {
     );
 }
 
-/// WHETHER WORK MAY STILL BE ASKED FOR THERE is asked last, right before the
-/// job is made: all before it takes a while.
+/// WHETHER WORK MAY STILL BE ASKED FOR THERE is asked as the job is made: all
+/// before it takes a while.
 #[tokio::test]
 async fn test_no_job_is_made_where_none_may_be_asked_for_any_more() {
     let (state, _fake, _model, scout, _tmp) = scouts().await;
@@ -522,16 +524,27 @@ async fn test_no_job_is_made_where_none_may_be_asked_for_any_more() {
         reads: Default::default(),
     };
     let wanted = json!({"task": "Count the boats.", "needs": []});
-    let make = |stands: bool| {
-        let stands = move || Ok(stands);
-        propose_from_channel(
-            &state, &scout.id, "ask_1", "Slack", &asked, &wanted, &stands,
-        )
+    let seen = state.store.channel("slack").unwrap().unwrap();
+    let row = ChannelAsk {
+        channel: "slack".into(),
+        place: ITS.into(),
+        agent: Some(scout.id.clone()),
+        ..Default::default()
     };
-    let why = make(false).unwrap_err().to_string();
+    // `meanwhile`: just before the job is made, when all it says is read
+    let proposes = |meanwhile: &dyn Fn()| {
+        let make = |actor: &Actor, job: &NewAgentTask<'_>| {
+            meanwhile();
+            let runs = |id: &str| id == scout.id;
+            (state.store).channel_ask_job(actor, &seen, &row, &runs, job)
+        };
+        propose_from_channel(&state, &scout.id, "ask_1", "Slack", &asked, &wanted, &make)
+    };
+    assert_eq!(proposes(&|| ()).unwrap()["task"]["status"], "proposed");
+    let pause = || act(&state, "slack", "pause").unwrap();
+    let why = proposes(&pause).unwrap_err().to_string();
     assert!(why.contains("changed in Hearthloom meanwhile"), "{why}");
-    assert!(jobs_of(&state, &scout).is_empty());
-    assert_eq!(make(true).unwrap()["task"]["status"], "proposed");
+    assert_eq!(jobs_of(&state, &scout).len(), 1);
 }
 
 /// AN AGENT CLEARED FOR NOTHING still knows its own work, says once that it

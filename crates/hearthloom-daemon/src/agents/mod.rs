@@ -83,7 +83,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
-use hearthloom_core::store::{decide_all, Actor, AgentRow, AgentTaskRow, Decision, ACTION_CLASSES};
+use hearthloom_core::store::{
+    decide_all, Actor, AgentRow, AgentTaskRow, Decision, NewAgentTask, ACTION_CLASSES,
+};
 use serde_json::{json, Value};
 
 use crate::AppState;
@@ -1802,8 +1804,9 @@ pub fn propose_with(
 /// Hearthloom, whatever the agent's rules would let start: it was asked for
 /// through another company's service, and a model put it in words (`wanted`:
 /// `task`, `needs`). A rule that says never still refuses it. Its brief passes
-/// the flow check as Ask's does, or is the owner's own words. `stands`: may
-/// work still be asked for there, asked last, since all this takes a while?
+/// the flow check as Ask's does, or is the owner's own words. `make`: its row,
+/// if work may still be asked for there (`Store::channel_ask_job`): all before
+/// it takes a while.
 pub(crate) fn propose_from_channel(
     state: &AppState,
     agent_id: &str,
@@ -1811,7 +1814,7 @@ pub(crate) fn propose_from_channel(
     channel: &str,
     asked: &crate::http::AskedInChannel,
     wanted: &Value,
-    stands: &dyn Fn() -> Result<bool>,
+    make: &dyn Fn(&Actor, &NewAgentTask<'_>) -> Result<Option<AgentTaskRow>>,
 ) -> Result<Value> {
     let task = wanted["task"].as_str().unwrap_or("").trim();
     if task.is_empty() {
@@ -1835,22 +1838,20 @@ pub(crate) fn propose_from_channel(
     let tainted = asked.tainted.as_deref();
     let outside = tainted.map_or(&[][..], |_| &reads.taint_labels);
     let actor = Actor::new("system:ask");
-    if !stands()? {
-        return Err(anyhow!("something changed in Hearthloom meanwhile"));
-    }
-    let job = state.store.create_agent_task_labelled(
-        &actor,
-        Some(ask_id),
-        Some(&agent.id),
+    let job = NewAgentTask {
+        ask_id: Some(ask_id),
+        agent_id: Some(&agent.id),
         request,
-        &brief.text,
-        &needs,
+        brief: &brief.text,
+        classes: &needs,
         tainted,
         sensitive,
-        outside,
-        brief.limited.as_deref(),
-        &brief.labels,
-    )?;
+        taint_labels: outside,
+        brief_limited: brief.limited.as_deref(),
+        brief_labels: &brief.labels,
+    };
+    let job =
+        make(&actor, &job)?.ok_or_else(|| anyhow!("something changed in Hearthloom meanwhile"))?;
     let why = format!("you asked for it in {channel}: work asked for there always waits for you");
     let card = hand_over_held(state, &actor, &agent, &job, sensitive, Some(&why))?;
     crate::bus::touch(state, "operational.changed");

@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 
 use hearthloom_core::one_line;
 use hearthloom_core::secrets::redact_secrets;
-use hearthloom_core::store::{kinds_seen, Actor, AgentRow, AskTold, Guidance, Tells};
+use hearthloom_core::store::{kinds_seen, Actor, AgentRow, AskTold, Guidance, NewAgentTask, Tells};
 
 use super::*;
 use crate::agents::clearance::{answers_as, channel_named};
@@ -332,11 +332,15 @@ fn after_a_colon(text: &str) -> Option<&str> {
     (!apart || words.is_empty() || words.starts_with(char::is_whitespace)).then_some(words)
 }
 
-/// Is there a question in it? The mark inside an address is none.
+/// Is there a question in it? The mark inside an address is none. What isn't
+/// plainly an address is one: the model then reads the message.
 fn asks(text: &str) -> bool {
     text.split_whitespace().any(|word| {
-        let after = word.rsplit_once('?').map(|(_, after)| after);
-        after.is_some_and(|after| !after.contains(char::is_alphanumeric))
+        word.match_indices(['?', '？']).any(|(at, mark)| {
+            let (before, after) = (&word[..at], &word[at + mark.len()..]);
+            let address = before.contains("://") || before.contains('.') && before.contains('/');
+            !(address && after.starts_with(char::is_alphanumeric))
+        })
     })
 }
 
@@ -566,15 +570,16 @@ impl Asked {
         let there = self.adapter.name();
         let made = match asked {
             Ok(asked) => {
-                let make = move || {
-                    let stands = || {
+                let proposes = move || {
+                    let make = |actor: &Actor, job: &NewAgentTask<'_>| {
                         let runs = ids_that_run(&st, &seen, &row.place);
-                        (st.store).channel_ask_stands(&seen, &row, &|id| runs.contains(id))
+                        let runs = |id: &str| runs.contains(id);
+                        st.store.channel_ask_job(actor, &seen, &row, &runs, job)
                     };
-                    let card = propose_from_channel(&st, &id, &ask, there, &asked, &job, &stands)?;
+                    let card = propose_from_channel(&st, &id, &ask, there, &asked, &job, &make)?;
                     Ok::<_, anyhow::Error>((card, asked))
                 };
-                let made = tokio::task::spawn_blocking(make).await;
+                let made = tokio::task::spawn_blocking(proposes).await;
                 made.map_err(anyhow::Error::from).and_then(|made| made)
             }
             Err(e) => Err(e),
@@ -682,6 +687,10 @@ mod tests {
                 "remember to read https://x.example/?q=1",
                 "to read https://x.example/?q=1",
             ),
+            (
+                "remember (x.example/boats?of=ours&all=1)",
+                "(x.example/boats?of=ours&all=1)",
+            ),
             ("remember :boat: means ready", ":boat: means ready"),
             ("remember that :boat: means ready", ":boat: means ready"),
         ] {
@@ -697,6 +706,11 @@ mod tests {
             "remember when we counted the boats?",
             "remember the boats? They're red.",
             "remember that (the boats?)",
+            "remember why?—please explain",
+            "remember why?please",
+            "remember the boats？",
+            "remember what https://x.example/?q=1 said?",
+            "remember https://x.example/why?—please",
             "remembering the boats",
             "Do you remember the boats",
             "keep going",

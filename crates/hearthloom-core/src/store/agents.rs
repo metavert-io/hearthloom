@@ -20,7 +20,7 @@
 //! open) is `sensitive`: its details and approvals stay behind the vault.
 
 use anyhow::{anyhow, Result};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -257,6 +257,25 @@ pub struct AgentIn {
     pub config: Value,
     #[serde(default)]
     pub enabled: Option<bool>,
+}
+
+/// A job to be made: whose it is, what was asked for, what it is told, and
+/// what is behind both.
+#[derive(Debug, Clone, Default)]
+pub struct NewAgentTask<'a> {
+    pub ask_id: Option<&'a str>,
+    pub agent_id: Option<&'a str>,
+    pub request: &'a str,
+    pub brief: &'a str,
+    pub classes: &'a [String],
+    pub tainted: Option<&'a str>,
+    pub sensitive: bool,
+    /// Of the outside text that tainted it.
+    pub taint_labels: &'a [ContentLabel],
+    /// Why its brief was cut back, if it was.
+    pub brief_limited: Option<&'a str>,
+    /// Of what the brief carries.
+    pub brief_labels: &'a [ContentLabel],
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -905,7 +924,31 @@ impl Store {
         brief_limited: Option<&str>,
         brief_labels: &[ContentLabel],
     ) -> Result<AgentTaskRow> {
-        let classes: Vec<String> = classes
+        let new = NewAgentTask {
+            ask_id,
+            agent_id,
+            request,
+            brief,
+            classes,
+            tainted,
+            sensitive,
+            taint_labels,
+            brief_limited,
+            brief_labels,
+        };
+        let id = Self::insert_agent_task(&self.lock(), actor, &new)?;
+        self.agent_task(&id)?
+            .ok_or_else(|| anyhow!("task vanished after write"))
+    }
+
+    /// Its row, while the caller holds the store: what has to be true for the
+    /// job to be made is asked there too. Returns its id.
+    pub(super) fn insert_agent_task(
+        conn: &Connection,
+        actor: &Actor,
+        new: &NewAgentTask<'_>,
+    ) -> Result<String> {
+        let classes: Vec<String> = (new.classes)
             .iter()
             .map(|c| {
                 if ACTION_CLASSES.contains(&c.as_str()) {
@@ -919,7 +962,7 @@ impl Store {
             .collect();
         let id = new_id("at");
         let now = now_utc();
-        let conn = self.lock();
+        let brief: String = new.brief.chars().take(TASK_BRIEF_CHARS).collect();
         conn.execute(
             "INSERT INTO agent_tasks (id, ask_id, agent_id, request, brief, classes, tainted,
                  sensitive, status, created_at, updated_at, taint_labels, brief_limited,
@@ -927,23 +970,21 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'proposed', ?9, ?9, ?10, ?11, ?12)",
             rusqlite::params![
                 id,
-                ask_id,
-                agent_id,
-                request.chars().take(4000).collect::<String>(),
-                brief.chars().take(TASK_BRIEF_CHARS).collect::<String>(),
+                new.ask_id,
+                new.agent_id,
+                new.request.chars().take(4000).collect::<String>(),
+                brief,
                 json!(classes).to_string(),
-                tainted,
-                sensitive as i64,
+                new.tainted,
+                new.sensitive as i64,
                 now,
-                serde_json::to_string(&capped_labels(taint_labels))?,
-                brief_limited,
-                serde_json::to_string(&brief_labels_kept(brief_labels))?,
+                serde_json::to_string(&capped_labels(new.taint_labels))?,
+                new.brief_limited,
+                serde_json::to_string(&brief_labels_kept(new.brief_labels))?,
             ],
         )?;
-        super::journal_row(&conn, actor, "agent_task", "agent_tasks", &id, "create")?;
-        drop(conn);
-        self.agent_task(&id)?
-            .ok_or_else(|| anyhow!("task vanished after write"))
+        super::journal_row(conn, actor, "agent_task", "agent_tasks", &id, "create")?;
+        Ok(id)
     }
 
     /// Replace a task's brief before it is handed over (the dispatch check

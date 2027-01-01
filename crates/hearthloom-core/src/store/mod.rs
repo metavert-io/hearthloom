@@ -82,7 +82,7 @@ pub use agent_log::{
     NO_RESULT_WHY, REPORT_KEPT_FROM_AGENTS, TELLS_A_DAY, TELLS_A_RUN, TELL_CHARS,
 };
 pub use agents::{
-    decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, Policy, TaskStart,
+    decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, NewAgentTask, Policy, TaskStart,
     ACTION_CLASSES, BRIDGE_KEY, CHAIN_CLAIMED, ENVELOPE_KEY, HARNESSES, MAX_BRIEF_LABELS,
     MOVES_OUT_KEY, PRESETS, PRESET_FETCH, TASK_BRIEF_CHARS,
 };

@@ -1235,14 +1235,14 @@ while a pairing code is live or answering is on.
   taking something back, is offered first. Nothing quoted, forwarded or previewed,
   and no mention. After "remember:" the words are kept whatever they are, a
   question too: Hearthloom tells the owner so. "undo" is about the newest of these
-  things in the thread ALONE, an undoing too: where that can't be undone it says
-  so, and never reaches past it. `channel_ask_tells` does it and notes it on the
-  row (`channel_asks.told`) in one transaction, so it is done once and can be told
-  after a restart.
+  things ALONE, an undoing too: in its thread or, written outside any, in that
+  place within a day. Where that can't be undone it says so, and never reaches past
+  it. `channel_ask_tells` does it and notes it on the row (`channel_asks.told`) in
+  one transaction, so it is done once and can be told after a restart.
   WORK is a job of that agent's (`agents::propose_from_channel`): ALWAYS held for
   the OK in Hearthloom, whatever its rules let start; `never` still refuses.
-  Whether work may still be asked for there is asked right before it is made
-  (`channel_ask_stands`): what is behind it takes a while to read. Its messages
+  Whether work may still be asked for there is asked in the transaction that makes
+  the job (`channel_ask_job`): what is behind it takes a while to read. Its messages
   go into that question's thread (`outbox_root`, by `agent_tasks.ask_id`).
   What was kept, taken back or made is said by Hearthloom (`Own`), under the
   answer: the model's word for it counts for nothing.
