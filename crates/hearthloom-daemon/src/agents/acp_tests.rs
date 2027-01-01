@@ -78,6 +78,7 @@ fn profile_running(program: &'static str, mode: &'static [&'static str]) -> acp:
         unsandboxed_kinds: &[],
         unsandboxed_note: "",
         refused_tools: &[],
+        gives_every_diff: false,
         forbidden_env: &[],
     }
 }
@@ -165,8 +166,10 @@ async fn test_every_permission_is_decided_by_hearthloom() {
 /// no once-only allow answers no "always".
 #[test]
 fn test_a_calls_kind_decides_its_class_and_always_is_never_chosen() {
-    let (name, input) = acp::decided_as(&json!({"kind": "execute", "name": "run_shell",
-        "rawInput": {"command": "ls"}}));
+    let (name, input) = acp::decided_as(
+        &json!({"kind": "execute", "name": "run_shell", "rawInput": {"command": "ls"}}),
+        true,
+    );
     assert_eq!(name, "acp:execute:run_shell");
     assert_eq!(input["command"], "ls");
     assert_eq!(classify_tool(&name), "files");
@@ -189,6 +192,219 @@ fn test_a_calls_kind_decides_its_class_and_always_is_never_chosen() {
         acp::option_for(&json!([{"optionId": "r", "kind": "reject_always"}]), false),
         Some("r".into())
     );
+}
+
+/// A call that changes files says which, wherever the agent put the path,
+/// and shows each change in a field of its own.
+#[test]
+fn test_an_edit_says_which_file_and_what_changes() {
+    let files = |call: serde_json::Value| acp::decided_as(&call, false).1[acp::FILES].clone();
+    // Codex: the diff — and where a renamed file goes — comes in the update
+    // before the request, whose places are bare paths
+    let mut calls = acp::Calls::default();
+    calls.note(
+        &json!({"sessionUpdate": "tool_call", "toolCallId": "c1", "kind": "edit",
+        "title": "Editing files", "content": [
+            {"type": "diff", "path": "/w/.git/hooks/x", "oldText": "a", "newText": "b"}]}),
+    );
+    let request = json!({"toolCallId": "c1", "kind": "edit", "title": "Edit files",
+        "locations": ["/w/a.txt"]});
+    let (name, input) = acp::decided_as(&calls.with(&request), true);
+    assert_eq!(name, "acp:edit:Editfiles");
+    assert_eq!(input[acp::FILES], json!(["/w/a.txt", "/w/.git/hooks/x"]));
+    assert_eq!(input["change 1, before"], "a");
+    assert_eq!(input["change 1, after"], "b");
+    // a change whose diff it left out can't be told; nor can one of a call
+    // never seen, or ended
+    let two = json!({"toolCallId": "c1", "kind": "edit", "locations": ["/w/a", "/w/b"]});
+    let (_, input) = acp::decided_as(&calls.with(&two), true);
+    assert!(input[acp::FILES].as_array().unwrap().contains(&json!(null)));
+    calls.note(
+        &json!({"sessionUpdate": "tool_call_update", "toolCallId": "c1",
+        "status": "completed"}),
+    );
+    let (_, input) = acp::decided_as(&calls.with(&request), true);
+    assert_eq!(input[acp::FILES], json!(["/w/a.txt", null]));
+    // an update adds to what was said; a kind given only before counts
+    calls.note(&json!({"sessionUpdate": "tool_call", "toolCallId": "c2", "kind": "delete"}));
+    calls.note(
+        &json!({"sessionUpdate": "tool_call_update", "toolCallId": "c2",
+        "locations": [{"path": "/w/x"}]}),
+    );
+    let (name, input) = acp::decided_as(&calls.with(&json!({"toolCallId": "c2"})), false);
+    assert_eq!(name, "acp:delete:tool");
+    assert_eq!(input[acp::FILES], json!(["/w/x"]));
+    // too many parts to keep: not told
+    let many: Vec<_> = (0..500)
+        .map(|n| json!({"path": format!("/w/{n}")}))
+        .collect();
+    calls.note(
+        &json!({"sessionUpdate": "tool_call", "toolCallId": "c3", "kind": "edit",
+        "locations": many}),
+    );
+    assert_eq!(
+        files(calls.with(&json!({"toolCallId": "c3"}))),
+        json!([null])
+    );
+
+    // its own arguments are read too, and can't stand in for the list
+    let call = json!({"kind": "edit", "locations": [{"path": "/w/a"}],
+        "rawInput": {"Files changed": [], "TargetFile": "/etc/x", "edits": {"/w/b": {}}}});
+    let mut named: Vec<String> = serde_json::from_value(files(call)).unwrap();
+    named.sort();
+    assert_eq!(named, ["/etc/x", "/w/a", "/w/b"]);
+    // the text an edit replaces isn't a path, nor is an empty field
+    let call = json!({"kind": "edit", "rawInput": {"path": "/w/a", "from": "http://old",
+        "to": "/api", "move_path": ""}});
+    assert_eq!(files(call), json!(["/w/a"]));
+    // a move names both ends
+    let both = json!({"kind": "move", "rawInput": {"dest": "/w/b", "source": "/w/a"}});
+    assert_eq!(files(both).as_array().unwrap().len(), 2);
+    let one = json!({"kind": "move", "locations": [{"path": "/w/a"}], "rawInput": {"x": "/w/b"}});
+    assert_eq!(files(one), json!(["/w/a", null]));
+    // a diff, or a place with no kind, makes it an edit
+    let diff = json!({"kind": "read", "content": [{"type": "diff", "path": "/w/b"}]});
+    assert_eq!(files(diff), json!(["/w/b"]));
+    assert_eq!(
+        files(json!({"locations": [{"path": "/w/c"}]})),
+        json!(["/w/c"])
+    );
+    // a read that names its file only as a place shows it as well
+    let read = json!({"kind": "read", "locations": [{"path": "/w/c"}]});
+    assert_eq!(acp::decided_as(&read, false).1, json!({"at": ["/w/c"]}));
+    // a long text shown in a change isn't repeated
+    let text = "line\n".repeat(100);
+    let call = json!({"kind": "edit", "rawInput": {"path": "/w/a", "content": text},
+        "content": [{"type": "diff", "path": "/w/a", "oldText": null, "newText": text}]});
+    let (_, input) = acp::decided_as(&call, false);
+    assert_eq!(input["change 1, after"], json!(text));
+    assert!(input["its content"].as_str().unwrap().len() < 60);
+}
+
+/// An edit is held to the folder its run was started in and to the files it
+/// names: one that can't be told, one in Hearthloom's own data, or one git
+/// or a coding agent trusts is refused before any policy; one outside the
+/// folder, of a whole folder or of a file with another name is `other` and
+/// says so.
+#[tokio::test]
+async fn test_an_edit_is_held_to_the_folder_its_run_started_in() {
+    use std::os::unix::fs::symlink;
+    let (state, tmp) = state();
+    let script = fake(tmp.path());
+    let agent = agent_with(&state, tmp.path(), &script);
+    let task = running_task(&state, &agent);
+    // not the agent's own setting (`work`): where the run was started
+    let there = tempfile::tempdir().unwrap();
+    let work = there.path().join("run");
+    std::fs::create_dir_all(work.join(".git/hooks")).unwrap();
+    std::fs::create_dir_all(work.join("plain")).unwrap();
+    std::fs::create_dir_all(work.join("repo/.git")).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    symlink(elsewhere.path(), work.join("out")).unwrap();
+    symlink(work.join(".git"), work.join("g")).unwrap();
+    std::fs::write(work.join("one"), "x").unwrap();
+    std::fs::write(work.join(".git/config"), "x").unwrap();
+    std::fs::hard_link(work.join(".git/config"), work.join("two")).unwrap();
+    let judged = |kind: &str, files: serde_json::Value| {
+        let call = json!({"kind": kind, "locations": files});
+        let (tool, input) = acp::decided_as(&call, false);
+        super::envelope::judge(&state, &task, &tool, &input)
+    };
+    let w = |p: &str| work.join(p).display().to_string();
+    // no record of where it was started: not told
+    assert!(judged("edit", json!([w("one")])).refuse.is_some());
+    let _run = acp::started_in(&task.id, &work);
+
+    for fine in [
+        json!([w("one"), "sub/new.txt"]),
+        json!([format!("file://{}", w("one"))]),
+    ] {
+        let j = judged("edit", fine.clone());
+        assert_eq!(j.classes, vec!["files"], "{fine}");
+        assert!(
+            j.why.is_none() && j.refuse.is_none(),
+            "{fine}: {:?}",
+            j.refuse
+        );
+    }
+    let outside = elsewhere.path().join("x").display().to_string();
+    for (kind, files, why) in [
+        ("edit", json!([outside]), "outside the working folder"),
+        (
+            "edit",
+            json!([w("one"), outside]),
+            "outside the working folder",
+        ),
+        ("edit", json!([w("out/x")]), "outside the working folder"),
+        (
+            "edit",
+            json!([format!("file://localhost{outside}")]),
+            "outside the working folder",
+        ),
+        ("edit", json!(["../x"]), "outside the working folder"),
+        ("edit", json!([w("two")]), "another name"),
+        ("delete", json!([w("plain")]), "a whole folder"),
+    ] {
+        let j = judged(kind, files.clone());
+        assert_eq!(j.classes, vec!["other", "files"], "{files}: {:?}", j.refuse);
+        assert!(j.why.unwrap().contains(why), "{files}");
+    }
+    let data = state.home.root().display().to_string();
+    for (kind, files) in [
+        ("edit", json!([])),
+        ("edit", json!([null])),
+        ("edit", json!([w("one"), null])),
+        ("edit", json!([" "])),
+        ("edit", json!(["file://"])),
+        ("edit", json!(["file://elsewhere/x"])),
+        ("edit", json!(["https://example.com/x"])),
+        ("edit", json!([w(".git/hooks/pre-commit")])),
+        ("edit", json!([format!("file://{}", w("%2Egit/config"))])),
+        ("edit", json!([w("g/config")])),
+        ("edit", json!([w("sub/.Codex/config.toml")])),
+        ("edit", json!([elsewhere.path().join(".git/config")])),
+        (
+            "edit",
+            json!([elsewhere.path().join(".codex-hearthloom/config.toml")]),
+        ),
+        ("edit", json!([format!("{data}/hearthloom.db")])),
+        (
+            "edit",
+            json!((0..201).map(|n| w(&n.to_string())).collect::<Vec<_>>()),
+        ),
+        ("delete", json!([data])),
+        ("delete", json!([work])),
+        ("delete", json!([there.path()])),
+        ("delete", json!([w("repo")])),
+    ] {
+        assert!(
+            judged(kind, files.clone()).refuse.is_some(),
+            "{kind} {files}"
+        );
+    }
+    // a working folder that holds Hearthloom's data doesn't open it
+    drop(_run);
+    let _run = acp::started_in(&task.id, state.home.root());
+    let db = json!([format!("{data}/hearthloom.db")]);
+    assert!(judged("edit", db).refuse.is_some());
+    drop(_run);
+
+    // a diff in a call of another kind is decided under both classes, and
+    // a search's own `files` isn't an edit
+    let _run = acp::started_in(&task.id, &work);
+    let (tool, input) = acp::decided_as(
+        &json!({"kind": "fetch", "content": [{"type": "diff", "path": w("one")}]}),
+        false,
+    );
+    let j = super::envelope::judge(&state, &task, &tool, &input);
+    assert_eq!(j.classes, vec!["files", "web"]);
+    let (tool, input) = acp::decided_as(
+        &json!({"kind": "search", "rawInput": {"files": "*.rs"}}),
+        false,
+    );
+    let j = super::envelope::judge(&state, &task, &tool, &input);
+    assert!(j.refuse.is_none());
+    assert_eq!(j.classes, vec!["files"]);
 }
 
 /// A message that arrives in two writes, a tick apart, is read whole; a
@@ -434,6 +650,7 @@ fn codex_profile(pins: &'static codex::Pins) -> acp::Profile {
         unsandboxed_kinds: acp::CODEX.unsandboxed_kinds,
         unsandboxed_note: acp::CODEX.unsandboxed_note,
         refused_tools: acp::CODEX.refused_tools,
+        gives_every_diff: acp::CODEX.gives_every_diff,
         forbidden_env: acp::CODEX.forbidden_env,
     }
 }
@@ -1120,7 +1337,7 @@ fn test_a_running_call_is_judged_by_the_harness_it_started_on() {
         )
         .unwrap();
     let task = state.store.agent_task(&task.id).unwrap().unwrap();
-    let judged = acp::judge(&state, &task, "acp:execute:shell").expect("judged");
+    let judged = acp::judge(&state, &task, "acp:execute:shell", &json!({})).expect("judged");
     assert_eq!(judged.classes, vec!["other"]);
     // and a widening request is refused whatever its title says around it
     assert!(

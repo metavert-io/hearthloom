@@ -105,6 +105,23 @@ fn code_of(body: &Value) -> String {
         .to_string()
 }
 
+/// How the fault of a token Slack won't take begins (`fault_of`).
+const REFUSED: &str = "Slack no longer takes these tokens";
+
+/// The same fault while connecting: these tokens may never have worked, and
+/// only the bot token was tried.
+fn bot_refused(fault: Fault) -> Fault {
+    match fault {
+        Fault::Account(why) if why.starts_with(REFUSED) => Fault::Account(
+            "Slack doesn't take the bot token. On the app's page at Slack, under OAuth & \
+             Permissions, copy the Bot User OAuth Token again with its Copy button. If it is \
+             refused again, press Reinstall to Workspace there and copy the new one"
+                .into(),
+        ),
+        fault => fault,
+    }
+}
+
 /// What an error means for whoever sends.
 fn fault_of(code: &str) -> Fault {
     match code {
@@ -116,9 +133,9 @@ fn fault_of(code: &str) -> Fault {
         | "token_revoked"
         | "token_expired"
         | "account_inactive"
-        | "not_allowed_token_type" => Fault::Account(format!(
-            "Slack no longer takes these tokens ({code}). Connect again with new ones"
-        )),
+        | "not_allowed_token_type" => {
+            Fault::Account(format!("{REFUSED} ({code}). Connect again with new ones"))
+        }
         "missing_scope"
         | "no_permission"
         | "access_denied"
@@ -876,7 +893,8 @@ impl Adapter for Slack {
         Box::pin(async move {
             let (who, scopes) = self
                 .call("auth.test", tokens.get(BOT), &json!({}), true)
-                .await?;
+                .await
+                .map_err(bot_refused)?;
             // Slack names what the token may do with every answer
             let lacks: Vec<&str> = SCOPES
                 .iter()
@@ -1007,6 +1025,24 @@ mod tests {
             without_link: String::new(),
             loud: true,
         }
+    }
+
+    /// A bot token refused while connecting is named; any other fault, and
+    /// the same one later on, keeps its own words.
+    #[test]
+    fn test_a_bot_token_refused_while_connecting_is_named() {
+        let Fault::Account(later) = fault_of("invalid_auth") else {
+            panic!("an account fault");
+        };
+        assert!(later.contains("no longer"), "{later}");
+        let Fault::Account(now) = bot_refused(fault_of("invalid_auth")) else {
+            panic!("an account fault");
+        };
+        assert!(now.contains("bot token") && !now.contains("no longer"));
+        let Fault::Account(scope) = bot_refused(fault_of("missing_scope")) else {
+            panic!("an account fault");
+        };
+        assert!(scope.contains("may not do this"));
     }
 
     #[test]
