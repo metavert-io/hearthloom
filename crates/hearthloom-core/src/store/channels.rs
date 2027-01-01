@@ -20,6 +20,11 @@
 //! until its answer is known, so what a restart finds `sending` may have
 //! arrived: the daemon looks before it sends again. An ended row stays
 //! ended, across sync too.
+//!
+//! WHAT THE OWNER ASKS THERE (v90, `channel_asks`): which message was taken
+//! as a question, in which thread, and the conversation of Ask's it went on
+//! in. No words: those are in `ask_log`, like any question's. A message is
+//! taken once, whoever brings it again. Kept on the host alone, a few days.
 
 use std::collections::BTreeMap;
 
@@ -30,7 +35,7 @@ use serde_json::{json, Value};
 
 use super::charters::takes_stamp;
 use super::clearance::agent_id_shaped;
-use super::{journal_row, record_mutation, Actor, Clearance, Store};
+use super::{journal_row, record_mutation, Actor, Clearance, Sees, Store};
 use crate::one_line;
 use crate::time::now_utc;
 
@@ -130,10 +135,32 @@ pub struct MessagingChannel {
     pub senders: ChannelSenders,
     pub quiet: Option<QuietHours>,
     pub problem: Option<ChannelProblem>,
+    /// The owner's questions are answered there, those from then on. None:
+    /// they aren't, which is how every channel begins.
+    #[serde(default)]
+    pub ask_since: Option<String>,
+    /// What an answer may look up besides memories (kind → level, `Sees`).
+    #[serde(default)]
+    pub sees: BTreeMap<String, String>,
     pub updated_at: String,
 }
 
 impl MessagingChannel {
+    /// Does it take the owner's questions?
+    pub fn answers(&self) -> bool {
+        self.sends() && self.ask_since.is_some()
+    }
+
+    /// What an answer may look up. What can't be read is off.
+    pub fn sees(&self) -> Sees {
+        Sees::from_stored(&json!(self.sees).to_string())
+    }
+
+    /// Does anything of it go to this place?
+    pub fn uses(&self, place: &str) -> bool {
+        self.dm == place || self.place.id == place || self.places.values().any(|p| p.id == place)
+    }
+
     /// Is there somewhere to send to?
     pub fn sends(&self) -> bool {
         !self.closed && !self.paused && self.person.is_some()
@@ -151,7 +178,27 @@ impl MessagingChannel {
         self.place = ChannelPlace::default();
         self.places.clear();
         self.problem = None;
+        self.ask_since = None;
+        self.sees.clear();
     }
+}
+
+/// A message taken as a question.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChannelAsk {
+    pub channel: String,
+    /// The provider's ids: the message in its place, and the first message
+    /// of the thread it is in.
+    pub place: String,
+    pub message: String,
+    pub thread: String,
+    /// The message that says it is being looked for, and becomes the answer.
+    pub sign: Option<String>,
+    /// open | done
+    pub state: String,
+    /// Its turn of the conversation (`ask_log`).
+    pub ask: Option<String>,
+    pub at: String,
 }
 
 /// What becomes of one line in one channel.
@@ -200,7 +247,9 @@ pub enum Sent {
 }
 
 const COLS: &str = "id, provider, workspace, workspace_name, bot, host, host_name, claimed_at, \
-     person, dm, place, places, since, paused, closed, clearance, senders, quiet, problem, updated_at";
+     person, dm, place, places, since, paused, closed, clearance, senders, quiet, problem, updated_at, \
+     ask_since, sees";
+const ASK_COLS: &str = "channel, place, message, thread, sign, state, ask, at";
 const OUT_COLS: &str = "channel, line, agent, thread, state, why, attempts, next_at, tried_at, \
      place, root, queued_at, updated_at";
 
@@ -247,6 +296,24 @@ pub(super) const DDL: &str = "CREATE TABLE IF NOT EXISTS channels (
      CREATE INDEX IF NOT EXISTS idx_channel_outbox_thread ON channel_outbox(channel, thread);
      CREATE INDEX IF NOT EXISTS idx_channel_outbox_line ON channel_outbox(line);";
 
+/// The questions' table (v90); the columns beside it are `ASK_COLUMNS`.
+pub(super) const ASK_DDL: &str = "CREATE TABLE IF NOT EXISTS channel_asks (
+         channel TEXT NOT NULL,
+         place TEXT NOT NULL,
+         message TEXT NOT NULL,
+         thread TEXT NOT NULL,
+         sign TEXT,
+         state TEXT NOT NULL,
+         ask TEXT,
+         at TEXT NOT NULL,
+         PRIMARY KEY (channel, place, message)
+     );
+     CREATE INDEX IF NOT EXISTS idx_channel_asks_thread ON channel_asks(channel, place, thread);";
+pub(super) const ASK_COLUMNS: &[(&str, &str, &str)] = &[
+    ("channels", "ask_since", "TEXT"),
+    ("channels", "sees", "TEXT NOT NULL DEFAULT '{}'"),
+];
+
 fn short(text: &str, most: usize) -> String {
     one_line(text).chars().take(most).collect()
 }
@@ -281,6 +348,21 @@ fn row_to_channel(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessagingChannel> {
             .get::<_, Option<String>>(18)?
             .and_then(|p| serde_json::from_str(&p).ok()),
         updated_at: r.get(19)?,
+        ask_since: r.get(20)?,
+        sees: serde_json::from_str(&text(21)?).unwrap_or_default(),
+    })
+}
+
+fn row_to_ask(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelAsk> {
+    Ok(ChannelAsk {
+        channel: r.get(0)?,
+        place: r.get(1)?,
+        message: r.get(2)?,
+        thread: r.get(3)?,
+        sign: r.get(4)?,
+        state: r.get(5)?,
+        ask: r.get(6)?,
+        at: r.get(7)?,
     })
 }
 
@@ -327,7 +409,7 @@ fn put_channel(conn: &Connection, c: &MessagingChannel) -> Result<()> {
         &format!(
             "INSERT OR REPLACE INTO channels ({COLS}) VALUES
              (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19,
-              ?20)"
+              ?20, ?21, ?22)"
         ),
         rusqlite::params![
             c.id,
@@ -350,6 +432,8 @@ fn put_channel(conn: &Connection, c: &MessagingChannel) -> Result<()> {
             c.quiet.as_ref().map(|q| json!(q).to_string()),
             c.problem.as_ref().map(|p| json!(p).to_string()),
             c.updated_at,
+            c.ask_since,
+            json!(c.sees).to_string(),
         ],
     )?;
     Ok(())
@@ -478,6 +562,14 @@ impl Store {
                 row.clearance = held.clearance;
                 row.senders = held.senders;
                 row.quiet = held.quiet;
+                row.sees = held.sees;
+                // another node begins with what is asked from now on
+                row.ask_since = held.ask_since.map(|since| match held.host == new.host {
+                    true => since,
+                    false => now_utc(),
+                });
+            } else {
+                forget_asks(&conn, &new.id)?;
             }
         }
         put_channel(&conn, &row)?;
@@ -550,6 +642,10 @@ impl Store {
                 [id, line, NOT_ITS, &now_utc()],
             )?;
         }
+        // someone else's conversations aren't this person's to carry on
+        if next.person != held.person {
+            forget_asks(&conn, id)?;
+        }
         put_channel(&conn, &next)?;
         self.channel_noted(&conn, actor, &next, what)?;
         conn.commit()?;
@@ -576,7 +672,9 @@ impl Store {
 
     /// Why nothing is sent, in the whole channel or to one place.
     /// Hearthloom's own finding, so it is neither journaled nor recorded as a
-    /// change.
+    /// change. Refused tokens stay the problem whatever else goes wrong:
+    /// only tokens that pass their check end it (`channel_tokens_good`, or
+    /// new ones, `channel_claim`).
     pub fn channel_problem(
         &self,
         id: &str,
@@ -585,7 +683,10 @@ impl Store {
         place: Option<&str>,
         tokens: bool,
     ) -> Result<bool> {
-        self.problem_is(id, host, |_| {
+        self.problem_is(id, host, |held| {
+            if let Some(refused) = held.filter(|p| p.tokens && !tokens) {
+                return Some(refused);
+            }
             Some(ChannelProblem {
                 why: short(why, WHY_CHARS),
                 at: now_utc(),
@@ -596,9 +697,134 @@ impl Store {
     }
 
     /// Something arrived at this place: what kept it is over. What keeps
-    /// another place isn't.
+    /// another place isn't, and neither are refused tokens: they can be good
+    /// for sending and not for the rest.
     pub fn channel_works(&self, id: &str, host: &str, place: &str) -> Result<bool> {
-        self.problem_is(id, host, |held| held.filter(|p| !p.holds(place)))
+        self.problem_is(id, host, |held| {
+            held.filter(|p| p.tokens || !p.holds(place))
+        })
+    }
+
+    /// The tokens held passed their whole check.
+    pub fn channel_tokens_good(&self, id: &str, host: &str) -> Result<bool> {
+        self.problem_is(id, host, |held| held.filter(|p| !p.tokens))
+    }
+
+    /// TAKE A MESSAGE AS A QUESTION, once: false when it was taken before, or
+    /// the channel no longer stands as the caller saw it.
+    pub fn channel_ask_take(
+        &self,
+        seen: &MessagingChannel,
+        place: &str,
+        message: &str,
+        thread: &str,
+    ) -> Result<bool> {
+        let mut conn = self.lock();
+        let conn = conn.transaction()?;
+        let stands = channel_in(&conn, &seen.id)?.is_some_and(|c| {
+            c.answers()
+                && c.uses(place)
+                && c.host == seen.host
+                && c.claimed_at == seen.claimed_at
+                && c.person == seen.person
+                && c.ask_since == seen.ask_since
+        });
+        let taken = stands
+            && conn.execute(
+                "INSERT OR IGNORE INTO channel_asks (channel, place, message, thread, state, at)
+                 VALUES (?1, ?2, ?3, ?4, 'open', ?5)",
+                [&seen.id, place, message, thread, &now_utc()],
+            )? > 0;
+        conn.commit()?;
+        Ok(taken)
+    }
+
+    /// Keep what is known of it since: `sign`, `ask` and `state` as they are.
+    pub fn channel_ask_note(&self, row: &ChannelAsk) -> Result<()> {
+        self.lock().execute(
+            "UPDATE channel_asks SET sign = ?4, ask = ?5, state = ?6
+             WHERE channel = ?1 AND place = ?2 AND message = ?3",
+            rusqlite::params![
+                row.channel,
+                row.place,
+                row.message,
+                row.sign,
+                row.ask,
+                row.state
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// The questions of one thread, the newest first.
+    pub fn channel_asks_in(
+        &self,
+        channel: &str,
+        place: &str,
+        thread: &str,
+    ) -> Result<Vec<ChannelAsk>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ASK_COLS} FROM channel_asks
+             WHERE channel = ?1 AND place = ?2 AND thread = ?3 ORDER BY at DESC, rowid DESC"
+        ))?;
+        let rows = stmt.query_map([channel, place, thread], row_to_ask)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Those taken and not ended.
+    pub fn channel_asks_open(&self, channel: &str) -> Result<Vec<ChannelAsk>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {ASK_COLS} FROM channel_asks WHERE channel = ?1 AND state = 'open' ORDER BY at"
+        ))?;
+        let rows = stmt.query_map([channel], row_to_ask)?;
+        rows.collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// Forget what was asked in a channel more than `days` ago: which
+    /// messages were taken, and the conversations of `asker` whose last
+    /// question is as old. One the owner carried on themselves in Ask has
+    /// turns of theirs: it stays, as theirs do. Returns the turns deleted.
+    pub fn channel_asks_forget(&self, channel: &str, asker: &str, days: i64) -> Result<usize> {
+        let before = at_offset(-days * 24 * 3600);
+        let mut conn = self.lock();
+        let conn = conn.transaction()?;
+        conn.execute(
+            "DELETE FROM channel_asks WHERE channel = ?1 AND at < ?2",
+            [channel, &before],
+        )?;
+        let gone = conn.execute(
+            "DELETE FROM ask_log WHERE COALESCE(thread, id) IN (
+                 SELECT COALESCE(thread, id) FROM ask_log GROUP BY 1
+                 HAVING SUM(COALESCE(asked_by, '') != ?1) = 0 AND MAX(ts) < ?2)",
+            [asker, &before],
+        )?;
+        conn.commit()?;
+        Ok(gone)
+    }
+
+    /// The thread of the log a place's thread stands for, and its lines that
+    /// were sent there, the newest first.
+    pub fn outbox_about(
+        &self,
+        channel: &str,
+        place: &str,
+        root: &str,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT thread, line FROM channel_outbox
+             WHERE channel = ?1 AND place = ?2 AND root = ?3 AND state = 'sent'
+             ORDER BY updated_at DESC, line",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([channel, place, root], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        let thread = rows.first().map(|(thread, _)| thread.clone());
+        Ok(thread.map(|t| (t, rows.into_iter().map(|(_, line)| line).collect())))
     }
 
     fn problem_is(
@@ -862,9 +1088,13 @@ impl Store {
                 continue;
             }
             let form = |c: &MessagingChannel| json!(c).to_string();
+            // an older node's copy of this very row, without what it can't say
+            let knows = item.get("ask_since").is_some();
             let newer = channel_in(&tx, &c.id)?.is_none_or(|mine| {
-                (&c.claimed_at, &c.updated_at, form(&c))
-                    > (&mine.claimed_at, &mine.updated_at, form(&mine))
+                (&c.claimed_at, &c.updated_at) > (&mine.claimed_at, &mine.updated_at)
+                    || (knows
+                        && (&c.claimed_at, &c.updated_at, form(&c))
+                            > (&mine.claimed_at, &mine.updated_at, form(&mine)))
             });
             if newer {
                 put_channel(&tx, &c)?;
@@ -898,6 +1128,12 @@ impl Store {
         tx.commit()?;
         Ok(applied)
     }
+}
+
+/// What was asked in a channel belongs to who it was paired with.
+fn forget_asks(conn: &Connection, channel: &str) -> Result<()> {
+    conn.execute("DELETE FROM channel_asks WHERE channel = ?1", [channel])?;
+    Ok(())
 }
 
 /// A channel's id: lowercase letters, digits and `_`.
@@ -945,6 +1181,8 @@ mod tests {
             senders: ChannelSenders::All,
             quiet: None,
             problem: None,
+            ask_since: None,
+            sees: BTreeMap::new(),
             updated_at: now,
         };
         store.channel_claim(&owner(), &new).unwrap();
@@ -1152,5 +1390,110 @@ mod tests {
         (other.person, other.dm) = (None, String::new());
         let row = store.channel_claim(&owner(), &other).unwrap();
         assert!(row.person.is_none() && !row.sends());
+    }
+
+    /// A message is taken once, and only while it is asked there.
+    #[test]
+    fn test_a_message_is_taken_as_a_question_once() {
+        let (store, _tmp) = test_store();
+        let off = paired(&store, "here");
+        assert!(!store.channel_ask_take(&off, "dm", "1", "1").unwrap());
+        let on = change(&store, "here", false, None, |c| {
+            c.ask_since = Some(now_utc())
+        });
+        assert!(!store.channel_ask_take(&on, "elsewhere", "1", "1").unwrap());
+        assert!(store.channel_ask_take(&on, "dm", "1", "1").unwrap());
+        assert!(!store.channel_ask_take(&on, "dm", "1", "1").unwrap());
+        assert!(store.channel_ask_take(&on, "dm", "2", "1").unwrap());
+        let open = store.channel_asks_open("chat").unwrap();
+        assert_eq!(open.len(), 2);
+        let mut first = open[0].clone();
+        (first.state, first.ask) = ("done".into(), Some("ask_1".into()));
+        store.channel_ask_note(&first).unwrap();
+        assert_eq!(store.channel_asks_open("chat").unwrap().len(), 1);
+        assert_eq!(store.channel_asks_in("chat", "dm", "1").unwrap().len(), 2);
+        // off and on again, it isn't the one that was seen
+        change(&store, "here", false, None, |c| c.ask_since = None);
+        assert!(!store.channel_ask_take(&on, "dm", "3", "3").unwrap());
+        // whoever is paired next carries nothing on
+        change(&store, "here", true, None, |c| c.unpair());
+        assert!(store.channel_asks_in("chat", "dm", "1").unwrap().is_empty());
+    }
+
+    /// The channel's own conversations go after their days; one the owner
+    /// carried on stays, and so does everyone else's.
+    #[test]
+    fn test_old_questions_are_forgotten_and_the_owners_stay() {
+        let (store, _tmp) = test_store();
+        let (there, me) = (Actor::new("agent:channel:chat"), owner());
+        let ask = |who: &Actor, thread: Option<&str>| store.ask_start(who, "how?", thread).unwrap();
+        let (only, both, mine) = (ask(&there, None), ask(&there, None), ask(&me, None));
+        ask(&there, Some(&only));
+        ask(&me, Some(&both));
+        let old = at_offset(-8 * 24 * 3600);
+        let forget = || store.channel_asks_forget("chat", &there.actor, 7).unwrap();
+        assert_eq!(forget(), 0);
+        store
+            .lock()
+            .execute("UPDATE ask_log SET ts = ?1", [&old])
+            .unwrap();
+        let fresh = ask(&there, None);
+        assert_eq!(forget(), 2);
+        let held = |id: &str| store.ask_get(id).unwrap().is_some();
+        assert!(!held(&only) && held(&both) && held(&mine) && held(&fresh));
+    }
+
+    /// The switch goes with the channel, off until it is turned on; an older
+    /// node's copy, which doesn't know it, never turns it off.
+    #[test]
+    fn test_an_older_nodes_copy_changes_no_switch() {
+        let (store, _tmp) = test_store();
+        assert!(!paired(&store, "here").answers());
+        let on = change(&store, "here", false, None, |c| {
+            c.ask_since = Some(now_utc());
+            c.sees.insert("notes".into(), "on".into());
+        });
+        assert!(on.answers() && on.sees().on("notes") && !on.sees().on("tasks"));
+        let mut page = store.channels_since("", 100).unwrap();
+        let copy = page["channels"][0].as_object_mut().unwrap();
+        copy.remove("ask_since");
+        copy.remove("sees");
+        assert_eq!(store.channels_apply(&page).unwrap(), 0);
+        assert_eq!(store.channel("chat").unwrap().unwrap(), on);
+        // claimed elsewhere, only what is asked from then on counts
+        let mut claim = on.clone();
+        claim.host = "there".into();
+        claim.claimed_at = now_utc();
+        wait_a_second();
+        let claimed = store.channel_claim(&owner(), &claim).unwrap();
+        assert!(claimed.ask_since > on.ask_since, "{claimed:?}");
+    }
+
+    /// Refused tokens stay the problem while other things go well or wrong,
+    /// until tokens pass their check.
+    #[test]
+    fn test_refused_tokens_stay_the_problem_until_they_are_good() {
+        let (store, _tmp) = test_store();
+        paired(&store, "here");
+        let why = || {
+            let c = store.channel("chat").unwrap().unwrap();
+            c.problem.map(|p| (p.why, p.tokens))
+        };
+        let refused = Some(("refused".to_string(), true));
+        let say = |why: &str, place: Option<&str>, tokens: bool| {
+            store
+                .channel_problem("chat", "here", why, place, tokens)
+                .unwrap()
+        };
+        say("away", None, false);
+        assert!(say("refused", Some("dm"), true));
+        assert!(!store.channel_works("chat", "here", "dm").unwrap());
+        assert!(!say("away", None, false));
+        assert_eq!(why(), refused);
+        assert!(store.channel_tokens_good("chat", "here").unwrap());
+        assert_eq!(why(), None);
+        say("away", None, false);
+        assert!(!store.channel_tokens_good("chat", "here").unwrap());
+        assert!(store.channel_works("chat", "here", "dm").unwrap());
     }
 }

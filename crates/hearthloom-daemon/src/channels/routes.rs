@@ -121,7 +121,7 @@ async fn act(
     Extension(auth): Extension<AuthInfo>,
     Path((id, act)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    if act == "resume" {
+    if ["resume", "answer-on"].contains(&act.as_str()) {
         may_change(&state, &auth)?;
     } else {
         require_owner(&auth, "stop your messaging channels")?;

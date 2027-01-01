@@ -9,6 +9,8 @@ use super::fake_slack::{app_token, bot_token, made_up, Fail, Fake, BOT_USER, DM,
 use super::mock::Mock;
 use super::*;
 
+mod asks;
+
 fn state() -> (AppState, tempfile::TempDir) {
     let tmp = tempfile::tempdir().unwrap();
     let home = hearthloom_core::paths::Home::at(tmp.path().join("home"));
@@ -73,6 +75,7 @@ fn runs(state: &AppState, agent: &AgentRow, what: &str, says: &str) -> String {
 async fn send(state: &AppState) {
     runtime(state).hold.lock().unwrap().clear();
     runtime(state).apart.lock().unwrap().clear();
+    runtime(state).checked.lock().unwrap().clear();
     deliver::tick(state).await.unwrap();
 }
 
@@ -1245,8 +1248,8 @@ async fn test_only_the_owner_reaches_the_channels() {
         let app = crate::http::router(state.clone());
         async move { app.oneshot(request).await.unwrap().status() }
     };
-    let changes = ["connect", "pair", "settings", "resume"];
-    let stops = ["test", "pause", "unpair", "disconnect"];
+    let changes = ["connect", "pair", "settings", "resume", "answer-on"];
+    let stops = ["test", "answer-off", "pause", "unpair", "disconnect"];
     for other in &others {
         assert_eq!(call("GET", "", other).await, StatusCode::FORBIDDEN);
         assert_eq!(

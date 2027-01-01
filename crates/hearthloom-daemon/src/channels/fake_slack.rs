@@ -63,6 +63,13 @@ pub struct World {
     /// How many sockets were opened, and those open now.
     pub opened: usize,
     sockets: BTreeMap<usize, UnboundedSender<Value>>,
+    /// What people wrote, where the bot reads.
+    pub heard: Vec<Value>,
+    /// Every `chat.update`, as it was asked for.
+    pub edits: Vec<Value>,
+    pub edit_fails: VecDeque<Fail>,
+    /// The payload of the last event.
+    last: Value,
     /// The tokens are refused.
     pub revoked: bool,
     /// The workspace and the bot the tokens belong to.
@@ -75,6 +82,18 @@ pub struct World {
     pub page: usize,
     clock: u64,
     events: u64,
+}
+
+impl World {
+    fn time(&mut self) -> String {
+        self.clock += 1;
+        format!("{}.{:06}", now(), self.clock)
+    }
+
+    /// The sockets open now.
+    pub fn open(&self) -> usize {
+        self.sockets.len()
+    }
 }
 
 #[derive(Clone)]
@@ -133,6 +152,58 @@ impl Fake {
         self.world.lock().unwrap()
     }
 
+    /// An event goes to ONE of the open sockets.
+    fn hand(&self, payload: Value) {
+        let mut w = self.world();
+        w.events += 1;
+        let envelope = json!({"type": "events_api", "envelope_id": format!("env-{}", w.events),
+            "accepts_response_payload": false, "payload": payload});
+        if let Some(socket) = w.sockets.values().next_back() {
+            let _ = socket.send(envelope);
+        }
+        w.last = payload;
+    }
+
+    /// The same event once more, as when it wasn't acknowledged in time.
+    pub fn again(&self) {
+        let last = self.world().last.clone();
+        self.hand(last);
+    }
+
+    /// A person writes, in a thread or not. Its ts.
+    pub fn writes(&self, person: &str, channel: &str, text: &str, thread: Option<&str>) -> String {
+        self.writes_more(person, channel, text, thread, json!({}))
+    }
+
+    /// The same, with more in the event than that.
+    pub fn writes_more(
+        &self,
+        person: &str,
+        channel: &str,
+        text: &str,
+        thread: Option<&str>,
+        more: Value,
+    ) -> String {
+        let kind = if channel.starts_with('D') {
+            "im"
+        } else {
+            "group"
+        };
+        let ts = self.world().time();
+        let mut event = json!({"type": "message", "channel_type": kind, "channel": channel,
+            "user": person, "text": text, "team": TEAM, "ts": ts, "event_ts": ts});
+        if let Some(thread) = thread {
+            event["thread_ts"] = json!(thread);
+        }
+        for (k, v) in more.as_object().into_iter().flatten() {
+            event[k] = v.clone();
+        }
+        let ts = event["ts"].as_str().unwrap_or("").to_string();
+        self.world().heard.push(event.clone());
+        self.event(event);
+        ts
+    }
+
     /// Say it on every open socket.
     pub fn say(&self, what: Value) {
         self.world()
@@ -143,23 +214,14 @@ impl Fake {
 
     /// Someone writes to the bot directly.
     pub fn direct(&self, person: &str, text: &str) {
-        self.event(
-            json!({"type": "message", "channel_type": "im", "channel": DM,
-            "user": person, "text": text, "team": TEAM}),
-        );
+        self.writes(person, DM, text, None);
     }
 
     pub fn event(&self, event: Value) {
-        let n = {
-            let mut w = self.world();
-            w.events += 1;
-            w.events
-        };
-        self.say(
-            json!({"type": "events_api", "envelope_id": format!("env-{n}"),
-            "accepts_response_payload": false,
-            "payload": {"team_id": TEAM, "api_app_id": "A0INVENTED", "type": "event_callback",
-                        "event_id": format!("Ev{n}"), "event": event}}),
+        let n = self.world().events + 1;
+        self.hand(
+            json!({"team_id": TEAM, "api_app_id": "A0INVENTED", "type": "event_callback",
+            "event_id": format!("Ev{n}"), "is_ext_shared_channel": false, "event": event}),
         );
     }
 
@@ -317,7 +379,12 @@ async fn method(
             // only messages after `oldest`; without it, all
             let oldest = time(&arg("oldest"));
             let after = |p: &Value| time(p["ts"].as_str().unwrap_or("")) > oldest;
-            let there = w.posts.iter().filter(|p| p["channel"] == channel.as_str());
+            let mut all: Vec<&Value> = w.posts.iter().chain(&w.heard).collect();
+            all.sort_by(|a, b| {
+                time(a["ts"].as_str().unwrap_or(""))
+                    .total_cmp(&time(b["ts"].as_str().unwrap_or("")))
+            });
+            let there = all.into_iter().filter(|p| p["channel"] == channel.as_str());
             let list: Vec<Value> = if method == "conversations.history" {
                 // the newest first; a reply only when it was shown there too
                 there
@@ -361,8 +428,10 @@ async fn method(
             if channel != DM && !w.channels.contains_key(&channel) {
                 return error("channel_not_found");
             }
-            w.clock += 1;
-            let ts = format!("{}.{:06}", now(), w.clock);
+            if let Some(code) = improper(&args) {
+                return error(code);
+            }
+            let ts = w.time();
             let mut kept = args.clone();
             kept["ts"] = json!(ts);
             w.posts.push(kept);
@@ -372,8 +441,49 @@ async fn method(
             }
             Json(json!({"ok": true, "ts": ts, "channel": channel})).into_response()
         }
+        // only its own messages, and only what is given is changed
+        "chat.update" => {
+            match w.edit_fails.pop_front() {
+                Some(Fail::Error(code)) => return error(&code),
+                Some(_) => return StatusCode::BAD_GATEWAY.into_response(),
+                None => {}
+            }
+            if let Some(code) = improper(&args) {
+                return error(code);
+            }
+            let ts = arg("ts");
+            w.edits.push(args.clone());
+            let its = |p: &&mut Value| p["channel"] == channel.as_str() && p["ts"] == ts.as_str();
+            let Some(post) = w.posts.iter_mut().find(its) else {
+                let known = w.heard.iter().any(|p| p["ts"] == ts.as_str());
+                return error(if known {
+                    "cant_update_message"
+                } else {
+                    "message_not_found"
+                });
+            };
+            for key in ["text", "blocks"] {
+                post[key] = args[key].clone();
+            }
+            Json(json!({"ok": true, "ts": ts, "channel": channel})).into_response()
+        }
         _ => error("unknown_method"),
     }
+}
+
+/// What Slack says of a message it can't take.
+fn improper(args: &Value) -> Option<&'static str> {
+    let size = |v: &Value| v.as_str().unwrap_or("").encode_utf16().count();
+    let blocks = args["blocks"].as_array();
+    let too_long = |b: &Value| size(&b["text"]["text"]) > 3000;
+    if size(&args["text"]) > 4000 {
+        return Some("msg_too_long");
+    }
+    // an id may be left out, never empty
+    let no_id = |b: &Value| b["block_id"] == "";
+    let bad = |b: &Vec<Value>| b.len() > 50 || b.iter().any(|b| too_long(b) || no_id(b));
+    let bad = blocks.is_some_and(bad);
+    bad.then_some("invalid_blocks")
 }
 
 fn now() -> u64 {
@@ -385,11 +495,12 @@ async fn look(State(fake): State<Fake>) -> Json<Value> {
     let w = fake.world();
     Json(
         json!({"posts": w.posts, "calls": w.calls, "acks": w.acks, "opened": w.opened,
-               "open": w.sockets.len()}),
+               "open": w.open(), "edits": w.edits}),
     )
 }
 
-/// `{direct: {person, text}}`, `{fail: "rate:2" | "status:500" | "swallow" |
+/// `{direct: {person, text}}`, `{write: {person, channel, text, thread, more}}`
+/// (answers its ts), `{again: true}`, `{fail: "rate:2" | "status:500" | "swallow" |
 /// "error:<code>"}`, `{members: {channel, people}}`, `{revoked}`, `{team}`,
 /// `{say}`.
 async fn control(State(fake): State<Fake>, Json(what): Json<Value>) -> Json<Value> {
@@ -398,6 +509,21 @@ async fn control(State(fake): State<Fake>, Json(what): Json<Value>) -> Json<Valu
             what["direct"]["person"].as_str().unwrap_or(OWNER),
             what["direct"]["text"].as_str().unwrap_or(""),
         );
+    }
+    let mut ts = Value::Null;
+    if what["write"].is_object() {
+        let w = &what["write"];
+        let said = |key: &str, or: &'static str| w[key].as_str().unwrap_or(or).to_string();
+        ts = json!(fake.writes_more(
+            &said("person", OWNER),
+            &said("channel", DM),
+            &said("text", ""),
+            w["thread"].as_str(),
+            w["more"].clone(),
+        ));
+    }
+    if what["again"] == true {
+        fake.again();
     }
     if what["say"].is_object() {
         fake.say(what["say"].clone());
@@ -427,5 +553,5 @@ async fn control(State(fake): State<Fake>, Json(what): Json<Value>) -> Json<Valu
     if let Some(team) = what["team"].as_str() {
         w.team = team.into();
     }
-    Json(json!({"ok": true}))
+    Json(json!({"ok": true, "ts": ts}))
 }

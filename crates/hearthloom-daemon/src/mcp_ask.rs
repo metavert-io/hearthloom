@@ -117,6 +117,7 @@ pub async fn call(
         &thread_ids,
         "human:mcp".into(),
         crate::rlm::AskLimits::mcp(),
+        &Default::default(),
     )
     .await;
     let answer = match outcome {

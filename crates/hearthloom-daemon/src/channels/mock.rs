@@ -17,6 +17,9 @@ pub struct Mock {
     pub faults: Mutex<Vec<Fault>>,
     pub readers: Mutex<Vec<String>>,
     pub looked: Mutex<usize>,
+    /// What became of a message: (its id, what it says now).
+    pub changed: Mutex<Vec<(String, Message)>>,
+    wrote: Mutex<u64>,
     said: Mutex<Option<mpsc::Sender<Incoming>>>,
 }
 
@@ -29,20 +32,34 @@ impl Mock {
     }
 
     pub async fn writes(&self, person: &str, text: &str) {
-        let to = loop {
-            if let Some(to) = self.said.lock().unwrap().clone() {
-                break to;
+        let n = {
+            let mut n = self.wrote.lock().unwrap();
+            *n += 1;
+            *n
+        };
+        self.hears(Incoming {
+            workspace: "w".into(),
+            person: person.into(),
+            place: "dm".into(),
+            id: format!("w{n}"),
+            at: chrono::Utc::now().timestamp(),
+            direct: true,
+            text: text.into(),
+            ..Default::default()
+        })
+        .await;
+    }
+
+    /// To whoever listens; to nobody, when nobody does for a while.
+    pub async fn hears(&self, what: Incoming) {
+        for _ in 0..200 {
+            let to = self.said.lock().unwrap().clone();
+            if let Some(to) = to.filter(|to| !to.is_closed()) {
+                let _ = to.send(what).await;
+                return;
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        };
-        let _ = to
-            .send(Incoming {
-                workspace: "w".into(),
-                person: person.into(),
-                place: "dm".into(),
-                text: text.into(),
-            })
-            .await;
+        }
     }
 
     pub fn titles(&self) -> Vec<String> {
@@ -123,9 +140,25 @@ impl Adapter for std::sync::Arc<Mock> {
             }
             let mut sent = self.sent.lock().unwrap();
             sent.push((place.into(), root.map(String::from), message.clone()));
+            let id = format!("m{}", sent.len());
             Ok(Receipt {
-                root: root.map_or(format!("m{}", sent.len()), String::from),
+                root: root.map_or(id.clone(), String::from),
+                id,
             })
+        })
+    }
+
+    fn change<'a>(
+        &'a self,
+        _: &'a Tokens,
+        _: &'a str,
+        id: &'a str,
+        message: &'a Message,
+    ) -> Boxed<'a, Result<(), Fault>> {
+        Box::pin(async move {
+            let mut changed = self.changed.lock().unwrap();
+            changed.push((id.into(), message.clone()));
+            Ok(())
         })
     }
 
@@ -142,6 +175,7 @@ impl Adapter for std::sync::Arc<Mock> {
             let at = sent.iter().position(|(_, _, m)| m.key == key);
             Ok(at.map(|at| Receipt {
                 root: root.map_or(format!("m{}", at + 1), String::from),
+                id: format!("m{}", at + 1),
             }))
         })
     }

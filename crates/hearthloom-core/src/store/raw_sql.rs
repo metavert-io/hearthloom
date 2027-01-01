@@ -283,6 +283,11 @@ pub const RAW_SQL_CLASSES: &[(&str, RawSqlClass, &str)] = &[
         "which agent message went where, those about vaulted work too",
     ),
     (
+        "channel_asks",
+        Vault,
+        "which messages of the owner's were questions, and the conversation each is in",
+    ),
+    (
         "consolidation_state",
         Vault,
         "settings and watermarks whose keys can name memories",

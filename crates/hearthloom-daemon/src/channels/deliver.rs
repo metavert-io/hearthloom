@@ -120,6 +120,9 @@ async fn channel_turn(state: &AppState, c: &MessagingChannel) -> Result<()> {
         rt.hold(&c.id, LOOK_AGAIN);
         return Ok(());
     };
+    if c.problem.as_ref().is_some_and(|p| p.tokens) && !rt.checked_lately(&c.id) {
+        check_again(state, adapter.as_ref(), &tokens, &c.id).await?;
+    }
     let (mut sent, mut seen) = (0, 0);
     while sent < AT_ONCE.0 && seen < AT_ONCE.1 {
         seen += 1;
@@ -255,7 +258,7 @@ async fn one(
             Err(fault) => Some(fault),
         };
         if let Some(fault) = wrong {
-            return later(state, rt, &c, &row, &place, &fault);
+            return later(state, rt, tokens, &c, &row, &place, &fault);
         }
         rt.audience.lock().unwrap().insert(known, Instant::now());
         // that took a while: what it may be shown is asked again
@@ -303,14 +306,14 @@ async fn one(
             let next_at = after(wait);
             store.outbox_settle(&row, &Sent::Unknown { next_at })?;
             if lasting(&row) {
-                tell(state, &c, &fault, Some(&place))?;
+                tell(state, &c, tokens, &fault, Some(&place))?;
             }
             Ok(Then::Hold(BREATH.min(wait)))
         }
         Err(fault) => {
             // the audience may be what changed
             rt.audience.lock().unwrap().remove(&known);
-            later(state, rt, &c, &row, &place, &fault)
+            later(state, rt, tokens, &c, &row, &place, &fault)
         }
     }
 }
@@ -359,14 +362,14 @@ async fn look(
         }
         Err(fault @ Fault::Down(_)) => {
             if lasting(row) {
-                tell(state, c, &fault, None)?;
+                tell(state, c, tokens, &fault, None)?;
             }
             let next_at = after(step(row));
             (Sent::Unknown { next_at }, Then::Hold(BREATH))
         }
         // it can't be looked for now, so it isn't sent again
         Err(fault) => {
-            tell(state, c, &fault, Some(&there))?;
+            tell(state, c, tokens, &fault, Some(&there))?;
             let next_at = after(LOOK_AGAIN);
             (Sent::Unknown { next_at }, Then::Next)
         }
@@ -380,6 +383,7 @@ async fn look(
 fn later(
     state: &AppState,
     rt: &Runtime,
+    tokens: &Tokens,
     c: &MessagingChannel,
     row: &OutboxRow,
     place: &str,
@@ -388,18 +392,18 @@ fn later(
     let then = match fault {
         Fault::Busy(time) => Then::Hold(*time),
         Fault::Account(_) => {
-            tell(state, c, fault, None)?;
+            tell(state, c, tokens, fault, None)?;
             Then::Hold(LOOK_AGAIN)
         }
         Fault::Place(_) => {
-            tell(state, c, fault, Some(place))?;
+            tell(state, c, tokens, fault, Some(place))?;
             rt.hold_place(&c.id, place, LOOK_AGAIN);
             Then::Next
         }
         _ => {
             if lasting(row) {
                 let about = (!matches!(fault, Fault::Down(_))).then_some(place);
-                tell(state, c, fault, about)?;
+                tell(state, c, tokens, fault, about)?;
             }
             rt.hold_place(&c.id, place, step(row));
             Then::Hold(BREATH)
@@ -424,15 +428,38 @@ fn lasting(row: &OutboxRow) -> bool {
     row.attempts >= 1 || older_than(&row.queued_at, chrono::Duration::minutes(1))
 }
 
-/// Tell the owner why nothing is sent, there or at all.
+/// Do the tokens held pass their whole check now? Then they aren't the
+/// problem any more. That a message went is no proof: it needs only some of
+/// what they are for.
+pub(super) async fn check_again(
+    state: &AppState,
+    adapter: &dyn Adapter,
+    tokens: &Tokens,
+    id: &str,
+) -> Result<()> {
+    if adapter.check(tokens).await.is_ok() && state.store.channel_tokens_good(id, &here(state))? {
+        crate::bus::touch(state, "operational.changed");
+    }
+    Ok(())
+}
+
+/// Tell the owner why nothing is sent, there or at all. `used`: the tokens it
+/// failed with. That they are refused says nothing of those entered since.
 pub(super) fn tell(
     state: &AppState,
     c: &MessagingChannel,
+    used: &Tokens,
     fault: &Fault,
     place: Option<&str>,
 ) -> Result<()> {
     let why = fault.why();
     let tokens = matches!(fault, Fault::Account(_));
+    let rt = runtime(state);
+    // none are entered while these are compared and the problem is kept
+    let _turn = rt.turn.lock().unwrap();
+    if tokens && rt.tokens.lock().unwrap().get(&c.id) != Some(used) {
+        return Ok(());
+    }
     if (state.store).channel_problem(&c.id, &here(state), &why, place, tokens)? {
         tracing::warn!("channel {}: {why}", c.id);
         crate::bus::touch(state, "operational.changed");

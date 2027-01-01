@@ -311,6 +311,9 @@ pub fn areas_of(clearance: &Clearance, reads: &KeyReads) -> Option<CompartmentFi
 
 /// Where the owner turns kinds on, for this agent.
 pub fn where_to_turn_on(state: &AppState, agent: &str) -> &'static str {
+    if agent.starts_with("channel:") {
+        return "in Hearthloom, under Integrations";
+    }
     let app = state
         .store
         .agent(agent)
@@ -450,20 +453,24 @@ fn through_its_key(state: &AppState, agent: &str, sees: &Sees) -> Vec<&'static s
 
 /* ————— what the owner's screens show ————— */
 
+/// Each kind with its levels, as the page's switches take them.
+pub fn kinds_json(seen: &[KindSeen]) -> Vec<Value> {
+    seen.iter()
+        .map(|k| {
+            let mut out = json!(k);
+            out["levels"] = json!(seen_kind(k.id).map(|t| t.levels));
+            out
+        })
+        .collect()
+}
+
 /// What an agent can see, for the owner: every kind with its level and its
 /// switch, the label, and what was asked for and refused.
 pub fn sees_json(state: &AppState, agent: &str) -> Value {
     let clearance = state.store.agent_clearance(agent).unwrap_or_default();
     let sees = state.store.agent_sees(agent).unwrap_or(Sees::nothing());
     let seen = kinds_seen(&clearance, &sees);
-    let kinds: Vec<Value> = seen
-        .iter()
-        .map(|k| {
-            let mut out = json!(k);
-            out["levels"] = json!(seen_kind(k.id).map(|t| t.levels));
-            out
-        })
-        .collect();
+    let kinds = kinds_json(&seen);
     json!({
         "label": hearthloom_core::store::sees_label(&clearance, &sees),
         "kinds": kinds,

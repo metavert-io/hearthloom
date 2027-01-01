@@ -14788,6 +14788,10 @@ fn thread_context(state: &AppState, ids: &[String]) -> ThreadContext {
 fn not_the_owners_turn(asker: Option<&str>) -> Option<String> {
     match asker {
         Some(a) if asked_by_owner(a) => None,
+        // theirs, but it can hold what others wrote
+        Some(a) if a.starts_with("agent:channel:") => {
+            Some("a question asked in a messaging channel".into())
+        }
         Some(a) => Some(format!(
             "a question asked with a key that isn't yours ({a})"
         )),
@@ -14935,6 +14939,7 @@ async fn deep_query(
         &body.thread,
         body.actor,
         crate::rlm::AskLimits::default(),
+        &Default::default(),
     )
     .await
     .map_err(|err| match err {
@@ -15015,6 +15020,7 @@ fn replayable_turns(
 /// on only a conversation every turn of which it asked itself
 /// (`ask_thread_askers`), and an earlier turn of it that read what this
 /// request may no longer read is replayed without its answer.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_ask(
     state: &AppState,
     auth: &AuthInfo,
@@ -15023,6 +15029,7 @@ pub(crate) async fn run_ask(
     thread_ids: &[String],
     claimed_actor: String,
     limits: crate::rlm::AskLimits,
+    opening: &crate::rlm::AskOpening,
 ) -> Result<Value, AskError> {
     // the middleware resolves it for every scoped key; resolved here only
     // for one that got past it without
@@ -15051,8 +15058,10 @@ pub(crate) async fn run_ask(
         }
     }
     let mut thread = thread_context(state, thread_ids);
+    let mut replayed = thread.ids.clone();
     if let crate::rlm::AskReach::Restricted(access) = &reach {
         let replayable = replayable_turns(state, access, thread.root.as_deref());
+        replayed.retain(|id| replayable.contains(id));
         for (turn, id) in thread.turns.iter_mut().zip(&thread.ids) {
             if !replayable.contains(id) {
                 turn.answer =
@@ -15074,6 +15083,7 @@ pub(crate) async fn run_ask(
         None,
         &reach,
         limits,
+        opening,
     )
     .await;
     let elapsed = started.elapsed().as_millis() as i64;
@@ -15092,7 +15102,13 @@ pub(crate) async fn run_ask(
             return Err(AskError::Failed(err));
         }
     };
-    crate::rlm::record_query(state, &actor, question, outcome.rounds);
+    // what is asked in a messaging channel is kept for some days, in the
+    // trace alone
+    let in_channel = resolved
+        .as_ref()
+        .and_then(crate::agents::clearance::channel_of);
+    let kept = in_channel.is_none().then_some(question);
+    crate::rlm::record_query(state, &actor, kept, outcome.rounds);
     let reads = ask_reads_when_needed(
         state,
         &ask_id,
@@ -15147,7 +15163,7 @@ pub(crate) async fn run_ask(
         Some(Err(err)) => (None, Some(format!("{err:#}"))),
         None => (None, None),
     };
-    Ok(json!({
+    let mut answer = json!({
         "ask_id": ask_id,
         "thread": thread.root.clone().unwrap_or_else(|| ask_id.clone()),
         "question": question,
@@ -15160,7 +15176,40 @@ pub(crate) async fn run_ask(
         "transcript": outcome.transcript,
         "task": task,
         "task_error": task_error,
-    }))
+    });
+    if in_channel.is_some() {
+        answer["replayed"] = json!(replayed);
+    }
+    Ok(answer)
+}
+
+/// MAY THIS ANSWER STILL BE SENT to the messaging channel it is for, by what
+/// the channel may read `now`: everything it was looked up from, and every
+/// earlier turn replayed into it. What is read in place can't be asked for
+/// again: it counts while nothing about the access changed since `then`.
+/// Runs in the scope of `now`. Fails closed.
+pub(crate) fn answer_still_readable(
+    state: &AppState,
+    then: &crate::agents::clearance::KeyAccess,
+    now: &crate::agents::clearance::KeyAccess,
+    answer: &Value,
+) -> bool {
+    use crate::agents::clearance::turn_still_readable;
+    let (Some(steps), Some(replayed)) = (
+        answer["transcript"].as_array(),
+        answer["replayed"].as_array(),
+    ) else {
+        return false;
+    };
+    let in_place = |step: &&Value| step["shown"]["look"]["kind"] == "origin";
+    let steps: Vec<&Value> = steps
+        .iter()
+        .filter(|step| !(then == now && in_place(step)))
+        .collect();
+    turn_still_readable(state, now, &json!(steps)) && replayed.iter().all(|id| {
+        let turn = id.as_str().map(|id| state.store.ask_get(id));
+        matches!(turn, Some(Ok(Some(turn))) if turn_still_readable(state, now, &turn.transcript))
+    })
 }
 
 #[derive(Deserialize)]
@@ -18433,7 +18482,7 @@ async fn owner_ask(
     {
         Ok(outcome) => {
             end.ok = true;
-            crate::rlm::record_query(&state, &actor, &question, outcome.rounds);
+            crate::rlm::record_query(&state, &actor, Some(&question), outcome.rounds);
             let reads = ask_reads_when_needed(
                 &state,
                 &ask_id,
