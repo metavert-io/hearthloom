@@ -3416,15 +3416,15 @@ async fn compose_digest(
     Ok(report.episodes_new > 0)
 }
 
-/// What the daily digest is asked. A note or a to-do is a plan: the record
-/// saying that work was assigned is no sign that anyone began it, so each is
-/// marked and the rule is said.
+/// What the daily digest is asked. A note, a to-do or anything else kept as
+/// words alone may be a plan: the record saying that work was assigned is no
+/// sign that anyone began it, so each is marked and the rule is said.
 fn digest_prompt(activity: &[&hearthloom_core::store::EpisodeRow]) -> (&'static str, String) {
     let mut listing = String::new();
     for episode in activity.iter().take(120) {
         let plan = match (episode.source.as_str(), episode.kind.as_str()) {
             ("memory", "task") => "PLANNED, not known to be started: ",
-            ("memory", "note") => "WRITTEN DOWN: ",
+            ("memory" | "notes", _) => "WRITTEN DOWN: ",
             _ => "",
         };
         listing.push_str(&format!(
@@ -3738,6 +3738,8 @@ mod tests {
             };
         let rows = [
             episode("memory", "task", "Plan the campaign"),
+            episode("memory", "memory", "Build the campaign"),
+            episode("notes", "note", "Launch the campaign"),
             episode("git", "commit", "Write the landing page"),
         ];
         let (system, prompt) = digest_prompt(&rows.iter().collect::<Vec<_>>());
@@ -3746,6 +3748,10 @@ mod tests {
             prompt.contains("PLANNED, not known to be started: Plan the campaign"),
             "{prompt}"
         );
+        for words in ["Build the campaign", "Launch the campaign"] {
+            let said = format!("(work) WRITTEN DOWN: {words}");
+            assert!(prompt.contains(&said), "{prompt}");
+        }
         assert!(prompt.contains("(work) Write the landing page"), "{prompt}");
     }
 

@@ -14,7 +14,8 @@ If no local daemon is running, one is spawned on demand.
 **Authentication.** On an auth-locked node, run `auth login` once: it
 stores a CLI key in your login keychain, and every command sends it
 automatically afterward. `HEARTHLOOM_API_KEY` in the environment
-overrides the stored key.
+overrides the stored key. Set in `~/.hearthloom/.env` instead, it opens the
+node on this computer only and is never sent to another one.
 
 Commands, alphabetically:
 

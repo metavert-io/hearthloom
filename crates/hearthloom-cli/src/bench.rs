@@ -40,14 +40,8 @@ pub async fn run(client: &Client, iterations: Option<usize>) -> Result<()> {
     // A dedicated client so per-request measurements don't include the
     // CLI client's ensure-daemon health probe.
     let mut headers = reqwest::header::HeaderMap::new();
-    // Same key resolution as Client::with_url — env, then the keychain
-    // key `auth login` stored (bench 401'd on auth-locked nodes before).
-    let key = std::env::var("HEARTHLOOM_API_KEY")
-        .ok()
-        .filter(|k| !k.trim().is_empty())
-        .or_else(|| crate::ops::stored_key(client.base_url()));
-    if let Some(key) = key {
-        if let Ok(value) = format!("Bearer {}", key.trim()).parse() {
+    if let Some(key) = client.key() {
+        if let Ok(value) = format!("Bearer {key}").parse() {
             headers.insert(reqwest::header::AUTHORIZATION, value);
         }
     }
