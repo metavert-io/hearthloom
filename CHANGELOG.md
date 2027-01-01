@@ -6,7 +6,7 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
-## Unreleased
+## 0.5.114 — 2027-01-01
 
 ### Fixed
 - A command given while Hearthloom is busy waits for it, and never starts a
