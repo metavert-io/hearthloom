@@ -14,10 +14,11 @@ pin release tags, never a branch.
 - Elsewhere, the file of a new key or setting is closed to other users from the
   start, not just after it is written.
 - `hearthloom auth login` revokes the key it just made when it can't be kept.
-- **Codex and Antigravity agents**: the card for a file change says which file,
-  and shows the change when the agent gives it. A change that doesn't say which
-  file, or that touches `.git`, a coding agent's own settings or Hearthloom's
-  data, is refused; one outside the working folder is marked as that.
+- **Codex and Antigravity agents**: the card for a file change says which files,
+  a rename's new place included, and shows the change when the agent gives it.
+  One that doesn't say which files, or that touches `.git`, a coding agent's
+  own settings or Hearthloom's data, is refused; one outside the working folder,
+  or of a whole folder, is marked as that.
 
 ### Fixed
 - Saving a key to a keychain that doesn't answer gives up after two minutes.

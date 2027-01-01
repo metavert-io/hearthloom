@@ -2368,7 +2368,15 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
     }
     // judged by the agent's ENVELOPE (envelope.rs): a Bash call by what it
     // could cross, decided under the strictest of its classes
-    let judgement = envelope::judge(state, &task, tool, input);
+    // (off the runtime: where a path lands is looked up in child processes)
+    let judgement = {
+        let (state, task) = (state.clone(), task.clone());
+        let (tool, input) = (tool.to_string(), input.clone());
+        tokio::task::spawn_blocking(move || envelope::judge(&state, &task, &tool, &input)).await
+    };
+    let Ok(judgement) = judgement else {
+        return (false, "the action could not be checked".into());
+    };
     let class = judgement.classes.first().copied().unwrap_or("other");
     let classes: Vec<String> = judgement.classes.iter().map(|c| c.to_string()).collect();
     let policy = match state.store.effective_policy(task.agent_id.as_deref()) {

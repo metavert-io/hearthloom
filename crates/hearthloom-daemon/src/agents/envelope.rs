@@ -1577,90 +1577,175 @@ fn web_tool_outside(tool: &str, input: &Value, env: &Envelope) -> Option<String>
     }
 }
 
-/// Folders an ACP run never changes, wherever they are under its working
-/// folder: what git and the coding agents run or trust without asking (git's
-/// hooks and settings, an agent's own hooks, rules and settings).
+/// Folders an ACP run never changes, wherever they are: what git and the
+/// coding agents run or trust without asking (git's hooks and settings, an
+/// agent's own hooks, rules and settings). A name that begins `.codex` is
+/// one too (Hearthloom keeps Codex's own home apart under such a name).
 const NEVER_EDITED: &[&str] = &[
     ".git", ".codex", ".claude", ".agents", ".agent", "_agents", "_agent", ".gemini",
 ];
 
+/// The most files one call may change.
+const FILES_AT_ONCE: usize = 200;
+
+/// What the files an edit names are (`$@`, absolute): prints `.`, then `k`
+/// if one is a folder holding an entry of `NEVER_EDITED` (`$1`, separated by
+/// spaces), `d` if one is a folder, `l` if one is a file with another name
+/// too (a hard link).
+const LOOK_AT: &str = r#"names=$1; shift; k=; d=; l=
+for f; do
+  if [ -d "$f" ]; then
+    d=d
+    for n in $names; do
+      if [ -e "$f/$n" ] || [ -L "$f/$n" ]; then k=k; fi
+    done
+  elif [ -e "$f" ]; then
+    many=$(find "$f" -prune -links +1) || exit 3
+    [ -z "$many" ] || l=l
+  fi
+done
+printf '.%s%s%s' "$k" "$d" "$l""#;
+
+/// `LOOK_AT`'s answer, in a child process given `WALK_WAIT` (a file can be
+/// on a mount that stopped answering). None when it can't be told.
+fn look_at(files: &[&Path]) -> Option<String> {
+    let mut command = std::process::Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(LOOK_AT)
+        .arg("sh")
+        .arg(NEVER_EDITED.join(" "))
+        .args(files)
+        .env_clear()
+        .envs(crate::child_env::inherited());
+    match crate::child_env::run_within(command, None, WALK_WAIT) {
+        Ok(out) if out.status.success() => String::from_utf8(out.stdout)
+            .ok()
+            .filter(|said| said.starts_with('.')),
+        _ => None,
+    }
+}
+
+/// Is `path` at or under `folder`, in any case (a disk may ignore it)?
+fn under(path: &Path, folder: &Path) -> bool {
+    let mut parts = path.components();
+    folder.components().all(|f| {
+        parts
+            .next()
+            .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(f.as_os_str()))
+    })
+}
+
 /// HOW AN ACP AGENT'S CHANGE OF FILES IS JUDGED, by the files it names
-/// (`acp::decided_as`): an edit that is approved runs outside the harness's
-/// own sandbox, so nothing else holds it to the working folder. Refused
-/// before any policy: one that names no file, or one Hearthloom can't place;
-/// one in Hearthloom's own data; one in a folder of `NEVER_EDITED`. One
-/// outside the working folder is `other` too, and its card says so — as a
-/// Claude Code write is. None: inside, judged by its kind.
-pub fn acp_edit(state: &AppState, task: &AgentTaskRow, files: &Value) -> Option<Judgement> {
-    let refuse = |why: &str| {
-        Some(Judgement {
-            classes: vec!["files"],
-            why: None,
-            refuse: Some(why.to_string()),
-        })
+/// (`acp::decided_as`) and the folder its run was started in: an edit that
+/// is approved runs outside the harness's own sandbox, so nothing else
+/// holds it to that folder. Refused before any policy: one that names no
+/// file, or one Hearthloom can't place; one in Hearthloom's own data, or of
+/// a folder that holds it or the working folder; one in a folder of
+/// `NEVER_EDITED`, or of a folder holding one. `other` too, and its card
+/// says why: one outside the working folder, one of a whole folder, one of a
+/// file that has another name elsewhere. `whole`: a delete or a move, which
+/// takes a folder with all that is in it. Blocks: not for a runtime thread.
+pub fn acp_edit(state: &AppState, folder: Option<&Path>, files: &Value, whole: bool) -> Judgement {
+    let refuse = |why: &str| Judgement {
+        classes: vec!["files"],
+        why: None,
+        refuse: Some(why.to_string()),
     };
     let untold = "it asked to change a file without saying which, or Hearthloom can't tell where \
                   that file is";
-    let folder = task
-        .agent_id
-        .as_deref()
-        .and_then(|id| state.store.agent(id).ok().flatten())
-        .and_then(|a| super::workdir(&a.config));
-    let Some(root) = folder.as_deref().and_then(root_at) else {
+    let (Some(root), Some(data)) = (folder.and_then(root_at), root_at(state.home.root())) else {
         return refuse(untold);
     };
     let files = files.as_array().map(Vec::as_slice).unwrap_or_default();
-    // each file as named, and where it lands
+    if files.len() > FILES_AT_ONCE {
+        return refuse("it changes too many files at once to check");
+    }
+    // each file as named, and where it lands (up to the first that can't be
+    // told)
     let landed: Option<Vec<(PathBuf, PathBuf)>> = files
         .iter()
         .map(|f| {
-            let named = f.as_str().filter(|f| !f.trim().is_empty())?;
-            let named = named.strip_prefix("file://").unwrap_or(named);
-            if named.contains("://") {
-                return None;
-            }
-            let named = super::expand_home(named);
-            let at = written_at(named.to_str()?, folder.as_deref())?;
+            let named = named_file(f.as_str()?)?;
+            let at = written_at(named.to_str()?, folder)?;
             Some((named, at))
         })
         .collect();
     let Some(landed) = landed.filter(|l| !l.is_empty()) else {
         return refuse(untold);
     };
-    let Some(data) = root_at(state.home.root()) else {
-        return refuse(untold);
-    };
-    let inside = |at: &Path| at.starts_with(&root);
+    // a working folder kept inside Hearthloom's own data is the run's own
+    let own = under(&root, &data) && !under(&data, &root);
     if landed
         .iter()
-        .any(|(_, at)| at.starts_with(&data) && !inside(at))
+        .any(|(_, at)| under(&data, at) || (under(at, &data) && !(own && at.starts_with(&root))))
     {
         return refuse("it changes Hearthloom's own data");
     }
+    if landed.iter().any(|(_, at)| under(&root, at)) {
+        return refuse("it changes the working folder itself, with everything in it");
+    }
+    let trusted = "it changes what git or a coding agent trusts (.git, .codex, .claude and the \
+                   like)";
     let kept = |at: &Path| {
-        at.strip_prefix(&root).is_ok_and(|rest| {
-            rest.components().any(|part| {
-                let part = part.as_os_str().to_string_lossy();
-                NEVER_EDITED.iter().any(|n| part.eq_ignore_ascii_case(n))
-            })
+        // a working folder that is itself under such a name is the owner's
+        // choice
+        let rest = at.strip_prefix(&root).unwrap_or(at);
+        rest.components().any(|part| {
+            let part = part.as_os_str().to_string_lossy().to_ascii_lowercase();
+            NEVER_EDITED.contains(&part.as_str()) || part.starts_with(".codex")
         })
     };
     if landed.iter().any(|(_, at)| kept(at)) {
-        return refuse(
-            "it changes what git or a coding agent trusts in the working folder (.git, .codex, \
-             .claude and the like)",
-        );
+        return refuse(trusted);
     }
-    if landed
+    let at: Vec<&Path> = landed.iter().map(|(_, at)| at.as_path()).collect();
+    let Some(found) = look_at(&at) else {
+        return refuse(untold);
+    };
+    if whole && found.contains('k') {
+        return refuse(trusted);
+    }
+    let mut why = Vec::new();
+    if !landed
         .iter()
-        .all(|(named, at)| inside(at) && !dotted(named))
+        .all(|(named, at)| at.starts_with(&root) && !dotted(named))
     {
+        why.push("it changes files outside the working folder");
+    }
+    if found.contains('d') {
+        why.push("it changes a whole folder, with everything in it");
+    }
+    if found.contains('l') {
+        why.push("a file it changes also has another name elsewhere, which changes with it");
+    }
+    if why.is_empty() {
+        return Judgement::one("files");
+    }
+    Judgement {
+        classes: vec!["other", "files"],
+        why: Some(why.join("; ")),
+        refuse: None,
+    }
+}
+
+/// The path an edit names: as it is, from the home folder (`~`), or a
+/// `file:` address (this machine's only, its escapes read). None for an
+/// empty one, any other address and one that can't be read.
+fn named_file(named: &str) -> Option<PathBuf> {
+    if named.trim().is_empty() {
         return None;
     }
-    Some(Judgement {
-        classes: vec!["other", "files"],
-        why: Some("it changes files outside the working folder".into()),
-        refuse: None,
+    if named.trim().to_ascii_lowercase().starts_with("file:") {
+        return reqwest::Url::parse(named.trim()).ok()?.to_file_path().ok();
+    }
+    if named.contains("://") {
+        return None;
+    }
+    Some(if named.starts_with('~') {
+        super::expand_home(named)
+    } else {
+        PathBuf::from(named)
     })
 }
 
