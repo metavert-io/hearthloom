@@ -2,9 +2,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../crates/hearthloom-daemon/assets");
+const { esc, marked } = await import(pathToFileURL(path.join(assets, "words.js")).href);
 const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
 const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
@@ -14,8 +15,8 @@ const vault = { epoch: 0, watchers: [], vaultEpoch: () => vault.epoch, watchVaul
   turn: (locked) => { vault.epoch++; vault.watchers.forEach((change) => change({ locked })); } };
 const told = new Function("loadError", "vaultEpoch", "watchVault", `${source("messages.js")}
   return {commsSection, logRow, logSection, newestLine, placeRows, placeSection, wireComms, wireLog, wirePlaces};`)(summaries.loadError, vault.vaultEpoch, vault.watchVault);
-const memory = new Function("loadError", "vaultEpoch", "watchVault", `${source("agent-memory.js")}
-  return {leftOf, memoryBody, memoryRows, memorySection, toldLine, wireMemory};`)(summaries.loadError, vault.vaultEpoch, vault.watchVault);
+const memory = new Function("esc", "marked", "loadError", "vaultEpoch", "watchVault", `${source("agent-memory.js")}
+  return {leftOf, memoryBody, memoryRows, memorySection, toldLine, wireMemory};`)(esc, marked, summaries.loadError, vault.vaultEpoch, vault.watchVault);
 const channels = new Function("changedSees", "seesSwitches", `${source("channels.js")}\nreturn {channelCard, chosenIn, zoneOf};`)(sees.changedSees, sees.seesSwitches);
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };

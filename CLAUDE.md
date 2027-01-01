@@ -1075,8 +1075,8 @@ front of every run.
   have none.
 - THE PAGE keeps what is typed in memory only, across repaints and failed
   saves, and drops it with the lock. The server sends the words as they were
-  typed (Edit needs them so), and the page marks what can't be seen: its
-  `UNSEEN` is the set of core `unseen.rs`; change both.
+  typed (Edit needs them so), and the page marks what can't be seen: the
+  `UNSEEN` of `words.js` is the set of core `unseen.rs`; change both.
 - `governance.comms.note` is the older box for the same wish: shown only while
   it has words. Don't give it new uses.
 

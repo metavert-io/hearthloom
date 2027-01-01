@@ -206,6 +206,7 @@ pub async fn asset(Path(name): Path<String>) -> Response {
             "text/javascript",
         ),
         "messages.js" => (include_bytes!("../assets/messages.js"), "text/javascript"),
+        "words.js" => (include_bytes!("../assets/words.js"), "text/javascript"),
         "supervision.js" => (
             include_bytes!("../assets/supervision.js"),
             "text/javascript",
@@ -830,6 +831,13 @@ mod tests {
     #[test]
     fn test_a_plan_makes_its_new_board_once() {
         node_script("tests/plan/post.mjs");
+    }
+
+    /// What an agent was asked and what it wrote are drawn by words.js: their
+    /// web addresses open, and nothing in them becomes a tag or a request.
+    #[test]
+    fn test_words_of_others_are_drawn_with_working_links_and_no_tags() {
+        node_script("tests/words/run.mjs");
     }
 
     #[test]

@@ -5857,7 +5857,7 @@ async fn resolve_quarantine(
 fn proposal_to_todo(state: &AppState, actor: &Actor, id: &str) -> Result<Json<Value>, ApiError> {
     let task = state
         .store
-        .proposal_to_todo(actor, id)
+        .proposal_to_todo(actor, &state.home, id)
         .map_err(|e| bad_request(format!("{e:#}")))?;
     crate::bus::touch(state, "operational.changed");
     Ok(Json(json!({
@@ -20649,8 +20649,13 @@ async fn note_add(
         timestamps,
         body.kind.as_deref().unwrap_or("note"),
     )?;
-    if let Some(task_id) = &body.linked_task {
-        state.store.set_task_note(task_id, &id)?;
+    // it becomes the task's note only where there is none yet
+    if let Some(task) = body.linked_task.as_deref() {
+        let task = state.store.task(task)?;
+        if let Some(task) = task.filter(|t| t.linked_note.is_none()) {
+            let actor = write_actor(&auth, body.actor.clone());
+            state.store.set_task_note(&actor, &task.id, Some(&id))?;
+        }
     }
     if let Some(subject) = body.primary_for.as_deref().filter(|s| !s.trim().is_empty()) {
         let subject = if subject.starts_with("en_") || subject.starts_with("in_") {
