@@ -1,3 +1,4 @@
+import { watchVault, vaultEpoch } from "/assets/configuration.js";
 import { loadError } from "/assets/supervision.js";
 // monitor.js — ☰ → Monitoring: node-tagged health & observability.
 // Banner says which node you're connected to; tabs switch between the
@@ -125,6 +126,7 @@ const fmtTok = (n) => Number(n || 0).toLocaleString();
 const fmtUsd = (v) => (v == null ? "—" : `$${v < 0.01 ? v.toFixed(5) : v.toFixed(2)}`);
 
 async function paintLlmUsage(host, days, node) {
+  const epoch = vaultEpoch();
   host.innerHTML = `<div class="loading">tallying the ledger…</div>`;
   let data;
   try {
@@ -139,6 +141,7 @@ async function paintLlmUsage(host, days, node) {
       : `<p class="meta">usage unavailable: ${esc(err.message)}</p>`}</div>`;
     return;
   }
+  if (epoch !== vaultEpoch() || !host.isConnected) return;
   const sum = (rows, k) => rows.reduce((a, r) => a + (r[k] || 0), 0);
   const cost = (rows) => rows.some((r) => r.cost_usd != null)
     ? rows.reduce((a, r) => a + (r.cost_usd || 0), 0) : null;
@@ -200,6 +203,7 @@ async function paintLlmUsage(host, days, node) {
 }
 
 export async function mount(view, helpers) {
+  view.classList.add("configuration");
   ({ api } = helpers);
   const summary = await api("/v1/monitor/summary").catch(() => null);
   if (!summary) { loadError(view, "system health", () => mount(view, helpers)); return; }
@@ -246,6 +250,11 @@ export async function mount(view, helpers) {
     <div id="mon-host"></div>`;
   const usageHost = view.querySelector("#llm-usage-host");
   let usageDays = 30, usageNode = "";
+  watchVault(usageHost, (status) => {
+    usageHost.replaceChildren();
+    if (status.locked) usageHost.textContent = "Unlock the vault to see AI usage.";
+    else paintLlmUsage(usageHost, usageDays, usageNode);
+  });
   const scope = view.querySelectorAll("#llm-scope .loom-chip");
   scope.forEach((b) => b.onclick = () => {
     if (b.dataset.days) {

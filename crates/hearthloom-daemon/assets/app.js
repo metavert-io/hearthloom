@@ -1,6 +1,7 @@
 // Hearthloom dashboard — hash-routed, dependency-free (three.js is the
 // one vendored library, loaded only on the constellation view).
 
+import { unsavedConfiguration, leaveConfiguration, configurationVaultChanged, vaultEpoch } from "/assets/configuration.js";
 import { containDialog } from "/assets/dialogs.js";
 import { loadError, zoneHead } from "/assets/supervision.js";
 import { openGive, proposalBody } from "/assets/handoff.js";
@@ -61,9 +62,11 @@ function apiPath(path) {
   return API + p;
 }
 async function api(path) {
+  const epoch = vaultEpoch();
   const response = await fetch(apiPath(path));
-  if (!response.ok) throw new Error((await response.json()).error || response.statusText);
-  return response.json();
+  if (!response.ok) throw Object.assign(new Error((await response.json()).error || response.statusText), { status: response.status });
+  const value = await response.json();
+  return epoch !== vaultEpoch() && path !== "/v1/vault" ? api(path) : value;
 }
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -668,12 +671,12 @@ async function apiPost(path, body) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
-  if (!response.ok) throw new Error((await response.json()).error || response.statusText);
+  if (!response.ok) throw Object.assign(new Error((await response.json()).error || response.statusText), { status: response.status });
   return response.json();
 }
 async function apiDelete(path) {
   const response = await fetch(apiPath(path), { method: "DELETE" });
-  if (!response.ok) throw new Error((await response.json()).error || response.statusText);
+  if (!response.ok) throw Object.assign(new Error((await response.json()).error || response.statusText), { status: response.status });
   return response.json();
 }
 
@@ -903,6 +906,7 @@ async function loadPluginUi() {
 /// A plugin page: sandboxed iframe + a scoped token handed via
 /// postMessage (with the CSS palette so it can match the theme).
 async function renderUpgrade(view = document.getElementById("view")) {
+  view.classList.add("configuration");
   setNav("upgrade");
   view.innerHTML = `<div class="loading">checking the release channel…</div>`;
   let v;
@@ -1107,9 +1111,49 @@ function setNav(name) {
   // The Visualize button lights up when any of its pages is active.
   document.getElementById("viz-btn").classList.toggle("active", VIZ_PAGES.includes(name));
 }
+let renderedHash = location.hash || "#/desk";
+let leavingConfiguration = false;
+let approvedDestination = null;
+let renderedIndex = Number(history.state?.hearthloomIndex) || 0;
+history.replaceState({ ...history.state, hearthloomIndex: renderedIndex }, "", location.href);
+document.addEventListener("click", async (event) => {
+  const link = event.target.closest?.('a[href^="#/"]');
+  if (!link || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey
+      || !/^#\/agents(?:\/|$)/.test(renderedHash) || !unsavedConfiguration(view)) return;
+  const destination = link.getAttribute("href");
+  if (destination === renderedHash) return;
+  event.preventDefault();
+  if (leavingConfiguration) return;
+  leavingConfiguration = true;
+  const leave = await leaveConfiguration(view, confirmDanger);
+  leavingConfiguration = false;
+  if (leave) { approvedDestination = destination; location.hash = destination; }
+});
 async function route() {
   // The Desk is home — the dominant surface, Jon's first go-to.
   const hash = location.hash || "#/desk";
+  const targetState = history.state;
+  const targetIndex = hash === renderedHash ? renderedIndex : Number.isFinite(targetState?.hearthloomIndex) ? targetState.hearthloomIndex : renderedIndex + 1;
+  if (hash !== renderedHash && hash !== approvedDestination && /^#\/agents(?:\/|$)/.test(renderedHash)) {
+    if (leavingConfiguration) { history.replaceState(null, "", renderedHash); return; }
+    leavingConfiguration = true;
+    const previous = renderedHash;
+    history.replaceState(null, "", previous);
+    const leave = await leaveConfiguration(view, confirmDanger);
+    leavingConfiguration = false;
+    if (!leave) {
+      if (targetIndex < renderedIndex) {
+        history.replaceState(targetState, "", hash);
+        history.pushState({ hearthloomIndex: renderedIndex }, "", previous);
+      }
+      return;
+    }
+    history.replaceState(targetState, "", hash);
+  }
+  approvedDestination = null;
+  renderedHash = hash;
+  renderedIndex = targetIndex;
+  history.replaceState({ ...history.state, hearthloomIndex: renderedIndex }, "", location.hash ? hash : location.href);
   const [, rawPage, ...rest] = hash.split("/");
   const page = (rawPage || "desk").split(/[?#]/)[0];
   const arg = ["settings", "integrations"].includes(page) ? "" : decodeURIComponent(rest.join("/") || "");
@@ -1176,9 +1220,18 @@ async function loadOnboarding() {
   } catch { /* daemon warming up */ }
 }
 async function setOnboarding(state) {
-  await apiPost("/v1/onboarding", { state });
+  const before = onboardingState;
   onboardingState = state;
   paintOnboardingHero();
+  try { await apiPost("/v1/onboarding", { state }); }
+  catch (err) { onboardingState = before; paintOnboardingHero(); throw err; }
+}
+function onboardingError() {
+  const host = document.getElementById("onboard-hero") || view;
+  const message = document.createElement("p");
+  message.setAttribute("role", "status");
+  message.textContent = "Couldn't save setup progress. Try again from Settings → Setup & help.";
+  host.prepend(message);
 }
 window.setOnboarding = setOnboarding; // settings.js drives New User Mode
 
@@ -1347,7 +1400,7 @@ function paintOnboardingHero() {
     <a class="btn" href="#/welcome">finish setting up →</a>
     <button class="btn btn-quiet" id="onboard-stop">stop reminding me</button>`;
   view.parentNode.insertBefore(hero, view);
-  hero.querySelector("#onboard-stop").onclick = () => setOnboarding("dismissed");
+  hero.querySelector("#onboard-stop").onclick = () => setOnboarding("dismissed").catch(onboardingError);
 }
 let prevHash = location.hash;
 let leaveWarned = false;
@@ -3400,7 +3453,7 @@ async function renderWelcome() {
   // The wizard's exits: mark setup done on the click itself, before the
   // link's hash change reaches the leave-setup intercept.
   view.querySelectorAll(".wz-exit").forEach((exit) =>
-    exit.addEventListener("click", () => setOnboarding("done")));
+    exit.addEventListener("click", () => setOnboarding("done").catch(onboardingError)));
   // restore-from-export: fresh nodes only; the daemon restarts itself
   view.querySelector("#wz-restore")?.addEventListener("click", () => {
     const note = view.querySelector("#wz-restore-note");
@@ -3657,7 +3710,17 @@ function paintVault(status) {
   vaultLocked = status.locked;
   // Every route to a lock change lands here (this button, the Privacy
   // card, the 30s poll that notices the timed relock).
-  if (flipped) askVaultChanged().catch(() => {});
+  if (flipped) {
+    bodyCache.clear();
+    configurationVaultChanged(status);
+    askVaultChanged().catch(() => {});
+    refreshChips();
+    // Configuration views refresh only their gated regions; issued credentials stay put.
+    if (!/^#\/(settings|integrations|privacy|apikeys|peering|monitor|spend|welcome|network)(?:[/?#]|$)/.test(location.hash)) {
+      view.replaceChildren();
+      route();
+    }
+  }
   if (flipped && status.locked) {
     document.querySelectorAll(".note-overlay").forEach((el) => { el.hidden = true; });
     document.querySelectorAll(".give-card").forEach((el) => { el.parentElement.remove(); });
@@ -3677,13 +3740,7 @@ function paintVault(status) {
 async function refreshVault() {
   try {
     const status = await api("/v1/vault");
-    const flipped = vaultLocked !== status.locked;
     paintVault(status);
-    if (flipped && /^#\/(desk|agents|ask|settings|integrations|privacy|apikeys|network)(?:[/?#]|$)/.test(location.hash || "#/desk")) {
-      bodyCache.clear();
-      refreshChips();
-      route();
-    }
   } catch { /* daemon warming up */ }
 }
 vaultButton.onclick = async () => {
@@ -3695,7 +3752,6 @@ vaultButton.onclick = async () => {
     }));
     bodyCache.clear(); // cached episode bodies may cross the lock boundary
     refreshChips();
-    route(); // repaint: visible data changes with the lock
   } catch (err) {
     vaultButton.title = err.message;
   }

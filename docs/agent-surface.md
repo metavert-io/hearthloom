@@ -1156,6 +1156,12 @@ it.
 
 ## What's watchable today
 
+Settings → Privacy & access links to keys, trusted sources and agent access. In an agent's
+**Access & rules** tab, **Memories & key** controls memory access; **What else it can see**
+controls other information. Each group keeps unsaved edits when another form saves,
+and leaving unsaved rules asks first. A vault relock clears private regions while
+leaving newly issued credentials and pairing codes available to copy.
+
 Integrations → **API access & activity** (`#/integrations/access`) aggregates the existing
 records: minted keys and their scopes, recent friend-key reads
 (`network_accesses`), pending quarantined proposals, and recent Ask runs

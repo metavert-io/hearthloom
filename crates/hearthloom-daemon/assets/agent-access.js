@@ -22,7 +22,7 @@ export function accessSummary(entry, policy, agents, node) {
   return `<section class="access-summary" aria-label="Current access">
     ${entry.stopped ? `<p><b>Stopped. New work and key access are blocked.</b>${entry.stopped.reach ? ` ${esc(entry.stopped.reach)}` : ""}</p>` : ""}
     <p><b>Reads:</b> ${esc(c.sees?.label || c.says || "No record access chosen")}. Vault: never.</p>
-    <p><b>May write to:</b> ${esc(talk.join(", ") || "no recipients")}${c.boards?.length ? `; boards: ${esc(c.boards.join(", "))}` : ""}.</p>
+    <p><b>May write to:</b> ${esc(talk.join(", ") || "No one")}${c.boards?.length ? `; boards: ${esc(c.boards.join(", "))}` : ""}.</p>
     <p><b>Without asking:</b> ${esc(actionSummary(entry, policy, "auto"))}.</p>
     <p><b>Asks about:</b> ${esc(actionSummary(entry, policy, "ask"))}. ${p.taint_guard ? `After reading outside text, always asks${from("taint_guard")}.` : `Outside-text safeguard is off${from("taint_guard")}.`}</p>
     <p><b>Works:</b> ${esc(node || "this node")}${v?.workdir ? ` · ${esc(v.workdir)}` : ""}. ${v ? `${e.network === "open" ? "Unrestricted network" : e.network === "none" ? "No network allowed" : "Selected network hosts"}; ${v.enforcement?.sandbox ? "sandbox enforced" : "sandbox not enforced"}${e.network !== "open" && !v.enforcement?.network ? "; network restriction not enforced for commands" : ""}.` : "Runtime is controlled by the external harness."}</p>
@@ -41,7 +41,12 @@ export function restoreGroups(host, kept) {
   for (const item of kept) {
     const fresh = [...host.querySelectorAll("[data-group]")].find((el) => el.dataset.group === item.key);
     if (!fresh) continue;
-    if (item.node) fresh.replaceWith(item.node);
+    if (item.node) {
+      const current = fresh.querySelector(".config-value");
+      const kept = item.node.querySelector(".config-value");
+      if (current && kept) kept.textContent = current.textContent;
+      fresh.replaceWith(item.node);
+    }
     (item.node || fresh).open = item.open;
   }
 }

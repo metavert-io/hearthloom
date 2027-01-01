@@ -1,12 +1,12 @@
-import { escape as esc, directoryRows, wireSearch, region } from "/assets/configuration.js";
+import { watchVault, vaultEpoch, escape as esc, directoryRows, wireSearch, region } from "/assets/configuration.js";
 import { IMPORTS, importId, importStatusKey } from "/assets/integration-imports.js";
 
 const CONNECTIONS = [
   ["ai", "AI providers", "Thinking & search", "Anthropic OpenAI Gemini Grok custom API key models tiers reasoning effort"],
   ["embeddings", "Semantic search", "Thinking & search", "local model embeddings meaning download"],
-  ["gmail", "Gmail", "Mail & messages", "Google email mailbox password aliases watch live pull drafts"],
-  ["calendar", "Google Calendar", "Mail & messages", "free busy availability hours OAuth scheduling"],
-  ["slack", "Slack", "Mail & messages", "messages channels notifications bot tokens ask pairing quiet hours"],
+  ["gmail", "Gmail", "Mail, calendars & messages", "Google email mailbox password aliases watch live pull drafts"],
+  ["calendar", "Google Calendar", "Mail, calendars & messages", "free busy availability hours OAuth scheduling"],
+  ["slack", "Slack", "Mail, calendars & messages", "messages channels notifications bot tokens ask pairing quiet hours"],
   ["phone", "Phone & tablet", "Devices & files", "pair device QR health photos visits calendar alone"],
   ["vehicles", "Cars & location", "Devices & files", "car drives trip driver attribution"],
   ["hearthfs", "HearthFS folders", "Devices & files", "mount virtual filesystem files semantic"],
@@ -17,6 +17,7 @@ export const connectionCatalog = () => [
   ...CONNECTIONS.map(([id, name, group, words]) => ({ id, name, group, words, href: `#/integrations/${id}` })),
   ...IMPORTS.map((e) => ({ id: importId(e), name: e.name, group: "Imports", words: `${e.what} ${e.local} ${e.obtain}`, href: `#/integrations/imports/${importId(e)}` })),
 ];
+export const CONNECTION_PATHS = { ai: "/v1/integrations/anthropic", embeddings: "/v1/integrations/embeddings", gmail: "/v1/integrations/gmail", calendar: "/v1/calendar", slack: "/v1/channels", hearthfs: "/v1/integrations/hearthfs", embers: "/v1/plugins", remoteEmbers: "/v1/plugins/peer", apps: "/v1/agents", keys: "/v1/keys", vehicles: "/v1/vehicles", imports: "/v1/integrations/imports" };
 const when = (ts) => ts ? new Date(ts).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "Not recorded";
 
 export function connectedRows(states) {
@@ -28,6 +29,7 @@ export function connectedRows(states) {
   };
   const ai = states.ai;
   if (ai?.active || ai?.configured) add("ai", "AI providers", ai.blocked ? "Provider needs attention" : ai.active ? `${ai.active_provider || "AI"} active` : "Waiting for restart", "This node", null, !!ai.blocked || !ai.active, ai.blocked || !ai.active ? "Check setup" : "Manage");
+  if (ai && !ai.active && !ai.configured) add("ai", "AI providers", "Not set up · most features are waiting", "This node", null, true, "Set up AI");
   const emb = states.embeddings;
   if (emb && (emb.active || emb.present || emb.downloading || emb.error)) add("embeddings", "Semantic search", emb.error ? "Download failed" : emb.active ? "Active" : emb.downloading ? "Downloading" : "Waiting for restart", "This node", null, !!emb.error);
   for (const mb of states.gmail?.mailboxes || []) {
@@ -68,15 +70,15 @@ export function connectedRows(states) {
     if (!last && !interp && !running) continue;
     const blocked = interp?.pending && imports.llm_blocked;
     const away = interp?.pending && (imports.llm_delegated || imports.llm_here === false);
-    add(`imports/${importId(e)}`, e.name, running ? "Importing" : interp?.failed ? "Interpretation failed" : blocked ? "AI provider needs attention" : interp?.pending ? "Interpreting" : "Imported", away ? "Other node (interpretation)" : "This node", last?.ts, !!interp?.failed || !!blocked, "Open import");
+    add(`imports/${importId(e)}`, e.name, running ? "Importing" : interp?.failed ? "Interpretation failed" : blocked ? "AI provider needs attention" : interp?.pending ? "Finding people, places & connections" : "Imported", away ? "Your always-on node" : "This node", last?.ts, !!interp?.failed || !!blocked, "Open import");
   }
-  return rows.sort((a, b) => Number(b.attention) - Number(a.attention) || a.name.localeCompare(b.name));
+  return rows.sort((a, b) => Number(b.attention) - Number(a.attention) || Number(b.id === "ai") - Number(a.id === "ai") || a.name.localeCompare(b.name));
 }
 
 export function overviewHTML(rows, offset = 0) {
   const shown = rows.slice(offset, offset + 8);
   return `<ul class="connection-rows">${shown.map((r) => `<li class="${r.attention ? "needs-attention" : ""}">
-    <div><h2>${esc(r.name)}</h2><p>${esc(r.state)} · ${esc(r.host)}</p><small>Last success: ${esc(when(r.success))}${r.activity ? `<br>Last used: ${esc(when(r.activity))}` : ""}</small></div>
+    <div><h2>${esc(r.name)}</h2><p>${esc(r.state)} · ${esc(r.host)}</p>${r.success || r.activity ? `<small>${r.success ? `Last success: ${esc(when(r.success))}` : ""}${r.activity ? ` Last used: ${esc(when(r.activity))}` : ""}</small>` : ""}</div>
     <a class="btn btn-quiet" href="${esc(r.href)}" aria-label="${esc(r.action)}: ${esc(r.name)}">${esc(r.action)}</a></li>`).join("")}</ul>
     ${rows.length ? "" : "<p>No connections yet. Choose Add a connection.</p>"}
     <nav class="view-links" aria-label="Connection pages">${offset ? `<a href="#/integrations/connected/${Math.max(0, offset - 8)}">Previous connections</a>` : ""}
@@ -91,9 +93,9 @@ export async function mountIndex(view, helpers, part = "", initial = "") {
       `<section class="config-panel"><h2>${g}</h2>${directoryRows(rows.filter((r) => r.group === g))}</section>`).join(""), initial);
     return;
   }
-  view.innerHTML = `<a class="btn" href="#/integrations/add">Add a connection</a><div class="connection-errors"></div><div class="connected-list"><p>Loading connections…</p></div>
+  view.innerHTML = `<div class="connection-errors"></div><div class="connected-list"><p>Loading connections…</p></div>
     <nav class="view-links" aria-label="Connection tools"><a href="#/integrations/access">API access & activity</a><a href="#/settings/devices">Devices & sync</a></nav>`;
-  const paths = { ai: "/v1/integrations/anthropic", embeddings: "/v1/integrations/embeddings", gmail: "/v1/integrations/gmail", calendar: "/v1/calendar", slack: "/v1/channels", hearthfs: "/v1/integrations/hearthfs", embers: "/v1/plugins", remoteEmbers: "/v1/plugins/peer", apps: "/v1/agents", keys: "/v1/keys", vehicles: "/v1/vehicles", imports: "/v1/integrations/imports" };
+  const paths = CONNECTION_PATHS;
   const states = {};
   let loaded = false;
   const list = view.querySelector(".connected-list");
@@ -104,16 +106,25 @@ export async function mountIndex(view, helpers, part = "", initial = "") {
     if (!rows.length && Object.keys(states).length < Object.keys(paths).length) { list.innerHTML = "<p>Some connections could not be checked. Retry the failed checks above.</p>"; return; }
     list.innerHTML = overviewHTML(rows, Math.max(0, Math.min(requested, Math.floor(Math.max(0, rows.length - 1) / 8) * 8)));
   };
-  await Promise.all(Object.entries(paths).map(async ([id, path]) => {
+  const checks = new Map();
+  for (const [id, path] of Object.entries(paths)) {
     const error = document.createElement("div");
     view.querySelector(".connection-errors").appendChild(error);
-    await region(error, connectionCatalog().find((r) => r.id === id)?.name || (id === "remoteEmbers" ? "embers on the other node" : id), async () => {
+    checks.set(id, () => region(error, connectionCatalog().find((r) => r.id === id)?.name || (id === "remoteEmbers" ? "embers on the other node" : id), async () => {
+      const epoch = vaultEpoch();
       const value = await helpers.api(path);
-      states[id] = id === "apps" && !value.locked ? await helpers.api("/v1/agents/connections") : value;
+      const result = id === "apps" && !value.locked ? await helpers.api("/v1/agents/connections") : value;
+      if (epoch !== vaultEpoch()) return;
+      states[id] = result;
       error.innerHTML = "";
       render();
-    });
-  }));
+    }));
+  }
+  watchVault(view, (status) => {
+    if (status.locked) { states.apps = { locked: true }; states.vehicles = null; states.imports = null; render(); }
+    for (const id of ["apps", "imports", "vehicles", "keys"]) checks.get(id)();
+  });
+  await Promise.all([...checks.values()].map((check) => check()));
   loaded = true;
   render();
 }

@@ -1,3 +1,4 @@
+import { watchVault, vaultEpoch, region } from "/assets/configuration.js";
 // connections.js — Integrations → Apps using Hearthloom: chat apps and agents
 // (ChatGPT, Claude, Claude Code, Codex, any MCP client) connected to
 // Hearthloom as agents it never runs. Each calls in with its own key, which
@@ -161,8 +162,8 @@ export function connectionsSection(list, choices) {
   const rows = (list.connections || []).map((c) => row(c, choices || {})).join("");
   return `
     ${state.made ? made(state.made) : ""}
-    ${rows || `<p class="meta">No apps connected yet. Connect ChatGPT, Claude, Claude Code, Codex or another MCP client
-      and it can read the part of your record you choose — and offer memories for your review.</p>`}
+    <div data-connections-list>${rows || `<p class="meta">No apps connected yet. Connect ChatGPT, Claude, Claude Code, Codex or another MCP client
+      and it can read the part of your record you choose — and offer memories for your review.</p>`}</div>
     ${state.open ? form(list, choices || {}) : `<div class="tend-actions"><button class="btn" id="conn-open">connect an app…</button></div>`}`;
 }
 
@@ -331,24 +332,57 @@ export function wireConnections(body, { api, apiPost, confirmDanger, reload, lis
 export async function mount(host, helpers) {
   state.open = false;
   state.made = null;
-  const { region } = await import("/assets/configuration.js");
-  let list, choices;
+  let list, choices, shownMade;
+  const errors = document.createElement("div");
+  host.appendChild(errors);
+  const gate = () => {
+    if (!state.made) host.querySelector(".conn-made")?.remove();
+    if (!state.open) host.querySelector(".conn-form")?.remove();
+    host.querySelector("[data-connections-list]")?.replaceChildren();
+    host.querySelectorAll(".conn-comps").forEach((el) => el.replaceChildren());
+    const title = host.querySelector(".conn-made > b");
+    if (title) title.textContent = "Connection created";
+    if (state.made?.connection) state.made.connection = { name: "App" };
+    let message = host.querySelector(".conn-locked");
+    if (!message) { message = document.createElement("p"); message.className = "conn-locked"; host.prepend(message); }
+    message.textContent = "Unlock the vault to see or change connected apps.";
+  };
   const reload = async (fetch) => {
     if (!host.isConnected) return;
+    const epoch = vaultEpoch();
     if (fetch || !list) {
       const agentData = await helpers.api("/v1/agents");
       if (!host.isConnected) return;
       if (agentData.locked) {
-        state.made = null;
-        host.innerHTML = `<p>Unlock the vault to see or change connected apps.</p>`;
+        if (state.made && (shownMade !== state.made || !host.querySelector(".conn-made"))) {
+          host.querySelector(".conn-made")?.remove();
+          host.insertAdjacentHTML("beforeend", made(state.made));
+          shownMade = state.made;
+          wireConnections(host, { ...helpers, list: {}, reload: () => reload(true) });
+        }
+        gate();
         return;
       }
       list = await helpers.api("/v1/agents/connections");
       choices = agentData.compartment_choices;
     }
     if (!host.isConnected) { state.made = null; return; }
+    if (epoch !== vaultEpoch()) return;
+    const draft = host.querySelector(".conn-form"), issued = shownMade === state.made ? host.querySelector(".conn-made") : null;
     host.innerHTML = connectionsSection(list, choices);
-    wireConnections(host, { ...helpers, list, reload: (fetch) => region(host, "connected apps", () => reload(fetch)) });
+    shownMade = state.made;
+    errors.innerHTML = ""; host.prepend(errors);
+    if (draft && host.querySelector(".conn-form")) {
+      if (!draft.querySelector(".conn-comp")) draft.querySelector(".conn-comps").innerHTML = chooser(choices);
+      host.querySelector(".conn-form").replaceWith(draft);
+    }
+    if (issued && host.querySelector(".conn-made")) host.querySelector(".conn-made").replaceWith(issued);
+    wireConnections(host, { ...helpers, list, reload: (fetch) => region(errors, "connected apps", () => reload(fetch)) });
   };
-  await reload(true);
+  watchVault(host, (status) => {
+    list = null; choices = null;
+    if (status.locked) gate();
+    else region(errors, "connected apps", () => reload(true));
+  });
+  await region(errors, "connected apps", () => reload(true));
 }

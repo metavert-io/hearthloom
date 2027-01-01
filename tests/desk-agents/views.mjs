@@ -437,15 +437,13 @@ assert.deepEqual([saved.sent.length, saved.said], [0, "Nothing changed."]);
   assert.match(line([{ channel: "chat", state: "failed", label: "Not sent to Chat", why: "<too long>" }]), /is-failed">Not sent to Chat: &lt;too long&gt;/);
 }
 console.log("Connection cards passed.");
-// The lock that closes by itself: every page that shows the Desk is painted again, an answer's link too.
+// Every polling result goes through the shared lock-change handler.
 {
   const look = source("app.js").match(/async function refreshVault\(\) \{[\s\S]*?\n\}/)[0];
-  for (const [hash, again] of [["", 1], ["#/desk", 1], ["#/desk/tasks", 1], ["#/ask/ask_1", 1], ["#/agents", 1], ["#/privacy", 1], ["#/settings/vault", 1], ["#/apikeys", 1], ["#/integrations/apps", 1], ["#/settings?q=private", 1], ["#/browse", 0]]) {
-    let painted = 0;
-    const refresh = new Function("api", "paintVault", "vaultLocked", "location", "bodyCache", "refreshChips", "route", `${look}\nreturn refreshVault;`)(
-      async () => ({ locked: true }), () => {}, false, { hash }, new Map(), () => {}, () => { painted++; });
-    await refresh();
-    assert.equal(painted, again, hash);
-  }
+  let status;
+  const refresh = new Function("api", "paintVault", `${look}\nreturn refreshVault;`)(
+    async () => ({ locked: true }), (value) => { status = value; });
+  await refresh();
+  assert.deepEqual(status, { locked: true });
 }
 process.exit(0); // the Desk keeps looking while an agent has a task

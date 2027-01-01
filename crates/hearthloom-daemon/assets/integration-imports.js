@@ -1,6 +1,6 @@
 import { loadError } from "/assets/supervision.js";
 import { containDialog } from "/assets/dialogs.js";
-import { escape as esc, region } from "/assets/configuration.js";
+import { watchVault, vaultEpoch, escape as esc, region } from "/assets/configuration.js";
 
 let api, apiPost;
 let REMOUNT = () => {};
@@ -234,9 +234,8 @@ function foundRow(f) {
 /// evidence, decide whose drive each one was. Hidden until a car exists.
 const STATUS_KEY = { "apple-health": "health" };
 function importStatusLine(entry, imports) {
-  const key = STATUS_KEY[entry.adapter] || entry.adapter;
-  if (!key) return "";
-  let out = "";
+  const key = importStatusKey(entry);
+  let out = imports?.running?.includes(key) ? `<p class="meta imp-status">Importing…</p>` : "";
   const s = imports?.last?.[key];
   if (s) {
     const when = (s.ts || "").slice(0, 16).replace("T", " ");
@@ -250,9 +249,7 @@ function importStatusLine(entry, imports) {
   // the LLM phase: the import isn't really "done" until interpretation
   // has chewed through the backlog — show progress + a rough forecast
   const interp = imports?.interpreting?.[key];
-  if (interp) {
-    out += `<p class="meta imp-status imp-interp" data-interp-key="${esc(key)}">${interpLine(interp, imports, key)}</p>`;
-  }
+  out += `<p class="meta imp-status imp-interp" data-interp-key="${esc(key)}">${interp ? interpLine(interp, imports, key) : ""}</p>`;
   return out;
 }
 
@@ -292,7 +289,7 @@ function importCard(entry, idx, tiers, found, node, imports) {
         <div style="margin-top:var(--s1)">${esc(entry.obtain)}</div></details>
       ${entry.methodNote ? `<details class="meta"><summary>two methods — which one?</summary>
         <div style="margin-top:var(--s1)">${entry.methodNote}</div></details>` : ""}
-      ${importStatusLine(entry, imports)}
+      <div class="imp-status-host">${importStatusLine(entry, imports)}</div>
       ${hits.slice(0, 2).map(foundRow).join("")}
       ${hits.length > 2 ? `
         <a href="#" class="meta imp-found-more">…and ${hits.length - 2} more found in Downloads — review all</a>
@@ -576,6 +573,17 @@ export async function mountImport(host, id, helpers) {
     + `<div class="import-refresh" role="status"></div>`;
   wireImports(host);
   const refreshNote = host.querySelector(".import-refresh");
+  const statusHost = host.querySelector(".imp-status-host");
+  watchVault(statusHost, () => {
+    statusHost.replaceChildren();
+    region(refreshNote, "import status", async () => {
+      const epoch = vaultEpoch();
+      const fresh = await api("/v1/integrations/imports");
+      if (epoch !== vaultEpoch() || !host.isConnected) return;
+      statusHost.innerHTML = importStatusLine(entry, fresh);
+      refreshNote.replaceChildren();
+    });
+  });
   const update = (now) => {
     const key = importStatusKey(entry);
     const running = (now.running || []).includes(key);
@@ -586,7 +594,7 @@ export async function mountImport(host, id, helpers) {
       btn.textContent = running ? "Importing…" : interp?.pending ? "Interpreting…" : "Run now";
     }
     const line = host.querySelector(".imp-interp");
-    if (line && interp) line.innerHTML = interpLine(interp, now, key);
+    if (line) line.innerHTML = interp ? interpLine(interp, now, key) : "";
     return running || !!interp?.pending;
   };
   host.onclick = async (ev) => {

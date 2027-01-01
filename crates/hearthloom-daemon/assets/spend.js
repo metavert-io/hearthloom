@@ -1,3 +1,4 @@
+import { watchVault, vaultEpoch } from "/assets/configuration.js";
 import { loadError } from "/assets/supervision.js";
 // spend.js — ☰ → Spend: what the thinking costs. Every AI model call
 // Hearthloom makes lands in the usage ledger (llm_usage, v50); this page
@@ -450,6 +451,7 @@ function controls() {
 }
 
 async function load(view) {
+  const epoch = vaultEpoch();
   const body = view.querySelector("#spend-body");
   body.innerHTML = `<div class="loading"><span class="spinner"></span> tallying the ledger…</div>`;
   const params = new URLSearchParams();
@@ -458,7 +460,9 @@ async function load(view) {
   else params.set("from", "2000-01-01"); // "all": the server report starts at the first row anyway
   if (state.node) params.set("node", state.node);
   try {
-    data = await api(`/v1/llm/spend?${params}`);
+    const fresh = await api(`/v1/llm/spend?${params}`);
+    if (epoch !== vaultEpoch() || !view.isConnected) return;
+    data = fresh;
   } catch (err) {
     const locked = String(err.message || "").includes("vault locked");
     if (!locked) { loadError(body, "costs", () => load(view)); return; }
@@ -569,6 +573,7 @@ function wire(view) {
 }
 
 export async function mount(view, helpers) {
+  view.classList.add("configuration");
   api = helpers.api;
   apiPost = helpers.apiPost;
   openTrace = helpers.openTrace;
@@ -578,6 +583,14 @@ export async function mount(view, helpers) {
     <p class="subhead">What the thinking costs: every call Hearthloom makes to an AI model, priced and broken down.</p>
     <div id="spend-controls"></div>
     <div id="spend-body"></div>`;
+  watchVault(view.querySelector("#spend-body"), (status) => {
+    data = null;
+    if (!state.from && view.querySelector("#spend-from")) view.querySelector("#spend-from").value = "";
+    if (!state.to && view.querySelector("#spend-to")) view.querySelector("#spend-to").value = "";
+    view.querySelector("#spend-body").replaceChildren();
+    if (status.locked) view.querySelector("#spend-body").textContent = "Unlock the vault to see spending.";
+    else load(view);
+  });
   // Redraw the chart at the new width (the SVG is laid out in pixels).
   let resizeTimer;
   const onResize = () => {

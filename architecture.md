@@ -1756,9 +1756,10 @@ and `/brain`, with the `friend` scope.
   Integrations lists connected items before its searchable Add a connection
   catalog. Background passes have purpose groups and separate enabled,
   readiness, outcome and next-eligibility fields; no scheduler or schema
-  behavior changes. `configuration.js` shares routing/disclosures; profile,
-  privacy, background work, connections and imports have separate modules.
-  See `docs/ux-settings-integrations.md` for every destination. `supervision.js` shares summary rendering; `dialogs.js` manages focus. Other views: Notes, Memories (the workbench with the Dial
+  behavior changes. `configuration.js` shares routing, disclosures, per-form dirty
+  baselines and vault-region notifications; profile, privacy, background work,
+  connections and imports have separate modules.
+  `supervision.js` shares summary rendering; `dialogs.js` manages focus. Other views: Notes, Memories (the workbench with the Dial
   timeline), Relationships, Day, Search, Tend, Privacy, Integrations,
   Settings, Ask, and a Visualize group (Loom, Orrery, Constellation and
   Galaxy, Atlas, Pulse, Biography, Ribbons). New asset files must be

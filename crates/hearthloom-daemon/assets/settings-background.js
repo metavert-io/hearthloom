@@ -7,6 +7,28 @@ export const PASS_GROUPS = [
   ["Keep sources current", ["gmail_pull", "photos_day_finalize", "health_day_finalize", "trips_finalize", "visits_finalize"]],
   ["Keep connections safe & current", ["friend_activity", "ember_removals"]],
 ];
+export const PASS_COPY = {
+  daily_digest: ["Daily summary", "Summarize your recent activity."],
+  chapters: ["Monthly chapter titles", "Give each month a short title for your timeline."],
+  weekly_review: ["Weekly review", "Summarize the week’s new ideas and connections."],
+  topic_pages: ["Topic summaries", "Draft and revise topic notes for your review on Tend."],
+  semantic_pairs: ["Related memories", "Find memories about similar things."],
+  opportunity_scan: ["Matches for what you need", "Find new memories related to things you have said you need."],
+  relationship_briefs: ["People summaries", "Update short histories of the people closest to you."],
+  lint: ["Record checks", "Find contradictions and gaps that may need your attention."],
+  gmail_pull: ["New Gmail messages", "Check for new mail if a mailbox’s live watch missed it."],
+  photos_day_finalize: ["Photo day summaries", "Turn each day's photo locations into a summary."],
+  health_day_finalize: ["Daily health summaries", "Summarize each day's activity and health readings."],
+  trips_finalize: ["Completed trips", "Bring travel evidence together into trips."],
+  visits_finalize: ["Places visited", "Bring phone, photo and calendar evidence together into visits."],
+  friend_activity: ["Friends' updates", "Check connected friends for updates they share with you."],
+  ember_removals: ["Blocked ember checks", "Switch off embers blocked by the registry, keep their data and tell you."],
+};
+
+export function groupWait(items, data) {
+  const states = items.map((a) => passState(a, data.llm_configured));
+  return states.length && states.every((s) => s === states[0]) && states[0].startsWith("Waiting for") ? states[0] : "";
+}
 const frequency = { cycle: "Every cycle (~6h)", daily: "Daily", weekly: "Weekly", monthly: "Monthly" };
 const when = (ts) => ts ? new Date(ts).toLocaleString() : "Not yet";
 
@@ -20,13 +42,14 @@ export function passState(a, llm) {
   return "Scheduled";
 }
 
-export function passRow(a, data) {
+export function passRow(a, data, sharedWait = "") {
   const canRun = !a.waiting_for && (!a.llm || data.llm_configured);
   const next = !a.enabled ? "Paused" : a.scheduled_here === false ? "Not scheduled on this node"
     : a.waiting_for ? `After ${a.waiting_for} is ready` : a.next_eligible_at && new Date(a.next_eligible_at) > new Date()
       ? `First cycle after ${when(a.next_eligible_at)}` : "Next eligible cycle";
-  return disclosure(a.key, a.label, passState(a, data.llm_configured), `
-    <p>${esc(a.detail)}</p>
+  return disclosure(a.key, PASS_COPY[a.key]?.[0] || a.label, sharedWait ? "" : passState(a, data.llm_configured), `
+    <p>${esc(PASS_COPY[a.key]?.[1] || a.detail)}</p>
+    <p class="meta">${esc(a.label)} · <code>${esc(a.key)}</code></p>
     <label class="config-check"><input type="checkbox" class="auto-enabled" ${a.enabled ? "checked" : ""}>Turned on</label>
     <p class="meta auto-ready">${a.waiting_for ? `Waiting for ${esc(a.waiting_for)}. ` : ""}${canRun ? "Can run manually on this node." : a.waiting_for ? "Not able to run yet." : "Can't run here without an AI provider."}</p>
     <div class="config-form">
@@ -48,13 +71,17 @@ export async function mount(host, { api, apiPost }) {
   host.innerHTML = `<p class="meta">Changes apply at the next cycle, roughly every six hours. Run now is a one-off; it doesn't move the schedule.</p>
     <div class="auto-refresh"></div>${groups.map(([name, keys]) => {
       const items = keys.map((key) => rows.find((a) => a.key === key)).filter(Boolean);
-      return items.length ? `<section class="config-panel"><h2>${name}</h2>${items.map((a) => passRow(a, data)).join("")}</section>` : "";
+      return items.length ? `<section class="config-panel"><h2>${name}</h2><p class="meta auto-group-wait">${esc(groupWait(items, data))}</p>${items.map((a) => passRow(a, data, groupWait(items, data))).join("")}</section>` : "";
     }).join("")}`;
   const update = (fresh) => {
+    for (const panel of host.querySelectorAll(".config-panel")) {
+      const keys = [...panel.querySelectorAll("[data-group]")].map((el) => el.dataset.group);
+      panel.querySelector(".auto-group-wait").textContent = groupWait((fresh.automations || []).filter((a) => keys.includes(a.key)), fresh);
+    }
     for (const a of fresh.automations || []) {
       const row = host.querySelector(`[data-group="${CSS.escape(a.key)}"]`);
       if (!row) continue;
-      row.querySelector(".config-value").textContent = passState(a, fresh.llm_configured);
+      row.querySelector(".config-value").textContent = row.closest(".config-panel").querySelector(".auto-group-wait").textContent ? "" : passState(a, fresh.llm_configured);
       const button = row.querySelector(".auto-run");
       button.disabled = a.running || !!a.waiting_for || (a.llm && !fresh.llm_configured);
       button.textContent = a.running ? "Running…" : "Run now";

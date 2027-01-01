@@ -35,7 +35,7 @@ export const CLASS_LABEL = {
   friends: "Talk to friends' Hearthlooms",
   other: "Anything else",
 };
-const MODE_LABEL = { auto: "do it", ask: "ask me first", never: "never" };
+const MODE_LABEL = { auto: "Do it", ask: "Ask me first", never: "Never" };
 // What an agent may read of your record (its clearance — v74). Said
 // plainly: the vault never reaches any agent, whatever is chosen here.
 export const MEMORY_LEVEL = {
@@ -958,9 +958,9 @@ function envelopeSection(entry) {
   const secrets = new Set(e.secrets || []);
   const all = [...new Set([...(data.run_secrets || []), ...(e.secrets || [])])].sort();
   const enf = v.enforcement || {};
-  const radio = (key) => `<label class="meta" style="display:block">
+  const radio = (key) => `<label class="meta">
     <input type="radio" name="env-net-${esc(entry.agent.id)}" class="env-network" value="${key}" ${e.network === key ? "checked" : ""}>
-    <b>${esc(NETWORK[key][0])}</b> — ${esc(NETWORK[key][1])}</label>`;
+    <span><b>${esc(NETWORK[key][0])}</b> — ${esc(NETWORK[key][1])}</span></label>`;
   return `
     <div class="agent-envelope">
       <div class="meta" style="margin-top:var(--s3)"><b>Where it runs</b>
@@ -977,7 +977,7 @@ function envelopeSection(entry) {
         <label class="meta agent-field">hosts — one per line (like api.example.com or *.example.com)
           <textarea class="env-hosts" rows="3">${esc((e.hosts || []).join("\n"))}</textarea></label></div>
       ${radio("open")}
-      <label class="meta agent-field" style="display:block; margin-top:var(--s1)">it may also write in — one folder per line
+      <label class="meta agent-field" style="margin-top:var(--s1)">It may also write in — one folder per line
         <textarea class="env-writes" rows="2" placeholder="/srv/build">${esc((e.write_paths || []).join("\n"))}</textarea></label>
       <div class="meta" style="margin-top:var(--s1)"><b>secrets its runs get</b> — by name, from this machine's run secrets</div>
       <div class="searchbar" style="flex-wrap:wrap">
@@ -988,16 +988,16 @@ function envelopeSection(entry) {
       <div class="searchbar" style="flex-wrap:wrap; align-items:end">
         <label class="meta agent-field">add a run secret — name <input class="env-secret-name" placeholder="DEPLOY_TOKEN" maxlength="64"></label>
         <label class="meta agent-field">value <input class="env-secret-value" type="password" autocomplete="off"></label>
-        <button class="btn btn-quiet env-secret-add">seal it</button>
-        ${(data.run_secrets || []).length ? `<button class="btn btn-quiet env-secret-forget">forget one…</button>` : ""}
+        <button class="btn btn-quiet env-secret-add">Seal it</button>
+        ${(data.run_secrets || []).length ? `<button class="btn btn-quiet env-secret-forget">Forget one…</button>` : ""}
       </div>
       <label class="meta" style="display:block; margin-top:var(--s1)">
         <input type="checkbox" class="env-sandbox" ${e.sandbox ? "checked" : ""}> Claude Code's sandbox on —
         ${data.sandbox_support?.sandbox ? "it holds commands' writes and network to the envelope"
           : esc(`it can't run on this machine (${data.sandbox_support?.why || "unsupported"}), so it's treated as off`)}</label>
       <div class="searchbar" style="flex-wrap:wrap">
-        <button class="btn btn-quiet env-save">save where it runs</button>
-        ${v.set ? `<button class="btn btn-quiet env-reset">back to the default…</button>` : ""}
+        <button class="btn btn-quiet env-save">Save where it runs</button>
+        ${v.set ? `<button class="btn btn-quiet env-reset">Back to the default…</button>` : ""}
       </div>
       <p class="meta env-note" hidden></p>
     </div>`;
@@ -1258,9 +1258,9 @@ function agentCard(entry) {
       ${charterSection(a.id, entry.charter, a.harness)}
       </div><div data-agent-tab="access">
       ${accessSummary({ ...entry, stopped: data.roster?.agents?.find((r) => r.id === a.id)?.stopped }, data.policy, (data.agents || []).map((e) => e.agent).concat(data.elsewhere || []), data.node?.name)}
-      ${disclosure("record", "Record access & key", entry.clearance?.says || "Nothing chosen", clearanceSection(entry))}
-      ${entry.clearance?.sees ? disclosure("sees", "Other information", entry.clearance.sees.label, seesSection(entry.clearance.sees, a.id, "agent", true, a.name)) : ""}
-      ${disclosure("talk", "Messages & boards", `${entry.clearance?.talk?.length || 0} recipients · ${entry.clearance?.boards?.length || 0} boards`, talkSection(entry))}
+      ${disclosure("record", "Memories & key", entry.clearance?.says || "Nothing chosen", clearanceSection(entry))}
+      ${entry.clearance?.sees ? disclosure("sees", "What else it can see", entry.clearance.sees.label, seesSection(entry.clearance.sees, a.id, "agent", true, a.name)) : ""}
+      ${disclosure("talk", "Messages & boards", `${entry.clearance?.talk?.length ? `${entry.clearance.talk.length} recipients` : "Can’t message anyone"}${entry.clearance?.boards?.length ? ` · ${entry.clearance.boards.length} boards` : ""}`, talkSection(entry))}
       ${entry.envelope ? disclosure("runtime", "Runtime & secrets", `${entry.envelope.envelope?.network || "open"} network · ${entry.envelope.enforcement?.sandbox ? "sandbox enforced" : "sandbox not enforced"}`, envelopeSection(entry)) : ""}
       </div><div data-agent-tab="setup">
       ${!harnessOf(a.harness).local_folder ? `
@@ -1280,7 +1280,7 @@ function agentCard(entry) {
             ${["auto", "ask", "never"].map((m) => `<option value="${m}" ${overrides[cls] === m ? "selected" : ""}>${MODE_LABEL[m]}</option>`).join("")}
           </select></label>`).join("")}</div>
       <div class="tend-actions">
-        <button class="btn agent-override-save">save its rules</button>
+        <button class="btn agent-override-save">Save its rules</button>
       </div>`)}</div><div data-agent-tab="setup"><div class="tend-actions">
         ${data.peer ? `<button class="btn btn-quiet agent-move">move to ${esc(data.peer.name)}…</button>` : ""}
         <button class="btn btn-quiet agent-delete">remove this agent…</button>
@@ -1322,8 +1322,8 @@ function clearanceSection(entry) {
       ${c.says ? `<p class="meta">Now it ${esc(c.says)}${c.set ? "." : " (nothing chosen yet — where every new agent starts)."}</p>` : ""}
       ${c.memory === "none" ? `<details class="meta agent-starts-none"><summary>How to raise it</summary>${esc(STARTS_WITH_NONE)}</details>` : ""}
       <div class="searchbar" style="flex-wrap:wrap">
-        <button class="btn btn-quiet agent-clearance-save">save what it can read</button>
-        <button class="btn btn-quiet agent-mint" ${c.memory === "none" && !(c.sees?.kinds || []).some((k) => !k.by_clearance && k.level !== "off") ? "disabled" : ""}>${entry.has_key ? "replace its key" : "give it its key"}</button>
+        <button class="btn btn-quiet agent-clearance-save">Save what it can read</button>
+        <button class="btn btn-quiet agent-mint" ${c.memory === "none" && !(c.sees?.kinds || []).some((k) => !k.by_clearance && k.level !== "off") ? "disabled" : ""}>${entry.has_key ? "Replace its key" : "Give it its key"}</button>
       </div>`;
 }
 
@@ -1397,7 +1397,7 @@ function talkSection(entry) {
       <div class="searchbar" style="flex-wrap:wrap; align-items:baseline">
         ${box("agent-talk", "owner", "you", talk.has("owner"))}
         ${others.map((a) => box("agent-talk", a.id, a.name, talk.has(a.id))).join("")}
-        <button class="btn btn-quiet agent-talk-save">save whom it may message</button>
+        <button class="btn btn-quiet agent-talk-save">Save whom it may message</button>
       </div>
       <div class="meta" style="margin-top:var(--s2)"><b>Its boards</b> — it sees one only when it's named here and it
         is cleared for the board's compartment.</div>
@@ -1405,7 +1405,7 @@ function talkSection(entry) {
         ${(data.boards || []).map((b) => box("agent-board", b.name, `${b.name} (${b.compartment})`, boards.has(b.name))).join("")
           || `<span class="meta">No boards yet — make one in Notes, or hearthloom board new.</span>`}
         ${[...boards].filter((b) => !known.has(b)).map((b) => box("agent-board", b, `${b} (not on this machine)`, true)).join("")}
-        ${(data.boards || []).length || boards.size ? `<button class="btn btn-quiet agent-boards-save">save its boards</button>` : ""}
+        ${(data.boards || []).length || boards.size ? `<button class="btn btn-quiet agent-boards-save">Save its boards</button>` : ""}
       </div><p class="meta agent-talk-note" hidden></p>`;
 }
 
@@ -1598,7 +1598,31 @@ function wire(body) {
         : path === "/v1/agents/talk" ? "talk" : path === "/v1/agents/clearance"
           ? (payload.clearance?.boards && !payload.clearance?.talk ? "talk" : "record") : null;
       const element = noteEl?.closest("[data-group]") || (group ? body.querySelector(`[data-group="${group}"]`) : null);
-      element?.dispatchEvent(new Event("config-saved"));
+      const selector = path === "/v1/agents/talk" ? ".agent-talk"
+        : path === "/v1/agents/clearance" && element?.dataset.group === "talk" ? ".agent-board"
+        : path === "/v1/agents/envelope" ? ".env-network, .env-hosts, .env-writes, .env-secret, .env-sandbox"
+        : path === "/v1/agents/secrets" ? (payload.value ? ".env-secret-name, .env-secret-value" : ":not(*)") : null;
+      if (path === "/v1/agents/envelope" && result.envelope?.envelope) {
+        const saved = result.envelope.envelope;
+        element.querySelectorAll(".env-network").forEach((el) => { el.checked = el.value === saved.network; });
+        element.querySelector(".env-hosts").value = (saved.hosts || []).join("\n");
+        element.querySelector(".env-writes").value = (saved.write_paths || []).join("\n");
+        element.querySelector(".env-sandbox").checked = !!saved.sandbox;
+        element.querySelectorAll(".env-secret").forEach((el) => { el.checked = (saved.secrets || []).includes(el.value); });
+        element.querySelector(".env-hosts-row").hidden = saved.network !== "allowlist";
+      }
+      if (path === "/v1/agents/secrets" && payload.value) {
+        element.querySelectorAll(".env-secret-name, .env-secret-value").forEach((el) => { el.value = ""; });
+        if (payload.value && ![...element.querySelectorAll(".env-secret")].some((el) => el.value === result.name)) {
+          const label = document.createElement("label");
+          label.className = "meta";
+          const box = document.createElement("input");
+          box.type = "checkbox"; box.className = "env-secret"; box.value = result.name;
+          label.append(box, document.createTextNode(result.name));
+          element.querySelector(".env-secret-name").closest(".searchbar").before(label);
+        }
+      }
+      element?.dispatchEvent(new CustomEvent("config-saved", { detail: { selector } }));
       return result;
     } catch (err) { note(noteEl, `✗ ${err.message}`); return null; }
   };
@@ -1714,7 +1738,6 @@ function wire(body) {
       };
       const res = await post("/v1/agents/clearance", { id, clearance }, card.querySelector(".agent-talk-note"));
       if (res) {
-        card.querySelector('[data-group="talk"]')?.dispatchEvent(new Event("config-saved"));
         await load();
         note(document.querySelector(`[data-agent="${CSS.escape(id)}"] .agent-status`), "saved its boards");
       }
@@ -1773,7 +1796,7 @@ function wire(body) {
     b.onclick = () => {
       data.policy.modes[b.dataset.class] = b.dataset.mode;
       b.parentElement.querySelectorAll(".agent-mode").forEach((x) => x.classList.toggle("on", x === b));
-      b.closest("[data-group]").querySelector(".config-dirty").hidden = false;
+      b.dispatchEvent(new Event("input", { bubbles: true }));
     };
   });
   body.querySelectorAll(".agent-preset").forEach((b) => {
@@ -1789,7 +1812,7 @@ function wire(body) {
       body.querySelectorAll(".agent-mode").forEach((button) => button.classList.toggle("on", data.policy.modes[button.dataset.class] === button.dataset.mode));
       guard.checked = preset.policy.taint_guard;
       guard.dispatchEvent(new Event("input", { bubbles: true }));
-      b.closest("[data-group]").querySelector(".config-dirty").hidden = false;
+      b.dispatchEvent(new Event("input", { bubbles: true }));
       note(rulesNote, `"${preset.name}" loaded — save to use it`);
     };
   });
@@ -1802,7 +1825,7 @@ function wire(body) {
         "buy or change things on its own wherever you've chosen \"do it\". Keep it on unless you're sure.",
       action: "turn it off",
     });
-    if (!ok) taint.checked = true;
+    if (!ok) { taint.checked = true; taint.dispatchEvent(new Event("input", { bubbles: true })); }
   };
   const saveRules = body.querySelector("#agent-rules-save");
   if (saveRules) saveRules.onclick = async () => {
@@ -1813,7 +1836,7 @@ function wire(body) {
       actions_per_task: Number(body.querySelector("#agent-per-task").value) || 60,
     };
     const res = await post("/v1/agents/policy", { id: "global", policy }, rulesNote);
-    if (res) { note(rulesNote, "saved — these rules apply from the next action on"); data.policy = res.stored; body.querySelectorAll("[data-group]").forEach((el) => el.dispatchEvent(new Event("config-saved"))); paint(); }
+    if (res) { data.policy = res.stored; body.querySelectorAll("[data-group]").forEach((el) => el.dispatchEvent(new Event("config-saved"))); paint(); note(body.querySelector("#agent-rules-note"), "Saved — these rules apply from the next action on"); }
   };
   const rename = body.querySelector("#agent-node-rename");
   if (rename) rename.onclick = () => {

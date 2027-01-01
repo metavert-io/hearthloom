@@ -1,3 +1,4 @@
+import { watchVault, vaultEpoch, region } from "/assets/configuration.js";
 import { loadError } from "/assets/supervision.js";
 // channels.js — your own messaging channels (Integrations → Slack): what your agents tell you, sent
 // where you read messages. Three steps, one at a time: make the app, pair it with you, choose what it may
@@ -202,8 +203,20 @@ export async function paintChannels(host, { api, apiPost, confirmDanger }) {
     loadError(host, "Slack", () => paintChannels(host, { api, apiPost, confirmDanger }));
     return;
   }
-  const paint = () => {
+  const paint = (preserve = false) => {
+    const drafts = preserve ? [...host.querySelectorAll(".chan-tokens, .chan-choose")].map((form) => ({
+      id: form.closest("[data-channel]").dataset.channel, form,
+    })) : [];
     host.innerHTML = view.channels.map((e) => channelCard(e, view, kept[e.id] ||= {})).join("");
+    for (const { id, form } of drafts) {
+      const fresh = [...host.querySelectorAll("[data-channel]")].find((c) => c.dataset.channel === id)?.querySelector(form.matches(".chan-tokens") ? ".chan-tokens" : ".chan-choose");
+      if (!fresh) continue;
+      for (const selector of [".chan-comps", ".chan-agents"]) {
+        const target = form.querySelector(selector), updated = fresh.querySelector(selector);
+        if (target && updated) target.innerHTML = updated.innerHTML;
+      }
+      fresh.replaceWith(form);
+    }
     host.querySelectorAll("[data-channel]").forEach(wire);
   };
   const wire = (card) => {
@@ -318,5 +331,21 @@ export async function paintChannels(host, { api, apiPost, confirmDanger }) {
     if (more) more.ontoggle = () => { ui.more = more.open; };
     if (ui.code) watch();
   };
+  watchVault(host, (status) => {
+    if (status.locked) {
+      view.vault_open = false; view.choices = {}; view.agents = [];
+      for (const e of view.channels) if (e.channel) { e.channel.reads = "Unlock to see access"; e.channel.compartments = []; }
+      host.querySelectorAll(".chan-comps, .chan-agents, .chan-more summary .meta").forEach((el) => el.replaceChildren());
+    }
+    const notice = document.createElement("div"); host.prepend(notice);
+    region(notice, "Slack access", async () => {
+      const epoch = vaultEpoch();
+      const fresh = await api("/v1/channels");
+      if (epoch !== vaultEpoch() || !host.isConnected) return;
+      view = fresh;
+      if (status.locked) { notice.textContent = "Unlock the vault to change access."; return; }
+      paint(true);
+    });
+  });
   paint();
 }

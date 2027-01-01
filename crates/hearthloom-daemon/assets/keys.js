@@ -1,3 +1,4 @@
+import { watchVault, vaultEpoch } from "/assets/configuration.js";
 import { loadError } from "/assets/supervision.js";
 // keys.js — ☰ → API Keys. Two kinds of key:
 //  · ordinary — coarse scopes, blanket reach (trusted integrations);
@@ -68,13 +69,18 @@ function keyCard(k) {
 }
 
 async function paintActivity(card) {
+  const epoch = vaultEpoch();
   const host = card.querySelector(".key-activity-host");
   if (host.dataset.open) { host.innerHTML = ""; delete host.dataset.open; return; }
   host.dataset.open = "1";
   host.innerHTML = `<p class="meta"><span class="spinner"></span> reading what it wrote…</p>`;
   const id = card.dataset.key;
   let res;
-  try { res = await api(`/v1/keys/${id}/activity`); } catch { loadError(host, "key activity", () => { delete host.dataset.open; return paintActivity(card); }); return; }
+  try {
+    if ((await api("/v1/vault")).locked) { host.textContent = "Unlock the vault to see key activity."; return; }
+    res = await api(`/v1/keys/${id}/activity`);
+  } catch { loadError(host, "key activity", () => { delete host.dataset.open; return paintActivity(card); }); return; }
+  if (epoch !== vaultEpoch() || !host.isConnected) return;
   const items = res.items || [];
   host.innerHTML = items.length ? `<table class="spend-table" style="margin-top:var(--s2)"><tbody>${items.map((i) => `
       <tr><td style="text-align:left">${esc(i.ts.slice(0, 16).replace("T", " "))}</td>
@@ -108,6 +114,7 @@ function keyListHtml(keys) {
 }
 
 export async function mount(view, helpers) {
+  view.classList.add("configuration");
   api = helpers.api; apiPost = helpers.apiPost;
   const paint = async () => {
     const [keyData, pending] = await Promise.all([
@@ -266,4 +273,7 @@ export async function mount(view, helpers) {
     wireCards();
   };
   await paint();
+  watchVault(view.querySelector("#key-list"), () => {
+    view.querySelectorAll(".key-activity-host").forEach((host) => { host.replaceChildren(); delete host.dataset.open; });
+  });
 }

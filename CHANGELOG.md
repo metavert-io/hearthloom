@@ -9,6 +9,11 @@ pin release tags, never a branch.
 ## Unreleased
 
 ### Changed
+- Settings now shows concise live state values and finds everyday words such as backup and money. Connection setup has one primary action; background passes use plain names and shared waiting states.
+- Configuration fields and mobile layouts share the app styles. Long setup guidance sits behind named disclosures.
+- Independent agent saves preserve other drafts; leaving unsaved access or global rules asks first. Rule confirmations and dirty indicators now follow the saved values.
+- Vault relocks clear private regions on legacy and new routes while keeping one-time credentials, pairing codes and unrelated form inputs. Stale reads cannot restore private data.
+- Setup completion, fresh-profile identities, non-adapter import progress, ember load errors, phone-setting retries and reserved route names now handle their edge cases.
 - Settings is a searchable directory with focused pages. Background work is grouped by purpose, with running, paused, failed and waiting states separate from its enabled setting.
 - Integrations opens with connected services and items needing attention. Add a connection holds the searchable catalog and all sixteen import sources. Slack, AI providers, phones, calendars, embers and connected apps keep their own editors.
 - Agents’ Access & rules and the rules for all agents open with effective access summaries and closed groups. Unsaved fields survive opening and closing groups.

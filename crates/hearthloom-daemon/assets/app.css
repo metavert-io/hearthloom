@@ -365,7 +365,7 @@ a.card { display: block; text-decoration: none; }
 /* explicit display beats the UA's [hidden] rule — every toggled flex
    element needs this companion (the Tend-badge gotcha, CLAUDE.md) */
 .searchbar[hidden] { display: none; }
-.searchbar input {
+.searchbar input, .configuration input:not([type=checkbox]):not([type=radio]), .configuration textarea {
   flex: 1;
   background: var(--bg-card);
   border: 1px solid var(--line);
@@ -375,7 +375,7 @@ a.card { display: block; text-decoration: none; }
   font: 400 var(--step-1)/1.3 var(--font-body);
 }
 .searchbar input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
-.searchbar select {
+.searchbar select, .configuration select {
   background: var(--bg-card);
   border: 1px solid var(--line);
   color: var(--ink);
@@ -2551,7 +2551,7 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .chan [hidden] { display: none; }
 
 /* Configuration shares the Agents panels; the inventories lead into focused editors. */
-.configuration { --ink-faint: var(--ink-mute); max-width: 1000px; margin-inline: auto; }
+.configuration { --ink-faint: var(--ink-mute); margin-inline: auto; }
 .configuration .pagehead, .agents-view .pagehead { font-size: 32px; margin-bottom: 16px; }
 .configuration :is(.card, .config-panel, input, select, textarea, fieldset),
 .agents-view :is(.config-group, .config-fields) { min-width: 0; max-width: 100%; box-sizing: border-box; }
@@ -2567,7 +2567,7 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .configuration [hidden], .agents-view [hidden] { display: none !important; }
 .config-panel { margin: 16px 0; padding: 12px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--bg-raise); }
 .config-panel > h2 { font-size: 16px; margin: 0 0 4px; color: var(--ink-mute); }
-.config-panel > h2::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--accent); margin-right: 8px; }
+.config-panel > h2::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ink-mute); margin-right: 8px; }
 .config-rows, .connection-rows { list-style: none; margin: 0; padding: 0; }
 .config-rows li + li, .connection-rows li + li { border-top: 1px solid var(--line); }
 .config-rows a { display: flex; gap: 12px; align-items: center; min-height: 44px; padding-block: 4px; color: var(--ink); text-decoration: none; }
@@ -2597,9 +2597,8 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .connection-rows small { font-size: 14px; color: var(--ink-mute); }
 .connection-rows .needs-attention h2::before { content: "! "; color: var(--accent); }
 .configuration :is(svg, img) { max-width: 100%; height: auto; }
-.configuration :focus-visible, .config-group :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.configuration :focus-visible:not(h1), .config-group :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 680px) {
-  .configuration { padding-inline: 16px; }
   .configuration .pagehead, .agents-view .pagehead { font-size: 28px; }
   .configuration .card { padding: 16px; }
   .configuration .searchbar > :is(input, select, label), .configuration .config-form > label { flex-basis: 100% !important; width: 100%; }
@@ -2636,3 +2635,34 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 
 .configuration .task-row > h2 { font-size: 18px; margin: 0; }
 .configuration #settings-subject > :is(h1, .eyebrow) { display: none; }
+
+.configuration .pagehead:focus { outline: none; }
+.configuration .btn { text-decoration: none; text-align: center; }
+.configuration > .pagehead { margin-top: 0; }
+.config-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
+.config-heading .pagehead { margin: 0; }
+.config-heading .connection-add { flex-shrink: 0; }
+.config-rows .needs-attention { color: var(--accent); }
+.config-rows small { text-align: right; max-width: 48%; }
+.agents-view .config-fields .agent-mrow { display: flex; flex-direction: column; align-items: stretch; gap: 8px; }
+.agents-view .config-fields .agent-mrow select { width: 100%; }
+.agents-view .config-fields .agent-field { display: flex; flex-direction: column; align-items: stretch; }
+.agents-view .config-fields label:has(input.env-network) { display: grid; grid-template-columns: 20px 1fr; align-items: start; gap: 8px; padding-block: 8px; }
+.agents-view .env-network { margin: 4px 0 0; }
+.configuration #llm-scope, .configuration #mon-tabs { flex-wrap: wrap; gap: 8px; }
+.configuration #llm-scope > span { display: none; }
+.configuration .loom-chip { min-height: 44px; white-space: normal; }
+.configuration #peering-nodes select { flex: 1 1 220px; width: 100%; min-width: 0; }
+@media (max-width: 600px) {
+  .config-heading { flex-wrap: wrap; }
+  .config-rows a { gap: 8px; }
+  .config-rows small { font-size: 14px; }
+}
+
+.configuration .connection-add { display: inline-flex; align-items: center; justify-content: center; background: var(--accent); color: var(--bg); border-color: var(--accent); }
+.configuration .connection-rows .btn { display: inline-flex; align-items: center; justify-content: center; }
+.configuration .connection-add[hidden], .configuration .connection-rows .btn[hidden] { display: none; }
+
+@media (max-width: 700px) {
+  .view.configuration { width: calc(100% - 32px); padding-top: 16px; }
+}

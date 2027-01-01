@@ -776,16 +776,16 @@ editor. Integrations keeps its menu position; its default is connected
 items, attention first, eight per page. `#/integrations/add` is the
 catalog; `imports/<source>` opens one of all sixteen imports. Connected
 apps live at `#/integrations/apps`; `#/agents/connections` redirects there.
-Legacy root links and former card anchors remain accepted. See
-`docs/ux-settings-integrations.md` for the full control and link inventory.
-`configuration.js` shares route parsing, focus, directory and disclosure
-helpers. `settings-profile.js`, `settings-privacy.js`,
+Legacy root links and former card anchors remain accepted. `configuration.js`
+shares route parsing, focus, directory, disclosure and vault-region helpers. `settings-profile.js`, `settings-privacy.js`,
 `settings-background.js`, `integrations-index.js`, `integration-imports.js`
 and `agent-access.js` split the views without a build step. Access groups
 retain their input nodes and mark unsaved changes. Never replace those
-nodes just because a group closes or a different group saves. A vault
-relock refreshes these configuration routes before private data remains
-visible. Automation display fields use existing consolidation state:
+nodes just because a group closes or another save form succeeds. Leaving
+unsaved agent access or global rules asks through the existing dialog. A vault
+relock synchronously clears gated regions, including legacy Spend and Monitoring,
+without replacing issued credentials, pairing codes or unrelated input fields.
+In-flight reads from before a lock change must not repaint private data. Automation display fields use existing consolidation state:
 `last_failed_at` stores only time, not possibly private error text;
 `next_eligible_at` is a threshold, not a promised start time. Manual runs
 still never move the scheduled run anchor.

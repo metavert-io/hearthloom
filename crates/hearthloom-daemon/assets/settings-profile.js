@@ -1,8 +1,7 @@
-import { escape as esc, region } from "/assets/configuration.js";
+import { escape as esc, watchVault, region } from "/assets/configuration.js";
 
 export async function mount(view, { api, apiPost }) {
   view.innerHTML = `    <div class="card">
-      <h2 class="section-title">Profile & identities</h2>
       <div id="set-profile-card"><div class="loading">…</div></div>
       <div id="set-id-current" class="meta" style="margin:var(--s2) 0"></div>
       <p class="meta">Your name and emails are how commits, invites, mail and messages
@@ -29,7 +28,10 @@ export async function mount(view, { api, apiPost }) {
     // (the identities table holds every entity's handles, not just yours)
     const card = await api("/v1/network/mycard");
     if (!card.name) { el.textContent = "save your name above, then claim an email below."; return; }
-    const dossier = await api(`/v1/entity/${encodeURIComponent(card.name)}`);
+    const dossier = await api(`/v1/entity/${encodeURIComponent(card.name)}`).catch((err) => {
+      if (err.status === 404) return null;
+      throw err;
+    });
     const attrs = (dossier?.attributes || []).filter(([k]) => k === "email" || k === "handle" || k === "phone");
     el.innerHTML = attrs.length
       ? `claimed as ${esc(card.name)}: ` + attrs.map(([k, v]) =>
@@ -47,6 +49,10 @@ export async function mount(view, { api, apiPost }) {
       };
     });
   };
+  watchVault(view.querySelector("#set-id-current"), () => {
+    view.querySelector("#set-id-current").replaceChildren();
+    region(view.querySelector("#set-id-current"), "identities", paintIdentities);
+  });
   await region(view.querySelector("#set-id-current"), "identities", paintIdentities);
   view.querySelector("#set-id-claim").onclick = async () => {
     const note = view.querySelector("#set-id-note");

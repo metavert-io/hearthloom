@@ -1,3 +1,4 @@
+import { watchVault, vaultEpoch, region } from "/assets/configuration.js";
 import { loadError } from "/assets/supervision.js";
 // network.js — the Network page (☰ → Network): connections to other
 // brains and what this record shares with each. Two directions on one
@@ -218,6 +219,26 @@ function triLabel(v, inherited) {
   return `inherit (${inherited ? "on" : "off"})`;
 }
 
+function sharesMarkup(shares) {
+  return shares.length ? `<div class="meta" style="margin-top:var(--s1)">pinned to them:
+        ${shares.map((s) => `<span class="task-tag plain-tag" title="shared ${esc(s.shared_at.slice(0, 10))}${s.collaborate ? " · collaborative" : ""}">
+          ${KIND_ICON[s.kind] || ""} ${esc(s.kind)} ${esc(s.item_id.slice(0, 12))}…
+          <button class="linkish gr-unshare" data-kind="${esc(s.kind)}" data-item="${esc(s.item_id)}" title="un-share">×</button></span>`).join(" ")}</div>` : "";
+}
+
+function wireShares(host) {
+  host.querySelectorAll(".gr-unshare").forEach((btn) => {
+    btn.onclick = async () => {
+      const friend = btn.closest(".card").dataset.grant;
+      await apiPost("/v1/sharing", {
+        actor: ACTOR, action: "unshare",
+        kind: btn.dataset.kind, item_id: btn.dataset.item, friend,
+      }).catch(() => {});
+      paintGrants(host);
+    };
+  });
+}
+
 async function paintGrants(host) {
   const [data, tpl, allShares] = await Promise.all([
     api("/v1/grants").catch(() => null),
@@ -243,10 +264,7 @@ async function paintGrants(host) {
           : `<button class="btn btn-quiet gr-edit">sharing…</button>
              <button class="btn btn-quiet gr-revoke">revoke…</button>`}
       </div>
-      ${shares.length ? `<div class="meta" style="margin-top:var(--s1)">pinned to them:
-        ${shares.map((s) => `<span class="task-tag plain-tag" title="shared ${esc(s.shared_at.slice(0, 10))}${s.collaborate ? " · collaborative" : ""}">
-          ${KIND_ICON[s.kind] || ""} ${esc(s.kind)} ${esc(s.item_id.slice(0, 12))}…
-          <button class="linkish gr-unshare" data-kind="${esc(s.kind)}" data-item="${esc(s.item_id)}" title="un-share">×</button></span>`).join(" ")}</div>` : ""}
+      <div class="gr-shares">${sharesMarkup(shares)}</div>
       <div class="gr-matrix" hidden></div>
     </div>`;
   }).join("");
@@ -264,8 +282,21 @@ async function paintGrants(host) {
         <button class="btn" id="gr-invite">share &amp; mint their key</button>
       </div>
       <div id="gr-fresh" hidden></div>
-      <p class="meta" id="gr-note" hidden></p>
+      <p class="meta" id="gr-note" hidden></p><div class="gr-refresh"></div>
     </div>`;
+  watchVault(host, () => {
+    host.querySelectorAll(".gr-shares").forEach((el) => el.replaceChildren());
+    const epoch = vaultEpoch();
+    region(host.querySelector(".gr-refresh"), "shared items", async () => {
+      const fresh = await api("/v1/sharing");
+      if (epoch !== vaultEpoch()) return;
+      host.querySelectorAll("[data-grant]").forEach((card) => {
+        card.querySelector(".gr-shares").innerHTML = sharesMarkup((fresh.shares || []).filter((s) => s.friend === card.dataset.grant));
+      });
+      wireShares(host);
+      host.querySelector(".gr-refresh").replaceChildren();
+    });
+  });
   const note = host.querySelector("#gr-note");
   host.querySelector("#gr-invite").onclick = async () => {
     const friend = host.querySelector("#gr-friend").value.trim();
@@ -291,16 +322,7 @@ async function paintGrants(host) {
     fresh.querySelector("#gr-secret").addEventListener("click", (e) => e.currentTarget.select());
     fresh.querySelector("#gr-copy").onclick = () => navigator.clipboard?.writeText(res.secret);
   };
-  host.querySelectorAll(".gr-unshare").forEach((btn) => {
-    btn.onclick = async () => {
-      const friend = btn.closest(".card").dataset.grant;
-      await apiPost("/v1/sharing", {
-        actor: ACTOR, action: "unshare",
-        kind: btn.dataset.kind, item_id: btn.dataset.item, friend,
-      }).catch(() => {});
-      paintGrants(host);
-    };
-  });
+  wireShares(host);
   host.querySelectorAll(".gr-edit").forEach((btn) => {
     btn.onclick = () => {
       const card = btn.closest(".card");
@@ -602,8 +624,14 @@ function paintGroupPanel(panel, group, connections, act, repaint) {
 }
 
 async function paintAccesses(host) {
+  const epoch = vaultEpoch();
+  watchVault(host, () => { host.replaceChildren(); paintAccesses(host); });
+  const vault = await api("/v1/vault").catch(() => null);
+  if (!vault) { loadError(host, "vault status", () => paintAccesses(host)); return; }
+  if (vault.locked) { host.textContent = "Unlock the vault to see the access ledger."; return; }
   const data = await api("/v1/network/accesses").catch(() => null);
   if (!data) { loadError(host, "access ledger", () => paintAccesses(host)); return; }
+  if (epoch !== vaultEpoch()) return;
   const rows = (data.accesses || []).slice(0, 20).map((a) => `
     <div class="meta" style="padding:2px 0">${esc(a.ts.slice(0, 16).replace("T", " "))} —
       <b>${esc(a.payload?.friend || "?")}</b> ${esc(a.payload?.op || a.payload?.surface || "")}
@@ -613,6 +641,7 @@ async function paintAccesses(host) {
 }
 
 export async function mount(view, helpers) {
+  view.classList.add("configuration");
   ({ api, apiPost, confirmDanger } = helpers);
   view.innerHTML = `
     <span class="eyebrow">network</span>

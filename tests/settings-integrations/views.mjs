@@ -9,11 +9,11 @@ const read = (name) => fs.readFileSync(path.join(assets, name), "utf8");
 const source = (name) => read(name).replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
 const evaluate = (file, names, deps = {}) => new Function(...Object.keys(deps), `${source(file)}\nreturn {${names}};`)(...Object.values(deps));
 const supervision = evaluate("supervision.js", "loadError,zoneHead,decisions,ownerChecks,preview,decisionLine");
-const config = evaluate("configuration.js", "escape,configurationRoute,heading,directoryRows,wireDirty,disclosure,region,wireSearch", supervision);
+const config = evaluate("configuration.js", "escape,configurationRoute,heading,directoryRows,updateDirectoryState,wireDirty,disclosure,region,wireSearch,watchVault,vaultEpoch,configurationVaultChanged,unsavedConfiguration,leaveConfiguration", supervision);
 const imports = evaluate("integration-imports.js", "IMPORTS,importId,importStatusKey,importCard", {esc: config.escape});
 const index = evaluate("integrations-index.js", "connectionCatalog,connectedRows,overviewHTML,mountIndex", {...config,...imports,esc:config.escape});
-const settings = evaluate("settings.js", "SETTINGS,settingsDirectory,mount", {...config,...index});
-const passes = evaluate("settings-background.js", "PASS_GROUPS,passState,passRow", {...config,esc:config.escape});
+const passes = evaluate("settings-background.js", "PASS_COPY,PASS_GROUPS,passState,passRow", {...config,esc:config.escape});
+const settings = evaluate("settings.js", "SETTINGS,settingsDirectory,mount", {...config,...index,...passes});
 const access = evaluate("agent-access.js", "effectiveRules,actionSummary,accessSummary,retainGroups,restoreGroups", {esc: config.escape});
 
 const old = {
@@ -92,6 +92,10 @@ function visible(html) {
 const directory = visible(`<h1>Settings</h1><label>Find a setting<input type="search"></label>${settings.settingsDirectory()}`);
 assert.ok(directory.words <= 200);
 assert.ok(directory.controls - 1 <= 15);
+const states = {privacy:"Vault locked",ai:"Not set up",background:"8 waiting for an AI provider · 1 failed",devices:"1 peer · Last sync 1/1/2027",costs:"$12.34 this month",system:"Update available",connections:"8 connections · 2 need attention"};
+const populatedDirectory = visible(`<h1>Settings</h1><label>Find a setting<input type="search"></label>${settings.settingsDirectory(settings.SETTINGS.map(([id,name,group])=>({name,group,href:`#/settings/${id}`,state:states[id]})))}`);
+assert.ok(populatedDirectory.words<=200);assert.equal(populatedDirectory.controls,directory.controls);
+
 const demo = {
   ai:{active:true,active_provider:"anthropic"}, embeddings:{active:true},
   gmail:{mailboxes:[{address:"demo@example.test",watch:{state:"watching",last_check:"2026-12-30T12:00:00Z"}}]},
@@ -112,14 +116,14 @@ assert.match(index.overviewHTML([...connected,...connected]), /More connections/
 assert.ok(!index.connectedRows({calendar:{client:true,client_source:"shared"}}).length, "an unused shared client is not a connection");
 assert.equal(index.connectedRows({calendar:{client:true,client_source:"own"}})[0].attention,true);
 assert.equal(index.connectedRows({imports:{interpreting:{openai:{pending:3}},llm_blocked:true}})[0].attention,true);
-assert.equal(index.connectedRows({imports:{interpreting:{openai:{pending:3}},llm_delegated:true}})[0].host,"Other node (interpretation)");
+assert.equal(index.connectedRows({imports:{interpreting:{openai:{pending:3}},llm_delegated:true}})[0].host,"Your always-on node");
 assert.equal(index.connectedRows({apps:{connections:[{name:"Test",last_used_at:"now"}]}})[0].success,null,"activity isn't a successful operation");
 const errors = [], list = {innerHTML:""};
 const indexHost = {isConnected:true,innerHTML:"",querySelector:(s)=>s === ".connected-list" ? list : {appendChild:(el)=>errors.push(el)}};
 const indexWithDOM = evaluate("integrations-index.js", "mountIndex", {...config,...imports,esc:config.escape,
   document:{createElement:()=>({isConnected:true,innerHTML:"",querySelector:()=>({})})}});
 await indexWithDOM.mountIndex(indexHost,{api:async(path)=>{if(path === "/v1/keys") throw Error("offline");return {};}});
-assert.match(list.innerHTML,/could not be checked/);
+assert.match(list.innerHTML,/Set up AI/);
 assert.doesNotMatch(list.innerHTML,/No connections yet/);
 assert.equal(errors.filter((e)=>e.innerHTML.includes("Couldn't load")).length,1);
 
@@ -147,7 +151,7 @@ assert.equal((agent.rules().match(/data-group=/g)||[]).length,3);
 
 // Input nodes survive disclosure toggles and a different group's save; no storage is involved.
 class Group extends EventTarget {
-  constructor(key) {super();this.dataset={group:key};this.open=false;this.field={type:"text",value:"saved"};this.dirty={hidden:true};}
+  constructor(key) {super();this.dataset={group:key};this.open=false;this.field={type:"text",value:"saved",classList:{contains:()=>false}};this.dirty={hidden:true};}
   querySelectorAll(selector){return selector.includes("input")?[this.field]:[];}
   querySelector(){return this.dirty;}
 }
@@ -156,7 +160,7 @@ config.wireDirty(host);
 g.field.value="unsaved";g.dispatchEvent(new Event("input"));assert.equal(g.dirty.hidden,false);
 g.open=true;g.dispatchEvent(new Event("toggle"));g.open=false;g.dispatchEvent(new Event("toggle"));assert.equal(g.field.value,"unsaved");assert.equal(g.dirty.hidden,false);
 const kept=access.retainGroups(host);assert.equal(kept[0].node,g);
-let restored;const fresh={dataset:{group:"record"},replaceWith:(node)=>{restored=node;}};
+let restored;const fresh={dataset:{group:"record"},querySelector:()=>null,replaceWith:(node)=>{restored=node;}};
 access.restoreGroups({querySelectorAll:()=>[fresh]},kept);assert.equal(restored,g);assert.equal(restored.field.value,"unsaved");
 config.wireDirty(host);g.field.value="saved";g.dispatchEvent(new Event("input"));assert.equal(g.dirty.hidden,true,"rewiring doesn't replace a draft's baseline");
 g.field.value="new saved";g.dispatchEvent(new Event("config-saved"));assert.equal(g.dirty.hidden,true);
@@ -165,7 +169,7 @@ await config.region(errorHost,"connections",async()=>{throw Error("offline");});
 for(const name of ["configuration","settings-profile","settings-background","settings-privacy","integrations-index","integration-imports","agent-access"]) assert.ok(fs.readFileSync(path.join(root,"crates/hearthloom-daemon/src/dashboard.rs"),"utf8").includes(`"${name}.js"`));
 assert.match(read("app.css"),/\.configuration \[hidden\].*display: none !important/);
 assert.match(read("integration-imports.js"),/containDialog\(dialog/);
-console.log(`Settings: ${directory.words} words; ${directory.controls-1} controls + search.`);
+console.log(`Settings: ${populatedDirectory.words} words with state (${directory.words} before checks); ${directory.controls-1} controls + search.`);
 console.log(`Integrations (8 connected fixtures): ${overview.words} words; ${overview.controls} controls.`);
 console.log(`Access & rules: ${accessCounts.words} words; ${accessCounts.controls} controls.`);
 console.log("Routes, all settings/imports/passes, truthful states, escaping, locked apps, drafts and retry contracts passed.");

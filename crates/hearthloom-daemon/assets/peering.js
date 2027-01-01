@@ -112,7 +112,8 @@ function statusPanel(s) {
 function pairPanel() {
   return `
     <div class="card">
-      <h2 class="section-title">how to peer this machine with a cloud instance</h2>
+      <h2 class="section-title">Pair another machine</h2>
+      <details><summary>How to pair another machine</summary>
       <ol class="meta" style="line-height:1.9; padding-left:1.2em">
         <li><b>Stand up the counterpart.</b> On your own server:
           <code>./scripts/bootstrap.sh --remote</code> (binds publicly; put TLS in front).
@@ -122,7 +123,7 @@ function pairPanel() {
           ☰ → API Keys → name it after this machine, scope <b>peer</b>, mint. Copy the
           <code>hl_…</code> secret — it's shown once.</li>
         <li><b>Pair below.</b> The peer is probed before anything is saved.</li>
-      </ol>
+      </ol></details>
       <div class="searchbar" style="flex-wrap:wrap">
         <input id="peer-name" placeholder="name it — e.g. cloud" style="flex:0.5">
         <input id="peer-url" placeholder="https://your-node.example.com" style="flex:1.2">
@@ -175,7 +176,7 @@ async function paint(host) {
   // a node that's RECEIVING (or outward-paired) must not re-pitch the
   // how-to-pair/mint-keys instructions — that reads as "set up again"
   host.innerHTML = inbound + (s.paired
-    ? statusPanel(s)
+    ? statusPanel(s) + `<details><summary>How to pair another machine</summary><p>Open the new machine’s Devices & sync page and pair it with this node using a peer key from <a href="#/settings/keys">API keys</a>. A peer keeps a full copy of your record, including private material protected by its vault and sign-in.</p></details>`
     : inbound
       ? `<p class="meta">This node is the receiving end of a pairing — the machine above
           initiates every sync. To pair a DIFFERENT machine outward from here, un-peer
@@ -330,6 +331,7 @@ async function paintNodes(el) {
 }
 
 export async function mount(view, helpers) {
+  view.classList.add("configuration");
   ({ api, apiPost, confirmDanger } = helpers);
   view.innerHTML = `
     <span class="eyebrow">peering</span>
@@ -337,10 +339,10 @@ export async function mount(view, helpers) {
     <p class="subhead">An always-on counterpart — your own server or a cloud node — that keeps
       a copy of this record and gathers while this machine sleeps.</p>
     <div id="peering-host"><div class="loading">…</div></div>
-    <h2 class="section-title" style="margin-top:var(--s5)">all your nodes
+    <h2 class="section-title" style="margin-top:var(--s5)">Your machines
       <span class="meta" style="font-weight:400">— every machine running Hearthloom for you, as of its last sync</span></h2>
     <div id="peering-nodes" class="card"><div class="loading">…</div></div>
-    <h2 class="section-title" style="margin-top:var(--s5)">node health
+    <h2 class="section-title" style="margin-top:var(--s5)">Node health
       <a class="meta desk-panel-link" href="#/monitor">full monitoring →</a></h2>
     <div id="peering-health" class="card"><div class="loading">…</div></div>`;
   const host = view.querySelector("#peering-host");

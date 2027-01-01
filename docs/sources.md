@@ -205,7 +205,7 @@ location index (GPS lines parsed at consolidation).
   holds every contributor's commits, and a publication address can name
   anyone's newsletter. Reading outside text closes Ask's way to your
   friends and makes agents ask before they act. Say which ones are yours
-  ("this source is mine"): Settings → *sources that are yours*, the
+  ("this source is mine"): Settings → Privacy & access → *Trusted source ownership*, the
   **This is mine** button on a repository's card or an opened commit or
   post, or `hearthloom mine add git <remote address>` /
   `hearthloom mine add substack <publication address>` (the vault must be

@@ -20,7 +20,7 @@ export function configurationRoute(hash = location.hash) {
     "int-hearthfs": "hearthfs", "int-agents": "access", "int-imports": "imports",
     "int-plugins": "embers", plugins: "embers", "int-vehicles": "vehicles", agents: "apps",
   };
-  return { page, part: aliases[part] || part, search: params.get("q") || "" };
+  return { page, part: Object.hasOwn(aliases, part) ? aliases[part] : part, search: params.get("q") || "" };
 }
 
 export function heading(title, parent = "settings", trail = "") {
@@ -39,7 +39,18 @@ export async function region(host, name, draw) {
 }
 
 export const directoryRows = (rows) => `<ul class="config-rows">${rows.map((r) =>
-  `<li><a href="${escape(r.href)}"><span>${escape(r.name)}</span>${r.state ? `<small>${escape(r.state)}</small>` : ""}<span aria-hidden="true">›</span></a></li>`).join("")}</ul>`;
+  `<li><a href="${escape(r.href)}"><span>${escape(r.name)}</span>${r.state ? `<small class="${r.attention ? "needs-attention" : ""}">${escape(r.state)}</small>` : ""}<span aria-hidden="true">›</span></a></li>`).join("")}</ul>`;
+
+export function updateDirectoryState(host, row) {
+  for (const link of host.querySelectorAll(".config-rows a")) {
+    if (link.getAttribute("href") !== row.href) continue;
+    let state = link.querySelector("small");
+    if (!row.state) { state?.remove(); continue; }
+    if (!state) { state = document.createElement("small"); link.insertBefore(state, link.lastElementChild); }
+    state.className = row.attention ? "needs-attention" : "";
+    state.textContent = row.state;
+  }
+}
 
 export function wireSearch(view, rows, paint, initial = "") {
   const field = view.querySelector("input[type=search]");
@@ -47,11 +58,19 @@ export function wireSearch(view, rows, paint, initial = "") {
   const update = () => {
     const words = field.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
     const matches = rows.filter((r) => words.every((w) => `${r.name} ${r.words || ""}`.toLowerCase().includes(w)));
-    results.innerHTML = words.length && !matches.length ? "<p>No matches. Try another name or word.</p>" : paint(words.length ? matches : null);
+    results.innerHTML = words.length && !matches.length ? `<p>No matches. <a href="${rows[0]?.href.startsWith("#/settings") ? "#/settings" : "#/integrations/add"}">Open the directory</a></p>` : paint(words.length ? matches : null);
+    if (words.length && !matches.length) {
+      const link = results.querySelector?.("a");
+      if (link) link.onclick = (event) => {
+        if (location.hash !== link.getAttribute("href")) return;
+        event.preventDefault(); field.value = ""; update(); field.focus();
+      };
+    }
   };
   field.value = initial;
   field.addEventListener("input", update);
   update();
+  return update;
 }
 
 export function disclosure(key, title, value, content) {
@@ -66,13 +85,42 @@ export function wireDirty(host) {
   host.querySelectorAll("[data-group]").forEach((group) => {
     if (dirtyGroups.has(group)) return;
     dirtyGroups.add(group);
-    const fields = () => [...group.querySelectorAll("input, select, textarea")].map((el) =>
-      el.type === "checkbox" || el.type === "radio" ? el.checked : el.value)
-      .concat([...group.querySelectorAll(".agent-mode.on")].map((el) => `${el.dataset.class}:${el.dataset.mode}`));
-    let saved = JSON.stringify(fields());
-    const update = () => { group.querySelector(".config-dirty").hidden = saved === JSON.stringify(fields()); };
+    const fields = () => [...group.querySelectorAll("input, select, textarea, .agent-mode")];
+    const value = (el) => el.classList.contains("agent-mode") ? el.classList.contains("on")
+      : el.type === "checkbox" || el.type === "radio" ? el.checked : el.value;
+    const saved = new Map(fields().map((el) => [el, value(el)]));
+    const update = () => {
+      const current = fields();
+      for (const el of current) if (!saved.has(el)) saved.set(el, value(el));
+      group.querySelector(".config-dirty").hidden = current.every((el) => saved.get(el) === value(el));
+    };
     group.addEventListener("input", update);
     group.addEventListener("change", update);
-    group.addEventListener("config-saved", () => { saved = JSON.stringify(fields()); update(); });
+    group.addEventListener("config-saved", (event) => {
+      for (const el of fields()) if (!event.detail?.selector || el.matches(event.detail.selector)) saved.set(el, value(el));
+      update();
+    });
   });
+}
+
+export function unsavedConfiguration(host) {
+  return !!host.querySelector(".config-dirty:not([hidden])");
+}
+
+export async function leaveConfiguration(host, confirmDanger) {
+  if (!unsavedConfiguration(host)) return true;
+  return !!await confirmDanger({ title: "Leave unsaved changes?",
+    body: "Your changes to access and rules have not been saved. Leaving discards them.", action: "Discard changes" });
+}
+
+let vaultRevision = 0;
+const vaultViews = new Map();
+export const vaultEpoch = () => vaultRevision;
+export function watchVault(host, change) { vaultViews.set(host, change); }
+export function configurationVaultChanged(status) {
+  vaultRevision++;
+  for (const [host, change] of vaultViews) {
+    if (!host.isConnected) vaultViews.delete(host);
+    else change(status);
+  }
 }

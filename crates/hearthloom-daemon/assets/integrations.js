@@ -2,7 +2,7 @@ import { loadError } from "/assets/supervision.js";
 // Focused connection editors; the welcome flow reuses the exported painters.
 
 import { paintChannels } from "/assets/channels.js";
-import { configurationRoute, heading, focusHeading, region } from "/assets/configuration.js";
+import { watchVault, vaultEpoch, configurationRoute, heading, focusHeading, region } from "/assets/configuration.js";
 import { mountIndex, connectionCatalog } from "/assets/integrations-index.js";
 import { mountImport } from "/assets/integration-imports.js";
 
@@ -18,6 +18,8 @@ const ACTOR = "human:dashboard";
    contract this card makes visible. ————— */
 
 async function paintAgentAccess(host) {
+  const epoch = vaultEpoch();
+  watchVault(host, () => { host.replaceChildren(); region(host, "API access & activity", () => paintAgentAccess(host)); });
   const vault = await api("/v1/vault");
   if (vault.locked) { host.innerHTML = `<p>Unlock the vault to see API access and activity.</p><a href="#/settings/keys">Manage API keys</a>`; return; }
   const [keys, accesses, quarantine] = await Promise.all([
@@ -26,6 +28,7 @@ async function paintAgentAccess(host) {
     api("/v1/quarantine").catch(() => null),
   ]);
   if (!keys || !accesses || !quarantine) { loadError(host, "API access & activity", () => paintAgentAccess(host)); return; }
+  if (epoch !== vaultEpoch() || !host.isConnected) return;
   const active = (keys.keys || []).filter((k) => !k.revoked_at);
   const fmt = (ts) => ts ? esc(String(ts).slice(0, 16).replace("T", " ")) : "never";
   const keyRows = active.slice(0, 6).map((k) => `
@@ -376,10 +379,10 @@ function watchLine(w) {
 }
 
 // The app-password steps, for the first mailbox and each one added.
-function appPasswordSteps(open) {
+function appPasswordSteps() {
   return `
-        <details class="meta" style="margin:var(--s2) 0" ${open ? "open" : ""}>
-          <summary>you'll need a Google <b>app password</b> (not your account password)</summary>
+        <details class="meta" style="margin:var(--s2) 0">
+          <summary>How to get a Google app password</summary>
           <ol style="margin:var(--s2) 0 0 1.2em;padding:0">
             <li>Turn on <b>2-Step Verification</b> for the account if it isn't already
               (myaccount.google.com → Security). A Google Workspace address works the same
@@ -445,13 +448,9 @@ export async function paintGmail(host) {
         </div>`;
   host.innerHTML = `
     <div class="card">
-      <div class="task-row" style="align-items:baseline"><h2>Google Mail (live)</h2> ${dot}</div>
-      <p class="meta">Keeps your mail current past the last Takeout: new messages arrive within
-        seconds into a live archive (searchable at need), and mail you wrote, personal mail,
-        and starred mail become memories — deduped against the Takeout, so connecting after an
-        import never doubles anything. Connect several mailboxes if you like (a personal Gmail
-        and a Google Workspace address alike), on one of your nodes, ideally one that's
-        always on.</p>
+      <div class="task-row" style="align-items:baseline"><h2>Live mail</h2> ${dot}</div>
+      <p class="meta">New mail arrives within seconds; sent, personal and starred mail becomes memories. Existing Takeout imports are not duplicated.</p>
+      <details><summary>Choosing mailboxes and a machine</summary><p>You can connect several Gmail or Google Workspace mailboxes. Connect them on one node, ideally the one that stays on.</p></details>
       ${boxes.map((mb) => mailboxBlock(mb, several)).join("")}
       ${boxes.length ? `
         <div class="searchbar" style="flex-wrap:wrap; align-items:center">
@@ -560,9 +559,9 @@ export async function paintCalendar(host) {
     : `<span class="statchip" style="color:var(--ink-mute)">◌ not connected</span>`;
   host.innerHTML = `
     <div class="card">
-      <div class="task-row" style="align-items:baseline"><h2>Google Calendar (free/busy)</h2> ${dot}</div>
+      <div class="task-row" style="align-items:baseline"><h2>Calendar availability</h2> ${dot}</div>
       <p class="meta">Lets reply drafts that settle a time offer times you're actually free. It sees
-        only when you're busy and which calendars you have — never what your events are.
+        only your busy times and calendar names, never event details.
         ${elsewhere ? `<b>Connect it on ${esc(elsewhere)}</b>, where your drafts are written.` : ""}</p>
       ${s.connected ? `
         <p class="meta">working hours: ${esc((s.days || []).join(", "))} · ${esc(s.hours)}
@@ -574,8 +573,8 @@ export async function paintCalendar(host) {
         <div class="searchbar"><button class="btn btn-quiet" id="cal-disconnect">disconnect</button>
           <button class="btn btn-quiet" id="cal-reset">forget the client</button></div>`
       : !s.client ? `
-        <details class="meta" style="margin:var(--s2) 0" open>
-          <summary>you'll need your own Google Cloud client (once, about ten minutes)</summary>
+        <details class="meta" style="margin:var(--s2) 0">
+          <summary>How to create a Google Calendar client</summary>
           <ol style="margin:var(--s2) 0 0 1.2em;padding:0">
             <li>At <a href="https://console.cloud.google.com" target="_blank" rel="noopener">console.cloud.google.com</a>,
               create a project and enable the <b>Google Calendar API</b>.</li>
@@ -603,9 +602,7 @@ export async function paintCalendar(host) {
         </div>
         ${s.sign_in_error ? `<p class="meta">last sign-in: ${esc(s.sign_in_error)}</p>` : ""}
         <div id="cal-finish" hidden>
-          <p class="meta">If the browser you signed in with is on this machine, this finishes by itself.
-            Elsewhere, the tab lands on a page that doesn't load (127.0.0.1:…) — that's expected.
-            Copy that page's whole address and paste it here:</p>
+          <p class="meta">If sign-in ends on a page that cannot load (127.0.0.1:…), copy its whole address here. Sign-in on this machine finishes automatically.</p>
           <div class="searchbar">
             <input id="cal-landing" placeholder="http://127.0.0.1:43279/hearthloom-calendar?…" style="flex:1" autocomplete="off">
             <button class="btn" id="cal-done">finish</button>
@@ -675,6 +672,7 @@ export async function paintCalendar(host) {
       free.innerHTML = `free this week (${esc(r.time_zone)}):<br>` +
         ((r.lines || []).map((l) => esc(l)).join("<br>") || "nothing of 30 minutes or more");
     }).catch(() => loadError(free, "calendar availability", readFree));
+    watchVault(free, () => { free.replaceChildren(); readFree(); });
     readFree();
   }
 }
@@ -689,19 +687,9 @@ export function paintPair(host, { visitRule = false } = {}) {
         a QR the Hearthloom app can scan. Revocable any time under API Keys.</p>
       <div class="searchbar"><button class="btn" id="pair-mint">show pairing code</button></div>
       <div id="pair-out" hidden style="margin-top:var(--s2)"></div>
-      ${visitRule ? `
-      <div id="pair-rule" style="margin-top:var(--s3)">
-        <label style="display:flex; gap:var(--s2); align-items:baseline">
-          <input type="checkbox" id="pair-calendar-alone">
-          <span><b>Count a calendar event on its own as a visit</b>
-            <span class="meta">— off, a visit needs your phone or a photo to confirm you
-            were there; on, any event with an address becomes a visit, including
-            invites other people send.</span></span>
-        </label>
-        <p class="meta" id="pair-rule-note" hidden></p>
-      </div>` : ""}
+      ${visitRule ? `<div id="pair-rule" style="margin-top:var(--s3)"></div>` : ""}
     </div>`;
-  if (visitRule) paintVisitRule(host).catch(() => loadError(host.querySelector("#pair-rule"), "calendar visit setting", () => paintPair(host, { visitRule: true })));
+  if (visitRule) region(host.querySelector("#pair-rule"), "calendar visit setting", () => paintVisitRule(host));
   host.querySelector("#pair-mint").addEventListener("click", async () => {
     const out = host.querySelector("#pair-out");
     out.hidden = false;
@@ -743,7 +731,16 @@ export function paintPair(host, { visitRule = false } = {}) {
 async function paintVisitRule(host) {
   const settings = await api("/v1/settings/automations");
   const row = (settings?.automations || []).find((a) => a.key === "visits_finalize");
-  if (typeof row?.calendar_alone !== "boolean") return;
+  const region = host.querySelector("#pair-rule");
+  if (!region?.isConnected) return;
+  if (typeof row?.calendar_alone !== "boolean") {
+    region.innerHTML = "<p>This node does not support the calendar visit setting yet.</p>";
+    return;
+  }
+  region.innerHTML = `<label class="config-check"><input type="checkbox" id="pair-calendar-alone">
+    Count a calendar event on its own as a visit</label>
+    <p class="meta">Off, a visit needs your phone or a photo to confirm you were there. On, any event with an address becomes a visit, including invites other people send.</p>
+    <p class="meta" id="pair-rule-note" hidden></p>`;
   const box = host.querySelector("#pair-calendar-alone");
   const note = host.querySelector("#pair-rule-note");
   box.checked = row.calendar_alone;
@@ -931,8 +928,8 @@ async function paintPlugins(host) {
               e.sync === "mirror" ? " The memories it records sync here either way; its own stored data reaches only nodes where it's installed." : ""}</p>
           </div>`).join("");
     })()}
+    <div id="ember-peer-error"></div><div id="ember-catalog-error"></div>
     <details class="ember-catalog"><summary>Add an ember</summary>
-    <div id="ember-catalog-error"></div>
     ${available.length || reg ? `<h2 class="section-title" style="margin-top:var(--s3);font-size:0.95em">available from the hearth</h2>
       <div class="searchbar"><input id="plg-search" placeholder="search for more\u2026" style="flex:1"></div>
       <div id="plg-gallery">${available.map(availCard).join("") ||
@@ -954,7 +951,8 @@ async function paintPlugins(host) {
     </details>
     <div id="plg-review" hidden></div>
     <p class="meta" id="plg-msg"></p>`;
-  if (!reg || !peer) loadError(host.querySelector("#ember-catalog-error"), !reg ? "ember catalog" : "embers on the other node", () => paintPlugins(host));
+  if (!reg) loadError(host.querySelector("#ember-catalog-error"), "ember catalog", () => paintPlugins(host));
+  if (!peer) loadError(host.querySelector("#ember-peer-error"), "embers on the other node", () => paintPlugins(host));
 
   const msg = host.querySelector("#plg-msg");
   const review = host.querySelector("#plg-review");
@@ -1219,9 +1217,12 @@ export async function mount(view, helpers) {
   initHelpers(helpers);
   const { part = "", search = "" } = configurationRoute() || {};
   const entry = connectionCatalog().find((r) => r.href === `#/integrations/${part}`);
-  const title = entry?.name || ({ add: "Add a connection", imports: "Import a source", access: "API access & activity" }[part]) || "Integrations";
+  const titles = { add: "Add a connection", imports: "Import a source", access: "API access & activity" };
+  const title = entry?.name || (Object.hasOwn(titles, part) ? titles[part] : "") || (!part || /^connected\/\d+$/.test(part) ? "Integrations" : "Connection not found");
   view.classList.add("configuration");
-  view.innerHTML = (part ? heading(title, "integrations") : `<h1 class="pagehead" tabindex="-1">Integrations</h1>`)
+  const overview = !part || /^connected\/\d+$/.test(part);
+  view.innerHTML = (overview ? `<div class="config-heading"><h1 class="pagehead" tabindex="-1">Integrations</h1>
+    <a class="btn connection-add" href="#/integrations/add">Add a connection</a></div>` : heading(title, "integrations"))
     + `<div id="integration-subject"></div>`;
   focusHeading(view);
   const host = view.querySelector("#integration-subject");
@@ -1231,9 +1232,9 @@ export async function mount(view, helpers) {
     apps: async (el) => (await import("/assets/connections.js")).mount(el, helpers),
   };
   await region(host, title.toLowerCase(), async () => {
-    if (painters[part]) return painters[part](host);
+    if (Object.hasOwn(painters, part)) return painters[part](host);
     if (part.startsWith("imports/")) return mountImport(host, part.slice(8), helpers);
     if (!part || part === "add" || part === "imports" || /^connected\/\d+$/.test(part)) return mountIndex(host, helpers, part, search);
-    host.innerHTML = `<p>Connection not found. <a href="#/integrations/add">Find a connection</a></p>`;
+    host.innerHTML = `<p><a href="#/integrations/add">Find a connection</a></p>`;
   });
 }

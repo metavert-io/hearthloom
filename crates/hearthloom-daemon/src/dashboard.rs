@@ -833,6 +833,12 @@ mod tests {
         node_script("tests/desk-agents/views.mjs");
     }
 
+    #[test]
+    fn test_configuration_routes_drafts_and_vault_regions() {
+        node_script("tests/settings-integrations/views.mjs");
+        node_script("tests/settings-integrations/regressions.mjs");
+    }
+
     /// Run a script under tests/ in Node; it fails the test by exiting
     /// non-zero.
     fn node_script(script: &str) {
