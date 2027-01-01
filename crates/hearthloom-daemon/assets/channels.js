@@ -170,7 +170,7 @@ export function channelCard(entry, view, ui = {}) {
         + `<div class="chan-acts" ${refused ? "hidden" : ""}>${c.status === "paused" ? `<button class="btn" data-do="resume">Resume</button>`
           : `<button class="btn" data-do="test">Send a test</button><button class="btn btn-quiet" data-do="pause">Pause</button>`}</div>`
         + (first ? step(3, "Choose what it may show", choose)
-          : `<details class="chan-more" ${ui.more ? "open" : ""}><summary>What it shows, and when <span class="meta">${esc(c.reads)}</span></summary>${choose}</details>`)
+          : `<details class="chan-more" ${ui.more ? "open" : ""}><summary>What it shows, where and when <span class="meta">${esc(c.reads)}</span></summary>${choose}</details>`)
         + askSection(entry, view, ui)
         + about + end;
     }

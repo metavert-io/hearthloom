@@ -2519,7 +2519,7 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .agent-places p { margin: 0 0 var(--s2); line-height: 1.5; }
 .agent-places label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); color: var(--ink); }
 .agent-places select { min-height: 44px; max-width: 100%; font-size: 16px; }
-.agent-places .linkish { min-height: 44px; padding: 0 8px; color: var(--accent); }
+.agent-places .linkish { min-height: 44px; margin: -11px 0; padding: 0 8px; color: var(--accent); }
 .place-acts { display: flex; flex-wrap: wrap; gap: var(--s2); margin: 0 0 var(--s2); }
 .place-acts .btn { min-height: 44px; }
 .place-said:empty { display: none; }

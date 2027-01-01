@@ -148,8 +148,8 @@ write there, in a thread or not.
    **Messages** → **Choose one**. Pick the channel and save.
 
 That page then says whether the agent answers there, and if not, why. The Slack
-card has the same choice for every agent, under **Give an agent its own
-channel**.
+card has the same choice for every agent: **What it shows, where and when** →
+**Give an agent its own channel**.
 
 - **It answers as itself.** It knows what it is for, what you told it, and its
   own jobs and messages. Of everything else it reads only what both the channel
