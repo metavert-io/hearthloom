@@ -6,6 +6,29 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## 0.5.109 — 2026-12-31
+
+### Added
+- **Your agents' messages in your own Slack.** Integrations → Slack, in three
+  steps: make the app from a filled-in link, pair it with a code, choose what
+  it may show. One thread for each job, to your direct messages or a private
+  channel with only you in it. What it may not show arrives as one line and a
+  link; nothing from your vault is sent. Quiet hours, pause, and a place for
+  each agent. Agents → Messages says of each whether it was sent, is waiting,
+  or wasn't and why. It only sends: answering from Slack comes later. In the
+  shell: `hearthloom channels`. See `docs/messaging.md`. Schema v89:
+  `channels`, `channel_outbox`.
+- **Connect again** when Slack no longer takes the tokens, on the Slack card or
+  with `hearthloom channels connect slack`. New tokens of the same app keep the
+  pairing, places and settings; those of another app or workspace say so, and
+  are paired anew.
+
+### Fixed
+- When a run has ended and its report isn't here yet, agents, connected apps
+  and Ask no longer see its messages, nor do you with the vault locked: only
+  the report says whether they belong in your vault. With the vault open you
+  always see them; if the report never comes, the message says so.
+
 ## 0.5.108 — 2026-12-31
 
 ### Added

@@ -10,6 +10,7 @@ const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
 const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
 const sees = new Function(`${source("sees.js")}\nreturn {anySees, changedSees, endsItsKey, seesSection, seesSwitches, setSees, wireSees};`)();
 const told = new Function(`${source("messages.js")}\nreturn {commsSection, logRow, logSection, newestLine, wireComms, wireLog};`)();
+const channels = new Function(`${source("channels.js")}\nreturn {channelCard, chosenIn, zoneOf};`)();
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
 const context = { ...summaries, seesSection: sees.seesSection, wireSees() {},
@@ -276,6 +277,7 @@ assert.doesNotMatch(connections.connectionsSection({connections: [{...app, sees:
   assert.match(longRow, /Show all/);
   assert.match(longRow, /#\/search\/ep_1/);
   assert.doesNotMatch(longRow, /Whole message/);
+  assert.match(told.logRow({...line, only_open: "Not <here>"}), /class="meta">Not &lt;here&gt;</);
   assert.match(told.logRow({...line, moment: "note", message: "am_1"}), /data-message="am_1">Whole message/);
   const asks = {...line, moment: "needs_you", label: "Needs you", waiting: true};
   assert.match(told.logRow(asks), /href="#\/agents\/decisions">Decide/);
@@ -356,5 +358,65 @@ saved = await saveCard({reach: "none", dials: [dial("notes", "on", "off")], by: 
 assert.deepEqual([saved.asked.length, saved.sent.length], [1, 0], "the last switch, turned off: asked too");
 saved = await saveCard({reach: "all", dials: [dial("notes", "off")], c: all});
 assert.deepEqual([saved.sent.length, saved.said], [0, "Nothing changed."]);
+
+// ————— messaging channels: one step at a time, and no token ever on the page —————
+{
+  const entry = (channel) => ({ id: "chat", name: "Chat", channel,
+    tokens: [{ id: "bot", label: "Bot token", starts: "b-", whence: "Under Install" }],
+    setup: { link: "https://chat.example/new?a=1&b=2", link_label: "Create the app", steps: ["Press <Create>"], warning: "Leave it off.", pair: "Send it.", place: "Make one." } });
+  const view = { vault_open: true, agents: [{ id: "ag_1", name: "Scout & co" }], choices: { areas: ["work"], sources: [], projects: [] } };
+  const paired = { status: "paired", mine: true, memory: "none", compartments: [], reads: "nothing", senders: "all", quiet: null, places: {},
+    host: { id: "n", name: "Den" }, workspace: "Hearth", place: { id: "D1", name: "direct messages", dm: true }, waiting: 0, failed_today: 0,
+    last_sent: null, gives_up_after_hours: 24 };
+  const card = (channel, ui, v = view) => channels.channelCard(entry(channel), v, ui);
+  assert.equal(count(card(null)), 1, "not connected is one button");
+  const one = card(null, { open: true });
+  assert.match(one, /1\. Make your own Chat app/);
+  assert.match(one, /Press &lt;Create&gt;/);
+  assert.match(one, /type="password"/);
+  assert.match(one, /rel="noopener noreferrer"/);
+  assert.doesNotMatch(card(null, { open: true }, { ...view, vault_open: false }), /<input/);
+  const waiting = { ...paired, status: "connected", pairing: { state: "listening" } };
+  assert.match(card(waiting, { code: { code: "ABCD-EFGH", how: "Send it.", expires_at: "2026-05-01T08:12:00Z" } }), /2\. Pair it with you[^]*ABCD-EFGH/);
+  assert.doesNotMatch(card(waiting), /chan-code/);
+  assert.match(card({ ...waiting, pairing: { state: "failed", why: "<b>" } }), /didn&#39;t work: &lt;b&gt;/);
+  const three = card(paired);
+  assert.match(three, /3\. Choose what it may show/);
+  assert.match(three, /Scout &amp; co/);
+  assert.match(three, /Nothing from your vault is ever sent/);
+  assert.doesNotMatch(card({ ...paired, last_sent: "2026-05-01T08:12:00Z" }), /3\. /);
+  assert.match(card({ ...paired, problem: { why: "1 other person is in #x" } }), /Not sending: 1 other person/);
+  const partly = card({ ...paired, problem: { why: "1 other person is in #x", only: "#x <i>" } });
+  assert.match(partly, /Partly on<[^]*To your direct messages[^]*Not sending to #x &lt;i&gt;: 1 other person/, "one place, the rest going on");
+  assert.match(card({ ...paired, status: "paused" }), /data-do="resume"/);
+  // refused tokens: one way on, which opens the token step
+  const refused = { ...paired, problem: { why: "Chat refuses them", tokens: true } };
+  assert.match(card(refused), /Not sending: Chat refuses them[^]*data-do="again">Connect again</);
+  assert.match(card(refused), /class="chan-acts" hidden/);
+  assert.doesNotMatch(card(refused), /type="password"/);
+  assert.match(card(refused, { again: true }), /type="password"[^]*pairing, places and settings stay/);
+  assert.doesNotMatch(card(refused, { again: true }, { ...view, vault_open: false }), /type="password"/);
+  assert.match(card({ ...refused, status: "connected" }), /data-do="again"/, "before pairing too");
+  assert.doesNotMatch(card({ ...paired, problem: { why: "Chat is away" } }), /data-do="again"/);
+  // quiet hours keep the zone they were saved in, and say it; only changed hours are in this browser's
+  const quiet = card({ ...paired, quiet: { from: "22:00", to: "07:00", tz: "Europe/Paris" } });
+  assert.match(quiet, /data-from="22:00" data-to="07:00" data-tz="Europe\/Paris"[^]*Europe\/Paris time/);
+  const hoursForm = (dataset, from, to) => {
+    const parts = { ".conn-reach:checked": { value: "none" }, ".chan-place": { value: "dm" }, ".chan-who": { value: "all" },
+      ".chan-quiet": { checked: true }, ".chan-hours": { dataset }, ".chan-from": { value: from }, ".chan-to": { value: to } };
+    return { querySelector: (s) => parts[s], querySelectorAll: () => [] };
+  };
+  const stored = { from: "22:00", to: "07:00", tz: "Europe/Paris" };
+  const zoneSaved = (...form) => channels.chosenIn(hoursForm(...form), "America/New_York").quiet.tz;
+  assert.equal(zoneSaved(stored, "22:00", "07:00"), "Europe/Paris", "nothing changed: the zone stays");
+  assert.equal(zoneSaved(stored, "23:00", "07:00"), "America/New_York");
+  assert.equal(zoneSaved({}, "22:00", "07:00"), "America/New_York");
+  const away = card({ ...paired, mine: false });
+  assert.match(away, /Den sends to Hearth\. Change it there/);
+  assert.doesNotMatch(away, /<input|data-do="(test|unpair)"/);
+  const line = (delivery) => told.logRow({ id: "al_1", at: "", moment: "note", label: "Note", agent: { id: "a", name: "A" }, delivery });
+  assert.doesNotMatch(line([{ channel: "hearthloom", state: "kept" }]), /log-went/);
+  assert.match(line([{ channel: "chat", state: "failed", label: "Not sent to Chat", why: "<too long>" }]), /is-failed">Not sent to Chat: &lt;too long&gt;/);
+}
 console.log("Connection cards passed.");
 process.exit(0); // the Desk keeps looking while an agent has a task

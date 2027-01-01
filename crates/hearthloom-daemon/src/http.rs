@@ -209,6 +209,10 @@ pub fn router(state: AppState) -> Router {
             get(sync_agent_log_get).post(sync_agent_log_post),
         )
         .route(
+            "/v1/sync/channels",
+            get(sync_channels_get).post(sync_channels_post),
+        )
+        .route(
             "/v1/sync/locations",
             get(sync_locations_get).post(sync_locations_post),
         )
@@ -555,6 +559,8 @@ pub fn router(state: AppState) -> Router {
         // what agents told the owner, and how each is asked to communicate
         // (v88, agents/agent_log.rs): owner-only
         .route("/v1/agents/log", get(agents_log_list))
+        // messaging channels (v89, channels/): owner-only
+        .merge(crate::channels::routes::router())
         .route(
             "/v1/agents/comms",
             get(agents_comms_view).post(agents_comms_set),
@@ -1002,6 +1008,8 @@ const KEY_ROUTES: &[(&str, &str, &[&str])] = &[
     // v88: what agents told the owner
     ("GET", "/v1/sync/agent_log", &["peer"]),
     ("POST", "/v1/sync/agent_log", &["peer"]),
+    ("GET", "/v1/sync/channels", &["peer"]),
+    ("POST", "/v1/sync/channels", &["peer"]),
     ("GET", "/v1/sync/locations", &["peer"]),
     ("POST", "/v1/sync/locations", &["peer"]),
     ("GET", "/v1/sync/contacts", &["peer"]),
@@ -4313,6 +4321,7 @@ pub(crate) mod key_ceiling_tests {
             "/v1/agents/sees/preview",
             "/v1/agents/log",
             "/v1/agents/comms",
+            "/v1/channels",
             "/v1/boards",
             "/v1/sources/virtual/x/search",
             "/v1/something-added-later",
@@ -10312,6 +10321,28 @@ async fn sync_agent_log_post(
     Ok(Json(json!({"applied": applied})))
 }
 
+async fn sync_channels_get(
+    State(state): State<AppState>,
+    Query(params): Query<TelemetrySinceParams>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_scope(&auth, "peer")?;
+    Ok(Json(state.store.channels_since(&params.since, 500)?))
+}
+
+async fn sync_channels_post(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Json(batch): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    require_scope(&auth, "peer")?;
+    let applied = state.store.channels_apply(&batch)?;
+    if applied > 0 {
+        crate::bus::touch(&state, "operational.changed");
+    }
+    Ok(Json(json!({"applied": applied})))
+}
+
 /// v51 unified-location peer legs (telemetry pattern) — the phone posts
 /// observations to the tenant, the Mac photo scan lands on the laptop;
 /// visit clustering on either node needs the union.
@@ -15414,7 +15445,7 @@ pub(crate) fn clearance_json(state: &AppState, agent_id: &str) -> Value {
 
 /// What a clearance can name: the life areas, the sources the record
 /// holds (printable names only), and the declared Projects.
-fn compartment_choices(state: &AppState) -> Value {
+pub(crate) fn compartment_choices(state: &AppState) -> Value {
     let sources: Vec<String> = state
         .store
         .source_shares(true)

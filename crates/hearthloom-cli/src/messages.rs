@@ -91,6 +91,21 @@ fn lines(m: &Value) -> String {
             ));
         }
     }
+    if !s(m, "only_open").is_empty() {
+        out.push_str(&format!("\n    [{}]", s(m, "only_open")));
+    }
+    // that it is kept here goes without saying
+    for went in m["delivery"].as_array().into_iter().flatten() {
+        if !s(went, "label").is_empty() {
+            let why = s(went, "why");
+            let why = if why.is_empty() {
+                String::new()
+            } else {
+                format!(": {why}")
+            };
+            out.push_str(&format!("\n    [{}{why}]", s(went, "label")));
+        }
+    }
     out
 }
 
@@ -202,10 +217,13 @@ mod tests {
     #[test]
     fn test_a_message_reads_as_a_line_and_its_text() {
         let m = json!({"at": "2026-05-01T08:12:00Z", "agent": {"name": "Scout"},
-            "label": "Finished", "about": "count the boats", "text": "Twelve.\n\nTwo moored."});
+            "label": "Finished", "about": "count the boats", "text": "Twelve.\n\nTwo moored.",
+            "delivery": [{"channel": "hearthloom", "state": "kept"},
+                {"channel": "chat", "state": "failed", "label": "Not sent to Chat", "why": "too long"}]});
         assert_eq!(
             lines(&m),
-            "2026-05-01 08:12  Scout  Finished: count the boats\n    Twelve.\n    Two moored."
+            "2026-05-01 08:12  Scout  Finished: count the boats\n    Twelve.\n    Two moored.\n    \
+             [Not sent to Chat: too long]"
         );
     }
     /// What it says to type is a command there is.

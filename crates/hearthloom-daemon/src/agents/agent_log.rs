@@ -12,6 +12,7 @@
 //! in, and capped. Only the server says who it is.
 //!
 //! NOTHING HERE SENDS ANYTHING: a line is kept, and shown to the owner.
+//! `channels/` sends the lines on to the owner's own channel, if they have one.
 
 use anyhow::{anyhow, bail, Result};
 use hearthloom_core::store::{
@@ -46,6 +47,10 @@ pub enum Viewer<'a> {
     /// An agent, a connection, a restricted Ask — for its own lines too: a
     /// run's report can be kept from the agent that wrote it.
     Reader(&'a KeyAccess),
+    /// A messaging channel of the owner's (`channels/`), by what they cleared
+    /// it for: a reader that is also told of a line whose words it may not
+    /// have, unless the line is put away.
+    Channel(&'a KeyAccess),
 }
 
 /// What of a line may be read. The line itself, its moment and its agent,
@@ -59,12 +64,16 @@ pub struct Shown {
 }
 
 /// WHAT OF EACH LINE THIS VIEWER MAY READ NOW, one answer per line. None: not
-/// even that there is one.
+/// even that there is one. So it is for everyone but the owner with the vault
+/// open while a run has ended and its report isn't here: it can turn out to be
+/// the vault's (`LogStanding::settled`). If it never comes, that stays so, and
+/// the open vault's page says why (`views`).
 pub fn shown(state: &AppState, viewer: Viewer, rows: &[AgentLogRow]) -> Result<Vec<Option<Shown>>> {
     let reader = match viewer {
         Viewer::Owner => None,
-        Viewer::Reader(access) => Some(LineReader::new(state, access)?),
+        Viewer::Reader(access) | Viewer::Channel(access) => Some(LineReader::new(state, access)?),
     };
+    let told = matches!(viewer, Viewer::Channel(_));
     let open = reader.is_none() && !state.store.vault_status().0;
     let standing = state.store.agent_log_standing(rows)?;
     rows.iter()
@@ -73,6 +82,7 @@ pub fn shown(state: &AppState, viewer: Viewer, rows: &[AgentLogRow]) -> Result<V
             let (about, text) = match &reader {
                 None if open || stands.owner => (true, true),
                 Some(reader) if stands.others => reader.may_read(row, &stands.labels)?,
+                Some(_) if told && stands.owner => (false, false),
                 _ => return Ok(None),
             };
             Ok(Some(Shown {
@@ -183,8 +193,28 @@ pub fn page(
     Ok(page)
 }
 
+/// Said beside a line only the open vault shows for want of its report.
+const NO_REPORT_YET: &str =
+    "The report of this run isn't here. Until it is, this message shows only while your vault is open.";
+
+/// Lines as the owner reads them, each with what became of it in their
+/// messaging channels.
+fn views(state: &AppState, rows: &[AgentLogRow]) -> Result<Vec<Value>> {
+    let mut went = crate::channels::deliveries(state, rows)?;
+    let standing = state.store.agent_log_standing(rows)?;
+    Ok(rows
+        .iter()
+        .zip(standing)
+        .map(|(row, stands)| {
+            let mut view = view(state, row, went.remove(&row.id).unwrap_or_default());
+            view["only_open"] = json!((!stands.settled).then_some(NO_REPORT_YET));
+            view
+        })
+        .collect())
+}
+
 /// A line as the owner reads it: characters they couldn't see are marked.
-pub fn view(state: &AppState, row: &AgentLogRow) -> Value {
+fn view(state: &AppState, row: &AgentLogRow, went: Vec<Value>) -> Value {
     // cut short: where the whole of it is. Only a run's end is its report's
     // words; a message sent to the owner is whole in the inbox
     let cut = row.text.ends_with('…');
@@ -216,6 +246,9 @@ pub fn view(state: &AppState, row: &AgentLogRow) -> Value {
         };
         status.unwrap_or(false)
     });
+    // being kept here is the line's own; the rest is read as it is now
+    let mut delivery = row.delivery.as_array().cloned().unwrap_or_default();
+    delivery.extend(went);
     json!({
         "id": row.id, "at": row.at, "waiting": waiting,
         "agent": {"id": row.agent, "name": unseen::reveal(&row.agent_name)},
@@ -226,7 +259,7 @@ pub fn view(state: &AppState, row: &AgentLogRow) -> Value {
         "hidden": unseen::count(&row.text),
         "report": whole.map(|r| r.episode_id),
         "message": message,
-        "delivery": row.delivery,
+        "delivery": delivery,
     })
 }
 
@@ -255,7 +288,7 @@ fn first_of<'a>(text: &'a str, about: &'a str) -> &'a str {
 pub fn list(state: &AppState, which: &LogFilter, limit: usize, offset: usize) -> Result<Value> {
     let page = page(state, which, limit, offset, LOOK_BACK)?;
     Ok(json!({
-        "messages": page.rows.iter().map(|r| view(state, r)).collect::<Vec<_>>(),
+        "messages": views(state, &page.rows)?,
         "next_offset": page.more.then_some(offset + limit),
         "stopped": page.stopped,
         "moments": LOG_MOMENTS.iter().map(|m| json!({"id": m, "label": moment_label(m)}))
@@ -285,7 +318,8 @@ pub fn tell(state: &AppState, agent: &AgentRow, text: &str, todo: &str) -> Resul
     }
     let (tainted, _, carried) = coordination::writer_taint(state, &agent.id);
     // it changes what Hearthloom holds, so a policy of never refuses it;
-    // nothing else is asked, since it starts nothing and goes nowhere
+    // nothing else is asked: it starts nothing, and only the owner's own
+    // choice sends it further, to the owner
     let write = coordination::BOARD_WRITE_CLASS;
     if let ("refused", why) =
         coordination::decide_write(state, agent, write, tainted.as_deref(), "live")

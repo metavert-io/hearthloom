@@ -1372,101 +1372,7 @@ async fn sync_inner(state: &AppState) -> Result<Value> {
     // targets; visit clustering, contact apply, and the audit surfaces
     // on the OTHER node need them too. Feature-detect degrade: 404 on
     // an older peer skips the leg, never fails the exchange.
-    {
-        let legs: [(&str, &str, &str); 8] = [
-            ("locations", "peer_locations", "location observations"),
-            ("contacts", "peer_contacts", "contact cards"),
-            ("device_state", "peer_device_state", "device states"),
-            // v60 movement layer: travel spans (telemetry) + per-car
-            // settings and Tend answers (LWW) — both nodes reconcile trips
-            ("movements", "peer_movements", "movements"),
-            ("vehicles", "peer_vehicles", "vehicle settings"),
-            // v64: what embers' mail watches matched, to wherever they run
-            ("mail_matches", "peer_mail_matches", "mail matches"),
-            // v79: messages between agents and the owner (LWW, relay stamp)
-            ("messages", "peer_messages", "agent messages"),
-            // v88: what agents told the owner (LWW, relay stamp)
-            (
-                "agent_log",
-                "peer_agent_log",
-                "agents' messages to the owner",
-            ),
-        ];
-        for (path, wm, _label) in legs {
-            let since = state
-                .store
-                .consolidation_state(&format!("{wm}_push_ts"))?
-                .unwrap_or_default();
-            let batch = match path {
-                "locations" => state.store.observations_since(&since, 2000),
-                "contacts" => state.store.contacts_since(&since, 1000),
-                "movements" => state.store.movements_since(&since, 2000),
-                "vehicles" => state.store.vehicles_since(&since, 500),
-                "mail_matches" => state.store.mail_matches_since(&since, 500),
-                "messages" => state.store.messages_since(&since, 500),
-                "agent_log" => state.store.agent_log_since(&since, 500),
-                _ => state.store.device_states_since(&since, 2000),
-            };
-            if let Ok(batch) = batch {
-                let next = batch
-                    .get("next")
-                    .and_then(|n| n.as_str())
-                    .unwrap_or(&since)
-                    .to_string();
-                if let Ok(res) = client
-                    .post(format!("{url}/v1/sync/{path}"))
-                    .bearer_auth(&key)
-                    .json(&batch)
-                    .send()
-                    .await
-                {
-                    if res.status().is_success() && next > since {
-                        state
-                            .store
-                            .set_consolidation_state(&format!("{wm}_push_ts"), &next)?;
-                    }
-                }
-            }
-            let since_pull = state
-                .store
-                .consolidation_state(&format!("{wm}_pull_ts"))?
-                .unwrap_or_default();
-            if let Ok(res) = client
-                .get(format!("{url}/v1/sync/{path}?since={since_pull}"))
-                .bearer_auth(&key)
-                .send()
-                .await
-            {
-                if res.status().is_success() {
-                    if let Ok(batch) = res.json::<Value>().await {
-                        let next = batch
-                            .get("next")
-                            .and_then(|n| n.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let applied = match path {
-                            "locations" => state.store.observations_apply(&batch),
-                            "contacts" => state.store.contacts_apply(&batch),
-                            "movements" => state.store.movements_apply(&batch),
-                            "vehicles" => state.store.vehicles_apply(&batch),
-                            "mail_matches" => state.store.mail_matches_apply(&batch),
-                            "messages" => state.store.messages_apply(&batch),
-                            "agent_log" => state.store.agent_log_apply(&batch),
-                            _ => state.store.device_states_apply(&batch),
-                        };
-                        if path == "mail_matches" && applied.is_ok_and(|n| n > 0) {
-                            crate::bus::touch(state, crate::mail_embers::TOPIC);
-                        }
-                        if next > since_pull {
-                            state
-                                .store
-                                .set_consolidation_state(&format!("{wm}_pull_ts"), &next)?;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    exchange_rows(state, &client, &url, &key).await?;
     // Notification exchange (v38, telemetry pattern): push ours since
     // watermark, pull theirs — a provisioner notice on the cloud node
     // rings the laptop's bell (bus hint accelerates, this reconciles).
@@ -1764,6 +1670,121 @@ async fn sync_inner(state: &AppState) -> Result<Value> {
     )
 }
 
+/// Is this cursor past the one held? A stamp is compared as it is, and a
+/// cursor of two (`<channels'>|<outbox's>`, the one leg that has one) half by
+/// half: as one text, an empty half would sort after every stamp.
+fn is_past(next: &str, held: &str) -> bool {
+    next.split('|').gt(held.split('|'))
+}
+
+/// The legs that send rows past a cursor and take the peer's past another,
+/// one after the other.
+async fn exchange_rows(
+    state: &AppState,
+    client: &reqwest::Client,
+    url: &str,
+    key: &str,
+) -> Result<()> {
+    let legs: [(&str, &str, &str); 9] = [
+        ("locations", "peer_locations", "location observations"),
+        ("contacts", "peer_contacts", "contact cards"),
+        ("device_state", "peer_device_state", "device states"),
+        // v60 movement layer: travel spans (telemetry) + per-car
+        // settings and Tend answers (LWW) — both nodes reconcile trips
+        ("movements", "peer_movements", "movements"),
+        ("vehicles", "peer_vehicles", "vehicle settings"),
+        // v64: what embers' mail watches matched, to wherever they run
+        ("mail_matches", "peer_mail_matches", "mail matches"),
+        // v79: messages between agents and the owner (LWW, relay stamp)
+        ("messages", "peer_messages", "agent messages"),
+        // v88: what agents told the owner (LWW, relay stamp)
+        (
+            "agent_log",
+            "peer_agent_log",
+            "agents' messages to the owner",
+        ),
+        // v89: messaging channels, and what became of each line in them
+        ("channels", "peer_channels", "messaging channels"),
+    ];
+    for (path, wm, _label) in legs {
+        let since = state
+            .store
+            .consolidation_state(&format!("{wm}_push_ts"))?
+            .unwrap_or_default();
+        let batch = match path {
+            "locations" => state.store.observations_since(&since, 2000),
+            "contacts" => state.store.contacts_since(&since, 1000),
+            "movements" => state.store.movements_since(&since, 2000),
+            "vehicles" => state.store.vehicles_since(&since, 500),
+            "mail_matches" => state.store.mail_matches_since(&since, 500),
+            "messages" => state.store.messages_since(&since, 500),
+            "agent_log" => state.store.agent_log_since(&since, 500),
+            "channels" => state.store.channels_since(&since, 500),
+            _ => state.store.device_states_since(&since, 2000),
+        };
+        if let Ok(batch) = batch {
+            let next = batch
+                .get("next")
+                .and_then(|n| n.as_str())
+                .unwrap_or(&since)
+                .to_string();
+            if let Ok(res) = client
+                .post(format!("{url}/v1/sync/{path}"))
+                .bearer_auth(key)
+                .json(&batch)
+                .send()
+                .await
+            {
+                if res.status().is_success() && is_past(&next, &since) {
+                    state
+                        .store
+                        .set_consolidation_state(&format!("{wm}_push_ts"), &next)?;
+                }
+            }
+        }
+        let since_pull = state
+            .store
+            .consolidation_state(&format!("{wm}_pull_ts"))?
+            .unwrap_or_default();
+        if let Ok(res) = client
+            .get(format!("{url}/v1/sync/{path}?since={since_pull}"))
+            .bearer_auth(key)
+            .send()
+            .await
+        {
+            if res.status().is_success() {
+                if let Ok(batch) = res.json::<Value>().await {
+                    let next = batch
+                        .get("next")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let applied = match path {
+                        "locations" => state.store.observations_apply(&batch),
+                        "contacts" => state.store.contacts_apply(&batch),
+                        "movements" => state.store.movements_apply(&batch),
+                        "vehicles" => state.store.vehicles_apply(&batch),
+                        "mail_matches" => state.store.mail_matches_apply(&batch),
+                        "messages" => state.store.messages_apply(&batch),
+                        "agent_log" => state.store.agent_log_apply(&batch),
+                        "channels" => state.store.channels_apply(&batch),
+                        _ => state.store.device_states_apply(&batch),
+                    };
+                    if path == "mail_matches" && applied.is_ok_and(|n| n > 0) {
+                        crate::bus::touch(state, crate::mail_embers::TOPIC);
+                    }
+                    if is_past(&next, &since_pull) {
+                        state
+                            .store
+                            .set_consolidation_state(&format!("{wm}_pull_ts"), &next)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn record_outcome(state: &AppState, outcome: Value) -> Result<Value> {
     state
         .store
@@ -1842,7 +1863,7 @@ pub async fn run_loop(state: AppState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{take_photos_page, take_repairs_page, total_pct};
+    use super::{exchange_rows, take_photos_page, take_repairs_page, total_pct};
     use serde_json::json;
 
     /// A page of photo points that couldn't be applied leaves the pull
@@ -1876,6 +1897,79 @@ mod tests {
         // a page that ends where the cursor is moves nothing
         let (_, cursor) = take_repairs_page(&page, "2026-11-15T10:00:00.000Z", |_| Ok(vec![]));
         assert_eq!(cursor, None);
+    }
+
+    /// The channels' cursor is one of two, each empty until its table has a
+    /// row. Exchanged while both nodes had none, or left at a bare `|` by an
+    /// earlier build, it still goes on with the first row there is, and then
+    /// stays past it: over HTTP, both ways.
+    #[tokio::test]
+    async fn test_a_cursor_with_an_empty_half_goes_on_by_itself() {
+        use hearthloom_core::store::{Actor, MessagingChannel, Store};
+        let node = || {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = hearthloom_core::paths::Home::at(tmp.path().join("home"));
+            home.init().unwrap();
+            let state = crate::AppState {
+                store: std::sync::Arc::new(Store::open(&home.db_path()).unwrap()),
+                home,
+                embedder: None,
+                llm: None,
+                auth_locked: Default::default(),
+                bus: Default::default(),
+                killswitch: Default::default(),
+                running: Default::default(),
+            };
+            (state, tmp)
+        };
+        let channel = |id: &str| -> MessagingChannel {
+            let now = hearthloom_core::time::now_utc();
+            serde_json::from_value(json!({"id": id, "provider": id, "workspace": "w",
+                "workspace_name": "", "bot": "b", "host": id, "host_name": "", "claimed_at": now,
+                "person": null, "dm": "", "place": {}, "places": {}, "since": now,
+                "paused": false, "closed": false, "clearance": {"memory": "none"},
+                "senders": "all", "quiet": null, "problem": null, "updated_at": now}))
+            .unwrap()
+        };
+        let owner = Actor::new("human:test");
+        let client = reqwest::Client::new();
+        for left_at in [None, Some("|")] {
+            let (hub, _th) = node();
+            let (spoke, _ts) = node();
+            let scopes = ["peer".to_string()];
+            let made = hub
+                .store
+                .create_api_key_scoped(&owner, "spoke", &scopes, None, None);
+            let key = made.unwrap().1;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let app = crate::http::router(hub.clone());
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let cursors = ["peer_channels_push_ts", "peer_channels_pull_ts"];
+            // with no channel anywhere yet
+            exchange_rows(&spoke, &client, &url, &key).await.unwrap();
+            if let Some(left_at) = left_at {
+                for name in cursors {
+                    spoke.store.set_consolidation_state(name, left_at).unwrap();
+                }
+            }
+            let there = channel("there");
+            hub.store.channel_claim(&owner, &there).unwrap();
+            spoke.store.channel_claim(&owner, &channel("here")).unwrap();
+            exchange_rows(&spoke, &client, &url, &key).await.unwrap();
+            for node in [&hub, &spoke] {
+                assert_eq!(node.store.channels().unwrap().len(), 2, "{left_at:?}");
+            }
+            let held = || cursors.map(|c| spoke.store.consolidation_state(c).unwrap());
+            for cursor in held() {
+                assert!(cursor.unwrap().starts_with("20"));
+            }
+            // what came is sent back once, and then nothing moves
+            exchange_rows(&spoke, &client, &url, &key).await.unwrap();
+            let before = held();
+            exchange_rows(&spoke, &client, &url, &key).await.unwrap();
+            assert_eq!(held(), before, "read again each time");
+        }
     }
 
     #[test]

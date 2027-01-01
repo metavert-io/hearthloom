@@ -273,6 +273,16 @@ pub const RAW_SQL_CLASSES: &[(&str, RawSqlClass, &str)] = &[
         "agent configuration: working folders, key ids",
     ),
     (
+        "channels",
+        Vault,
+        "messaging channels: the owner's account ids and what each may be shown (no token)",
+    ),
+    (
+        "channel_outbox",
+        Vault,
+        "which agent message went where, those about vaulted work too",
+    ),
+    (
         "consolidation_state",
         Vault,
         "settings and watermarks whose keys can name memories",

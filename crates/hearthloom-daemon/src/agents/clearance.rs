@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 
 use super::looks::{areas_of, Live};
 use crate::AppState;
-use hearthloom_core::store::{Actor, AgentRow, AgentTaskRow};
+use hearthloom_core::store::{Actor, AgentRow, AgentTaskRow, Sees};
 
 /// What a scoped key reads under.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,6 +113,40 @@ pub fn key_access(state: &AppState, claims: &ApiKeyClaims) -> KeyAccess {
 /// its own: the owner's preview of it (`looks::preview`).
 pub(super) fn access_for_agent(state: &AppState, agent_id: &str) -> KeyAccess {
     agent_access(state, agent_id.to_string(), None)
+}
+
+/// What a messaging channel is shown, by the clearance the owner gave it: the
+/// agents' reports within it, and no other kind of data. Cleared for nothing,
+/// or by one that can't be resolved, nothing passes.
+pub(crate) fn access_for_channel(state: &AppState, id: &str, clearance: &Clearance) -> KeyAccess {
+    let nothing = || KeyReads::Within(CompartmentFilter::default());
+    let (reads, reports) = match clearance.memory {
+        MemoryLevel::None => (nothing(), false),
+        MemoryLevel::All => (KeyReads::Unlimited, true),
+        MemoryLevel::Compartments => {
+            match state.store.compartment_filter(&clearance.compartments) {
+                Ok(filter) => (KeyReads::Within(filter), true),
+                Err(_) => (nothing(), false),
+            }
+        }
+    };
+    let sees = match reports {
+        true => Sees::check(&serde_json::json!({"agents": "reports"})).unwrap_or(Sees::nothing()),
+        false => Sees::nothing(),
+    };
+    let areas = match &reads {
+        KeyReads::Within(filter) => Some(filter.clone()),
+        _ => None,
+    };
+    KeyAccess {
+        agent: Some(format!("channel:{id}")),
+        reads,
+        live: Live {
+            sees,
+            clearance: clearance.clone(),
+            areas,
+        },
+    }
 }
 
 /// An agent's access: its stop, its clearance and what it sees beside it,

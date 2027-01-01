@@ -124,6 +124,10 @@ pub const TABLE_CLASSES: &[(&str, TableClass)] = &[
     ("agent_todos", TableClass::Exported),
     // v88: what agents told the owner — rebuildable from nothing else
     ("agent_log", TableClass::Exported),
+    // v89: messaging channels, without their tokens (those are in no table),
+    // and what was sent: without it a restored node would send it again
+    ("channels", TableClass::Exported),
+    ("channel_outbox", TableClass::Exported),
     ("task_templates", TableClass::Exported),
     ("task_mentions", TableClass::Exported),
     ("notes_index", TableClass::Exported),

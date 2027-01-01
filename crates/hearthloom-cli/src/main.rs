@@ -5,6 +5,7 @@
 mod accounts;
 mod bench;
 mod calendar;
+mod channels;
 mod charters;
 mod clearance;
 mod client;
@@ -93,6 +94,14 @@ enum Cmd {
     Connections {
         #[command(subcommand)]
         command: Option<ConnectionsCmd>,
+    },
+    /// Messaging channels: send what your agents tell you to your own Slack,
+    /// from one node, to a place only you read. Tokens are typed or piped
+    /// in, never arguments. Connecting and changing need the vault unlocked;
+    /// pause, unpair and disconnect don't.
+    Channels {
+        #[command(subcommand)]
+        command: Option<channels::Cmd>,
     },
     /// Messages between your agents and you: list them (the default), read
     /// a thread, acknowledge one sent to you, or send on / refuse one your
@@ -2757,6 +2766,10 @@ async fn main() -> Result<()> {
             };
             let client = Client::with_url(home, url.clone())?;
             mine::run(&client, op, as_json).await?;
+        }
+        Cmd::Channels { command } => {
+            let client = Client::with_url(home, url.clone())?;
+            channels::run(&client, command.unwrap_or(channels::Cmd::List), as_json).await?;
         }
         Cmd::Connections { command } => {
             let op = match command.unwrap_or(ConnectionsCmd::List) {

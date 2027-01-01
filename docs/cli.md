@@ -47,6 +47,34 @@ hearthloom bench
 Measures search/recall P50/P95 over the live HTTP surface — the
 regression guard on "retrieval is the product". Local node only.
 
+### `channels` — your agents' messages in your own Slack
+
+```
+hearthloom channels                                 # what is connected, and how it's going
+hearthloom channels setup slack                     # how to make the app
+hearthloom channels connect slack                   # asks for the two tokens
+hearthloom channels pair slack                      # a code to send to the bot
+hearthloom channels set slack --memory compartments --compartments area:work
+hearthloom channels set slack --agents ag_1a2b3c,ag_4d5e6f
+hearthloom channels set slack --quiet 22:00-07:00 --tz Europe/Paris
+hearthloom channels places slack                    # private channels with the bot in them
+hearthloom channels set slack --place dm --agent-place ag_1a2b3c=C0123
+hearthloom channels test slack
+hearthloom channels pause slack                     # and resume, unpair, disconnect
+```
+
+The tokens are read from the keyboard or from stdin, one a line, never from
+an argument. `--memory` is `all` (everything but the vault), `compartments`
+or `none`: what a message may show; anything else arrives as one line and a
+link. Agents are named by their ids (`hearthloom agents roster --json` lists
+them), and quiet hours come with their time zone. `pair` waits for the code to arrive (`--no-wait` doesn't), and
+`disconnect` asks for `--yes`. Connecting, pairing, resuming and `set` need
+the vault unlocked; stopping doesn't. `connect --take-over` moves sending to
+this node when the one that had it is gone. On a connected channel, `connect`
+replaces the tokens: with the same app the pairing and settings stay, otherwise
+it says so and you pair again. All take `--json`. The whole
+story: `docs/messaging.md`.
+
 ### `completions` — shell completions
 
 ```
@@ -677,8 +705,10 @@ hearthloom agents communicates Scout --note "Always say what it cost."
 The moments: `started` (off at first), `finished`, `didnt_finish`,
 `needs_you`, and `note`, which an agent adds itself. `--detail` (`short`,
 `normal`, `full`) is how much of a report a message keeps. Reading them works
-without the vault, leaving out what is in it; `communicates` needs it
-unlocked. A message cut short names the command that prints it whole. Kept 30 days. Messages between agents are `hearthloom inbox`. Both
+without the vault, leaving out what is in it and any run whose report isn't
+here yet; `communicates` needs it
+unlocked. A message cut short names the command that prints it whole. Kept 30 days.
+If you connected a channel, each says whether it was sent there. Messages between agents are `hearthloom inbox`. Both
 take `--json`.
 
 ### `query` — the deep-query engine (RLM)

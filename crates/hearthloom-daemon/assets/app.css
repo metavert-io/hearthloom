@@ -2496,7 +2496,7 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .stuck-line { margin: var(--s2) 0 0; }
 
 /* what agents told you, and how each communicates (messages.js) */
-.log-filters { display: flex; flex-wrap: wrap; gap: var(--s2); margin: 0 0 var(--s3); }
+.log-filters { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin: 0 0 var(--s3); }
 .log-filters select, .comms-row select { min-height: 44px; font-size: 16px; max-width: 100%; }
 .log-line { padding: var(--s3) 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
 .log-line p { margin: 0; }
@@ -2520,3 +2520,38 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .comms-row label { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; }
 .comms-note { display: block; }
 .comms-note textarea { display: block; width: 100%; box-sizing: border-box; margin-top: 6px; font: 400 16px/1.4 var(--font-body); }
+.log-line .log-went { margin-top: 6px; }
+.log-went.is-failed { color: var(--bad); }
+
+/* messaging channels (channels.js) */
+#int-channels { scroll-margin-top: 96px; }
+.chan-head { display: flex; align-items: center; gap: var(--s2); }
+.chan p { margin: var(--s2) 0; line-height: 1.5; }
+.chan-step h3 { margin: var(--s3) 0 var(--s2); font: 600 16px/1.4 var(--font-body); }
+.chan-step ol { margin: var(--s2) 0; padding-left: 1.3em; line-height: 1.6; }
+.chan-code { font: 600 clamp(26px, 8vw, 34px)/1.2 var(--font-mono); letter-spacing: .06em; color: var(--ink); user-select: all; }
+.chan-tokens { display: grid; gap: var(--s3); max-width: 34rem; margin-top: var(--s3); }
+.chan-tokens label { display: grid; gap: 4px; color: var(--ink); }
+.chan :is(small, .chan-end) { color: var(--ink-mute); font-size: 13px; line-height: 1.4; }
+.chan :is(input[type="password"], input[type="time"], select) { box-sizing: border-box; min-height: 44px; max-width: 100%; padding: 6px 10px; font: 400 16px var(--font-body); background: var(--bg); color: var(--ink); border: 1px solid var(--line); border-radius: 8px; }
+.chan .btn { justify-self: start; min-height: 44px; }
+.chan-acts, .chan-end { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); }
+.chan-end { margin-top: var(--s3); }
+.chan .linkish { min-height: 32px; color: var(--ink-mute); }
+.chan .linkish:hover { color: var(--accent); }
+.chan-problem { color: var(--bad); }
+.chan-choose { display: grid; gap: var(--s3); }
+.chan-choose > p { margin: calc(-1 * var(--s2)) 0 0; }
+.chan fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+.chan legend { padding: 0; color: var(--ink); font-weight: 600; }
+.chan .conn-choice { min-height: 44px; margin: 0; padding: 6px 0; }
+.chan .conn-choice small { display: block; }
+.chan-group { margin: var(--s2) 0 0 26px !important; }
+.chan-group legend { font-weight: 400; color: var(--ink-mute); }
+.chan-group label { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; margin-right: var(--s3); }
+.chan-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); min-height: 44px; color: var(--ink); }
+.chan-row > span:first-child { min-width: 7em; font-weight: 600; }
+.chan-agents > summary, .chan-more > summary { min-height: 44px; padding: var(--s2) 0; align-content: center; cursor: pointer; }
+.chan-agent { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px var(--s3); min-height: 48px; padding: 4px 0; border-top: 1px solid var(--line); }
+.chan-agent label { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; }
+.chan [hidden] { display: none; }

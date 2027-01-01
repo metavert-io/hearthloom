@@ -301,6 +301,7 @@ pub const TABLE_KINDS: &[(TableKind, &[&str])] = &[
     (
         Never("the owner's rules and settings"),
         &[
+            "channels",
             "consolidation_state",
             "governance",
             "orders",
@@ -324,6 +325,7 @@ pub const TABLE_KINDS: &[(TableKind, &[&str])] = &[
     (
         Never("history and upkeep"),
         &[
+            "channel_outbox",
             "entity_renames",
             "extraction_verdicts",
             "health_points",

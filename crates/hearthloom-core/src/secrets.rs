@@ -438,11 +438,11 @@ pub fn load_sealed_env(home_root: &Path) -> Option<String> {
 }
 
 /// Redact secret-shaped tokens (Anthropic keys, Hearthloom PATs,
-/// provisioner tokens) from text headed anywhere untrusted — every RLM
+/// provisioner tokens, Slack's) from text headed anywhere untrusted — every RLM
 /// tool result passes through here before the model sees it. A tricked
 /// running daemon must not be able to quote its own credentials.
 pub fn redact_secrets(text: &str) -> String {
-    const PREFIXES: [&str; 3] = ["sk-ant-", "hl_", "hs_"];
+    const PREFIXES: [&str; 6] = ["sk-ant-", "hl_", "hs_", "xoxb-", "xoxp-", "xapp-"];
     let tail = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     let mut out = String::with_capacity(text.len());
     let mut rest = text;

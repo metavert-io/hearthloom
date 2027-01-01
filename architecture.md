@@ -1434,7 +1434,25 @@ reader ──inbox / board──▶ labels read again ─▶ flow_check ─▶ s
 - **What agents tell the owner** (`agent_log`, v88): a line per moment of a
   run, written by the transaction that changes its status, plus an agent's
   own capped notes. It syncs on `/v1/sync/agent_log` (LWW by `updated_at`,
-  relay stamp), is deleted by age on every node alike, and is sent nowhere.
+  relay stamp) and is deleted by age on every node alike.
+- **Messaging channels** (`channels`, `channel_outbox`, v89; daemon
+  `channels/`): the owner's own Slack, for those lines. A provider is an
+  `Adapter` (who the tokens are, who can read a place, send one message, was
+  it sent); everything else is shared. One node, the host, holds the tokens
+  in `<home>/channels/<id>.sealed` and sends:
+
+```
+agent_log ─▶ channel_outbox row ─▶ still allowed? ─▶ only owner + bot there? ─▶ send
+ (one a       (waiting; no words)   agent_log::shown    asked of Slack, kept     │
+  moment)          ▲                 under the channel's   2 minutes             ├─ sent
+                   │                 clearance: words,                           ├─ refused ─▶ failed, why
+                   └── wait ◀── Retry-After, quiet hours, ◀── no answer ◀────────┘
+                                backoff, up to 24 h      (looked for by its key first)
+```
+
+  Both tables sync on `/v1/sync/channels`, so every node shows what became of
+  a line. The words are never in the outbox: they are read again as they are
+  sent.
 - **Messages** (`agent_messages`): a server-named sender (`agent:<id>`,
   `owner`, `system:<what>`), one recipient (an agent or `owner`), a thread,
   a bounded body, the labels it carries, sent/held/refused (with why), read

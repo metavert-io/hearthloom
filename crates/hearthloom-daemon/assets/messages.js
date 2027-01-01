@@ -1,6 +1,6 @@
 // messages.js — what agents told you (Agents → Messages, and a tab on each agent's page), and how each
 // is asked to communicate. The server decides what this viewer may see and names every moment (core
-// store/agent_log.rs); nothing here is sent anywhere.
+// store/agent_log.rs). A line sent on to a messaging channel says what became of it (channels.js).
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const marked = (s) => esc(s).replace(/⟦U\+[0-9A-F]+⟧/g, (m) => `<mark class="unseen">${m}</mark>`);
@@ -9,6 +9,10 @@ const MOMENTS = [["finished", "Finished"], ["didnt_finish", "Didn't finish"], ["
   ["started", "Started"], ["note", "Note"]];
 const TAG = { finished: "tag-ok", didnt_finish: "tag-bad", needs_you: "tag-now" };
 const SHOWN = 240;
+
+/// What became of it in each channel; being kept here goes without saying.
+const went = (m) => (m.delivery || []).filter((d) => d.label).map((d) =>
+  `<p class="meta log-went${d.state === "failed" ? " is-failed" : ""}">${esc(d.label)}${d.why ? `: ${marked(d.why)}` : ""}</p>`).join("");
 
 /// One message. `agent` false on that agent's own page.
 export function logRow(m, when = (t) => t, agent = true) {
@@ -27,6 +31,8 @@ export function logRow(m, when = (t) => t, agent = true) {
     ${m.report ? `<a class="section-link" href="#/search/${encodeURIComponent(m.report)}">Whole report</a>` : ""}
     ${m.message ? `<button class="linkish log-whole" data-message="${esc(m.message)}">Whole message</button>` : ""}
     ${m.moment !== "needs_you" ? "" : open ? `<a class="section-link" href="#/agents/decisions">Decide</a>` : `<span class="meta">No longer waiting</span>`}
+    ${m.only_open ? `<p class="meta">${esc(m.only_open)}</p>` : ""}
+    ${went(m)}
   </article>`;
 }
 
@@ -37,7 +43,8 @@ export function logSection(agent, agents = []) {
     options.map(([v, label]) => `<option value="${esc(v)}">${esc(label)}</option>`).join("")}</select>`;
   return `<section class="agent-log" data-log-of="${esc(agent || "")}">
     <div class="log-filters">${agent ? "" : pick("log-agent", "Agent", "All agents", agents.map((a) => [a.id, a.name]))}
-      ${pick("log-moment", "Moment", "All messages", MOMENTS)}</div>
+      ${pick("log-moment", "Moment", "All messages", MOMENTS)}
+      ${agent ? "" : `<a class="section-link" href="#/integrations/slack">Get these in Slack</a>`}</div>
     <div class="log-lines" aria-live="polite"><p class="meta">Loading…</p></div>
     <button class="btn btn-quiet log-earlier" hidden>Earlier messages</button></section>`;
 }

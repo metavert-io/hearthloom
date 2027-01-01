@@ -76,6 +76,10 @@ pub const DIR_CLASSES: &[(&str, DirClass)] = &[
         ),
     ),
     (
+        "channels",
+        DirClass::Excluded("the sealed tokens of messaging channels — secrets never export"),
+    ),
+    (
         "mail-triage",
         DirClass::Excluded("an empty working folder for sorting mail with Claude Code"),
     ),
@@ -732,6 +736,7 @@ mod tests {
             "files/.env",
             "files/.env.sealed",
             "files/.ember-secrets.key",
+            "files/channels/chat.sealed",
             "files/setup-code",
             "files/hearthloom.db",
             "files/hearthloom.db.incoming",
