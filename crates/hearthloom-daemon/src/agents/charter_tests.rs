@@ -569,6 +569,75 @@ async fn test_a_write_tool_is_held_to_the_envelopes_paths() {
     }
 }
 
+/// A write tool's file is approved as it was: its card says where one
+/// outside really is, and one a link leads anywhere else by the time of the
+/// yes is refused, inside the folder or out of it.
+#[tokio::test]
+async fn test_a_write_lands_where_its_card_said() {
+    use std::os::unix::fs::symlink;
+    let (state, tmp) = state();
+    state
+        .store
+        .set_policy(
+            &owner(),
+            "global",
+            &json!({"modes": {"files": "ask", "other": "ask"}}),
+        )
+        .unwrap();
+    let work = tmp.path().join("work");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let away = elsewhere.path().canonicalize().unwrap();
+    for dir in [
+        work.join("one"),
+        work.join("two"),
+        away.join("first"),
+        away.join("second"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let hand = new_agent(&state, "Hand", "claude_code", json!({"workdir": work}));
+    let task = running_task(&state, &hand);
+    let link = work.join("link");
+    for (was, is) in [
+        (away.join("first"), away.join("first")),
+        (away.join("first"), away.join("second")),
+        (work.join("one"), work.join("one")),
+        (work.join("one"), work.join("two")),
+        (work.join("one"), away.join("first")),
+    ] {
+        let _ = std::fs::remove_file(&link);
+        symlink(&was, &link).unwrap();
+        let (st, id) = (state.clone(), task.id.clone());
+        let wait = tokio::spawn(async move {
+            tool_permission(
+                &st,
+                &id,
+                "Write",
+                &json!({"file_path": "link/x", "content": "a"}),
+            )
+            .await
+        });
+        let asked = pending(&state, 1).await;
+        let card = &asked[0];
+        if was.starts_with(&away) {
+            let shown = card["detail"]["envelope"].as_str().unwrap();
+            let lands = was.join("x").display().to_string();
+            assert!(shown.contains(&lands), "the card hides it: {shown}");
+        }
+        std::fs::remove_file(&link).unwrap();
+        symlink(&is, &link).unwrap();
+        decide_approval(&state, card["id"].as_str().unwrap(), true, "human:test").unwrap();
+        let (ok, why) = wait.await.unwrap();
+        assert_eq!(
+            ok,
+            was == is,
+            "{} then {}: {why}",
+            was.display(),
+            is.display()
+        );
+    }
+}
+
 /// The bridge hands Claude Code the envelope: the settings file (the
 /// sandbox, its paths and hosts, never auto-allowing, no way out of the
 /// sandbox, WebFetch denied with the network shut) and an environment of

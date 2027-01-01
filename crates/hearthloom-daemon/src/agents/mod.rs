@@ -2472,13 +2472,15 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
     // (an edit that names its files off the runtime: there can be many, each
     // looked up in a child process)
     let apart = tool.starts_with("acp:") || tool == envelope::FILE_CHANGE;
-    let judgement = if apart {
-        match judge_apart(state, &task, tool, input).await {
-            Some(judgement) => judgement,
-            None => return (false, "the action could not be checked".into()),
+    let look = || async {
+        if apart {
+            judge_apart(state, &task, tool, input).await
+        } else {
+            Some(envelope::judge(state, &task, tool, input))
         }
-    } else {
-        envelope::judge(state, &task, tool, input)
+    };
+    let Some(judgement) = look().await else {
+        return (false, "the action could not be checked".into());
     };
     let (allowed, reason) = decide_judged(state, &task, tool, input, judgement.clone()).await;
     if !allowed || judgement.lands.is_empty() {
@@ -2488,7 +2490,7 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
     // minutes, and a link changed meanwhile would lead the edit somewhere
     // the card never said. Judged once more; anything but the very same is
     // refused.
-    if judge_apart(state, &task, tool, input).await.as_ref() == Some(&judgement) {
+    if look().await.as_ref() == Some(&judgement) {
         return (true, reason);
     }
     let why = "where a file it changes leads, or what it may change, was different once it was \

@@ -2742,7 +2742,8 @@ the design log 2026-07-14.
   agent is on by then. THE YES IS FOR WHERE EACH FILE LANDS
   (`Judgement::lands`): the card names it when it is outside, and
   `decide_tool` judges again after the yes — anything but the very same
-  landings is refused (an ACP harness's edits too).
+  landings is refused (an ACP harness's edits too, and Claude Code's write
+  tools).
   A YES IS FOR ONE NAMED ACTION, ONCE: no item id, no approval; an item is
   asked about once, and one that begins again, runs again or runs another
   command ends the run. What arrives before `turn/start` is answered waits

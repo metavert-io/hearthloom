@@ -1232,7 +1232,8 @@ pub struct Judgement {
     /// Refused before any policy: the envelope forbids it outright.
     pub refuse: Option<String>,
     /// A change of files: where each file it names lands, links resolved,
-    /// in the order named (`judge_edit`). What a yes is given for.
+    /// in the order named (`judge_edit`, a write tool's in `judge`). What a
+    /// yes is given for.
     pub lands: Vec<PathBuf>,
 }
 
@@ -1927,6 +1928,9 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
     let fetch = is_fetch(task);
     // A write tool runs outside any sandbox: Hearthloom holds it to the
     // working folder and the paths allowed (a fetch: its scratch folder).
+    // Where its files land stays with the judgement, so that a yes is for
+    // those files (`decide_tool` looks again after it).
+    let mut lands = Vec::new();
     if WRITE_TOOLS.contains(&tool) {
         // EVERY PATH THE CALL NAMES is judged, whichever field the tool
         // writes to (`named_paths`): one in bounds never hides another
@@ -2017,16 +2021,26 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                     lands: Vec::new(),
                 };
             }
+            // by its name alone, a file reached through a link would look
+            // like one inside
+            let files: Vec<(PathBuf, PathBuf)> = paths
+                .iter()
+                .zip(&landed)
+                .filter_map(|(p, at)| Some((base_dir.as_ref()?.join((*p)?), at.clone()?)))
+                .collect();
+            let mut why = "it writes outside the working folder and the paths its envelope allows"
+                .to_string();
+            if !files.is_empty() {
+                why = format!("{why}: {}", landings(&files.iter().collect::<Vec<_>>()));
+            }
             return Judgement {
                 classes: vec!["other", "files"],
-                why: Some(
-                    "it writes outside the working folder and the paths its envelope allows"
-                        .to_string(),
-                ),
+                why: Some(why),
                 refuse: None,
-                lands: Vec::new(),
+                lands: landed.into_iter().flatten().collect(),
             };
         }
+        lands = landed.into_iter().flatten().collect();
     }
     // a fetch reads only its scratch folder (`fetch_reads`): any call that
     // names a path outside it is refused before any policy — Read, Glob,
@@ -2059,7 +2073,10 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
         };
     }
     if tool != "Bash" {
-        return Judgement::one(base);
+        return Judgement {
+            lands,
+            ..Judgement::one(base)
+        };
     }
     // judged by what the running process has, not only the envelope now
     let now_enf = enforcement_for(&agent, &env, cwd.as_deref());

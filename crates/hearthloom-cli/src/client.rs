@@ -10,6 +10,15 @@ use hearthloom_core::config::Config;
 use hearthloom_core::Home;
 use serde_json::Value;
 
+/// What is at the daemon's address.
+#[derive(Debug, PartialEq)]
+enum Found {
+    Up,
+    /// Something is, but it doesn't answer yet.
+    Slow,
+    Nothing,
+}
+
 pub struct Client {
     base_url: String,
     /// true = user pointed --url at another node; never auto-spawn
@@ -86,13 +95,21 @@ impl Client {
     }
 
     pub async fn daemon_running(&self) -> bool {
-        self.http
+        self.look().await == Found::Up
+    }
+
+    async fn look(&self) -> Found {
+        let asked = self
+            .http
             .get(format!("{}/health", self.base_url))
             .timeout(Duration::from_millis(1500))
             .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
+            .await;
+        match asked {
+            Ok(r) if r.status().is_success() => Found::Up,
+            Err(e) if e.is_timeout() => Found::Slow,
+            _ => Found::Nothing,
+        }
     }
 
     /// Make sure a daemon is up, spawning one detached if necessary.
@@ -100,8 +117,26 @@ impl Client {
         if self.remote {
             return Ok(()); // someone else's machine — never spawn here
         }
-        if self.daemon_running().await {
-            return Ok(());
+        match self.look().await {
+            Found::Up => return Ok(()),
+            // busy, or still starting: another beside it would only find
+            // the port taken
+            Found::Slow => {
+                for _ in 0..20 {
+                    match self.look().await {
+                        Found::Up => return Ok(()),
+                        Found::Slow => {}
+                        Found::Nothing => tokio::time::sleep(Duration::from_millis(200)).await,
+                    }
+                }
+                return Err(anyhow!(
+                    "the daemon at {} is running but doesn't answer; try again in a moment, or \
+                     see {}",
+                    self.base_url,
+                    self.home.daemon_log_path().display()
+                ));
+            }
+            Found::Nothing => {}
         }
         let exe = std::env::current_exe().context("locating hearthloom binary")?;
         let log = std::fs::OpenOptions::new()
@@ -218,5 +253,23 @@ impl Client {
             return Err(anyhow!("{status}: {message}"));
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon too busy to answer is never taken for none: another would
+    /// be started beside it.
+    #[tokio::test]
+    async fn test_a_slow_daemon_is_not_a_missing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", silent.local_addr().unwrap());
+        let client = Client::with_url(Home::at(tmp.path()), Some(at)).unwrap();
+        assert_eq!(client.look().await, Found::Slow);
+        drop(silent);
+        assert_eq!(client.look().await, Found::Nothing);
     }
 }

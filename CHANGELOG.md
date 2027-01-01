@@ -6,6 +6,17 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+### Fixed
+- A command given while Hearthloom is busy waits for it, and never starts a
+  second copy beside it. A second copy now stops before it opens your record.
+
+### Security
+- A Claude Code agent's edit is checked again after you approve it, as the other
+  agents' are: one a link has led anywhere else meanwhile is refused. The card
+  says where a file outside its folder really is.
+
 ## 0.5.113 — 2027-01-01
 
 ### Changed
