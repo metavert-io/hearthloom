@@ -652,9 +652,12 @@ async fn test_a_write_tools_files_are_what_they_seem() {
     let task = running_task(&state, &hand);
     let judged = |input: Value| envelope::judge(&state, &task, "Write", &input);
 
-    for named in ["~/.zshrc", " ~/.zshrc", "~"] {
+    for named in ["~/.zshrc", " ~/.zshrc", "~", "~someone/.zshrc"] {
         let of_home = judged(json!({"file_path": named}));
-        assert_ne!(of_home.classes, ["files"], "{named}: {of_home:?}");
+        assert!(
+            of_home.refuse.is_some() || of_home.classes != ["files"],
+            "{named}: {of_home:?}"
+        );
     }
 
     std::fs::write(away.join("kept"), "a").unwrap();
@@ -664,6 +667,18 @@ async fn test_a_write_tools_files_are_what_they_seem() {
     assert_eq!(linked.classes, ["other", "files"]);
     assert!(linked.why.unwrap().contains("another name"));
     assert_eq!(judged(json!({"file_path": "plain"})).classes, ["files"]);
+    // beside a file outside, or outside itself
+    let note = away.join("note").display().to_string();
+    let beside = judged(json!({"file_path": "linked", "other_path": note}));
+    assert!(beside.why.unwrap().contains("another name"));
+    let before = judged(json!({"file_path": note}));
+    assert!(!before.why.as_ref().unwrap().contains("another name"));
+    std::fs::hard_link(away.join("kept"), away.join("note")).unwrap();
+    assert_ne!(
+        before,
+        judged(json!({"file_path": note})),
+        "swapped while asked"
+    );
 
     let target = away.join("target");
     let mut many = json!({"file_path": target.display().to_string()});
@@ -927,6 +942,16 @@ async fn test_a_fetch_feeds_an_acting_task_only_as_fenced_data() {
     )
     .await;
     assert!(!ok, "no way out through ..");
+    // nor through a second name of a file elsewhere
+    std::fs::write(work.join("kept"), "a").unwrap();
+    std::fs::hard_link(
+        work.join("kept"),
+        envelope::scratch_dir(&state, &fetch_id).join("linked"),
+    )
+    .unwrap();
+    let linked = json!({"file_path": "linked"});
+    let (ok, why) = tool_permission(&state, &fetch_id, "Write", &linked).await;
+    assert!(!ok && why.contains("scratch"), "{why}");
     // a command runs only while the sandbox holds it: with no run that was
     // started under it, even "change files: do it" refuses
     let escape = json!({"command": format!("touch {}", work.join("escaped").display())});

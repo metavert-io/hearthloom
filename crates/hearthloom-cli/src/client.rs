@@ -119,7 +119,9 @@ impl Client {
     /// is back by then).
     async fn wait_for_it(&self) -> Found {
         let mut gone = 0;
-        for _ in 0..20 {
+        let started = std::time::Instant::now();
+        // one that has just gone is seen out, however late it went
+        while gone > 0 || started.elapsed() < Duration::from_secs(30) {
             match self.look().await {
                 Found::Up => return Found::Up,
                 Found::Slow => gone = 0,

@@ -1171,11 +1171,14 @@ fn named_paths(input: &Value) -> Vec<Option<String>> {
         .filter(|(key, v)| (*key == "path" || key.ends_with("_path")) && !v.is_null())
         .map(|(_, v)| {
             let p = v.as_str()?;
-            Some(if p.trim_start().starts_with('~') {
-                super::expand_home(p).to_str()?.to_string()
-            } else {
-                p.to_string()
-            })
+            if !p.trim_start().starts_with('~') {
+                return Some(p.to_string());
+            }
+            // one that can't be expanded (no HOME here, another user's)
+            // may still be by the tool
+            let home = super::expand_home(p);
+            home.is_absolute()
+                .then(|| home.to_str().map(str::to_string))?
         })
         .collect()
 }
@@ -2050,15 +2053,17 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
         let within = base_dir.is_some()
             && !paths.is_empty()
             && paths.iter().zip(&landed).all(|(p, at)| held(p, at));
+        let only_scratch = || Judgement {
+            classes: vec!["files"],
+            why: None,
+            refuse: Some("a fetch task writes only in its own scratch folder".to_string()),
+            lands: Vec::new(),
+        };
+        if !within && fetch {
+            return only_scratch();
+        }
+        let mut why = Vec::new();
         if !within {
-            if fetch {
-                return Judgement {
-                    classes: vec!["files"],
-                    why: None,
-                    refuse: Some("a fetch task writes only in its own scratch folder".to_string()),
-                    lands: Vec::new(),
-                };
-            }
             // by its name alone, a file reached through a link would look
             // like one inside. Only those outside: others named beside them
             // could fill the card
@@ -2068,39 +2073,34 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                 .filter(|(p, at)| !held(p, at))
                 .filter_map(|(p, at)| Some((base_dir.as_ref()?.join(p.as_ref()?), at.clone()?)))
                 .collect();
-            let mut why = "it writes outside the working folder and the paths its envelope allows"
-                .to_string();
-            if !files.is_empty() {
-                why = format!("{why}: {}", landings(&files.iter().collect::<Vec<_>>()));
-            }
-            return Judgement {
-                classes: vec!["other", "files"],
-                why: Some(why),
-                refuse: None,
-                lands: landed.into_iter().flatten().collect(),
-            };
+            let outside = "it writes outside the working folder and the paths its envelope allows";
+            why.push(if files.is_empty() {
+                outside.to_string()
+            } else {
+                format!("{outside}: {}", landings(&files.iter().collect::<Vec<_>>()))
+            });
         }
         lands = landed.into_iter().flatten().collect();
         // a file with another name elsewhere (a hard link) may change there
-        // too, and its landing doesn't say so
+        // too, and its landing doesn't say so — inside the folder or out
         let at: Vec<&Path> = lands.iter().map(PathBuf::as_path).collect();
         match look_at(&at) {
             Some(found) if !found.contains('l') => {}
-            found => {
-                return Judgement {
-                    classes: vec!["other", "files"],
-                    why: Some(
-                        if found.is_some() {
-                            "the file also has another name elsewhere, which may change with it"
-                        } else {
-                            "Hearthloom can't tell whether the file has another name elsewhere"
-                        }
-                        .to_string(),
-                    ),
-                    refuse: None,
-                    lands,
-                };
-            }
+            _ if fetch => return only_scratch(),
+            Some(_) => why.push(
+                "a file it names also has another name elsewhere, which may change with it".into(),
+            ),
+            None => why.push(
+                "Hearthloom can't tell whether a file it names has another name elsewhere".into(),
+            ),
+        }
+        if !why.is_empty() {
+            return Judgement {
+                classes: vec!["other", "files"],
+                why: Some(why.join("; ")),
+                refuse: None,
+                lands,
+            };
         }
     }
     // a fetch reads only its scratch folder (`fetch_reads`): any call that
