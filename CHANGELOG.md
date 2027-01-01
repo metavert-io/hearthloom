@@ -18,6 +18,17 @@ pin release tags, never a branch.
   Setup tab, now reaches its jobs too. From the shell:
   `hearthloom agents tell` and `hearthloom agents memory`. Schema v91:
   `agent_guidance`, `agent_tasks.told`.
+- **Give an agent its own Slack channel, and talk with it there.** Make a
+  private channel, add Hearthloom to it, and choose it on the agent's Messages
+  tab. The agent's messages go there, and with **Answer me in Slack** on, it
+  answers what you write there: as itself, knowing what it is for, what you told
+  it and its own jobs. It keeps what you tell it, in your own words, and says so,
+  so that you can undo it. Ask it for work and it puts up a job, which always
+  waits for your OK in Hearthloom. It answers only you, only where no one else
+  can read, and reads no more than both the channel and the agent may. The page
+  and `hearthloom channels` say for each agent whether it answers there, or why
+  not. See `docs/messaging.md`. Schema v91: `channel_asks.agent`,
+  `channel_asks.told`.
 
 ### Changed
 - The note on style under "How it communicates" shows only where you wrote one,

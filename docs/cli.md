@@ -74,7 +74,11 @@ The tokens are read from the keyboard or from stdin, one a line, never from
 an argument. `--memory` is `all` (everything but the vault), `compartments`
 or `none`: what a message may show; anything else arrives as one line and a
 link. Agents are named by their ids (`hearthloom agents roster --json` lists
-them), and quiet hours come with their time zone. `pair` waits for the code to arrive (`--no-wait` doesn't), and
+them), and quiet hours come with their time zone. `--agent-place` gives an
+agent a private channel of its own (`ag_1a2b3c=` takes it back): its messages
+go there, and while answers are on it answers what you write there, keeps what
+you tell it, and puts work up for your OK in Hearthloom. The list says for each
+whether it answers there, or why not. `pair` waits for the code to arrive (`--no-wait` doesn't), and
 `disconnect` asks for `--yes`. Connecting, pairing, resuming and `set` need
 the vault unlocked; stopping doesn't. `connect --take-over` moves sending to
 this node when the one that had it is gone. On a connected channel, `connect`

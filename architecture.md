@@ -1457,7 +1457,8 @@ reader ──inbox / board──▶ labels read again ─▶ flow_check ─▶ s
   replaces the old, and taking one back is a state, not a delete.
 
 ```
-owner + vault open ─▶ agent_guidance ─▶ mirrored to every node
+owner + vault open, or ─▶ agent_guidance ─▶ mirrored to every node
+in the agent's channel
                                             │ read as each run starts
 stored brief + inbox ─▶ <from_the_owner> ─▶ <your_report> ─▶ the harness
                          what it is for,  └─▶ agent_tasks.told = {n, newest}
@@ -1488,6 +1489,26 @@ agent_log ─▶ channel_outbox row ─▶ still allowed? ─▶ only owner + bo
   Both tables sync on `/v1/sync/channels`, so every node shows what became of
   a line. The words are never in the outbox: they are read again as they are
   sent.
+
+  What the owner writes there is answered once they turn that on (v90;
+  `channel_asks`, the host's alone), by Ask under the channel's clearance. In a
+  place that is one agent's own it is answered as that agent (v91;
+  `channels/ask/persona.rs`), which doesn't run for it:
+
+```
+owner's message ─▶ taken once ─▶ only owner + bot there? ─▶ whose place is it?
+                                                              │
+      ┌── nobody's: the direct messages, a thread of the bot's┤
+      ▼                                                       ▼ one agent's own
+  restricted ask                              "remember …", keep, forget, undo ─▶ agent_guidance
+  reads what the channel may                  anything else: a restricted ask as that agent
+      │                                       reads what the channel AND the agent may
+      │                                       (its own jobs: what the channel may)
+      │                                          ├─ told it something ─▶ agent_guidance
+      │                                          └─ asked it for work ─▶ agent_tasks, held for the OK
+      ▼                                          ▼
+      everything read is asked about again ─▶ the answer, then what Hearthloom did of it
+```
 - **Messages** (`agent_messages`): a server-named sender (`agent:<id>`,
   `owner`, `system:<what>`), one recipient (an agent or `owner`), a thread,
   a bounded body, the labels it carries, sent/held/refused (with why), read

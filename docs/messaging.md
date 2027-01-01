@@ -5,8 +5,9 @@ send those messages to you in Slack, through a small Slack app that you make
 in your own workspace. Nothing passes through a server of ours: the node you
 set it up on talks to Slack itself.
 
-You can ask questions there too, once you turn that on. Answering an agent, or
-approving something, is still done in Hearthloom: every message has a link.
+You can ask questions there too, once you turn that on, and an agent with a
+channel of its own answers you there. Approving something is still done in
+Hearthloom: every message has a link.
 
 ## Set it up
 
@@ -56,9 +57,9 @@ hearthloom channels answer slack on  # answer what you ask there
   that says it finished, didn't finish or needs you shows in the conversation
   too.
 - **To your direct messages**, or a private channel with only you and the bot
-  in it. Each agent can have a place of its own. Before sending, Hearthloom
-  asks Slack who is there. If anyone else is, it sends nothing there and says
-  why; what goes elsewhere is still sent.
+  in it. Each agent can have [a channel of its own](#an-agents-own-channel).
+  Before sending, Hearthloom asks Slack who is there. If anyone else is, it
+  sends nothing there and says why; what goes elsewhere is still sent.
 - **As much as you allow.** What it may show has the same choices as an
   agent's access to your memory. Anything else arrives as one line and a link.
   Requests for your OK, and messages between agents, always do. Nothing from
@@ -87,7 +88,8 @@ and Ask answers there.
   thread and it knows what was said before. Reply under an agent's message and
   that job is what you are asking about: "why did it fail?" works.
 - **Only you.** It answers the person it was paired with, in direct messages,
-  or in a thread the bot began in a private channel you chose. It asks Slack
+  or in a thread the bot began in a private channel you chose. In an agent's
+  own channel, anything you write counts. It asks Slack
   who is there before it reads a question and again before it answers. Anyone
   else gets no answer, and neither do other bots.
 - **No more than you allow.** It can look up the memories this channel may
@@ -98,7 +100,8 @@ and Ask answers there.
   put some of it in the vault, or it can't be checked (a file that is gone),
   you get a line and a link instead.
 - **It only reads.** It can't start, approve, send or change anything. If you
-  ask for work, it says where in Hearthloom to hand it on.
+  ask for work, it says where in Hearthloom to hand it on. In an agent's own
+  channel you can do two things more, described below.
 - **What others wrote is only read.** Text you quote, paste as code or
   forward, a message or file shown in yours, and a link's preview, is marked as
   someone else's. It can't tell
@@ -133,6 +136,50 @@ hearthloom channels answer slack --on notes,tasks --off usage
 hearthloom channels answer slack off
 ```
 
+## An agent's own channel
+
+Give an agent a private channel, and that is where you two talk. It writes its
+messages there, and while **Answer me in Slack** is on, it answers what you
+write there, in a thread or not.
+
+1. In Slack, make a private channel with only you in it, like `#scout`, and
+   write `/invite @Hearthloom` in it.
+2. In Hearthloom, with your vault unlocked, open the agent's page →
+   **Messages** → **Choose one**. Pick the channel and save.
+
+That page then says whether the agent answers there, and if not, why. The Slack
+card has the same choice for every agent, under **Give an agent its own
+channel**.
+
+- **It answers as itself.** It knows what it is for, what you told it, and its
+  own jobs and messages. Of everything else it reads only what both the channel
+  and the agent may. Write outside a thread within an hour, and it goes on from
+  what was last said there.
+- **It keeps what you tell it.** Say "From now on, sign with A.H." and it goes
+  by that, in its jobs too. It shows what it kept, always in your own words.
+  Reply `undo` to take it back. If it would keep only a part of what you wrote,
+  or drop something you told it before, it asks first: reply `keep` or
+  `forget`. To leave no doubt, write `remember:` and then the words, at most
+  600 characters. All of it is on the agent's Memory tab. What you quote or
+  forward is never kept.
+- **Work waits for your OK.** Ask it to do something, and it puts up a job.
+  Nothing starts until you approve it in Hearthloom, whatever the agent's rules
+  say. What comes of it is told in the same thread.
+- **The agent itself isn't started to answer.** Hearthloom answers for it, with
+  the AI provider of the node that sends, wherever the agent lives.
+- **When it doesn't answer.** If the agent is stopped or switched off, you are
+  told so, and only `remember:` still works. A channel that two agents share, or
+  that all of them write to, is nobody's own: there Ask answers, in the bot's
+  threads. A connected app is asked in its own app.
+
+In a shell:
+
+```
+hearthloom channels places slack     # the private channels it is in
+hearthloom channels set slack --agent-place ag_1a2b3c=C0123
+hearthloom channels                  # says who answers where, or why not
+```
+
 ## When something goes wrong
 
 Each message on Agents → Messages says whether it was sent, is waiting, or
@@ -148,7 +195,8 @@ wasn't sent and why.
 | It says "That didn't work" | The AI provider gave no answer. Ask again in a while. |
 | It says "I was cut off" | Hearthloom was restarted, or couldn't reach Slack, before it had an answer. Ask again. |
 | It says it couldn't send the answer | Slack was out of reach for half an hour, or didn't take it. The link opens the answer in Hearthloom. The card shows a problem while it lasts. |
-| You ask and nothing comes | See that **Answer me in Slack** is on, that the card shows no problem, and that no one else can read the channel. In a private channel, reply in a thread the bot began: under an agent's message, or under a test of the last 7 days. |
+| You ask and nothing comes | See that **Answer me in Slack** is on, that the card shows no problem, and that no one else can read the channel. In a private channel that isn't one agent's own, reply in a thread the bot began: under an agent's message, or under a test of the last 7 days. |
+| An agent doesn't answer in its channel | The Messages tab on its page says why. |
 | Someone joined the private channel | Nothing is sent there until they leave or you choose another place. You can always change the settings to show less. |
 
 **Pause** sends nothing until you resume; what comes meanwhile stays in

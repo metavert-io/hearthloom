@@ -112,7 +112,9 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
   **currently v91**: v91 what the owner told an agent (`agent_guidance`, on
   the operational mirror; `agent_tasks.told`, JSON `{n, newest}`, how much of
-  it a run had) — see WHAT THE OWNER TOLD AN AGENT, v90 the owner asks in a messaging channel
+  it a run had; `channel_asks.agent`, whose own place a question was asked in,
+  and `channel_asks.told`, what it did to what that agent was told) — see WHAT
+  THE OWNER TOLD AN AGENT and MESSAGING CHANNELS, v90 the owner asks in a messaging channel
   (`channels.ask_since` + `sees`, `channel_asks`) — see MESSAGING CHANNELS, v89 messaging channels (`channels`, `channel_outbox`)
   — see MESSAGING CHANNELS, v88 what agents tell the owner (`agent_log`) and how each
   communicates (`governance.comms` + `comms_at`, its own LWW) — see WHAT
@@ -1061,7 +1063,9 @@ front of every run.
   None for a fetch run (it has the web) or a procedure (no model).
 - THE OWNER WITH THE VAULT OPEN for all of it, reading too: on a node without a
   login a program on this computer passes for the owner, and an agent's shell
-  could give itself lasting orders.
+  could give itself lasting orders. ONE OTHER DOOR, adding and taking back only:
+  the paired owner in that agent's own place (MESSAGING CHANNELS), where the
+  provider says who wrote.
 - REMOVAL IS A STATE with a later stamp, never a DELETE; a changed one is a new
   row (`replaces`). Rows go only with the agent (`forget_all`).
 - THE NEWER HOLDS, by `created_at`, when it was said. Limits are counted in the
@@ -1096,8 +1100,9 @@ did with a line is joined in as it is shown (`channels::deliveries`).
   the transaction (`TELLS_A_RUN`, `TELLS_A_DAY`).
 - A LINE IS A COPY, and ONE FUNCTION decides who may read its words NOW:
   daemon `agent_log::shown` (the owner, or a reader by its access — for its
-  own lines too), on core `agent_log_standing` (the state of its run, report,
-  to-do, labels and the privacy rules). Every reader goes through it: the
+  own lines too; an agent answering in its own channel by whose line it is,
+  `LineReader::knows_of`), on core `agent_log_standing` (the state of its run,
+  report, to-do, labels and the privacy rules). Every reader goes through it: the
   page, card, CLI, Ask, `looks::look`, a replayed turn, and a brief — words
   taken from a line carry `LOG_WORDS`, which `labels_read_again` makes
   `private` once the line is put away. Never add a check beside it; what
@@ -1116,8 +1121,9 @@ did with a line is joined in as it is shown (`channels::deliveries`).
 - HOW AN AGENT COMMUNICATES (`Comms`: detail, moments, note) says which
   moments are kept, how much of a report, and how to write it
   (`with_comms`, in the brief handed over, never stored). It must never grant
-  an action, access or a recipient. Not kept: a moment turned off when it
-  happened. Changing it needs the owner with the vault open.
+  an action, access or a recipient: which channel an agent's lines go to, its
+  own too, is the channel's setting (`places`). Not kept: a moment turned off
+  when it happened. Changing it needs the owner with the vault open.
 - Kept `LOG_KEEP_DAYS`, by every node alike; an older line is refused from a
   peer, so there are no tombstones.
 
@@ -1172,9 +1178,9 @@ while a pairing code is live or answering is on.
   secrets redacted and links not unfolded.
 - THE OWNER ASKS (v90; `channels/ask.rs`, `ask_since`: off = null, never on by
   an update). A message counts only from the person paired, by id, in a place
-  the channel uses (in a private channel, only in a thread of the bot's),
-  written since it was on and minutes ago at most; all else is silence, in the
-  log too. It runs as a RESTRICTED ASK (Ask invariant (h)) whose agent is
+  the channel uses (in a private channel, only in a thread of the bot's, unless
+  it is an agent's own: below), written since it was on and minutes ago at most;
+  all else is silence, in the log too. It runs as a RESTRICTED ASK (Ask invariant (h)) whose agent is
   `channel:<id>` (`clearance::access_for_answers`): the channel's clearance,
   plus its own `sees` (only agents' reports at first), vault never. Who reads
   the place is asked before the question is read and before the answer goes;
@@ -1182,7 +1188,7 @@ while a pairing code is live or answering is on.
   again last (`http::answer_still_readable`); what was read in place is fetched
   again and its shown words held against the rules
   (`looks::in_place_still_open`): gone, or not told in time, is a no. It changes
-  nothing and delegates nothing. Quoted, pasted, forwarded and previewed text is
+  nothing and delegates nothing, but for what an agent's own place adds. Quoted, pasted, forwarded and previewed text is
   `Incoming::shared`: fenced and never the pre-search (`rlm::AskOpening`). So is
   any part of a message an adapter doesn't know to be typed (`slack.rs`
   `is_own`).
@@ -1201,6 +1207,33 @@ while a pairing code is live or answering is on.
   `ask::settle`, never beside a pairing's. Spend is `ask:<channel id>`. The
   words are only in `ask_log`, for `KEEP_DAYS` (`channel_asks_forget`); no log,
   mutation or error holds them.
+- AN AGENT'S OWN PLACE (v91; `channels/ask/persona.rs`) is one that a single
+  agent has, of those Hearthloom runs (`MessagingChannel::agent_at`): never the
+  direct messages or the place all write to. While answering is on, EVERY message
+  of the owner's there is for that agent, in a thread or not. Whose place it is
+  stays with the row (`channel_asks.agent`) and is asked again in each
+  transaction and before each step. `why_not_it` is THE ONE reason an agent isn't
+  who answers there: the page and the shell repeat it, never work it out.
+  IT IS STILL THE RESTRICTED ASK, told who it is (`rlm::Persona`, built by
+  `memory::as_itself`); the agent doesn't run for it and may live on another node.
+  Without a persona the prompt stays byte for byte as it was. It reads what the
+  channel AND the agent may (`clearance::answers_as`, from the synced governance
+  row). THE ONE EXCEPTION (`looks::Answering`): its OWN jobs and messages go by
+  the channel's limit alone. ANOTHER agent's go by both, through
+  `KeyAccess::for_work_of` and `sees_work_of`: never test the kind `agents` by
+  itself in a look.
+  WHAT IT IS TOLD is the owner's own text, never the model's wording. "remember
+  …", "keep", "forget" and "undo" need no model; else the model only says THAT a
+  message tells it something. The whole message is kept at once; a part of it, or
+  taking something back, is offered first. Nothing quoted, forwarded or previewed,
+  and no mention. `channel_ask_tells` does it and notes it on the row
+  (`channel_asks.told`) in one transaction, so it is done once and can be told
+  after a restart.
+  WORK is a job of that agent's (`agents::propose_from_channel`): ALWAYS held for
+  the OK in Hearthloom, whatever its rules let start; `never` still refuses. Its
+  messages go into that question's thread (`outbox_root`, by `agent_tasks.ask_id`).
+  What was kept, taken back or made is said by Hearthloom (`Own`), under the
+  answer: the model's word for it counts for nothing.
 - `HEARTHLOOM_SLACK_API_URL` (tests) is taken only for `http://127.0.0.1:`.
   The tokens have one loader (`tokens_of`, under the lock of `Runtime::tokens`).
   Tests use `fake_slack.rs`; `tests/channels/run.mjs` runs the whole of it
@@ -1763,7 +1796,9 @@ the design log 2026-07-14.
   lookup that ran without them can't be checked and withholds the turn,
   and an id the record no longer holds is refused. An agent's key
   that read outside text through Ask taints its running tasks
-  (`agents::taint_from_ask`). A new handle joins `RESTRICTED_HANDLES` only
+  (`agents::taint_from_ask`). It never delegates in an agent's own place either:
+  there its reply can name a job or something to keep, which only
+  `channels/ask/persona.rs` acts on (`rlm::extras_of`; MESSAGING CHANNELS). A new handle joins `RESTRICTED_HANDLES` only
   after every store read it makes is shown to go through the guards. MCP's
   `ask` tool (`mcp_ask.rs`, `{question, thread?}` → `{answer, citations:
   [{id, title}], thread}`) goes through the same `http::run_ask`, held to
