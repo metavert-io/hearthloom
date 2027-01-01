@@ -10,7 +10,7 @@ const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
 const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
 const sees = new Function(`${source("sees.js")}\nreturn {anySees, changedSees, endsItsKey, seesSection, seesSwitches, setSees, wireSees};`)();
 const told = new Function(`${source("messages.js")}\nreturn {commsSection, logRow, logSection, newestLine, wireComms, wireLog};`)();
-const channels = new Function(`${source("channels.js")}\nreturn {channelCard, chosenIn, zoneOf};`)();
+const channels = new Function("changedSees", "seesSwitches", `${source("channels.js")}\nreturn {channelCard, chosenIn, zoneOf};`)(sees.changedSees, sees.seesSwitches);
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
 const context = { ...summaries, seesSection: sees.seesSection, wireSees() {},
@@ -367,7 +367,9 @@ assert.deepEqual([saved.sent.length, saved.said], [0, "Nothing changed."]);
   const view = { vault_open: true, agents: [{ id: "ag_1", name: "Scout & co" }], choices: { areas: ["work"], sources: [], projects: [] } };
   const paired = { status: "paired", mine: true, memory: "none", compartments: [], reads: "nothing", senders: "all", quiet: null, places: {},
     host: { id: "n", name: "Den" }, workspace: "Hearth", place: { id: "D1", name: "direct messages", dm: true }, waiting: 0, failed_today: 0,
-    last_sent: null, gives_up_after_hours: 24 };
+    last_sent: null, gives_up_after_hours: 24, answers: { on: false, since: null, kept_days: 7, cant: null, kinds: [
+      { id: "memories", name: "memories", what: "", level: "on", set: "on", by_clearance: true },
+      { id: "notes", name: "notes", what: "your notes", level: "off", set: "off", by_clearance: false, levels: [{ id: "off", label: "Off" }, { id: "on", label: "On" }] }] } };
   const card = (channel, ui, v = view) => channels.channelCard(entry(channel), v, ui);
   assert.equal(count(card(null)), 1, "not connected is one button");
   const one = card(null, { open: true });
@@ -398,6 +400,20 @@ assert.deepEqual([saved.sent.length, saved.said], [0, "Nothing changed."]);
   assert.doesNotMatch(card(refused, { again: true }, { ...view, vault_open: false }), /type="password"/);
   assert.match(card({ ...refused, status: "connected" }), /data-do="again"/, "before pairing too");
   assert.doesNotMatch(card({ ...paired, problem: { why: "Chat is away" } }), /data-do="again"/);
+  // answering: off, said what it allows, and only once there is something it may show
+  const all = { ...paired, memory: "all" };
+  const off = card(all);
+  assert.match(off, /role="switch" class="chan-answers"  >[^]*Answer me in Chat[^]*Only you are answered[^]*nothing from your vault[^]*7 days/);
+  assert.doesNotMatch(off, /data-sees=/, "no switches before it is on");
+  assert.match(card(paired), /class="chan-answers"  disabled[^]*Choose what it may show first/);
+  const shut = { ...view, vault_open: false };
+  assert.match(card(all, {}, shut), /class="chan-answers"  disabled[^]*Unlock your vault to turn this on/);
+  const answers = { ...all.answers, on: true };
+  assert.match(card({ ...all, answers }), /class="chan-answers" checked >[^]*data-sees="notes"/);
+  assert.match(card({ ...all, answers }, {}, shut), /class="chan-answers" checked >/, "off needs no vault");
+  assert.doesNotMatch(card({ ...all, answers }, {}, shut), /data-sees=/);
+  assert.match(card({ ...all, answers: { ...answers, cant: "No <provider> here" } }), /role="alert">No &lt;provider&gt; here/);
+  assert.match(card({ ...all, answers, status: "paused" }), /What you write there isn't answered/);
   // quiet hours keep the zone they were saved in, and say it; only changed hours are in this browser's
   const quiet = card({ ...paired, quiet: { from: "22:00", to: "07:00", tz: "Europe/Paris" } });
   assert.match(quiet, /data-from="22:00" data-to="07:00" data-tz="Europe\/Paris"[^]*Europe\/Paris time/);

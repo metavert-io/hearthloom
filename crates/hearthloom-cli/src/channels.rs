@@ -39,6 +39,18 @@ pub enum Cmd {
         #[command(flatten)]
         change: Change,
     },
+    /// Whether what you ask the bot is answered there (off until you turn it
+    /// on), and what an answer may look up besides memories. Only you are
+    /// answered, it shows no more than the channel may, never anything from
+    /// the vault, and it changes nothing.
+    Answer {
+        channel: String,
+        /// `on` or `off`; neither says how it stands.
+        #[arg(value_parser = ["on", "off"])]
+        to: Option<String>,
+        #[command(flatten)]
+        sees: crate::sees::Switches,
+    },
     /// Send yourself a test message.
     Test {
         channel: String,
@@ -228,6 +240,25 @@ fn lines(entry: &Value, agents: &Value) -> String {
             s(q, "tz")
         ));
     }
+    let a = &c["answers"];
+    if a["on"] == true {
+        let kinds = a["kinds"].as_array().into_iter().flatten();
+        let seen: Vec<&str> = kinds
+            .filter(|k| k["by_clearance"] != true && s(k, "level") != "off")
+            .map(|k| s(k, "name"))
+            .collect();
+        let besides = if seen.is_empty() {
+            "nothing".into()
+        } else {
+            seen.join(", ")
+        };
+        out.push_str(&format!("\n  answers  on · besides memories: {besides}"));
+        if !s(a, "cant").is_empty() {
+            out.push_str(&format!("\n           {}", s(a, "cant")));
+        }
+    } else {
+        out.push_str("\n  answers  off");
+    }
     out.push_str(&format!(
         "\n  waiting  {} · not sent today {} · last sent {}",
         c["waiting"],
@@ -347,6 +378,28 @@ pub async fn run(client: &Client, cmd: Cmd, as_json: bool) -> Result<()> {
             let view = client
                 .post(&format!("/v1/channels/{channel}/settings"), &change.body()?)
                 .await?;
+            print(&view, Some(&channel), as_json)
+        }
+        Cmd::Answer { channel, to, sees } => {
+            let at = format!("/v1/channels/{channel}");
+            // what it may look up first: it counts from the first question
+            let mut view = match sees.change()? {
+                Some(sees) => Some(
+                    client
+                        .post(&format!("{at}/settings"), &json!({"sees": sees}))
+                        .await?,
+                ),
+                None => None,
+            };
+            if let Some(to) = to {
+                let act = format!("{at}/answer-{to}");
+                view = Some(client.post(&act, &json!({})).await?);
+            }
+            let view = match view {
+                Some(view) => view,
+                None => client.get("/v1/channels", &[]).await?,
+            };
+            one(&view, &channel)?;
             print(&view, Some(&channel), as_json)
         }
         Cmd::Test { channel, agent } => {
@@ -483,6 +536,26 @@ mod tests {
             ..Default::default()
         };
         assert!(no_zone.body().is_err());
+    }
+
+    #[test]
+    fn test_the_lines_say_whether_it_answers() {
+        let entry = |answers: Value| {
+            json!({"id": "chat", "name": "Chat", "channel": {"status": "paired", "mine": true,
+                "answers": answers, "waiting": 0, "failed_today": 0}})
+        };
+        let off = lines(&entry(json!({"on": false, "kinds": []})), &json!([]));
+        assert!(off.contains("answers  off"), "{off}");
+        let kinds = json!([{"name": "memories", "level": "on", "by_clearance": true},
+            {"name": "notes", "level": "off", "by_clearance": false},
+            {"name": "agents and their jobs", "level": "reports", "by_clearance": false}]);
+        let on = json!({"on": true, "kinds": kinds, "cant": "No provider here."});
+        let on = lines(&entry(on), &json!([]));
+        assert!(
+            on.contains("answers  on · besides memories: agents and their jobs\n"),
+            "{on}"
+        );
+        assert!(on.contains("No provider here."));
     }
 
     #[test]
