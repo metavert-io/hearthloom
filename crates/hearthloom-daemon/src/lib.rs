@@ -62,6 +62,7 @@ mod scoped;
 mod setup_code;
 mod sidecar;
 mod sync;
+mod task_words;
 mod trips;
 mod views;
 mod virtual_source;

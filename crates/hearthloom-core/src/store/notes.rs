@@ -737,10 +737,35 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<NoteRow>> {
+        self.notes_listed(q, tag, limit, offset, "")
+    }
+
+    /// `list_notes_filtered` without the notes of tasks that are still to be
+    /// done: those are read with their tasks.
+    pub fn list_notes_beside_tasks(
+        &self,
+        q: Option<&str>,
+        tag: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<NoteRow>> {
+        let clause = " AND id NOT IN (SELECT linked_note FROM tasks
+              WHERE status IN ('open', 'backlog') AND linked_note IS NOT NULL)";
+        self.notes_listed(q, tag, limit, offset, clause)
+    }
+
+    fn notes_listed(
+        &self,
+        q: Option<&str>,
+        tag: Option<&str>,
+        limit: usize,
+        offset: usize,
+        also: &str,
+    ) -> Result<Vec<NoteRow>> {
         let guard = self.note_guard("");
         let conn = self.lock();
         let q = q.map(str::trim).filter(|s| !s.is_empty());
-        let mut clauses = String::new();
+        let mut clauses = also.to_string();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(q) = q {
             let fts: String = q
@@ -1955,7 +1980,7 @@ pub fn render_template(template: &TemplateDef, task: &super::tasks::TaskRow) -> 
         .unwrap_or_default();
     let subst = |text: &str| -> String {
         let mut out = text.to_string();
-        out = out.replace("{{task}}", &task.description);
+        out = out.replace("{{task}}", &super::task_line(&task.description));
         out = out.replace("{{date}}", &crate::time::now_utc()[..10]);
         for (key, value) in &values {
             let rendered = match value {
@@ -1974,8 +1999,9 @@ pub fn render_template(template: &TemplateDef, task: &super::tasks::TaskRow) -> 
 /// payload rendered as a starting point for what was learned. Tasks
 /// bound to a template render its skeleton instead (render_template).
 pub fn note_prefill_for_task(task: &super::tasks::TaskRow) -> (String, String) {
-    let title = format!("Notes: {}", task.description);
-    let mut body = format!("_from task: {}_\n\n", task.description);
+    let line = super::task_line(&task.description);
+    let title = format!("Notes: {line}");
+    let mut body = format!("_from task: {line}_\n\n");
     if let Some(Value::Object(payload)) = &task.payload {
         if let Some(Value::Object(values)) = payload.get("values") {
             for (key, value) in values {
