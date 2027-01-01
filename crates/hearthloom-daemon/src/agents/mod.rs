@@ -53,6 +53,9 @@ pub mod hermes;
 mod injection_tests;
 pub mod jobs;
 pub mod looks;
+pub mod memory;
+#[cfg(test)]
+mod memory_tests;
 pub mod openclaw;
 #[cfg(test)]
 mod order_tests;
@@ -800,6 +803,9 @@ pub fn publish_self(state: &AppState) {
         "agent_sees": true,
         // keeps how an agent communicates (v88, `COMMS_ROLE`)
         "agent_comms": true,
+        // puts what the owner told an agent in front of its runs (v91,
+        // memory.rs `GUIDANCE_ROLE`)
+        "agent_guidance": true,
         // holds a Codex agent to its envelope, in Codex's own sandbox
         // (`CODEX_ENVELOPE_ROLE`)
         "agent_codex_envelope": true,
@@ -3011,6 +3017,8 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let task = clearance::brief_at_dispatch(&state, &agent, &task);
     // the messages waiting in its inbox, as references (coordination.rs)
     let task = coordination::with_inbox(&state, &agent, task);
+    // what it is for and what the owner told it (memory.rs)
+    let task = memory::with_memory(&state, &agent, task);
     // how the owner wants its report written (agent_log.rs)
     let task = agent_log::with_comms(&state, &agent, task);
     // a waiting note goes once the task runs
@@ -3042,6 +3050,7 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
         }
         _ => return,
     }
+    let _ = state.store.set_agent_task_told(&task.id, &task.told);
     taint_if_unseen(&state, &agent, &task.id);
     let token = issue_token(&task.id);
     let mut failure: Option<procedure::Failure> = None;

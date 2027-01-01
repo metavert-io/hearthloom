@@ -30,6 +30,7 @@ mod galaxy;
 mod graph;
 mod groups;
 mod growing;
+mod guidance;
 mod health;
 mod ingest_apply;
 mod ingest_log;
@@ -134,6 +135,7 @@ pub use growing::{
     chat_lines, chrome_day_holds, chrome_named_ref, growing_copy, growing_items, GrowingCopy,
     GROWING_SOURCES,
 };
+pub use guidance::{Guidance, NewGuidance, Told, GUIDANCE_ALL_CHARS, GUIDANCE_CHARS};
 pub use health::{HealthSampleRow, StoredHealthSample};
 pub use ingest_apply::{mail_sender, same_record, OWNER_ONLY_SOURCES};
 pub use intents::{IntentMatch, IntentRow};
@@ -513,7 +515,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 90;
+const SCHEMA_VERSION: i64 = 91;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3457,6 +3459,14 @@ impl Store {
             // on), and which messages were taken as questions (this node's).
             add_missing_columns(&conn, channels::ASK_COLUMNS)?;
             conn.execute_batch(channels::ASK_DDL)?;
+        }
+        if version < 91 {
+            // v91: what the owner told an agent, a row for each thing said
+            // (store/guidance.rs). On the operational mirror; a node without
+            // the table skips it, and gets all of it once it is updated.
+            conn.execute_batch(guidance::DDL)?;
+            // how much of it a run had in front of it (`AgentTaskRow.told`)
+            add_missing_columns(&conn, &[("agent_tasks", "told", "TEXT")])?;
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

@@ -137,6 +137,7 @@ mod tests {
             output_labels: vec![],
             order_id: None,
             order_slot: None,
+            told: serde_json::Value::Null,
         };
         let body = hook_body(
             &agent,

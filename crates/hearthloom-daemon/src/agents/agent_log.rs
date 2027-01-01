@@ -416,6 +416,10 @@ pub fn with_comms(state: &AppState, agent: &AgentRow, mut task: AgentTaskRow) ->
             "- The owner adds: {}\n",
             crate::fence::outside(&comms.note, &["your", "report"])
         ));
+        // written before an agent could be told things (memory.rs)
+        if !task.told.is_null() {
+            asks.push_str("- Where <from_the_owner> says otherwise, that holds.\n");
+        }
     }
     if !asks.is_empty() {
         task.brief.push_str(&format!(

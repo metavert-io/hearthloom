@@ -122,6 +122,8 @@ pub const TABLE_CLASSES: &[(&str, TableClass)] = &[
     ("tasks", TableClass::Exported),
     // v86: tasks agents made — primary state, like the messages they send
     ("agent_todos", TableClass::Exported),
+    // v91: what the owner told an agent, in the owner's words: primary state
+    ("agent_guidance", TableClass::Exported),
     // v88: what agents told the owner — rebuildable from nothing else
     ("agent_log", TableClass::Exported),
     // v89: messaging channels, without their tokens (those are in no table),

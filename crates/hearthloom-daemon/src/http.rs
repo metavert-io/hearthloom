@@ -561,6 +561,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/agents/log", get(agents_log_list))
         // messaging channels (v89, channels/): owner-only
         .merge(crate::channels::routes::router())
+        .merge(crate::agents::memory::router())
         .route(
             "/v1/agents/comms",
             get(agents_comms_view).post(agents_comms_set),
@@ -4321,6 +4322,7 @@ pub(crate) mod key_ceiling_tests {
             "/v1/agents/sees/preview",
             "/v1/agents/log",
             "/v1/agents/comms",
+            "/v1/agents/guidance",
             "/v1/channels",
             "/v1/boards",
             "/v1/sources/virtual/x/search",
@@ -15695,7 +15697,7 @@ fn checked_sees(
 
 /// An agent by its id, or by a name only one agent has (here or on
 /// another of the owner's nodes).
-fn agent_by_id_or_name(
+pub(crate) fn agent_by_id_or_name(
     state: &AppState,
     wanted: &str,
 ) -> Result<hearthloom_core::store::AgentRow, ApiError> {

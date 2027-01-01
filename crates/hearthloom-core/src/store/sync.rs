@@ -131,6 +131,9 @@ const OPERATIONAL_TABLES: &[&str] = &[
     "tasks",
     // v86: tasks agents made (store own_tasks.rs), beside the owner's list
     "agent_todos",
+    // v91: what the owner told an agent (store guidance.rs): said on any
+    // node, gone by wherever the agent runs or answers
+    "agent_guidance",
     // v63: what waits on the owner in their mail, and their mail rules
     "mail_threads",
     "mail_rules",
@@ -180,6 +183,11 @@ const JOURNALED_KINDS: &[(&str, &str, &str)] = &[
     (
         "agent_todo",
         "agent_todos",
+        "COALESCE(updated_at, created_at, '')",
+    ),
+    (
+        "agent_guidance",
+        "agent_guidance",
         "COALESCE(updated_at, created_at, '')",
     ),
     ("shared_item", "shared_items", "COALESCE(created_at, '')"),
