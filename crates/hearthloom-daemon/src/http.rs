@@ -15184,13 +15184,12 @@ pub(crate) async fn run_ask(
 }
 
 /// MAY THIS ANSWER STILL BE SENT to the messaging channel it is for, by what
-/// the channel may read `now`: everything it was looked up from, and every
-/// earlier turn replayed into it. What is read in place can't be asked for
-/// again: it counts while nothing about the access changed since `then`.
+/// the channel may read `now` and by the vault and the privacy rules as they
+/// are: everything it was looked up from, what was read in place too
+/// (`looks::in_place_still_open`), and every earlier turn replayed into it.
 /// Runs in the scope of `now`. Fails closed.
 pub(crate) fn answer_still_readable(
     state: &AppState,
-    then: &crate::agents::clearance::KeyAccess,
     now: &crate::agents::clearance::KeyAccess,
     answer: &Value,
 ) -> bool {
@@ -15201,15 +15200,16 @@ pub(crate) fn answer_still_readable(
     ) else {
         return false;
     };
-    let in_place = |step: &&Value| step["shown"]["look"]["kind"] == "origin";
-    let steps: Vec<&Value> = steps
+    let (in_place, steps): (Vec<&Value>, Vec<&Value>) = steps
         .iter()
-        .filter(|step| !(then == now && in_place(step)))
-        .collect();
-    turn_still_readable(state, now, &json!(steps)) && replayed.iter().all(|id| {
+        .partition(|step| step["shown"]["look"]["kind"] == "origin");
+    let turn = |id: &Value| {
         let turn = id.as_str().map(|id| state.store.ask_get(id));
         matches!(turn, Some(Ok(Some(turn))) if turn_still_readable(state, now, &turn.transcript))
-    })
+    };
+    turn_still_readable(state, now, &json!(steps))
+        && replayed.iter().all(turn)
+        && (in_place.iter()).all(|step| crate::agents::looks::in_place_still_open(state, now, step))
 }
 
 #[derive(Deserialize)]

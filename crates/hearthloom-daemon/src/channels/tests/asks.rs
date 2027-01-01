@@ -12,6 +12,8 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::ask_restricted_tests::Script;
 
+mod ends;
+
 const LOOKING: &str = "Looking…";
 const PLAIN_TEXT: &str = "quayside ledger: the berth contract renews in march";
 const VAULT_TEXT: &str = "quayside ledger: the clinic results came back";
@@ -163,8 +165,8 @@ fn root_of_last(fake: &Fake) -> String {
     root.unwrap().into()
 }
 
-/// THE WHOLE WAY: a sign in the question's thread that becomes the answer,
-/// looked up as a restricted ask, counted as the channel's, and written down
+/// THE WHOLE WAY: a sign in the question's thread, then the answer as a
+/// message of its own (a changed one rings no phone) and the sign gone; looked up as a restricted ask, counted as the channel's, and written down
 /// in Ask's history alone.
 #[tokio::test]
 async fn test_a_question_is_answered_in_its_thread() {
@@ -183,13 +185,22 @@ async fn test_a_question_is_answered_in_its_thread() {
         assert_eq!(w.posts[0]["unfurl_links"], false);
         let key = w.posts[0]["blocks"][0]["block_id"].as_str().unwrap();
         assert!(key.starts_with("hl_ask_"), "{key}");
+        // the sign went after the answer was there
+        assert_eq!(words_in(&w.deleted[0]), LOOKING);
+        let wrote = |c: &&String| c.starts_with("chat.");
+        let wrote: Vec<&String> = w.calls.iter().filter(wrote).collect();
+        let last = &wrote[wrote.len() - 3..];
+        assert_eq!(
+            last,
+            ["chat.postMessage", "chat.postMessage", "chat.delete"]
+        );
         // only ever plain text, where markup is nothing
         assert_eq!(w.posts[0]["blocks"][0]["text"]["type"], "plain_text");
         assert!(w.posts[0]["text"]
             .as_str()
             .unwrap()
             .contains("&lt;!channel&gt;"));
-        assert_eq!(w.edits.len(), 1);
+        assert!(w.edits.is_empty());
     }
     let asked = model.asked();
     assert_eq!(asked.len(), 1);
@@ -470,14 +481,11 @@ async fn test_what_a_restart_cut_off_says_so() {
     // this run's own are left alone
     ask::left_over(&state).await;
     assert_eq!(said(&fake), [LOOKING]);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // at once, within the same second
     set_runtime(&state, vec![Arc::new(slack::Slack::new(Some(&fake.base)))]);
     ask::left_over(&state).await;
-    assert!(
-        said(&fake)[0].contains("stopped before"),
-        "{:?}",
-        said(&fake)
-    );
+    let said = said(&fake);
+    assert!(said.len() == 1 && said[0].contains("cut off"), "{said:?}");
     assert_eq!(asks_in(&state, &ts)[0].state, "done");
     assert_eq!(model.script.seen_len(), 1);
 }
@@ -520,26 +528,6 @@ async fn test_a_failure_says_so() {
     assert_eq!(said.len(), 1);
     assert!(said[0].starts_with("That didn't work"), "{said:?}");
     assert!(!said[0].contains("berth"));
-}
-
-/// The sign can't be changed: the answer comes as a message of its own. A
-/// busy or silent Slack is asked again.
-#[tokio::test]
-async fn test_an_answer_finds_its_way_past_the_sign() {
-    let (state, fake, model, _tmp) = answering().await;
-    for (fail, posts) in [
-        (Fail::Error("message_not_found".into()), 2),
-        (Fail::Error("cant_update_message".into()), 2),
-        (Fail::Status(503), 1),
-    ] {
-        fake.world().posts.clear();
-        fake.world().edit_fails.push_back(fail.clone());
-        model.answers("It renews in March.");
-        asks(&state, &fake, "when does the berth contract renew?").await;
-        let said = said(&fake);
-        assert_eq!(said.len(), posts, "{fail:?}");
-        assert_eq!(said.last().unwrap(), "It renews in March.");
-    }
 }
 
 /// WHO READS THE PLACE is asked before a message counts as a question, and
@@ -637,6 +625,11 @@ async fn test_what_went_into_the_vault_keeps_the_answer() {
 #[tokio::test]
 async fn test_the_vault_is_never_in_an_answer() {
     let (state, fake, model, _tmp) = answering().await;
+    // open on this Mac: for whoever opened it, and never for a channel
+    for viewer in ["", "local"] {
+        let _as = hearthloom_core::store::enter_viewer(viewer);
+        state.store.vault_unlock(15);
+    }
     asks(&state, &fake, "what about the clinic results?").await;
     let asked = model.asked().join("\n");
     assert!(!asked.contains("came back"), "{asked}");
@@ -730,10 +723,11 @@ async fn test_another_provider_answers_the_same() {
     model.answers("It renews in March.");
     mock.writes("me", "when does the berth contract renew?")
         .await;
-    until("the answer", || !mock.changed.lock().unwrap().is_empty()).await;
-    let changed = mock.changed.lock().unwrap().clone();
-    assert_eq!(changed[0].1.text.as_deref(), Some("It renews in March."));
-    assert!(changed[0].1.title.is_empty());
+    until("the answer", || !mock.removed.lock().unwrap().is_empty()).await;
+    let sent = mock.sent.lock().unwrap().clone();
+    assert_eq!(sent[1].2.text.as_deref(), Some("It renews in March."));
+    assert!(sent[1].2.title.is_empty());
+    assert_eq!(*mock.removed.lock().unwrap(), ["m1"]);
 }
 
 /// REFUSED TOKENS STAY REFUSED while messages still go: they can be good for

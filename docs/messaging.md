@@ -82,7 +82,8 @@ Turn on **Answer me in Slack** on the Slack card, with your vault unlocked.
 It is off until you do. Then write to the bot, or reply in one of its threads,
 and Ask answers there.
 
-- **In the same thread.** "Looking…" turns into the answer. Ask again in the
+- **In the same thread.** It says "Looking…", and then that goes and the
+  answer comes as a new message, so your phone tells you. Ask again in the
   thread and it knows what was said before. Reply under an agent's message and
   that job is what you are asking about: "why did it fail?" works.
 - **Only you.** It answers the person it was paired with, in direct messages,
@@ -92,12 +93,15 @@ and Ask answers there.
 - **No more than you allow.** It can look up the memories this channel may
   show, and nothing from your vault, not even that something is there. Notes,
   tasks, agents and their jobs, sources read in place and AI usage each have a
-  switch on the card. Only what agents report is on at first. If you show less
-  while it is looking, that answer isn't sent.
+  switch on the card. Only what agents report is on at first. Right before an
+  answer goes, all it was made from is checked again. If you show less by then,
+  put some of it in the vault, or it can't be checked (a file that is gone),
+  you get a line and a link instead.
 - **It only reads.** It can't start, approve, send or change anything. If you
   ask for work, it says where in Hearthloom to hand it on.
 - **What others wrote is only read.** Text you quote, paste as code or
-  forward, and a link's preview, is marked as someone else's. It can't tell
+  forward, a message or file shown in yours, and a link's preview, is marked as
+  someone else's. It can't tell
   Ask what to do. Files aren't read.
 - **Now or not at all.** Each message is answered at most once. One that is
   more than five minutes old when it arrives, or was written while this was
@@ -136,14 +140,15 @@ wasn't sent and why.
 
 | | |
 |---|---|
-| The node is off, or Slack can't be reached | Messages wait up to 24 hours. They are tried again by themselves. |
-| Slack says to slow down | Hearthloom waits as long as Slack asks. |
+| The node is off, or Slack can't be reached | Messages wait up to 24 hours. They are tried again by themselves. If it can't listen for your questions for about a minute, the card says so until it can. |
+| Slack says to slow down | Hearthloom waits as long as Slack asks, with messages and with answers. |
 | The connection broke while sending | Hearthloom looks in Slack for the message before it sends it again. If Slack doesn't show one that did arrive, you may get it twice. If Slack doesn't let it look, it isn't sent again, and after 23 hours the page says that it isn't known whether it arrived. Later messages about the same job wait until then; the others go on. |
 | One message, or one place, fails | It is tried again on its own. Your other messages go on. |
 | Slack no longer takes the tokens | It stops and says so. Press **Connect again** on the Slack card, or run `hearthloom channels connect slack`, and enter new ones. With the same app, your pairing, places and settings stay. Tokens of another app or workspace begin afresh: you pair it again. |
 | It says "That didn't work" | The AI provider gave no answer. Ask again in a while. |
-| It was restarted while looking | It says so in the thread. Ask again. |
-| You ask and nothing comes | See that **Answer me in Slack** is on, that the card shows no problem, and that no one else can read the channel. In a private channel, reply in a thread the bot began. |
+| It says "I was cut off" | Hearthloom was restarted, or couldn't reach Slack, before it had an answer. Ask again. |
+| It says it couldn't send the answer | Slack was out of reach for half an hour, or didn't take it. The link opens the answer in Hearthloom. The card shows a problem while it lasts. |
+| You ask and nothing comes | See that **Answer me in Slack** is on, that the card shows no problem, and that no one else can read the channel. In a private channel, reply in a thread the bot began: under an agent's message, or under a test of the last 7 days. |
 | Someone joined the private channel | Nothing is sent there until they leave or you choose another place. You can always change the settings to show less. |
 
 **Pause** sends nothing until you resume; what comes meanwhile stays in
@@ -162,7 +167,7 @@ choose to send from there; you enter the tokens again.
 
 | scope | why |
 |---|---|
-| `chat:write` | send the messages, and turn "Looking…" into the answer |
+| `chat:write` | send the messages, and take away its own "Looking…" |
 | `im:read`, `groups:read` | see who is in a conversation before sending to it |
 | `im:history`, `groups:history` | receive the pairing code and, if you turn it on, your questions; check whether a message arrived |
 | `connections:write` (app token) | receive them without a public address |

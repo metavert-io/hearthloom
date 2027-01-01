@@ -229,6 +229,8 @@ async function main() {
     const first = await asks("when does the berth contract renew?");
     assert.match(JSON.stringify((await answerTo(first)).blocks), /It renews in March\./);
     assert.equal(node.model.asked.length, 1, "the other person's wasn't read");
+    await until("the sign to go", async () => (await node.slack()).deleted.length === 1);
+    assert.equal((await sent("Looking…")).length, 0);
     await node.slack({ again: true });
     await node.kill("SIGKILL");
     await node.boot();

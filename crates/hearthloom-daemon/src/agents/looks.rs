@@ -1422,6 +1422,38 @@ pub fn shown_json(found: &Found) -> Value {
     })
 }
 
+/// MAY WHAT WAS READ IN PLACE BE PASSED ON NOW? Each item is fetched again as
+/// a lookup fetches it, the vault shut: its source on and within this access,
+/// no memory of it private, no privacy rule on the whole of it. And no rule on
+/// `result`, the words that were shown, should the item say something else by
+/// now. Gone, out of reach, or without its words: it can't be told, so no.
+pub(crate) fn in_place_still_open(state: &AppState, access: &KeyAccess, step: &Value) -> bool {
+    let shown = &step["shown"]["look"];
+    let Some(ids) = shown["ids"].as_array().filter(|_| access.live.on("origin")) else {
+        return false;
+    };
+    let Ok(sources) = sources(state, access) else {
+        return false;
+    };
+    let open = |id: &Value| {
+        let named = id.as_str().and_then(|id| id.strip_prefix("or:"));
+        let (name, path) = match named.map(|n| n.split_once(':').unwrap_or((n, ""))) {
+            Some(named) => named,
+            None => return false,
+        };
+        let Some(def) = sources.iter().find(|d| d.name == name) else {
+            return false;
+        };
+        // the source's name alone, from the list of them
+        path.is_empty() || crate::virtual_source::fetch_with(state, def, path, None, true).is_ok()
+    };
+    let ruled = |words: &str| state.store.privacy_rules_match(words).unwrap_or(true);
+    ids.iter().all(open)
+        && step["result_full"]
+            .as_str()
+            .is_some_and(|words| !ruled(words))
+}
+
 /// May what an earlier lookup showed be shown to this request still? The
 /// kind must be on now and every id still found by the same lookup. What
 /// was read in place can't be checked again. Fails closed.

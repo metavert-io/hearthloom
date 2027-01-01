@@ -19,6 +19,7 @@ pub struct Mock {
     pub looked: Mutex<usize>,
     /// What became of a message: (its id, what it says now).
     pub changed: Mutex<Vec<(String, Message)>>,
+    pub removed: Mutex<Vec<String>>,
     wrote: Mutex<u64>,
     said: Mutex<Option<mpsc::Sender<Incoming>>>,
 }
@@ -158,6 +159,18 @@ impl Adapter for std::sync::Arc<Mock> {
         Box::pin(async move {
             let mut changed = self.changed.lock().unwrap();
             changed.push((id.into(), message.clone()));
+            Ok(())
+        })
+    }
+
+    fn remove<'a>(
+        &'a self,
+        _: &'a Tokens,
+        _: &'a str,
+        id: &'a str,
+    ) -> Boxed<'a, Result<(), Fault>> {
+        Box::pin(async move {
+            self.removed.lock().unwrap().push(id.into());
             Ok(())
         })
     }

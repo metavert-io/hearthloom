@@ -1122,17 +1122,30 @@ while a pairing code is live or answering is on.
   plus its own `sees` (only agents' reports at first), vault never. Who reads
   the place is asked before the question is read and before the answer goes;
   the channel and every read of the answer, replayed turns included, are asked
-  again last (`http::answer_still_readable`). It changes nothing and delegates
-  nothing. Quoted, pasted, forwarded and previewed text is `Incoming::shared`:
-  fenced and never the pre-search (`rlm::AskOpening`).
+  again last (`http::answer_still_readable`); what was read in place is fetched
+  again and its shown words held against the rules
+  (`looks::in_place_still_open`): gone, or not told in time, is a no. It changes
+  nothing and delegates nothing. Quoted, pasted, forwarded and previewed text is
+  `Incoming::shared`: fenced and never the pre-search (`rlm::AskOpening`). So is
+  any part of a message an adapter doesn't know to be typed (`slack.rs`
+  `is_own`).
   AT MOST ONCE: `channel_ask_take` before anything else, by the message's own
-  id; what a restart cut off says so and isn't run again. One at a time, a few
-  waiting (`AT_ONCE`). `channel_asks` is the host's alone, never synced: a node
+  id. Its end is a message of its own (an edit notifies nobody), then the sign
+  is removed: `channel_asks.state` is `sending` BEFORE the request and looked
+  for before another, `said` once it is there. ONE RULE FOR EVERY FAULT
+  (`Asked::again`): wait as long as told, try for `Limits::sending`, then leave
+  the row open with a problem on the card. `left_over` ends what no task of
+  this run is at (`Runtime::going`, never times): a word in the thread, no
+  second run. A new path that can fail goes through both; never drop a fault or
+  end a row whose sign may still say "Looking…". One at a time, a few
+  waiting (`AT_ONCE`). A test's message is a row in state `ours`, so a reply to
+  it counts. `channel_asks` is the host's alone, never synced: a node
   that takes over starts with an `ask_since` of its own. One receiver, the host's, opened and closed by
   `ask::settle`, never beside a pairing's. Spend is `ask:<channel id>`. The
   words are only in `ask_log`, for `KEEP_DAYS` (`channel_asks_forget`); no log,
   mutation or error holds them.
 - `HEARTHLOOM_SLACK_API_URL` (tests) is taken only for `http://127.0.0.1:`.
+  The tokens have one loader (`tokens_of`, under the lock of `Runtime::tokens`).
   Tests use `fake_slack.rs`; `tests/channels/run.mjs` runs the whole of it
   against `examples/fake-slack.rs`. No test talks to Slack.
 

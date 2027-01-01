@@ -192,9 +192,11 @@ pub struct ChannelAsk {
     pub place: String,
     pub message: String,
     pub thread: String,
-    /// The message that says it is being looked for, and becomes the answer.
+    /// The message that says it is being looked for, until the answer comes.
     pub sign: Option<String>,
-    /// open | done
+    /// open | sending (its end may have arrived: looked for before it is sent
+    /// again) | said (only the sign is left to take away) | done | ours (no
+    /// question: a message of the bot's own that began a thread)
     pub state: String,
     /// Its turn of the conversation (`ask_log`).
     pub ask: Option<String>,
@@ -773,11 +775,22 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// A message of the bot's own began a thread: a reply there is for it.
+    pub fn channel_ours(&self, channel: &str, place: &str, message: &str) -> Result<()> {
+        self.lock().execute(
+            "INSERT OR IGNORE INTO channel_asks (channel, place, message, thread, state, at)
+             VALUES (?1, ?2, ?3, ?3, 'ours', ?4)",
+            [channel, place, message, &now_utc()],
+        )?;
+        Ok(())
+    }
+
     /// Those taken and not ended.
     pub fn channel_asks_open(&self, channel: &str) -> Result<Vec<ChannelAsk>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {ASK_COLS} FROM channel_asks WHERE channel = ?1 AND state = 'open' ORDER BY at"
+            "SELECT {ASK_COLS} FROM channel_asks WHERE channel = ?1
+             AND state NOT IN ('done', 'ours') ORDER BY at, rowid"
         ))?;
         let rows = stmt.query_map([channel], row_to_ask)?;
         rows.collect::<std::result::Result<_, _>>()
@@ -1087,15 +1100,15 @@ impl Store {
             if !named(&c.id) || !takes_stamp(&c.claimed_at) || !takes_stamp(&c.updated_at) {
                 continue;
             }
-            let form = |c: &MessagingChannel| json!(c).to_string();
-            // an older node's copy of this very row, without what it can't say
-            let knows = item.get("ask_since").is_some();
-            let newer = channel_in(&tx, &c.id)?.is_none_or(|mine| {
-                (&c.claimed_at, &c.updated_at) > (&mine.claimed_at, &mine.updated_at)
-                    || (knows
-                        && (&c.claimed_at, &c.updated_at, form(&c))
-                            > (&mine.claimed_at, &mine.updated_at, form(&mine)))
-            });
+            // Of one change, the copy that says more: a node that held the
+            // row before it knew `ask_since` and `sees` has neither, and
+            // sends them as unset once it is upgraded.
+            let rank = |c: &MessagingChannel| {
+                let says = (c.ask_since.is_some(), !c.sees.is_empty());
+                let stamps = (c.claimed_at.clone(), c.updated_at.clone());
+                (stamps, says, json!(c).to_string())
+            };
+            let newer = channel_in(&tx, &c.id)?.is_none_or(|mine| rank(&c) > rank(&mine));
             if newer {
                 put_channel(&tx, &c)?;
                 applied += 1;
@@ -1459,6 +1472,18 @@ mod tests {
         copy.remove("ask_since");
         copy.remove("sees");
         assert_eq!(store.channels_apply(&page).unwrap(), 0);
+        // upgraded since, it sends what it never knew as unset
+        let copy = page["channels"][0].as_object_mut().unwrap();
+        copy.insert("ask_since".into(), Value::Null);
+        copy.insert("sees".into(), json!({}));
+        assert_eq!(store.channels_apply(&page).unwrap(), 0);
+        // and takes the host's copy, of the same stamp, in its place
+        let (other, _tmp) = test_store();
+        let whole = store.channels_since("", 100).unwrap();
+        other.channels_apply(&page).unwrap();
+        assert!(!other.channel("chat").unwrap().unwrap().answers());
+        assert_eq!(other.channels_apply(&whole).unwrap(), 1);
+        assert_eq!(other.channel("chat").unwrap().unwrap(), on);
         assert_eq!(store.channel("chat").unwrap().unwrap(), on);
         // claimed elsewhere, only what is asked from then on counts
         let mut claim = on.clone();

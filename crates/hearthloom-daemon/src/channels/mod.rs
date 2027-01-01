@@ -235,7 +235,8 @@ pub trait Adapter: Send + Sync {
     fn setup(&self) -> Value;
     fn check<'a>(&'a self, tokens: &'a Tokens) -> Boxed<'a, Result<Account, Fault>>;
     /// Hand over what people write where the bot reads, until dropped.
-    /// Returns only when it can't go on.
+    /// Returns only when it can't go on, or has been out of reach for about a
+    /// minute: the caller says so, and asks again.
     fn listen<'a>(&'a self, tokens: &'a Tokens, heard: mpsc::Sender<Incoming>) -> Boxed<'a, Fault>;
     fn audience<'a>(
         &'a self,
@@ -259,6 +260,13 @@ pub trait Adapter: Send + Sync {
         place: &'a str,
         id: &'a str,
         message: &'a Message,
+    ) -> Boxed<'a, Result<(), Fault>>;
+    /// Take away a message the bot sent. `Fault::Thread`: it is gone already.
+    fn remove<'a>(
+        &'a self,
+        tokens: &'a Tokens,
+        place: &'a str,
+        id: &'a str,
     ) -> Boxed<'a, Result<(), Fault>>;
     /// The message with this key, if it is there already. `since`: Unix time.
     fn find<'a>(
@@ -330,12 +338,14 @@ pub(crate) struct Runtime {
     entered: std::sync::atomic::AtomicU64,
     /* what the owner asks (`ask.rs`) */
     receivers: Mutex<HashMap<String, ask::Receiver>>,
-    /// The questions being answered: (channel, place, message).
-    going: Mutex<HashSet<(String, String, String)>>,
+    /// The questions this run is at, (channel, place, message), and whether
+    /// each counts among those answered at once.
+    going: Mutex<HashMap<(String, String, String), bool>>,
     /// One at a time in each channel.
     lines: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Questions taken before then were another run's.
-    started: String,
+    /// Until when what is left to end waits, in a place or (none) anywhere.
+    put_off: Mutex<HashMap<(String, String), Instant>>,
+    limits: Mutex<ask::Limits>,
     wake_asks: Notify,
     /// When refused tokens were last tried again.
     checked: Mutex<HashMap<String, Instant>>,
@@ -357,7 +367,8 @@ impl Runtime {
             receivers: Default::default(),
             going: Default::default(),
             lines: Default::default(),
-            started: hearthloom_core::time::now_utc(),
+            put_off: Default::default(),
+            limits: Default::default(),
             wake_asks: Notify::new(),
             checked: Default::default(),
         }
@@ -378,13 +389,17 @@ impl Runtime {
         all.entry(id.into()).or_default().clone()
     }
 
-    /// Hold these tokens in memory, as entered just now.
-    fn keep(&self, id: &str, held: BTreeMap<String, String>) -> Tokens {
+    /// Hold these tokens in memory (`all`: `self.tokens`), as entered now.
+    fn keep(
+        &self,
+        all: &mut HashMap<String, Tokens>,
+        id: &str,
+        held: BTreeMap<String, String>,
+    ) -> Tokens {
         let n = self
             .entered
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tokens = Tokens(held, n + 1);
-        let mut all = self.tokens.lock().unwrap();
         all.insert(id.into(), tokens.clone());
         tokens
     }
@@ -406,6 +421,7 @@ impl Runtime {
         self.checked.lock().unwrap().remove(id);
         self.apart.lock().unwrap().retain(|(c, _), _| c != id);
         self.audience.lock().unwrap().retain(|(c, _), _| c != id);
+        self.put_off.lock().unwrap().retain(|(c, _), _| c != id);
         self.wake.notify_one();
         self.wake_asks.notify_one();
     }
@@ -430,6 +446,20 @@ impl Runtime {
         let until = Instant::now() + time;
         let mut all = self.apart.lock().unwrap();
         all.insert((id.into(), place.into()), until);
+    }
+
+    fn put_off(&self, id: &str, place: &str, time: Duration) {
+        let until = Instant::now() + time;
+        let mut all = self.put_off.lock().unwrap();
+        all.insert((id.into(), place.into()), until);
+    }
+
+    fn is_put_off(&self, id: &str, place: &str) -> bool {
+        let mut all = self.put_off.lock().unwrap();
+        all.retain(|_, until| *until > Instant::now());
+        ["", place]
+            .iter()
+            .any(|p| all.contains_key(&(id.to_string(), p.to_string())))
     }
 
     fn held_places(&self, id: &str) -> HashSet<String> {
@@ -493,20 +523,26 @@ fn save_tokens(state: &AppState, id: &str, tokens: &Tokens) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&sealed)?;
     file.as_file().sync_all()?;
+    let rt = runtime(state);
+    let mut held = rt.tokens.lock().unwrap();
     file.persist(&path)?;
-    runtime(state).keep(id, tokens.0.clone());
+    rt.keep(&mut held, id, tokens.0.clone());
     Ok(())
 }
 
-/// This node's tokens for a channel; None when it has none it can open.
+/// This node's tokens for a channel; None when it has none it can open. The
+/// file and what is held of it are read and changed under one lock, here, in
+/// `save_tokens` and in `forget_tokens`: one loader, and nothing it read
+/// comes back after the tokens were replaced or deleted.
 fn tokens_of(state: &AppState, id: &str) -> Option<Tokens> {
     let rt = runtime(state);
-    if let Some(tokens) = rt.tokens.lock().unwrap().get(id) {
+    let mut held = rt.tokens.lock().unwrap();
+    if let Some(tokens) = held.get(id) {
         return Some(tokens.clone());
     }
     let sealed = std::fs::read(sealed_path(state, id)).ok()?;
     let open = hearthloom_core::secrets::unseal_node(state.home.root(), &sealed).ok()?;
-    Some(rt.keep(id, serde_json::from_slice(&open).ok()?))
+    Some(rt.keep(&mut held, id, serde_json::from_slice(&open).ok()?))
 }
 
 /// Forget the tokens of a channel this node doesn't send for (any more): in
@@ -520,8 +556,9 @@ fn forget_tokens(state: &AppState, id: &str) -> Result<()> {
         return Ok(());
     }
     rt.pairing.lock().unwrap().remove(id);
-    rt.tokens.lock().unwrap().remove(id);
     rt.poke(id);
+    let mut held = rt.tokens.lock().unwrap();
+    held.remove(id);
     match std::fs::remove_file(sealed_path(state, id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(e).context("the sealed tokens couldn't be deleted")
@@ -778,7 +815,8 @@ async fn wait_for_code(
                 if !m.direct || m.workspace != channel.workspace || m.person == channel.bot {
                     continue;
                 }
-                if as_code(&m.text) == code {
+                // pasted as a block of code, it isn't among their own words
+                if std::iter::once(&m.text).chain(&m.shared).any(|t| as_code(t) == code) {
                     break m;
                 }
                 // no answer: whoever wrote it may not be the owner
@@ -831,6 +869,7 @@ async fn bind(
         name: audience.name,
     };
     let (claimed, person) = (seen.claimed_at.clone(), said.person.clone());
+    let now = hearthloom_core::time::now_utc();
     state.store.channel_change(
         &owner(),
         &seen.id,
@@ -851,6 +890,8 @@ async fn bind(
             c.place = place;
             c.paused = false;
             c.problem = None;
+            // as when it is resumed: what was asked before isn't answered now
+            c.ask_since = c.ask_since.take().map(|_| now);
             Ok(())
         },
     )?;
@@ -1195,10 +1236,12 @@ pub async fn test(state: &AppState, id: &str, agent: Option<&str>) -> Result<Val
         without_link: "Your agents' messages will look like this.".into(),
         ..Default::default()
     };
-    adapter
+    let sent = adapter
         .send(&tokens, &place.id, None, &message)
         .await
         .map_err(|f| failed(state, &channel, &tokens, f))?;
+    // a reply to it is for the bot too
+    state.store.channel_ours(id, &place.id, &sent.root)?;
     state
         .store
         .channel_works(id, &here(state), &place.id)

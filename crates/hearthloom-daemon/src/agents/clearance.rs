@@ -89,10 +89,16 @@ pub fn key_access(state: &AppState, claims: &ApiKeyClaims) -> KeyAccess {
             live: Live::default(),
         };
     };
-    // the key's own limit; one that can't be resolved admits nothing
-    let own_filter = grants
+    // the key's own limit; one that can't be resolved admits nothing, of any
+    // kind: what an agent sees beside its memories isn't held by the filter
+    let own_filter = match grants
         .compartment_labels()
-        .map(|labels| state.store.compartment_filter(&labels).unwrap_or_default());
+        .map(|labels| state.store.compartment_filter(&labels))
+        .transpose()
+    {
+        Ok(filter) => filter,
+        Err(_) => return refused(None, "what this key is limited to couldn't be read"),
+    };
     let own = |agent: Option<String>| KeyAccess {
         agent,
         reads: match &own_filter {
@@ -163,10 +169,11 @@ pub(crate) fn channel_of(access: &KeyAccess) -> Option<&str> {
 
 /// What an answer to the owner in a messaging channel reads under: what the
 /// channel is cleared for, and beside the memories the kinds of data turned
-/// on for it. Cleared for nothing, nothing passes, whatever is turned on.
+/// on for it. Where the channel's own access shows nothing beside them (it is
+/// cleared for nothing, or what for can't be told), neither does this.
 pub(crate) fn access_for_answers(state: &AppState, c: &MessagingChannel) -> KeyAccess {
     let mut access = access_for_channel(state, &c.id, &c.clearance);
-    if c.clearance.memory != MemoryLevel::None {
+    if access.live.sees.any() {
         access.live.sees = c.sees();
     }
     access

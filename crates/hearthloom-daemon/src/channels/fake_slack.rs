@@ -68,6 +68,11 @@ pub struct World {
     /// Every `chat.update`, as it was asked for.
     pub edits: Vec<Value>,
     pub edit_fails: VecDeque<Fail>,
+    /// What `chat.delete` took away.
+    pub deleted: Vec<Value>,
+    /// How the next calls of a method go wrong, before it does anything
+    /// (`Swallow`: after).
+    pub fails_at: BTreeMap<String, VecDeque<Fail>>,
     /// The payload of the last event.
     last: Value,
     /// The tokens are refused.
@@ -265,6 +270,20 @@ fn error(code: &str) -> Response {
     Json(json!({"ok": false, "error": code})).into_response()
 }
 
+/// What goes wrong before anything is taken.
+fn failed(fail: &Fail) -> Option<Response> {
+    Some(match fail {
+        Fail::Rate(seconds) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", seconds.to_string())],
+        )
+            .into_response(),
+        Fail::Status(code) => StatusCode::from_u16(*code).unwrap().into_response(),
+        Fail::Error(code) => error(code),
+        Fail::Swallow => return None,
+    })
+}
+
 /// One page of a list, and where the next begins ("" at the end).
 fn paged(key: &str, all: Vec<Value>, args: &Value, most: usize) -> Response {
     // a form's numbers are text
@@ -331,6 +350,10 @@ async fn method(
     }
     if let Some(code) = w.refuses.get(&method) {
         return error(code);
+    }
+    let fail = w.fails_at.get_mut(&method).and_then(VecDeque::pop_front);
+    if let Some(answer) = fail.as_ref().and_then(failed) {
+        return answer;
     }
     let channel = arg("channel");
     match method.as_str() {
@@ -411,19 +434,8 @@ async fn method(
         }
         "chat.postMessage" => {
             let fail = w.fails.pop_front();
-            match &fail {
-                Some(Fail::Rate(seconds)) => {
-                    return (
-                        StatusCode::TOO_MANY_REQUESTS,
-                        [("retry-after", seconds.to_string())],
-                    )
-                        .into_response()
-                }
-                Some(Fail::Status(code)) => {
-                    return StatusCode::from_u16(*code).unwrap().into_response()
-                }
-                Some(Fail::Error(code)) => return error(code),
-                _ => {}
+            if let Some(answer) = fail.as_ref().and_then(failed) {
+                return answer;
             }
             if channel != DM && !w.channels.contains_key(&channel) {
                 return error("channel_not_found");
@@ -467,6 +479,23 @@ async fn method(
             }
             Json(json!({"ok": true, "ts": ts, "channel": channel})).into_response()
         }
+        // only its own messages
+        "chat.delete" => {
+            let ts = arg("ts");
+            let its = |p: &Value| p["channel"] == channel.as_str() && p["ts"] == ts.as_str();
+            let Some(at) = w.posts.iter().position(its) else {
+                return error(match w.heard.iter().any(its) {
+                    true => "cant_delete_message",
+                    false => "message_not_found",
+                });
+            };
+            let gone = w.posts.remove(at);
+            w.deleted.push(gone);
+            if matches!(fail, Some(Fail::Swallow)) {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            Json(json!({"ok": true, "ts": ts, "channel": channel})).into_response()
+        }
         _ => error("unknown_method"),
     }
 }
@@ -495,7 +524,7 @@ async fn look(State(fake): State<Fake>) -> Json<Value> {
     let w = fake.world();
     Json(
         json!({"posts": w.posts, "calls": w.calls, "acks": w.acks, "opened": w.opened,
-               "open": w.open(), "edits": w.edits}),
+               "open": w.open(), "edits": w.edits, "deleted": w.deleted}),
     )
 }
 

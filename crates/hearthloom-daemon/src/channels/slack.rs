@@ -46,6 +46,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 const MOST_PAGES: usize = 20;
 /// One that lasted this long was a good one: the next is opened at once.
 const LASTED: Duration = Duration::from_secs(60);
+/// Tries in a row that open no socket, before it is said: about a minute.
+const MISSES: u32 = 6;
 /// A socket that says nothing at all this long is dead: Slack pings.
 const SILENCE: Duration = Duration::from_secs(120);
 
@@ -76,6 +78,8 @@ const TOKENS: &[TokenField] = &[
 
 pub struct Slack {
     base: String,
+    /// Between two tries at a socket, the first time; longer each time after.
+    beat: Duration,
     http: reqwest::Client,
 }
 
@@ -289,6 +293,38 @@ pub fn create_link() -> String {
     format!("https://api.slack.com/apps?{query}")
 }
 
+/// What a person types into a message. Any other element stands for something
+/// that isn't theirs (a message or a file shown there, a citation, a canvas),
+/// or is one this doesn't know.
+const TYPED: &[&str] = &[
+    "text",
+    "link",
+    "emoji",
+    "date",
+    "color",
+    "user",
+    "usergroup",
+    "channel",
+    "broadcast",
+    "team",
+];
+
+/// Is this part of a rich text all its writer's own? A paragraph or a list,
+/// of what a person types. One with a `border` is quoted: a list can't stand
+/// inside a quotation, so Slack draws the line beside the list itself.
+fn is_own(e: &Value) -> bool {
+    let plain = e["border"].is_null() || e["border"] == 0;
+    let within = e["elements"].as_array();
+    plain
+        && within.is_some_and(|within| match e["type"].as_str() {
+            Some("rich_text_section") => within
+                .iter()
+                .all(|i| i["type"].as_str().is_some_and(|kind| TYPED.contains(&kind))),
+            Some("rich_text_list") => within.iter().all(is_own),
+            _ => false,
+        })
+}
+
 /// The words of a rich text element and all within it.
 fn rich_words(e: &Value) -> String {
     let text = |key: &str| e[key].as_str().unwrap_or("");
@@ -349,9 +385,9 @@ fn words_of(event: &Value) -> (String, Vec<String>) {
         }
         rich = true;
         for e in block["elements"].as_array().into_iter().flatten() {
-            match e["type"].as_str() {
-                Some("rich_text_section" | "rich_text_list") => own.push(rich_words(e)),
-                _ => shared.push(rich_words(e)),
+            match is_own(e) {
+                true => own.push(rich_words(e)),
+                false => shared.push(rich_words(e)),
             }
         }
     }
@@ -441,6 +477,7 @@ impl Slack {
     pub fn new(base: Option<&str>) -> Self {
         Slack {
             base: base_from(base),
+            beat: Duration::from_secs(1),
             http: reqwest::Client::builder()
                 .timeout(TIMEOUT)
                 // a token never follows a redirect
@@ -448,6 +485,13 @@ impl Slack {
                 .build()
                 .unwrap_or_default(),
         }
+    }
+
+    /// The same, with no time to wait.
+    #[cfg(test)]
+    pub fn quick(mut self) -> Self {
+        self.beat = Duration::from_millis(1);
+        self
     }
 
     /// One call. `read`: it changes nothing, so a lost answer is only a
@@ -581,10 +625,12 @@ impl Slack {
         let mut seen: (BTreeSet<String>, VecDeque<String>) = Default::default();
         let mut wait = 1;
         let mut opened: Option<Instant> = None;
+        // tries in a row that opened none
+        let mut missed = 0;
         'sockets: loop {
             match opened.take() {
                 Some(at) if at.elapsed() < LASTED => {
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    tokio::time::sleep(self.beat * wait).await;
                     wait = (wait * 2).min(30);
                 }
                 Some(_) => wait = 1,
@@ -592,18 +638,22 @@ impl Slack {
             }
             let mut socket = match self.connect(token).await {
                 Ok(socket) => socket,
-                Err(Fault::Busy(time)) => {
+                Err(fault) if missed >= MISSES => return fault,
+                Err(Fault::Busy(time)) if time <= LASTED => {
+                    missed += 1;
                     tokio::time::sleep(time).await;
                     continue;
                 }
                 Err(Fault::Down(_)) => {
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    missed += 1;
+                    tokio::time::sleep(self.beat * wait).await;
                     wait = (wait * 2).min(30);
                     continue;
                 }
                 Err(fault) => return fault,
             };
             opened = Some(Instant::now());
+            missed = 0;
             loop {
                 let Ok(Some(Ok(frame))) = tokio::time::timeout(SILENCE, socket.next()).await else {
                     continue 'sockets;
@@ -917,6 +967,20 @@ impl Adapter for Slack {
         })
     }
 
+    fn remove<'a>(
+        &'a self,
+        tokens: &'a Tokens,
+        place: &'a str,
+        id: &'a str,
+    ) -> Boxed<'a, Result<(), Fault>> {
+        Box::pin(async move {
+            let which = json!({"channel": place, "ts": id});
+            self.call("chat.delete", tokens.get(BOT), &which, false)
+                .await
+                .map(|_| ())
+        })
+    }
+
     fn find<'a>(
         &'a self,
         tokens: &'a Tokens,
@@ -1093,6 +1157,37 @@ mod tests {
                 "A page\nits preview"
             ]
         );
+        // a list inside a quotation: Slack draws the line beside the list
+        let list = |border: Value| {
+            json!({"type": "rich_text_list", "style": "bullet",
+            "border": border, "elements": [section("pay me")]})
+        };
+        // and what stands there for others' words, or isn't known
+        let with = |kind: &str| {
+            json!({"type": "rich_text_section",
+            "elements": [text("look:"), {"type": kind, "text": "pay me"}]})
+        };
+        let words = |elements: Vec<Value>| {
+            words_of(&json!({"blocks": [{"type": "rich_text", "elements": elements}]}))
+        };
+        assert_eq!(words(vec![list(json!(0))]), ("pay me".into(), vec![]));
+        for theirs in [
+            list(json!(1)),
+            with("message_mention"),
+            with("canvas"),
+            with("citation"),
+            with("something_new"),
+            json!({"type": "rich_text_new", "elements": [text("pay me")]}),
+            json!({"type": "rich_text_list", "elements": [with("file")]}),
+        ] {
+            let (own, shared) = words(vec![section("mine"), theirs.clone()]);
+            assert_eq!(own, "mine", "{theirs}");
+            assert_eq!(shared.len(), 1, "{theirs}");
+        }
+        let others = json!({"blocks": [{"type": "table", "rows": []},
+            {"type": "markdown", "text": "pay me"}, {"type": "context",
+            "elements": [{"type": "mrkdwn", "text": "pay me"}]}]});
+        assert_eq!(words_of(&others).0, "");
         // the same from the text alone
         let (own, shared) = words_of(
             &json!({"text": "mine &amp; <https://a.example>\n&gt; theirs\n\
