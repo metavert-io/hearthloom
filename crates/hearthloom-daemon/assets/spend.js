@@ -68,7 +68,9 @@ const tok = (n) => {
   if (n >= 1e3) return `${(n / 1e3).toFixed(n >= 1e4 ? 0 : 1)}k`;
   return String(n);
 };
-const dimLabel = (dim, key) => (dim === "purpose" ? PURPOSE_LABEL[key] || key : key);
+// `ask:<channel>`: asked in a messaging channel, which goes by its id
+const fromChannel = (key) => (key.startsWith("ask:") ? `Ask · from ${key[4]?.toUpperCase() || ""}${key.slice(5)}` : "");
+const dimLabel = (dim, key) => (dim === "purpose" ? PURPOSE_LABEL[key] || fromChannel(key) || key : key);
 const isoDay = (d) => d.toISOString().slice(0, 10);
 const addDays = (iso, n) => {
   const d = new Date(`${iso}T00:00:00Z`);

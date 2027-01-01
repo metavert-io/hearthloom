@@ -98,8 +98,8 @@ pub use browse::{
 };
 pub use cascades::{CascadeContext, CascadeSeed};
 pub use channels::{
-    ChannelPlace, ChannelProblem, ChannelSenders, MessagingChannel, OutboxRow, QuietHours, Sent,
-    CHANNEL_WAIT_HOURS, NOT_ITS,
+    ChannelAsk, ChannelPlace, ChannelProblem, ChannelSenders, MessagingChannel, OutboxRow,
+    QuietHours, Sent, CHANNEL_WAIT_HOURS, NOT_ITS,
 };
 pub use charters::{check_read_command, plain_command_words, read_command_match, Charter};
 pub use checks::{merge_results, CheckResult, TaskChecks};
@@ -513,7 +513,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 89;
+const SCHEMA_VERSION: i64 = 90;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3450,6 +3450,13 @@ impl Store {
                     conn.execute_batch(&relay_stamp_sql(table, "synced_at", "updated_at", ""))?;
                 }
             }
+        }
+        if version < 90 {
+            // v90: answering the owner in a messaging channel: the switch and
+            // what an answer may look up (on the channel, off until turned
+            // on), and which messages were taken as questions (this node's).
+            add_missing_columns(&conn, channels::ASK_COLUMNS)?;
+            conn.execute_batch(channels::ASK_DDL)?;
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

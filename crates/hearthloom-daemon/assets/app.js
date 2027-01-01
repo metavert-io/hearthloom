@@ -1116,6 +1116,12 @@ async function route() {
   view.className = "view";
   try {
     if (page === "desk") return await renderDesk();
+    // an answer given in a messaging channel links here
+    if (page === "ask") {
+      await renderDesk();
+      if (/^[\w-]+$/.test(arg)) window.dispatchEvent(new CustomEvent("hearthloom-open-ask", { detail: arg }));
+      return;
+    }
     if (page === "today") return renderDay(localToday());
     // The date comes from the URL: only YYYY-MM-DD reaches the Day view.
     if (page === "day") return renderDay(/^\d{4}-\d{2}-\d{2}$/.test(arg) ? arg : localToday());
@@ -3649,7 +3655,7 @@ async function refreshVault() {
     const status = await api("/v1/vault");
     const flipped = vaultLocked !== status.locked;
     paintVault(status);
-    if (flipped && /^#\/(desk|agents)(?:[\/#]|$)/.test(location.hash || "#/desk")) {
+    if (flipped && /^#\/(desk|agents|ask)(?:[\/#]|$)/.test(location.hash || "#/desk")) {
       bodyCache.clear();
       refreshChips();
       route();

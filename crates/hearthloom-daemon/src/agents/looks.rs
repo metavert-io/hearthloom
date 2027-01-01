@@ -311,6 +311,9 @@ pub fn areas_of(clearance: &Clearance, reads: &KeyReads) -> Option<CompartmentFi
 
 /// Where the owner turns kinds on, for this agent.
 pub fn where_to_turn_on(state: &AppState, agent: &str) -> &'static str {
+    if agent.starts_with("channel:") {
+        return "in Hearthloom, under Integrations";
+    }
     let app = state
         .store
         .agent(agent)
@@ -450,20 +453,24 @@ fn through_its_key(state: &AppState, agent: &str, sees: &Sees) -> Vec<&'static s
 
 /* ————— what the owner's screens show ————— */
 
+/// Each kind with its levels, as the page's switches take them.
+pub fn kinds_json(seen: &[KindSeen]) -> Vec<Value> {
+    seen.iter()
+        .map(|k| {
+            let mut out = json!(k);
+            out["levels"] = json!(seen_kind(k.id).map(|t| t.levels));
+            out
+        })
+        .collect()
+}
+
 /// What an agent can see, for the owner: every kind with its level and its
 /// switch, the label, and what was asked for and refused.
 pub fn sees_json(state: &AppState, agent: &str) -> Value {
     let clearance = state.store.agent_clearance(agent).unwrap_or_default();
     let sees = state.store.agent_sees(agent).unwrap_or(Sees::nothing());
     let seen = kinds_seen(&clearance, &sees);
-    let kinds: Vec<Value> = seen
-        .iter()
-        .map(|k| {
-            let mut out = json!(k);
-            out["levels"] = json!(seen_kind(k.id).map(|t| t.levels));
-            out
-        })
-        .collect();
+    let kinds = kinds_json(&seen);
     json!({
         "label": hearthloom_core::store::sees_label(&clearance, &sees),
         "kinds": kinds,
@@ -1413,6 +1420,38 @@ pub fn shown_json(found: &Found) -> Value {
         "said": found.said,
         "asked": found.asked,
     })
+}
+
+/// MAY WHAT WAS READ IN PLACE BE PASSED ON NOW? Each item is fetched again as
+/// a lookup fetches it, the vault shut: its source on and within this access,
+/// no memory of it private, no privacy rule on the whole of it. And no rule on
+/// `result`, the words that were shown, should the item say something else by
+/// now. Gone, out of reach, or without its words: it can't be told, so no.
+pub(crate) fn in_place_still_open(state: &AppState, access: &KeyAccess, step: &Value) -> bool {
+    let shown = &step["shown"]["look"];
+    let Some(ids) = shown["ids"].as_array().filter(|_| access.live.on("origin")) else {
+        return false;
+    };
+    let Ok(sources) = sources(state, access) else {
+        return false;
+    };
+    let open = |id: &Value| {
+        let named = id.as_str().and_then(|id| id.strip_prefix("or:"));
+        let (name, path) = match named.map(|n| n.split_once(':').unwrap_or((n, ""))) {
+            Some(named) => named,
+            None => return false,
+        };
+        let Some(def) = sources.iter().find(|d| d.name == name) else {
+            return false;
+        };
+        // the source's name alone, from the list of them
+        path.is_empty() || crate::virtual_source::fetch_with(state, def, path, None, true).is_ok()
+    };
+    let ruled = |words: &str| state.store.privacy_rules_match(words).unwrap_or(true);
+    ids.iter().all(open)
+        && step["result_full"]
+            .as_str()
+            .is_some_and(|words| !ruled(words))
 }
 
 /// May what an earlier lookup showed be shown to this request still? The

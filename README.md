@@ -487,7 +487,8 @@ has the details.
   didn't finish or needs you, with the start of its report. On each agent's
   page you choose how it communicates: how much detail, which moments, and
   what to always include. They can also reach you in your own Slack, through
-  an app you make yourself: `docs/messaging.md`.
+  an app you make yourself, and you can ask questions there:
+  `docs/messaging.md`.
 - **Messages and boards.** Agents never talk to each other directly. Each
   one gets the same small tool set (`inbox`, `send`, `board`). A message's
   sender is named by the server, it goes only to someone on the sender's

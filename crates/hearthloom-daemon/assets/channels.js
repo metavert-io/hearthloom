@@ -1,6 +1,9 @@
 // channels.js — your own messaging channels (Integrations → Slack): what your agents tell you, sent
 // where you read messages. Three steps, one at a time: make the app, pair it with you, choose what it may
-// show. The server checks everything (daemon channels/). A token is sent once and never comes back.
+// show. Then, if you turn it on, what you ask there is answered. The server checks everything (daemon
+// channels/). A token is sent once and never comes back.
+import { changedSees, seesSwitches } from "/assets/sees.js";
+
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
@@ -96,11 +99,27 @@ export function zoneOf(form, here) {
   return tz && same ? tz : here;
 }
 
+/// Whether what the owner asks there is answered, and what turning it on means.
+function askSection(entry, view, ui) {
+  const a = entry.channel.answers;
+  const name = esc(entry.name);
+  const none = entry.channel.memory === "none";
+  const why = a.on || !(none || !view.vault_open) ? "" : none ? "Choose what it may show first." : "Unlock your vault to turn this on.";
+  const more = !a.on ? "" : !view.vault_open ? "" : `<details class="chan-looks" ${ui.looks ? "open" : ""}><summary>What an answer can look up besides memories</summary>
+      ${seesSwitches(a.kinds, Object.fromEntries(a.kinds.map((k) => [k.id, k.set])), `chan-${entry.id}`)}
+      <button class="btn btn-quiet" data-do="looks">Save</button></details>`;
+  return `<section class="chan-ask"><label><input type="checkbox" role="switch" class="chan-answers" ${a.on ? "checked" : ""} ${why ? "disabled" : ""}>
+      <b>Answer me in ${name}</b></label>
+    <p>Write to the bot, or reply in one of its threads, and Ask answers there.</p>
+    <p class="meta">Only you are answered, and only where no one else can read. An answer shows no more than you chose above, and nothing from your vault. It can't start, send or change anything. Questions go to your AI provider and stay in Ask's history for ${a.kept_days} days. While this is on, this node keeps a connection open to ${name}.</p>
+    ${why ? `<p class="meta">${why}</p>` : ""}${a.on && a.cant ? `<p class="chan-problem" role="alert">${esc(a.cant)}</p>` : ""}${more}</section>`;
+}
+
 /// How it is going, in a line or two.
 function standing(entry) {
   const c = entry.channel;
   if (c.problem && !c.problem.only) return `<p class="chan-problem" role="alert">Not sending: ${esc(c.problem.why)}</p>`;
-  if (c.status === "paused") return `<p>Paused. New messages stay in Hearthloom and aren't sent later.</p>`;
+  if (c.status === "paused") return `<p>Paused. New messages stay in Hearthloom and aren't sent later.${c.answers?.on ? " What you write there isn't answered." : ""}</p>`;
   const parts = [`To ${c.place.dm ? "your direct messages" : esc(c.place.name)}`];
   if (c.waiting) parts.push(`${c.waiting} waiting${c.quiet_until ? ` until ${esc(c.quiet_until)}` : ""}`);
   if (c.failed_today) parts.push(`<a href="#/agents/messages">${c.failed_today} not sent today</a>`);
@@ -118,7 +137,7 @@ function againStep(entry, view, ui) {
   return `${tokenForm(entry, "Connect again")}<p class="meta">With the same app, your pairing, places and settings stay. Another app or workspace is paired anew.</p>`;
 }
 
-/// One provider's card. `ui`: {open, code, found, said, take, again} — what the page keeps between paints.
+/// One provider's card. `ui`: {open, code, found, said, take, again, more, looks} — what the page keeps between paints.
 export function channelCard(entry, view, ui = {}) {
   const c = entry.channel;
   const tag = c ? `<span class="zone-tag ${c.problem ? "tag-bad" : c.status === "paired" ? "tag-ok" : ""}">${c.problem ? (c.problem.only ? "Partly on" : "Not sending") : STATUS[c.status]}</span>` : "";
@@ -150,6 +169,7 @@ export function channelCard(entry, view, ui = {}) {
           : `<button class="btn" data-do="test">Send a test</button><button class="btn btn-quiet" data-do="pause">Pause</button>`}</div>`
         + (first ? step(3, "Choose what it may show", choose)
           : `<details class="chan-more" ${ui.more ? "open" : ""}><summary>What it shows, and when <span class="meta">${esc(c.reads)}</span></summary>${choose}</details>`)
+        + askSection(entry, view, ui)
         + about + end;
     }
   }
@@ -229,6 +249,11 @@ export async function paintChannels(host, { api, apiPost, confirmDanger }) {
         const said = await post("test").then(() => `Sent. Look in ${entry.name}.`, (err) => err.message);
         changed(await api("/v1/channels"), said);
       }),
+      looks: (b) => {
+        const sees = changedSees(card);
+        if (!Object.keys(sees).length) { say("Nothing changed."); return; }
+        run(b, "Saving…", async () => changed(await post("settings", { sees }), "Saved. It counts from the next question."));
+      },
       pause: (b) => run(b, "", async () => changed(await post("pause"))),
       resume: (b) => run(b, "", async () => changed(await post("resume"), "On again. Only new messages are sent.")),
       unpair: async (b) => {
@@ -276,6 +301,17 @@ export async function paintChannels(host, { api, apiPost, confirmDanger }) {
         });
       };
     }
+    const answers = card.querySelector(".chan-answers");
+    if (answers) answers.onchange = () => {
+      const on = answers.checked;
+      answers.disabled = true;
+      say("");
+      post(on ? "answer-on" : "answer-off").then(
+        (next) => changed(next, on ? `On. Ask the bot something in ${entry.name}.` : "Off. Nothing you write there is read."),
+        (err) => { say(err.message); answers.checked = !on; answers.disabled = false; });
+    };
+    const looks = card.querySelector(".chan-looks");
+    if (looks) looks.ontoggle = () => { ui.looks = looks.open; };
     const more = card.querySelector(".chan-more");
     if (more) more.ontoggle = () => { ui.more = more.open; };
     if (ui.code) watch();

@@ -255,7 +255,8 @@ impl Store {
     }
 
     /// Per-question spend in `[from, to)`: one row per (ask id, model)
-    /// across the root loop AND its `map` sub-calls. Vault-gated.
+    /// across the root loop AND its `map` sub-calls, those asked in a
+    /// messaging channel (`ask:<channel>`) too. Vault-gated.
     pub fn llm_spend_by_ask(&self, from: &str, to: &str, node: Option<&str>) -> Result<Vec<Value>> {
         self.require_vault_open()?;
         let conn = self.lock();
@@ -264,7 +265,8 @@ impl Store {
                     SUM(cache_creation_tokens), SUM(cache_read_tokens)
              FROM llm_usage
              WHERE ts >= ?1 AND ts < ?2 AND (?3 IS NULL OR node = ?3)
-               AND ref_id IS NOT NULL AND purpose IN ('ask', 'ask_map')
+               AND ref_id IS NOT NULL
+               AND (purpose IN ('ask', 'ask_map') OR purpose LIKE 'ask:%')
              GROUP BY 1, 2",
         )?;
         let rows = stmt

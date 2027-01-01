@@ -20,7 +20,7 @@
 use anyhow::Result;
 use hearthloom_core::store::{
     flow_check, ApiKeyClaims, Channel, Clearance, CompartmentFilter, ContentLabel, MemoryLevel,
-    ReadAccess, ReadScope, ResolvedClearance, MAX_BRIEF_LABELS, OWNER_WORDS,
+    MessagingChannel, ReadAccess, ReadScope, ResolvedClearance, MAX_BRIEF_LABELS, OWNER_WORDS,
 };
 use serde_json::{json, Value};
 
@@ -89,10 +89,16 @@ pub fn key_access(state: &AppState, claims: &ApiKeyClaims) -> KeyAccess {
             live: Live::default(),
         };
     };
-    // the key's own limit; one that can't be resolved admits nothing
-    let own_filter = grants
+    // the key's own limit; one that can't be resolved admits nothing, of any
+    // kind: what an agent sees beside its memories isn't held by the filter
+    let own_filter = match grants
         .compartment_labels()
-        .map(|labels| state.store.compartment_filter(&labels).unwrap_or_default());
+        .map(|labels| state.store.compartment_filter(&labels))
+        .transpose()
+    {
+        Ok(filter) => filter,
+        Err(_) => return refused(None, "what this key is limited to couldn't be read"),
+    };
     let own = |agent: Option<String>| KeyAccess {
         agent,
         reads: match &own_filter {
@@ -139,7 +145,7 @@ pub(crate) fn access_for_channel(state: &AppState, id: &str, clearance: &Clearan
         _ => None,
     };
     KeyAccess {
-        agent: Some(format!("channel:{id}")),
+        agent: Some(channel_named(id)),
         reads,
         live: Live {
             sees,
@@ -147,6 +153,44 @@ pub(crate) fn access_for_channel(state: &AppState, id: &str, clearance: &Clearan
             areas,
         },
     }
+}
+
+/// The name a messaging channel reads under, as an agent's id is an agent's.
+const CHANNEL: &str = "channel:";
+
+pub(crate) fn channel_named(id: &str) -> String {
+    format!("{CHANNEL}{id}")
+}
+
+/// The channel this access is, when it is one's.
+pub(crate) fn channel_of(access: &KeyAccess) -> Option<&str> {
+    access.agent.as_deref()?.strip_prefix(CHANNEL)
+}
+
+/// What an answer to the owner in a messaging channel reads under: what the
+/// channel is cleared for, and beside the memories the kinds of data turned
+/// on for it. Where the channel's own access shows nothing beside them (it is
+/// cleared for nothing, or what for can't be told), neither does this.
+pub(crate) fn access_for_answers(state: &AppState, c: &MessagingChannel) -> KeyAccess {
+    let mut access = access_for_channel(state, &c.id, &c.clearance);
+    if access.live.sees.any() {
+        access.live.sees = c.sees();
+    }
+    access
+}
+
+/// The scope such a read runs in: never the owner's, the vault shut, and
+/// without the saved copies of what is turned off.
+pub(crate) fn answer_scope(access: &KeyAccess) -> ReadScope {
+    let filter = match &access.reads {
+        KeyReads::Unlimited => None,
+        KeyReads::Within(filter) => Some(filter.clone()),
+        KeyReads::Refused(_) => Some(CompartmentFilter::default()),
+    };
+    let name = access.agent.as_deref().unwrap_or("channel");
+    ReadScope::with_compartments(name, filter)
+        .not_the_owner()
+        .without_saved(&access.live.sees, access.agent.as_deref())
 }
 
 /// An agent's access: its stop, its clearance and what it sees beside it,

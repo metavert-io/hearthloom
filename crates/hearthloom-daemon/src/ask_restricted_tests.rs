@@ -499,6 +499,7 @@ async fn test_the_full_ask_refuses_to_run_under_a_compartment_filter() {
             None,
             &AskReach::Full,
             AskLimits::default(),
+            &Default::default(),
         )
         .await
     })
@@ -915,6 +916,7 @@ async fn test_an_ask_with_a_deadline_stops_in_time() {
             deadline: Some(std::time::Duration::from_millis(300)),
             answer_reserve: std::time::Duration::ZERO,
         },
+        &Default::default(),
     )
     .await
     .unwrap();

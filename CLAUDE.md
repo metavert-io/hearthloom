@@ -110,7 +110,8 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v89**: v89 messaging channels (`channels`, `channel_outbox`)
+  **currently v90**: v90 the owner asks in a messaging channel
+  (`channels.ask_since` + `sees`, `channel_asks`) — see MESSAGING CHANNELS, v89 messaging channels (`channels`, `channel_outbox`)
   — see MESSAGING CHANNELS, v88 what agents tell the owner (`agent_log`) and how each
   communicates (`governance.comms` + `comms_at`, its own LWW) — see WHAT
   AGENTS TELL THE OWNER, v87 what an agent or connected app sees beside its
@@ -1065,8 +1066,9 @@ did with a line is joined in as it is shown (`channels::deliveries`).
 
 MESSAGING CHANNELS (v89; core `store/channels.rs`, daemon `channels/`,
 `assets/channels.js`, cli `channels.rs`; the owner's guide is
-docs/messaging.md): lines of the log sent to the owner's own Slack. It only
-sends; the socket is open only while a pairing code is live.
+docs/messaging.md): lines of the log sent to the owner's own Slack, and what
+the owner asks there answered (THE OWNER ASKS, below). The socket is open only
+while a pairing code is live or answering is on.
 - PROVIDER-NEUTRAL: a provider is an `Adapter` (`mod.rs`), and only
   `adapters()` names one. What is said, to whom, when and whether is decided
   outside it. A second one (`mock.rs`) keeps that true in the tests.
@@ -1096,7 +1098,9 @@ sends; the socket is open only while a pairing code is live.
   only when the owner says so there; the old one then deletes its tokens.
   Entering and deleting them take turns (`Runtime::turn`), each reading the
   channel as it is then. REFUSED TOKENS (`ChannelProblem::tokens`, kept until
-  new ones work) offer "Connect again": the same workspace and bot keep
+  a whole check passes, `channel_tokens_good`: a message that went proves
+  nothing, and neither does a refusal of tokens replaced since, which
+  `Tokens` tells by its number) offer "Connect again": the same workspace and bot keep
   everything (`channel_claim`), any other keeps nothing and is paired anew.
 - THE OUTBOX HOLDS NO WORDS, one row per line and channel, whose id is the
   attempt key. `sending` is written BEFORE the request; a row found in it (a
@@ -1109,7 +1113,39 @@ sends; the socket is open only while a pairing code is live.
   unpair and disconnect drop what waits. Dropped is `kept`, never `failed`.
 - AN AGENT'S WORDS go in `plain_text` blocks only, never as Slack markup, with
   secrets redacted and links not unfolded.
+- THE OWNER ASKS (v90; `channels/ask.rs`, `ask_since`: off = null, never on by
+  an update). A message counts only from the person paired, by id, in a place
+  the channel uses (in a private channel, only in a thread of the bot's),
+  written since it was on and minutes ago at most; all else is silence, in the
+  log too. It runs as a RESTRICTED ASK (Ask invariant (h)) whose agent is
+  `channel:<id>` (`clearance::access_for_answers`): the channel's clearance,
+  plus its own `sees` (only agents' reports at first), vault never. Who reads
+  the place is asked before the question is read and before the answer goes;
+  the channel and every read of the answer, replayed turns included, are asked
+  again last (`http::answer_still_readable`); what was read in place is fetched
+  again and its shown words held against the rules
+  (`looks::in_place_still_open`): gone, or not told in time, is a no. It changes
+  nothing and delegates nothing. Quoted, pasted, forwarded and previewed text is
+  `Incoming::shared`: fenced and never the pre-search (`rlm::AskOpening`). So is
+  any part of a message an adapter doesn't know to be typed (`slack.rs`
+  `is_own`).
+  AT MOST ONCE: `channel_ask_take` before anything else, by the message's own
+  id. Its end is a message of its own (an edit notifies nobody), then the sign
+  is removed: `channel_asks.state` is `sending` BEFORE the request and looked
+  for before another, `said` once it is there. ONE RULE FOR EVERY FAULT
+  (`Asked::again`): wait as long as told, try for `Limits::sending`, then leave
+  the row open with a problem on the card. `left_over` ends what no task of
+  this run is at (`Runtime::going`, never times): a word in the thread, no
+  second run. A new path that can fail goes through both; never drop a fault or
+  end a row whose sign may still say "Looking…". One at a time, a few
+  waiting (`AT_ONCE`). A test's message is a row in state `ours`, so a reply to
+  it counts. `channel_asks` is the host's alone, never synced: a node
+  that takes over starts with an `ask_since` of its own. One receiver, the host's, opened and closed by
+  `ask::settle`, never beside a pairing's. Spend is `ask:<channel id>`. The
+  words are only in `ask_log`, for `KEEP_DAYS` (`channel_asks_forget`); no log,
+  mutation or error holds them.
 - `HEARTHLOOM_SLACK_API_URL` (tests) is taken only for `http://127.0.0.1:`.
+  The tokens have one loader (`tokens_of`, under the lock of `Runtime::tokens`).
   Tests use `fake_slack.rs`; `tests/channels/run.mjs` runs the whole of it
   against `examples/fake-slack.rs`. No test talks to Slack.
 
@@ -1631,7 +1667,7 @@ the design log 2026-07-14.
   never writes on a board or messages an agent; the plan's progress is the
   agents' own entries.
   (h) A RESTRICTED ASK (`rlm.rs::AskReach::Restricted`) for every request
-  that reads under a compartment filter or by an agent's key — decided
+  that reads under a compartment filter or by an agent's key, or comes from a messaging channel — decided
   from the `KeyAccess` the middleware resolved
   (`clearance::reads_restricted`, `http::run_ask`), never from the
   request; a `Full` ask under a filter is refused (`run_query_with`). It

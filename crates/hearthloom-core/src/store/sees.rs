@@ -325,6 +325,7 @@ pub const TABLE_KINDS: &[(TableKind, &[&str])] = &[
     (
         Never("history and upkeep"),
         &[
+            "channel_asks",
             "channel_outbox",
             "entity_renames",
             "extraction_verdicts",
@@ -507,6 +508,11 @@ impl Sees {
     /// Kind → level, every switched kind, as the owner's screens show it.
     pub fn levels(&self) -> BTreeMap<&'static str, &'static str> {
         switched_kinds().map(|k| (k.id, self.level(k.id))).collect()
+    }
+
+    /// The kinds said anything of, as they are kept.
+    pub fn named(&self) -> BTreeMap<String, String> {
+        self.levels.clone()
     }
 
     fn stored(&self) -> Result<String> {

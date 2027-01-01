@@ -7,6 +7,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -29,6 +30,25 @@ export async function until(what, look, ms = 60000) {
     if (got) return got;
   }
   throw new Error(`waited too long: ${what}`);
+}
+
+/// A stand-in for an AI provider: it keeps what it is asked, and answers with `says`.
+async function startModel() {
+  const model = { asked: [], says: "It renews in March." };
+  const server = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const part of req) body += part;
+    res.setHeader("content-type", "application/json");
+    if (!req.url.endsWith("/chat/completions")) { res.end(JSON.stringify({ object: "list", data: [{ id: "invented" }] })); return; }
+    const messages = JSON.parse(body).messages;
+    model.asked.push(messages.map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n"));
+    res.end(JSON.stringify({ id: "1", model: "invented", usage: { prompt_tokens: 10, completion_tokens: 5 },
+      choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: JSON.stringify({ answer: model.says, citations: [] }) } }] }));
+  }).listen(0, "127.0.0.1");
+  await new Promise((done) => server.once("listening", done));
+  model.base = `http://127.0.0.1:${server.address().port}/v1`;
+  model.stop = () => { server.closeAllConnections(); server.close(); };
+  return model;
 }
 
 /// A stand-in for Slack and a node of its own, with its vault open.
@@ -80,7 +100,16 @@ export async function start() {
       await node.api("/v1/vault", { actor: "human:dashboard", action: "unlock", minutes: 60 });
     },
     async kill(signal) { node.daemon.kill(signal); await until("the daemon's end", () => stopped(node.daemon)); },
+    /// Something to answer with. Saving it ends the daemon, which starts again.
+    async think() {
+      node.model = await startModel();
+      await node.api("/v1/integrations/anthropic", { actor: "human:dashboard", provider: "custom", base_url: node.model.base,
+        low: "invented", medium: "invented", high: "invented" });
+      await until("the daemon's end", () => stopped(node.daemon));
+      await node.boot();
+    },
     async stop() {
+      node.model?.stop();
       for (const child of started) if (!stopped(child)) child.kill("SIGTERM");
       await until("the end", () => started.every(stopped));
       fs.rmSync(home, { recursive: true, force: true });
@@ -186,6 +215,42 @@ async function main() {
     await arrives("not for others");
     assert.equal((await sent("not for others"))[0].channel, DM);
     step("held back while someone else could read it");
+
+    // a question in Slack: off until it is turned on, then answered once, in its thread
+    await node.think();
+    assert.equal((await node.slack()).open, 0, "nothing listens before");
+    const on = await node.cli(["answer", "slack", "on"]);
+    assert.equal(on.code, 0, on.err);
+    assert.equal(JSON.parse(on.out).channels[0].channel.answers.on, true);
+    await until("the receiver", async () => (await node.slack()).open === 1);
+    const asks = async (text, thread = null, person = OWNER) => (await node.slack({ write: { person, text, thread } })).ts;
+    const answerTo = (ts) => until("an answer", async () => (await node.posts()).find((p) => p.thread_ts === ts && !JSON.stringify(p).includes("Looking…")));
+    await asks("let me in", null, "U0OTHER");
+    const first = await asks("when does the berth contract renew?");
+    assert.match(JSON.stringify((await answerTo(first)).blocks), /It renews in March\./);
+    assert.equal(node.model.asked.length, 1, "the other person's wasn't read");
+    await until("the sign to go", async () => (await node.slack()).deleted.length === 1);
+    assert.equal((await sent("Looking…")).length, 0);
+    await node.slack({ again: true });
+    await node.kill("SIGKILL");
+    await node.boot();
+    await until("the receiver", async () => (await node.slack()).open === 1);
+    await node.slack({ again: true });
+    node.model.says = "The harbour master.";
+    await asks("and who signs it?", first);
+    await until("the follow-up", async () => (await sent("The harbour master.")).length === 1);
+    assert.equal(node.model.asked.length, 2, "the first wasn't asked again");
+    assert.match(node.model.asked[1], /It renews in March\./);
+    // a reply under what an agent told is about that
+    const about = (await sent("first try fails"))[0];
+    node.model.says = "Scout said so.";
+    await asks("what was this about?", about.ts);
+    await until("the reply", async () => (await sent("Scout said so.")).length === 1);
+    assert.match(node.model.asked[2], /the first try fails/);
+    assert.ok(!node.log().includes("who signs it") && !node.log().includes("harbour master"), "in the log");
+    assert.equal((await node.cli(["answer", "slack", "off"])).code, 0);
+    await until("the socket closes", async () => (await node.slack()).open === 0);
+    step("a question answered once in its thread, a follow-up, and a reply under an agent's message");
 
     await node.slack({ revoked: true });
     await node.tell("on the new tokens");

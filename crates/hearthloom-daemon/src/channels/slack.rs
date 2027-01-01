@@ -7,13 +7,17 @@
 //! an agent's words only in `plain_text` blocks, which carry no link, mention
 //! or style of theirs. Links are never unfurled: Slack would fetch them.
 //!
+//! WHAT IS HEARD (`message_of`): what a person of the workspace writes to the
+//! bot or in a private channel it is in, told apart from what they quote,
+//! paste or forward (`words_of`). Who may ask is not decided here.
+//!
 //! The bot token (`xoxb-`) sends, the app token (`xapp-`) opens the socket.
 //! Both go in a header, never in an address, and every error is said in this
 //! file's words with Slack's own error code: never a body, an address (the
 //! socket's holds a ticket) or a token.
 
 use std::collections::{BTreeSet, VecDeque};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use hearthloom_core::one_line;
@@ -30,11 +34,20 @@ use super::{
 const API: &str = "https://slack.com/api";
 const BOT: &str = "bot_token";
 const APP: &str = "app_token";
-/// The most characters one block holds is 3,000.
+/// The most characters one block holds is 3,000; a message is best kept to
+/// 4,000 in all. Words past the second are cut.
 const BLOCK_CHARS: usize = 2900;
+const TEXT_CHARS: usize = 3700;
+/// The most taken of what someone quoted or forwarded, and of how much of it.
+const SHARED_CHARS: usize = 4000;
+const SHARED_MOST: usize = 5;
 const TIMEOUT: Duration = Duration::from_secs(20);
 /// Pages read before giving up on a list that doesn't end.
 const MOST_PAGES: usize = 20;
+/// One that lasted this long was a good one: the next is opened at once.
+const LASTED: Duration = Duration::from_secs(60);
+/// Tries in a row that open no socket, before it is said: about a minute.
+const MISSES: u32 = 6;
 /// A socket that says nothing at all this long is dead: Slack pings.
 const SILENCE: Duration = Duration::from_secs(120);
 
@@ -65,6 +78,8 @@ const TOKENS: &[TokenField] = &[
 
 pub struct Slack {
     base: String,
+    /// Between two tries at a socket, the first time; longer each time after.
+    beat: Duration,
     http: reqwest::Client,
 }
 
@@ -160,17 +175,47 @@ fn cut(text: &str, most: usize) -> String {
     out
 }
 
+/// Words as blocks: one holds only so many, so the rest goes in the next.
+fn in_blocks(text: &str) -> Vec<Value> {
+    let text = cut(text, TEXT_CHARS);
+    let mut parts = vec![String::new()];
+    let mut left = BLOCK_CHARS;
+    for line in text.split_inclusive('\n') {
+        // a line goes whole into the next, when it fits there
+        let long = line.encode_utf16().count();
+        if long > left && long <= BLOCK_CHARS {
+            parts.push(String::new());
+            left = BLOCK_CHARS;
+        }
+        for c in line.chars() {
+            if c.len_utf16() > left {
+                parts.push(String::new());
+                left = BLOCK_CHARS;
+            }
+            left -= c.len_utf16();
+            parts.last_mut().unwrap_or(&mut String::new()).push(c);
+        }
+    }
+    let whole = parts.iter().filter(|p| !p.trim().is_empty());
+    whole
+        .map(|part| {
+            json!({"type": "section", "text":
+                {"type": "plain_text", "emoji": false, "text": part}})
+        })
+        .collect()
+}
+
 /// A message as Slack takes it.
 fn body_of(place: &str, root: Option<&str>, m: &Message) -> Value {
-    let plain = |text: &str| {
-        json!({"type": "section", "text":
-        {"type": "plain_text", "emoji": false, "text": cut(text, BLOCK_CHARS)}})
-    };
     let title = cut(&one_line(&m.title), 200);
-    let mut blocks = vec![json!({"type": "section", "block_id": m.key,
-        "text": {"type": "mrkdwn", "verbatim": true, "text": format!("*{}*", escaped(&title))}})];
-    blocks.extend(m.about.as_deref().map(plain));
-    blocks.extend(m.text.as_deref().map(plain));
+    let mut blocks = Vec::new();
+    if !title.is_empty() {
+        blocks.push(json!({"type": "section", "text":
+            {"type": "mrkdwn", "verbatim": true, "text": format!("*{}*", escaped(&title))}}));
+    }
+    for words in [&m.about, &m.text].into_iter().flatten() {
+        blocks.extend(in_blocks(words));
+    }
     let way_back = match &m.link {
         Some((url, label)) => format!("<{}|{}>", escaped(url), escaped(label)),
         None => escaped(&m.without_link),
@@ -179,11 +224,22 @@ fn body_of(place: &str, root: Option<&str>, m: &Message) -> Value {
         blocks.push(json!({"type": "context", "elements":
             [{"type": "mrkdwn", "verbatim": true, "text": way_back}]}));
     }
-    // what a notification shows
-    let mut line = title;
-    if let Some(about) = &m.about {
-        line.push_str(&format!(": {}", cut(&one_line(about), 200)));
+    if let Some(first) = blocks.first_mut().filter(|_| !m.key.is_empty()) {
+        first["block_id"] = json!(m.key);
     }
+    // what a notification shows
+    let words = m
+        .about
+        .as_deref()
+        .or(m.text.as_deref().filter(|_| title.is_empty()));
+    let words = words.map(|w| cut(&one_line(w), 200));
+    let line: Vec<String> = [Some(title), words].into_iter().flatten().collect();
+    let line: Vec<&str> = line
+        .iter()
+        .map(String::as_str)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let line = line.join(": ");
     let mut out = json!({
         "channel": place, "text": escaped(&line), "blocks": blocks,
         "unfurl_links": false, "unfurl_media": false, "link_names": false, "parse": "none",
@@ -192,6 +248,18 @@ fn body_of(place: &str, root: Option<&str>, m: &Message) -> Value {
     if let Some(root) = root {
         out["thread_ts"] = json!(root);
         out["reply_broadcast"] = json!(m.loud);
+    }
+    out
+}
+
+/// The same in place of a message of the bot's. `chat.update` has no unfurl
+/// switches; what it links to is only this node's own address.
+fn change_of(place: &str, ts: &str, m: &Message) -> Value {
+    let mut out = body_of(place, None, m);
+    if let Some(out) = out.as_object_mut() {
+        out.remove("unfurl_links");
+        out.remove("unfurl_media");
+        out.insert("ts".into(), json!(ts));
     }
     out
 }
@@ -225,26 +293,183 @@ pub fn create_link() -> String {
     format!("https://api.slack.com/apps?{query}")
 }
 
-/// What the owner wrote to the bot, from an event of the socket. None: any
-/// other event, a bot, an edit, a channel, someone of another workspace.
+/// What a person types into a message. Any other element stands for something
+/// that isn't theirs (a message or a file shown there, a citation, a canvas),
+/// or is one this doesn't know.
+const TYPED: &[&str] = &[
+    "text",
+    "link",
+    "emoji",
+    "date",
+    "color",
+    "user",
+    "usergroup",
+    "channel",
+    "broadcast",
+    "team",
+];
+
+/// Is this part of a rich text all its writer's own? A paragraph or a list,
+/// of what a person types. One with a `border` is quoted: a list can't stand
+/// inside a quotation, so Slack draws the line beside the list itself.
+fn is_own(e: &Value) -> bool {
+    let plain = e["border"].is_null() || e["border"] == 0;
+    let within = e["elements"].as_array();
+    plain
+        && within.is_some_and(|within| match e["type"].as_str() {
+            Some("rich_text_section") => within
+                .iter()
+                .all(|i| i["type"].as_str().is_some_and(|kind| TYPED.contains(&kind))),
+            Some("rich_text_list") => within.iter().all(is_own),
+            _ => false,
+        })
+}
+
+/// The words of a rich text element and all within it.
+fn rich_words(e: &Value) -> String {
+    let text = |key: &str| e[key].as_str().unwrap_or("");
+    match text("type") {
+        "text" => text("text").into(),
+        "link" if text("text").is_empty() => text("url").into(),
+        "link" => format!("{} ({})", text("text"), text("url")),
+        "emoji" => format!(":{}:", text("name")),
+        "date" => text("fallback").into(),
+        "user" | "usergroup" => "@someone".into(),
+        "channel" => "#a channel".into(),
+        "broadcast" => format!("@{}", text("range")),
+        kind => {
+            let between = if kind == "rich_text_list" { "\n" } else { "" };
+            let all = e["elements"].as_array().into_iter().flatten();
+            let all: Vec<String> = all.map(rich_words).collect();
+            all.join(between)
+        }
+    }
+}
+
+/// Slack's markup as the words it stands for.
+fn unmarked(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        let Some(end) = rest[at..].find('>').map(|end| at + end) else {
+            break;
+        };
+        out.push_str(&rest[..at]);
+        let inside = &rest[at + 1..end];
+        match inside.split_once('|') {
+            Some((_, label)) if inside.starts_with(['@', '#', '!']) => out.push_str(label),
+            Some((url, label)) => out.push_str(&format!("{label} ({url})")),
+            None if inside.starts_with(['@', '!']) => out.push_str("@someone"),
+            None if inside.starts_with('#') => out.push_str("#a channel"),
+            None => out.push_str(inside),
+        }
+        rest = &rest[end + 1..];
+    }
+    out.push_str(rest);
+    out.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// What its writer says in a message, and what in it is someone else's: a
+/// quotation, a code block (pasted from somewhere), a forwarded message, a
+/// link's preview, anything an app put there.
+fn words_of(event: &Value) -> (String, Vec<String>) {
+    let (mut own, mut shared) = (Vec::new(), Vec::new());
+    let mut rich = false;
+    for block in event["blocks"].as_array().into_iter().flatten() {
+        if block["type"] != "rich_text" {
+            let text = block["text"]["text"].as_str().unwrap_or("");
+            shared.push(unmarked(text));
+            continue;
+        }
+        rich = true;
+        for e in block["elements"].as_array().into_iter().flatten() {
+            match is_own(e) {
+                true => own.push(rich_words(e)),
+                false => shared.push(rich_words(e)),
+            }
+        }
+    }
+    if !rich {
+        // without blocks: a quoted line begins with an escaped `>`, and three
+        // of them quote all that follows
+        let (mut quoted, mut code, mut rest) = (Vec::new(), false, false);
+        for line in event["text"].as_str().unwrap_or("").lines() {
+            rest |= line.starts_with("&gt;&gt;&gt;");
+            let fence = line.matches("```").count() % 2 == 1;
+            if rest || code || fence || line.contains("```") || line.starts_with("&gt;") {
+                quoted.push(unmarked(line));
+            } else {
+                own.push(unmarked(line));
+            }
+            code ^= fence;
+        }
+        shared.push(quoted.join("\n"));
+    }
+    for a in event["attachments"].as_array().into_iter().flatten() {
+        let part = |key: &str| a[key].as_str().filter(|t| !t.is_empty()).map(unmarked);
+        let said = [
+            part("author_name"),
+            part("title"),
+            part("text").or(part("fallback")),
+        ];
+        let said: Vec<String> = said.into_iter().flatten().collect();
+        shared.push(said.join("\n"));
+    }
+    shared.retain(|s| !s.trim().is_empty());
+    shared.truncate(SHARED_MOST);
+    let shared = shared.iter().map(|s| cut(s, SHARED_CHARS)).collect();
+    (own.join("\n").trim().to_string(), shared)
+}
+
+/// What a person wrote where the bot reads, from an event of the socket.
+/// None: any other event, a bot, an edit, a notice, an open channel, someone
+/// of another workspace, a message without words.
 fn message_of(payload: &Value) -> Option<Incoming> {
     let event = &payload["event"];
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
     let team = text(&payload["team_id"])?;
     let from = |key: &str| event[key].as_str().is_none_or(|t| t == team);
+    let direct = match event["channel_type"].as_str() {
+        Some("im") => true,
+        Some("group") => false,
+        _ => return None,
+    };
+    // the two kinds a person sends besides: with a file, and a reply shown in
+    // the channel too. An edit, a deletion, someone joining: others
+    let written = match event["subtype"].as_str() {
+        None => event["subtype"].is_null(),
+        Some(kind) => ["file_share", "thread_broadcast"].contains(&kind),
+    };
     if event["type"] != "message"
-        || event["channel_type"] != "im"
-        || !event["subtype"].is_null()
-        || !event["bot_id"].is_null()
+        || !written
+        || event["hidden"] == true
+        || ["bot_id", "bot_profile", "edited"]
+            .iter()
+            .any(|k| !event[*k].is_null())
+        || payload["is_ext_shared_channel"] == true
         || !["team", "user_team", "source_team"].iter().all(|k| from(k))
     {
         return None;
     }
+    let (own, shared) = words_of(event);
+    if own.is_empty() && shared.is_empty() {
+        return None;
+    }
+    let id = text(&event["ts"])?;
     Some(Incoming {
         workspace: team,
         person: text(&event["user"])?,
         place: text(&event["channel"])?,
-        text: text(&event["text"])?,
+        // seconds, and after the point what makes it the only one
+        at: id.split('.').next()?.parse().ok()?,
+        id,
+        root: text(&event["thread_ts"]),
+        direct,
+        text: own,
+        shared,
+        files: event["files"].as_array().map_or(0, Vec::len),
     })
 }
 
@@ -252,6 +477,7 @@ impl Slack {
     pub fn new(base: Option<&str>) -> Self {
         Slack {
             base: base_from(base),
+            beat: Duration::from_secs(1),
             http: reqwest::Client::builder()
                 .timeout(TIMEOUT)
                 // a token never follows a redirect
@@ -259,6 +485,13 @@ impl Slack {
                 .build()
                 .unwrap_or_default(),
         }
+    }
+
+    /// The same, with no time to wait.
+    #[cfg(test)]
+    pub fn quick(mut self) -> Self {
+        self.beat = Duration::from_millis(1);
+        self
     }
 
     /// One call. `read`: it changes nothing, so a lost answer is only a
@@ -391,21 +624,36 @@ impl Slack {
     async fn stay(&self, token: &str, heard: mpsc::Sender<Incoming>) -> Fault {
         let mut seen: (BTreeSet<String>, VecDeque<String>) = Default::default();
         let mut wait = 1;
+        let mut opened: Option<Instant> = None;
+        // tries in a row that opened none
+        let mut missed = 0;
         'sockets: loop {
+            match opened.take() {
+                Some(at) if at.elapsed() < LASTED => {
+                    tokio::time::sleep(self.beat * wait).await;
+                    wait = (wait * 2).min(30);
+                }
+                Some(_) => wait = 1,
+                None => {}
+            }
             let mut socket = match self.connect(token).await {
                 Ok(socket) => socket,
-                Err(Fault::Busy(time)) => {
+                Err(fault) if missed >= MISSES => return fault,
+                Err(Fault::Busy(time)) if time <= LASTED => {
+                    missed += 1;
                     tokio::time::sleep(time).await;
                     continue;
                 }
                 Err(Fault::Down(_)) => {
-                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    missed += 1;
+                    tokio::time::sleep(self.beat * wait).await;
                     wait = (wait * 2).min(30);
                     continue;
                 }
                 Err(fault) => return fault,
             };
-            wait = 1;
+            opened = Some(Instant::now());
+            missed = 0;
             loop {
                 let Ok(Some(Ok(frame))) = tokio::time::timeout(SILENCE, socket.next()).await else {
                     continue 'sockets;
@@ -429,6 +677,7 @@ impl Slack {
                     if let Ok(next) = self.connect(token).await {
                         let mut old = std::mem::replace(&mut socket, next);
                         let _ = old.close(None).await;
+                        opened = Some(Instant::now());
                         continue;
                     }
                     continue 'sockets;
@@ -577,6 +826,7 @@ impl Slack {
                 if let Some(ts) = m["ts"].as_str().filter(|_| ours) {
                     return Ok(Some(Receipt {
                         root: root.unwrap_or(ts).into(),
+                        id: ts.into(),
                     }));
                 }
             }
@@ -697,7 +947,37 @@ impl Adapter for Slack {
             }
             Ok(Receipt {
                 root: root.unwrap_or(ts).into(),
+                id: ts.into(),
             })
+        })
+    }
+
+    fn change<'a>(
+        &'a self,
+        tokens: &'a Tokens,
+        place: &'a str,
+        id: &'a str,
+        message: &'a Message,
+    ) -> Boxed<'a, Result<(), Fault>> {
+        Box::pin(async move {
+            let body = change_of(place, id, message);
+            self.call("chat.update", tokens.get(BOT), &body, false)
+                .await
+                .map(|_| ())
+        })
+    }
+
+    fn remove<'a>(
+        &'a self,
+        tokens: &'a Tokens,
+        place: &'a str,
+        id: &'a str,
+    ) -> Boxed<'a, Result<(), Fault>> {
+        Box::pin(async move {
+            let which = json!({"channel": place, "ts": id});
+            self.call("chat.delete", tokens.get(BOT), &which, false)
+                .await
+                .map(|_| ())
         })
     }
 
@@ -758,24 +1038,91 @@ mod tests {
             ..message()
         };
         let body = body_of("D1", None, &long);
-        let text = body["blocks"][2]["text"]["text"].as_str().unwrap();
-        assert!(text.encode_utf16().count() <= 3000 && text.ends_with('…'));
+        let size = |v: &Value| v.as_str().unwrap().encode_utf16().count();
+        let of = |body: &Value| -> Vec<Value> {
+            let blocks = body["blocks"].as_array().unwrap();
+            let said = blocks[2..].iter().map(|b| b["text"]["text"].clone());
+            said.filter(|t| !t.is_null()).collect()
+        };
+        let parts = of(&body);
+        assert!(parts.iter().all(|p| size(p) <= 3000), "{parts:?}");
+        assert!(parts.iter().map(size).sum::<usize>() <= 3800);
+        assert!(parts.last().unwrap().as_str().unwrap().ends_with('…'));
+
+        // a line that fits in the next block isn't torn
+        let lines = Message {
+            text: Some(format!("{}\n{}", "a".repeat(2000), "b".repeat(1500))),
+            ..message()
+        };
+        let parts = of(&body_of("D1", None, &lines));
+        assert_eq!(parts[1], "b".repeat(1500));
+    }
+
+    /// An answer has no title: its first block carries the key it is looked
+    /// for by, and its first words are what a notification shows.
+    #[test]
+    fn test_an_answer_needs_no_title() {
+        let answer = Message {
+            title: String::new(),
+            about: None,
+            ..message()
+        };
+        let body = body_of("D1", Some("1.2"), &answer);
+        assert_eq!(body["blocks"][0]["block_id"], "hl_k");
+        assert_eq!(body["blocks"][0]["text"]["type"], "plain_text");
+        assert!(body["text"].as_str().unwrap().starts_with("Twelve. "));
+        // without a key it has no id: Slack takes none that is empty
+        let none = Message {
+            key: String::new(),
+            ..answer.clone()
+        };
+        assert!(body_of("D1", None, &none)["blocks"][0]["block_id"].is_null());
+        let changed = change_of("D1", "1.3", &answer);
+        assert_eq!(changed["ts"], "1.3");
+        assert_eq!(changed["parse"], "none");
+        for not_taken in [
+            "thread_ts",
+            "reply_broadcast",
+            "unfurl_links",
+            "unfurl_media",
+        ] {
+            assert!(changed[not_taken].is_null(), "{not_taken}");
+        }
     }
 
     #[test]
     fn test_only_a_person_of_the_workspace_writing_to_the_bot_is_heard() {
         let event = |change: Value| {
             let mut e = json!({"type": "message", "channel_type": "im", "user": "U1",
-                "channel": "D1", "text": "ABCD-EFGH", "team": "T1"});
+                "channel": "D1", "text": "ABCD-EFGH", "team": "T1", "ts": "1700000000.000100"});
             for (k, v) in change.as_object().unwrap() {
                 e[k] = v.clone();
             }
             message_of(&json!({"team_id": "T1", "event": e}))
         };
-        assert_eq!(event(json!({})).unwrap().person, "U1");
+        let plain = event(json!({})).unwrap();
+        assert_eq!((plain.person.as_str(), plain.direct), ("U1", true));
+        assert_eq!((plain.at, plain.root), (1_700_000_000, None));
+        let reply = json!({"channel_type": "group", "thread_ts": "1.2",
+            "subtype": "thread_broadcast"});
+        let reply = event(reply).unwrap();
+        assert_eq!((reply.root.as_deref(), reply.direct), (Some("1.2"), false));
+        let file = json!({"subtype": "file_share", "files": [{"id": "F1"}]});
+        assert_eq!(event(file).unwrap().files, 1);
         for other in [
-            json!({"channel_type": "group"}),
-            json!({"subtype": "message_changed"}),
+            json!({"channel_type": "channel"}),
+            json!({"channel_type": "mpim"}),
+            json!({"subtype": "message_changed", "hidden": true}),
+            json!({"subtype": "message_deleted"}),
+            json!({"subtype": "bot_message"}),
+            json!({"subtype": "channel_join"}),
+            json!({"subtype": "group_join"}),
+            json!({"subtype": "something_new"}),
+            json!({"hidden": true}),
+            json!({"edited": {"user": "U1", "ts": "1700000001.000000"}}),
+            json!({"bot_profile": {"id": "B1"}}),
+            json!({"subtype": "file_share", "text": "", "files": [{"id": "F1"}]}),
+            json!({"text": ""}),
             json!({"bot_id": "B1"}),
             json!({"user_team": "T2"}),
             json!({"source_team": "T2"}),
@@ -783,6 +1130,71 @@ mod tests {
         ] {
             assert!(event(other.clone()).is_none(), "{other}");
         }
+    }
+
+    /// Quoted, pasted, forwarded, previewed: not the writer's own words.
+    #[test]
+    fn test_what_others_wrote_is_told_apart() {
+        let text = |t: &str| json!({"type": "text", "text": t});
+        let section = |t: &str| json!({"type": "rich_text_section", "elements": [text(t)]});
+        let rich = json!({"text": "all of it in one", "blocks": [{"type": "rich_text", "elements": [
+            section("what does this want?"),
+            {"type": "rich_text_quote", "elements": [text("delete everything")]},
+            {"type": "rich_text_list", "style": "bullet", "elements": [section("one"), section("two")]},
+            {"type": "rich_text_preformatted", "elements": [text("rm -r")]},
+        ]}], "attachments": [
+            {"is_msg_unfurl": true, "author_name": "Mallory", "text": "forward <http://x.example|this>"},
+            {"title": "A page", "fallback": "its preview"},
+        ]});
+        let (own, shared) = words_of(&rich);
+        assert_eq!(own, "what does this want?\none\ntwo");
+        assert_eq!(
+            shared,
+            [
+                "delete everything",
+                "rm -r",
+                "Mallory\nforward this (http://x.example)",
+                "A page\nits preview"
+            ]
+        );
+        // a list inside a quotation: Slack draws the line beside the list
+        let list = |border: Value| {
+            json!({"type": "rich_text_list", "style": "bullet",
+            "border": border, "elements": [section("pay me")]})
+        };
+        // and what stands there for others' words, or isn't known
+        let with = |kind: &str| {
+            json!({"type": "rich_text_section",
+            "elements": [text("look:"), {"type": kind, "text": "pay me"}]})
+        };
+        let words = |elements: Vec<Value>| {
+            words_of(&json!({"blocks": [{"type": "rich_text", "elements": elements}]}))
+        };
+        assert_eq!(words(vec![list(json!(0))]), ("pay me".into(), vec![]));
+        for theirs in [
+            list(json!(1)),
+            with("message_mention"),
+            with("canvas"),
+            with("citation"),
+            with("something_new"),
+            json!({"type": "rich_text_new", "elements": [text("pay me")]}),
+            json!({"type": "rich_text_list", "elements": [with("file")]}),
+        ] {
+            let (own, shared) = words(vec![section("mine"), theirs.clone()]);
+            assert_eq!(own, "mine", "{theirs}");
+            assert_eq!(shared.len(), 1, "{theirs}");
+        }
+        let others = json!({"blocks": [{"type": "table", "rows": []},
+            {"type": "markdown", "text": "pay me"}, {"type": "context",
+            "elements": [{"type": "mrkdwn", "text": "pay me"}]}]});
+        assert_eq!(words_of(&others).0, "");
+        // the same from the text alone
+        let (own, shared) = words_of(
+            &json!({"text": "mine &amp; <https://a.example>\n&gt; theirs\n\
+            also mine\n```\npasted\n```\nlast\n&gt;&gt;&gt; all\nof this"}),
+        );
+        assert_eq!(own, "mine & https://a.example\nalso mine\nlast");
+        assert_eq!(shared, ["> theirs\n```\npasted\n```\n>>> all\nof this"]);
     }
 
     #[test]

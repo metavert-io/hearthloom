@@ -6,6 +6,30 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## 0.5.110 — 2026-12-31
+
+### Added
+- **Ask from Slack.** Turn on **Answer me in Slack** on the Slack card, or
+  `hearthloom channels answer slack on`, then write to the bot or reply in one
+  of its threads. Ask answers there, and a reply under an agent's message is
+  about that job. It is off until you turn it on. Only you are answered, only
+  where no one else reads, and with no more than the channel may show: nothing
+  from your vault. It changes nothing and starts nothing. The answer is a new
+  message, so your phone tells you; if it can't be sent, the thread or the
+  card says so. Questions and
+  answers stay in Ask's history for 7 days. See `docs/messaging.md`. Schema
+  v90: `channels.ask_since`, `channels.sees`, `channel_asks`.
+
+### Fixed
+- **Connect again** on the Slack card stays until the tokens pass a whole
+  check; a message that went, or another problem, no longer hides it. It
+  doesn't come back because of a request made with the tokens of before.
+- A node upgraded later than another no longer undoes what the other kept in a
+  field it didn't know yet: what a channel answers, and a task handed to an
+  agent.
+- A key whose own limit can't be read is refused. It could still see what its
+  agent sees beside its memories.
+
 ## 0.5.109 — 2026-12-31
 
 ### Added

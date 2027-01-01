@@ -17,9 +17,12 @@
 //! - ONE NODE, the host, holds the tokens, sealed in its own files
 //!   (`<home>/channels/<id>.sealed`), and is the only one that connects.
 //!   They are never shown, logged, synced, exported or part of an error.
+//! - THE OWNER CAN ASK THERE (`ask.rs`), once they turn it on: read only, and
+//!   no more than the channel is cleared for.
 //! - Every change needs the owner, and the vault open when it lets more out;
-//!   stopping (pause, unpair, disconnect) only the owner.
+//!   stopping (pause, unpair, disconnect, no more answers) only the owner.
 
+mod ask;
 mod deliver;
 #[cfg(test)]
 mod fake_slack;
@@ -39,8 +42,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 use hearthloom_core::store::{
-    Actor, ChannelPlace, ChannelSenders, Clearance, MemoryLevel, MessagingChannel, OutboxRow,
-    QuietHours, CHANNEL_WAIT_HOURS,
+    kinds_seen, Actor, ChannelPlace, ChannelSenders, Clearance, MemoryLevel, MessagingChannel,
+    OutboxRow, QuietHours, Sees, CHANNEL_WAIT_HOURS,
 };
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Notify};
@@ -48,7 +51,10 @@ use tokio::sync::{mpsc, Notify};
 use crate::agents::agent_log;
 use crate::AppState;
 
-pub use deliver::run_loop;
+/// Send what agents tell the owner, and answer what the owner asks there.
+pub async fn run_loop(state: AppState) {
+    tokio::join!(deliver::run_loop(state.clone()), ask::run_loop(state));
+}
 
 /* ————— what a provider is ————— */
 
@@ -65,9 +71,10 @@ pub struct TokenField {
     pub whence: &'static str,
 }
 
-/// A channel's tokens. They print as nothing.
+/// A channel's tokens. They print as nothing. With them, which entering of
+/// them it was on this node: the same ones entered again are others.
 #[derive(Clone, Default, PartialEq)]
-pub struct Tokens(BTreeMap<String, String>);
+pub struct Tokens(BTreeMap<String, String>, u64);
 
 impl std::fmt::Debug for Tokens {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -104,7 +111,7 @@ impl Tokens {
             }
             out.insert(f.id.to_string(), value.to_string());
         }
-        Ok(Tokens(out))
+        Ok(Tokens(out, 0))
     }
 }
 
@@ -134,18 +141,34 @@ pub struct Audience {
     pub people: Vec<String>,
 }
 
-/// What someone wrote to the bot, directly.
-#[derive(Debug, Clone, PartialEq)]
+/// What someone wrote where the bot reads: to it directly, or in a private
+/// place it was added to. An adapter hands over what a person wrote and sent
+/// themselves, once: no edit, no deletion, no notice, nothing of a bot's.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Incoming {
     pub workspace: String,
     pub person: String,
     pub place: String,
+    /// The message in its place: the same however often it is delivered.
+    pub id: String,
+    /// The first message of the thread it is in, if it is in one.
+    pub root: Option<String>,
+    /// When it was written (Unix time), by the provider's clock.
+    pub at: i64,
+    /// To the bot directly.
+    pub direct: bool,
+    /// Their own words.
     pub text: String,
+    /// What is there of others: quoted, forwarded, a link's preview.
+    pub shared: Vec<String>,
+    /// How many files came with it. They aren't read.
+    pub files: usize,
 }
 
 /// One message. `title`, `link` and `without_link` are Hearthloom's words;
-/// `about` and `text` can be an agent's, so an adapter sends them as plain
-/// text: no link, mention or style may come of them.
+/// `about` and `text` can be an agent's or a model's, so an adapter sends them
+/// as plain text: no link, mention or style may come of them, and a long one is
+/// cut to what the provider advises. No title: it begins with its text.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Message {
     /// The same at every attempt: `Adapter::find` looks for it.
@@ -165,6 +188,8 @@ pub struct Message {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Receipt {
     pub root: String,
+    /// The message itself (`Adapter::change`).
+    pub id: String,
 }
 
 /// Why a call to the provider gave nothing, in words the owner may read.
@@ -209,8 +234,9 @@ pub trait Adapter: Send + Sync {
     /// `steps`, `warning`, `pair`, `place`.
     fn setup(&self) -> Value;
     fn check<'a>(&'a self, tokens: &'a Tokens) -> Boxed<'a, Result<Account, Fault>>;
-    /// Hand over what people write to the bot directly, until dropped.
-    /// Returns only when it can't go on.
+    /// Hand over what people write where the bot reads, until dropped.
+    /// Returns only when it can't go on, or has been out of reach for about a
+    /// minute: the caller says so, and asks again.
     fn listen<'a>(&'a self, tokens: &'a Tokens, heard: mpsc::Sender<Incoming>) -> Boxed<'a, Fault>;
     fn audience<'a>(
         &'a self,
@@ -226,6 +252,22 @@ pub trait Adapter: Send + Sync {
         root: Option<&'a str>,
         message: &'a Message,
     ) -> Boxed<'a, Result<Receipt, Fault>>;
+    /// Put this in place of a message the bot sent. Done twice, it is done
+    /// once.
+    fn change<'a>(
+        &'a self,
+        tokens: &'a Tokens,
+        place: &'a str,
+        id: &'a str,
+        message: &'a Message,
+    ) -> Boxed<'a, Result<(), Fault>>;
+    /// Take away a message the bot sent. `Fault::Thread`: it is gone already.
+    fn remove<'a>(
+        &'a self,
+        tokens: &'a Tokens,
+        place: &'a str,
+        id: &'a str,
+    ) -> Boxed<'a, Result<(), Fault>>;
     /// The message with this key, if it is there already. `since`: Unix time.
     fn find<'a>(
         &'a self,
@@ -253,6 +295,9 @@ const WRONG_CODES: usize = 20;
 const AUDIENCE_FOR: Duration = Duration::from_secs(120);
 /// Between two messages: providers take about one a second for each place.
 const PACE: Duration = Duration::from_millis(1100);
+
+/// Between tries of tokens that were refused.
+const CHECK_AGAIN: Duration = Duration::from_secs(300);
 
 struct Pairing {
     /// Which one: a listener ends only its own.
@@ -289,6 +334,21 @@ pub(crate) struct Runtime {
     /// tokens just entered.
     turn: Mutex<()>,
     wake: Notify,
+    /// How often tokens were entered or opened here (`Tokens`).
+    entered: std::sync::atomic::AtomicU64,
+    /* what the owner asks (`ask.rs`) */
+    receivers: Mutex<HashMap<String, ask::Receiver>>,
+    /// The questions this run is at, (channel, place, message), and whether
+    /// each counts among those answered at once.
+    going: Mutex<HashMap<(String, String, String), bool>>,
+    /// One at a time in each channel.
+    lines: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Until when what is left to end waits, in a place or (none) anywhere.
+    put_off: Mutex<HashMap<(String, String), Instant>>,
+    limits: Mutex<ask::Limits>,
+    wake_asks: Notify,
+    /// When refused tokens were last tried again.
+    checked: Mutex<HashMap<String, Instant>>,
 }
 
 impl Runtime {
@@ -303,7 +363,45 @@ impl Runtime {
             apart: Default::default(),
             turn: Default::default(),
             wake: Notify::new(),
+            entered: Default::default(),
+            receivers: Default::default(),
+            going: Default::default(),
+            lines: Default::default(),
+            put_off: Default::default(),
+            limits: Default::default(),
+            wake_asks: Notify::new(),
+            checked: Default::default(),
         }
+    }
+
+    /// Were they, within `CHECK_AGAIN`? If not, they are now.
+    fn checked_lately(&self, id: &str) -> bool {
+        let mut all = self.checked.lock().unwrap();
+        let lately = all.get(id).is_some_and(|t| t.elapsed() < CHECK_AGAIN);
+        if !lately {
+            all.insert(id.into(), Instant::now());
+        }
+        lately
+    }
+
+    fn line(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut all = self.lines.lock().unwrap();
+        all.entry(id.into()).or_default().clone()
+    }
+
+    /// Hold these tokens in memory (`all`: `self.tokens`), as entered now.
+    fn keep(
+        &self,
+        all: &mut HashMap<String, Tokens>,
+        id: &str,
+        held: BTreeMap<String, String>,
+    ) -> Tokens {
+        let n = self
+            .entered
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tokens = Tokens(held, n + 1);
+        all.insert(id.into(), tokens.clone());
+        tokens
     }
 
     fn adapter(&self, id: &str) -> Result<Arc<dyn Adapter>> {
@@ -320,9 +418,12 @@ impl Runtime {
     /// Something changed: look again, now.
     fn poke(&self, id: &str) {
         self.hold.lock().unwrap().remove(id);
+        self.checked.lock().unwrap().remove(id);
         self.apart.lock().unwrap().retain(|(c, _), _| c != id);
         self.audience.lock().unwrap().retain(|(c, _), _| c != id);
+        self.put_off.lock().unwrap().retain(|(c, _), _| c != id);
         self.wake.notify_one();
+        self.wake_asks.notify_one();
     }
 
     fn held(&self, id: &str) -> bool {
@@ -345,6 +446,20 @@ impl Runtime {
         let until = Instant::now() + time;
         let mut all = self.apart.lock().unwrap();
         all.insert((id.into(), place.into()), until);
+    }
+
+    fn put_off(&self, id: &str, place: &str, time: Duration) {
+        let until = Instant::now() + time;
+        let mut all = self.put_off.lock().unwrap();
+        all.insert((id.into(), place.into()), until);
+    }
+
+    fn is_put_off(&self, id: &str, place: &str) -> bool {
+        let mut all = self.put_off.lock().unwrap();
+        all.retain(|_, until| *until > Instant::now());
+        ["", place]
+            .iter()
+            .any(|p| all.contains_key(&(id.to_string(), p.to_string())))
     }
 
     fn held_places(&self, id: &str) -> HashSet<String> {
@@ -408,26 +523,26 @@ fn save_tokens(state: &AppState, id: &str, tokens: &Tokens) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(&sealed)?;
     file.as_file().sync_all()?;
+    let rt = runtime(state);
+    let mut held = rt.tokens.lock().unwrap();
     file.persist(&path)?;
-    runtime(state)
-        .tokens
-        .lock()
-        .unwrap()
-        .insert(id.into(), tokens.clone());
+    rt.keep(&mut held, id, tokens.0.clone());
     Ok(())
 }
 
-/// This node's tokens for a channel; None when it has none it can open.
+/// This node's tokens for a channel; None when it has none it can open. The
+/// file and what is held of it are read and changed under one lock, here, in
+/// `save_tokens` and in `forget_tokens`: one loader, and nothing it read
+/// comes back after the tokens were replaced or deleted.
 fn tokens_of(state: &AppState, id: &str) -> Option<Tokens> {
     let rt = runtime(state);
-    if let Some(tokens) = rt.tokens.lock().unwrap().get(id) {
+    let mut held = rt.tokens.lock().unwrap();
+    if let Some(tokens) = held.get(id) {
         return Some(tokens.clone());
     }
     let sealed = std::fs::read(sealed_path(state, id)).ok()?;
     let open = hearthloom_core::secrets::unseal_node(state.home.root(), &sealed).ok()?;
-    let tokens = Tokens(serde_json::from_slice(&open).ok()?);
-    rt.tokens.lock().unwrap().insert(id.into(), tokens.clone());
-    Some(tokens)
+    Some(rt.keep(&mut held, id, serde_json::from_slice(&open).ok()?))
 }
 
 /// Forget the tokens of a channel this node doesn't send for (any more): in
@@ -441,8 +556,9 @@ fn forget_tokens(state: &AppState, id: &str) -> Result<()> {
         return Ok(());
     }
     rt.pairing.lock().unwrap().remove(id);
-    rt.tokens.lock().unwrap().remove(id);
     rt.poke(id);
+    let mut held = rt.tokens.lock().unwrap();
+    held.remove(id);
     match std::fs::remove_file(sealed_path(state, id)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(e).context("the sealed tokens couldn't be deleted")
@@ -486,6 +602,10 @@ fn need_tokens(state: &AppState, name: &str, id: &str) -> Result<Tokens> {
 
 fn changed(state: &AppState, id: &str) {
     runtime(state).poke(id);
+    // what may listen no more stops now, not at the next look
+    if let Err(e) = ask::settle(state) {
+        tracing::warn!("channel {id}: {e:#}");
+    }
     crate::bus::touch(state, "operational.changed");
 }
 
@@ -547,6 +667,8 @@ pub async fn connect(
                 senders: ChannelSenders::All,
                 quiet: None,
                 problem: None,
+                ask_since: None,
+                sees: BTreeMap::new(),
                 updated_at: now,
             },
         )?;
@@ -579,9 +701,9 @@ fn after_new_tokens(before: &MessagingChannel, new: &MessagingChannel) -> String
 
 /// A call of the owner's own failed. Refused tokens are kept as the channel's
 /// problem at once, so the page can offer new ones.
-fn failed(state: &AppState, c: &MessagingChannel, fault: Fault) -> anyhow::Error {
+fn failed(state: &AppState, c: &MessagingChannel, tokens: &Tokens, fault: Fault) -> anyhow::Error {
     if matches!(fault, Fault::Account(_)) {
-        if let Err(e) = deliver::tell(state, c, &fault, None) {
+        if let Err(e) = deliver::tell(state, c, tokens, &fault, None) {
             tracing::warn!("channel {}: {e:#}", c.id);
         }
     }
@@ -645,6 +767,9 @@ pub async fn pair(state: &AppState, id: &str) -> Result<Value> {
     if let Some(p) = all.get_mut(id) {
         p.task = Some(listener.abort_handle());
     }
+    drop(all);
+    // the code must come to this listener
+    ask::settle(state)?;
     Ok(json!({
         "code": format!("{}-{}", &code[..4], &code[4..]),
         "expires_at": expires_at,
@@ -659,6 +784,7 @@ fn pairing_ended(rt: &Runtime, id: &str, turn: u64, state: &'static str, why: Op
         // it is the listener itself that says so: nothing to abort
         p.task = None;
         (p.state, p.why) = (state, why);
+        rt.wake_asks.notify_one();
     }
 }
 
@@ -682,14 +808,15 @@ async fn wait_for_code(
         tokio::select! {
             () = &mut deadline => return pairing_ended(&rt, &id, turn, "expired", None),
             fault = &mut listening => {
-                let why = failed(&state, &channel, fault).to_string();
+                let why = failed(&state, &channel, &tokens, fault).to_string();
                 return pairing_ended(&rt, &id, turn, "failed", Some(why));
             }
             Some(m) = messages.recv() => {
-                if m.workspace != channel.workspace || m.person == channel.bot {
+                if !m.direct || m.workspace != channel.workspace || m.person == channel.bot {
                     continue;
                 }
-                if as_code(&m.text) == code {
+                // pasted as a block of code, it isn't among their own words
+                if std::iter::once(&m.text).chain(&m.shared).any(|t| as_code(t) == code) {
                     break m;
                 }
                 // no answer: whoever wrote it may not be the owner
@@ -717,6 +844,7 @@ async fn wait_for_code(
             if let Some(p) = all.get_mut(&id).filter(|p| p.turn == turn) {
                 p.task = None;
                 all.remove(&id);
+                rt.wake_asks.notify_one();
             }
         }
         Err(e) => pairing_ended(&rt, &id, turn, "failed", Some(format!("{e:#}"))),
@@ -734,13 +862,14 @@ async fn bind(
     let audience = adapter
         .audience(tokens, &said.place)
         .await
-        .map_err(|f| failed(state, seen, f))?;
+        .map_err(|f| failed(state, seen, tokens, f))?;
     theirs_alone(&audience, &said.person, &seen.bot)?;
     let place = ChannelPlace {
         id: said.place.clone(),
         name: audience.name,
     };
     let (claimed, person) = (seen.claimed_at.clone(), said.person.clone());
+    let now = hearthloom_core::time::now_utc();
     state.store.channel_change(
         &owner(),
         &seen.id,
@@ -753,7 +882,7 @@ async fn bind(
             }
             // someone else's choices and places aren't this person's
             if c.person.as_deref() != Some(person.as_str()) {
-                c.places.clear();
+                c.unpair();
                 c.clearance = Clearance::nothing();
             }
             c.person = Some(person);
@@ -761,6 +890,8 @@ async fn bind(
             c.place = place;
             c.paused = false;
             c.problem = None;
+            // as when it is resumed: what was asked before isn't answered now
+            c.ask_since = c.ask_since.take().map(|_| now);
             Ok(())
         },
     )?;
@@ -841,20 +972,21 @@ fn quiet_until(
 /// CHANGE WHAT THE OWNER CHOSE: only what is named.
 /// `clearance` {memory, compartments} · `senders` "all" | [agent ids] ·
 /// `place` a place's id, or "dm" · `places` {agent id: place's id | null} ·
-/// `quiet` {from, to, tz} | null.
+/// `quiet` {from, to, tz} | null · `sees` {kind: level}, what an answer may
+/// look up besides memories.
 ///
 /// The provider is asked only about a place that is new: one held already is
 /// looked at before each message, so a place that went wrong, or a provider
 /// out of reach, never keeps the owner from showing less.
 pub async fn settings(state: &AppState, id: &str, given: &Value) -> Result<()> {
     let (_, adapter, channel) = known(state, id)?;
-    let fields = given
-        .as_object()
-        .filter(|f| !f.is_empty())
-        .ok_or_else(|| anyhow!("say what to change: clearance, senders, place, places, quiet"))?;
+    let fields = given.as_object().filter(|f| !f.is_empty()).ok_or_else(|| {
+        anyhow!("say what to change: clearance, senders, place, places, quiet, sees")
+    })?;
     let mut clearance = None;
     let mut senders = None;
     let mut quiet = None;
+    let mut sees = BTreeMap::new();
     // (agent, or none for the channel's own; the place's id, or none to
     // give the agent's back)
     let mut moves: Vec<(Option<String>, Option<String>)> = Vec::new();
@@ -887,6 +1019,7 @@ pub async fn settings(state: &AppState, id: &str, given: &Value) -> Result<()> {
                 });
             }
             "quiet" => quiet = Some(quiet_from(value)?),
+            "sees" => sees = Sees::check(value)?.named(),
             "place" => moves.push((
                 None,
                 Some(
@@ -905,7 +1038,7 @@ pub async fn settings(state: &AppState, id: &str, given: &Value) -> Result<()> {
                 }
             }
             other => bail!(
-                "there is nothing called {other:?} here: clearance, senders, place, places, quiet"
+                "there is nothing called {other:?} here: clearance, senders, place, places, quiet, sees"
             ),
         }
     }
@@ -938,7 +1071,7 @@ pub async fn settings(state: &AppState, id: &str, given: &Value) -> Result<()> {
             let audience = adapter
                 .audience(&tokens, &place)
                 .await
-                .map_err(|f| failed(state, &channel, f))?;
+                .map_err(|f| failed(state, &channel, &tokens, f))?;
             theirs_alone(&audience, person, &channel.bot)?;
             to.push((
                 of,
@@ -971,6 +1104,7 @@ pub async fn settings(state: &AppState, id: &str, given: &Value) -> Result<()> {
             if let Some(quiet) = quiet {
                 c.quiet = quiet;
             }
+            c.sees.extend(sees);
             for (of, place) in to {
                 match (of, place) {
                     (None, Some(place)) => c.place = place,
@@ -991,9 +1125,18 @@ pub async fn settings(state: &AppState, id: &str, given: &Value) -> Result<()> {
     Ok(())
 }
 
-/// What the owner can do besides: `pause`, `resume`, `unpair`, `disconnect`.
+/// What an answer may look up when it is first turned on: of what has a switch
+/// of its own, only what the channel is sent already.
+fn sees_at_first() -> BTreeMap<String, String> {
+    let mut sees = Sees::nothing().named();
+    sees.insert("agents".into(), "reports".into());
+    sees
+}
+
+/// What the owner can do besides: `pause`, `resume`, `unpair`, `disconnect`,
+/// and `answer-on` and `answer-off`, whether what they ask there is answered.
 pub fn act(state: &AppState, id: &str, what: &str) -> Result<()> {
-    let (rt, adapter, _) = known(state, id)?;
+    let (rt, adapter, channel) = known(state, id)?;
     let name = adapter.name();
     let (noted, afresh, drop) = match what {
         "pause" => ("paused", true, Some(format!("{name} was paused"))),
@@ -1004,11 +1147,20 @@ pub fn act(state: &AppState, id: &str, what: &str) -> Result<()> {
             true,
             Some(format!("{name} was disconnected")),
         ),
-        other => bail!("{other:?} is no action: pause, resume, unpair, disconnect"),
+        "answer-on" if channel.person.is_none() => bail!("pair it first"),
+        "answer-on" if channel.clearance.memory == MemoryLevel::None => {
+            bail!("choose first what {name} may show: an answer shows no more than that")
+        }
+        "answer-on" => ("answers on", false, None),
+        "answer-off" => ("answers off", false, None),
+        other => bail!(
+            "{other:?} is no action: pause, resume, unpair, disconnect, answer-on, answer-off"
+        ),
     };
-    if what != "resume" {
+    if ["pause", "unpair", "disconnect"].contains(&what) {
         rt.pairing.lock().unwrap().remove(id);
     }
+    let now = hearthloom_core::time::now_utc();
     state.store.channel_change(
         &owner(),
         id,
@@ -1021,7 +1173,16 @@ pub fn act(state: &AppState, id: &str, what: &str) -> Result<()> {
                 "resume" => {
                     c.paused = false;
                     c.problem = c.problem.take().filter(|p| p.tokens);
+                    // what was asked meanwhile isn't answered now
+                    c.ask_since = c.ask_since.take().map(|_| now);
                 }
+                "answer-on" => {
+                    c.ask_since.get_or_insert(now);
+                    for (kind, level) in sees_at_first() {
+                        c.sees.entry(kind).or_insert(level);
+                    }
+                }
+                "answer-off" => c.ask_since = None,
                 _ => {
                     c.unpair();
                     c.closed = what == "disconnect";
@@ -1044,7 +1205,7 @@ pub async fn places(state: &AppState, id: &str) -> Result<Value> {
     let found = adapter
         .places(&tokens)
         .await
-        .map_err(|f| failed(state, &channel, f))?;
+        .map_err(|f| failed(state, &channel, &tokens, f))?;
     Ok(
         json!({"places": found.iter().map(|p| json!({"id": p.id, "name": p.name}))
         .collect::<Vec<_>>(), "how": adapter.setup()["place"]}),
@@ -1067,7 +1228,7 @@ pub async fn test(state: &AppState, id: &str, agent: Option<&str>) -> Result<Val
     let audience = adapter
         .audience(&tokens, &place.id)
         .await
-        .map_err(|f| failed(state, &channel, f))?;
+        .map_err(|f| failed(state, &channel, &tokens, f))?;
     theirs_alone(&audience, person, &channel.bot)?;
     let message = Message {
         key: format!("hl_test_{}", uuid::Uuid::new_v4().simple()),
@@ -1075,14 +1236,19 @@ pub async fn test(state: &AppState, id: &str, agent: Option<&str>) -> Result<Val
         without_link: "Your agents' messages will look like this.".into(),
         ..Default::default()
     };
-    adapter
+    let sent = adapter
         .send(&tokens, &place.id, None, &message)
         .await
-        .map_err(|f| failed(state, &channel, f))?;
+        .map_err(|f| failed(state, &channel, &tokens, f))?;
+    // a reply to it is for the bot too
+    state.store.channel_ours(id, &place.id, &sent.root)?;
     state
         .store
         .channel_works(id, &here(state), &place.id)
         .context("noting that it works")?;
+    if channel.problem.as_ref().is_some_and(|p| p.tokens) {
+        deliver::check_again(state, adapter.as_ref(), &tokens, id).await?;
+    }
     rt.poke(id);
     Ok(json!({"sent": true, "place": audience.name}))
 }
@@ -1232,8 +1398,20 @@ fn channel_view(state: &AppState, rt: &Runtime, c: &MessagingChannel, open: bool
         .problem
         .as_ref()
         .map(|p| json!({"why": p.why, "at": p.at, "only": only, "tokens": p.tokens}));
+    let mut seen = kinds_seen(&c.clearance, &c.sees());
+    // what the compartments are named can say something of the record
+    seen.iter_mut()
+        .filter(|_| !open)
+        .for_each(|k| k.only = None);
+    let answers = json!({
+        "on": c.ask_since.is_some(), "since": c.ask_since,
+        "kinds": crate::agents::looks::kinds_json(&seen),
+        "kept_days": ask::KEEP_DAYS,
+        // this node has nothing to answer with
+        "cant": (mine && state.llm.is_none()).then(|| crate::agents::ask_elsewhere(state).0),
+    });
     Ok(json!({
-        "id": c.id, "status": status, "mine": mine,
+        "id": c.id, "status": status, "mine": mine, "answers": answers,
         "host": {"id": c.host, "name": c.host_name, "last_seen": last_seen},
         "workspace": c.workspace_name,
         "place": {"id": c.place.id, "name": c.place.name, "dm": c.place.id == c.dm},

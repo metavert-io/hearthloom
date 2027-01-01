@@ -128,6 +128,10 @@ pub const TABLE_CLASSES: &[(&str, TableClass)] = &[
     // and what was sent: without it a restored node would send it again
     ("channels", TableClass::Exported),
     ("channel_outbox", TableClass::Exported),
+    (
+        "channel_asks",
+        TableClass::Excluded("which messages this node took as questions, for a few days; the conversations are in ask_log"),
+    ),
     ("task_templates", TableClass::Exported),
     ("task_mentions", TableClass::Exported),
     ("notes_index", TableClass::Exported),
