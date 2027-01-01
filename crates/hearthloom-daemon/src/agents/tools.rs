@@ -346,7 +346,7 @@ pub fn grant(
 ) -> Result<Value> {
     if !super::has_envelope(agent) {
         bail!(
-            "only Claude Code agents use tool servers through Hearthloom (it can't see inside the others)"
+            "only Claude Code and Codex agents use tool servers through Hearthloom (it can't see inside the others)"
         );
     }
     let mut bridge = bridge_of(agent);
@@ -1382,7 +1382,7 @@ pub fn grant_skill(
     id: &str,
     give: bool,
 ) -> Result<Bridge> {
-    if !super::has_envelope(agent) {
+    if !super::takes_skills(agent) {
         bail!("only Claude Code agents are handed skills by Hearthloom");
     }
     let mut bridge = bridge_of(agent);

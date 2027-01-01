@@ -301,15 +301,21 @@ fn check_write_path(raw: &str, data_home: &Path) -> Result<String> {
 impl Envelope {
     /// The envelope an agent runs under: its stored one, or the default
     /// when none is set. One that can't be read is the strictest there is
-    /// (no network, no secrets, no further writes, the sandbox on).
+    /// (no network, no secrets, no further writes, the sandbox on). So is
+    /// an unset one of an agent in a sandbox of its harness's own (Codex):
+    /// its commands never had the network, and no update gives it to them.
+    /// That sandbox is always on.
     pub fn of(agent: &AgentRow) -> Envelope {
+        let own = super::own_sandbox(agent);
         match agent.config.get(ENVELOPE_KEY) {
+            None | Some(Value::Null) if own => Envelope::strictest(),
             None | Some(Value::Null) => Envelope::default(),
             Some(raw) => serde_json::from_value::<Envelope>(raw.clone())
                 .ok()
                 .map(|mut e| {
                     e.secrets.retain(|s| check_secret_name(s).is_ok());
                     e.hosts.retain(|h| check_host(h).is_ok());
+                    e.sandbox |= own;
                     e
                 })
                 .unwrap_or_else(Envelope::strictest),
@@ -739,7 +745,7 @@ fn read_folder_settings(cwd: &Path) -> std::result::Result<Option<String>, Stall
 /// What of an envelope actually holds on this machine, for this run.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Enforcement {
-    /// Claude Code's sandbox will run.
+    /// The sandbox will run (Claude Code's, or Codex's own).
     pub sandbox: bool,
     /// Commands can't write outside the working folder and the paths
     /// allowed (and Claude Code's own temp folder, which a fetch's run
@@ -811,6 +817,50 @@ pub fn enforcement(env: &Envelope, cwd: Option<&Path>) -> Enforcement {
         enf.notes.push(HOOKS_OFF_NOTE.into());
     }
     enf
+}
+
+/// What holds of an envelope kept by Codex's own sandbox (codex_profile.rs):
+/// always on, whatever the folder holds — a run Hearthloom can't hold that
+/// way doesn't start.
+pub fn profile_enforcement(env: &Envelope) -> Enforcement {
+    let mut notes = vec![
+        "Codex's own sandbox is always on. Commands read only the working folder, the writable \
+         paths, the system's own files and your git settings — so tools kept in your home folder \
+         (a Rust or Node version manager's, for example) don't run."
+            .to_string(),
+        "An approved change of files isn't held by that sandbox: Hearthloom checks each file it \
+         names."
+            .to_string(),
+        "Commands can't use a git repository deeper in the working folder, nor read a .claude, \
+         .codex or .agents folder there. Git run there acts on the repository around it. To work in such a repository, \
+         make it the working folder."
+            .to_string(),
+        "It has no web search and no page reader: it reaches hosts only with commands.".to_string(),
+    ];
+    if env.network != Network::None {
+        notes.push(
+            "Commands reach hosts through Codex's own proxy. A program that doesn't use one (ssh, \
+             for example) can't connect, and this machine and your local network stay out of \
+             reach."
+                .into(),
+        );
+    }
+    Enforcement {
+        sandbox: true,
+        writes: true,
+        network: env.network != Network::Open,
+        web_tools_denied: true,
+        notes,
+    }
+}
+
+/// `enforcement`, by what holds this agent's envelope.
+pub fn enforcement_for(agent: &AgentRow, env: &Envelope, cwd: Option<&Path>) -> Enforcement {
+    if super::own_sandbox(agent) {
+        profile_enforcement(env)
+    } else {
+        enforcement(env, cwd)
+    }
 }
 
 /// What a running task's process was started with: the envelope its
@@ -1412,7 +1462,7 @@ fn written_at(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
 /// nearest folder that exists, plus the names still to be made. None for a
 /// root that isn't absolute or has a `.` or `..` part, or whose landing
 /// can't be told (a link to nowhere, a walk that doesn't finish).
-fn root_at(root: &Path) -> Option<PathBuf> {
+pub(super) fn root_at(root: &Path) -> Option<PathBuf> {
     if !root.is_absolute() || dotted(root) {
         return None;
     }
@@ -1577,11 +1627,15 @@ fn web_tool_outside(tool: &str, input: &Value, env: &Envelope) -> Option<String>
     }
 }
 
-/// Folders an ACP run never changes, wherever they are: what git and the
+/// The name a Codex run's change of files is decided under
+/// (codex_app.rs): what it changes is in the input (`stdio::files_card`).
+pub const FILE_CHANGE: &str = "FileChange";
+
+/// Folders a judged edit never changes, wherever they are: what git and the
 /// coding agents run or trust without asking (git's hooks and settings, an
 /// agent's own hooks, rules and settings). A name that begins `.codex` is
 /// one too (Hearthloom keeps Codex's own home apart under such a name).
-const NEVER_EDITED: &[&str] = &[
+pub(super) const NEVER_EDITED: &[&str] = &[
     ".git", ".codex", ".claude", ".agents", ".agent", "_agents", "_agent", ".gemini",
 ];
 
@@ -1636,17 +1690,27 @@ fn under(path: &Path, folder: &Path) -> bool {
     })
 }
 
-/// HOW AN ACP AGENT'S CHANGE OF FILES IS JUDGED, by the files it names
-/// (`acp::decided_as`) and the folder its run was started in: an edit that
-/// is approved runs outside the harness's own sandbox, so nothing else
-/// holds it to that folder. Refused before any policy: one that names no
-/// file, or one Hearthloom can't place; one in Hearthloom's own data, or of
-/// a folder that holds it or the working folder; one in a folder of
-/// `NEVER_EDITED`, or of a folder holding one. `other` too, and its card
-/// says why: one outside the working folder, one of a whole folder, one of a
-/// file that has another name elsewhere. `whole`: a delete or a move, which
-/// takes a folder with all that is in it. Blocks: not for a runtime thread.
-pub fn acp_edit(state: &AppState, folder: Option<&Path>, files: &Value, whole: bool) -> Judgement {
+/// HOW A CHANGE OF FILES AN AGENT ASKS FOR IS JUDGED (an ACP agent's,
+/// `acp::decided_as`; Codex's, `FILE_CHANGE`), by the files it names and the
+/// folder its run was started in: an edit that is approved runs outside the
+/// harness's own sandbox, so nothing else holds it to that folder. Refused
+/// before any policy: one that names no file, or one Hearthloom can't place;
+/// one in Hearthloom's own data or in a folder of `never` (the harness's own
+/// home and install), or of a folder that holds one or the working folder;
+/// one in a folder of `NEVER_EDITED`, or of a folder holding one. `other`
+/// too, and its card says why: one outside the working folder and the
+/// folders `allowed` (the envelope's write paths), one of a whole folder,
+/// one of a file that has another name elsewhere. `whole`: a delete or a
+/// move, which takes a folder with all that is in it. Blocks: not for a
+/// runtime thread.
+pub fn judge_edit(
+    state: &AppState,
+    folder: Option<&Path>,
+    allowed: &[PathBuf],
+    never: &[PathBuf],
+    files: &Value,
+    whole: bool,
+) -> Judgement {
     let refuse = |why: &str| Judgement {
         classes: vec!["files"],
         why: None,
@@ -1682,9 +1746,25 @@ pub fn acp_edit(state: &AppState, folder: Option<&Path>, files: &Value, whole: b
     {
         return refuse("it changes Hearthloom's own data");
     }
+    for kept in never {
+        // one that can't be placed can't be kept clear of either
+        let Some(kept) = root_at(kept) else {
+            return refuse(untold);
+        };
+        if landed
+            .iter()
+            .any(|(_, at)| under(&kept, at) || under(at, &kept))
+        {
+            return refuse("it changes the files the agent itself runs from, or its sign-in");
+        }
+    }
     if landed.iter().any(|(_, at)| under(&root, at)) {
         return refuse("it changes the working folder itself, with everything in it");
     }
+    // a folder that can't be placed allows nothing
+    let roots: Vec<PathBuf> = std::iter::once(root.clone())
+        .chain(allowed.iter().filter_map(|p| root_at(p)))
+        .collect();
     let trusted = "it changes what git or a coding agent trusts (.git, .codex, .claude and the \
                    like)";
     let kept = |at: &Path| {
@@ -1709,9 +1789,13 @@ pub fn acp_edit(state: &AppState, folder: Option<&Path>, files: &Value, whole: b
     let mut why = Vec::new();
     if !landed
         .iter()
-        .all(|(named, at)| at.starts_with(&root) && !dotted(named))
+        .all(|(named, at)| roots.iter().any(|r| at.starts_with(r)) && !dotted(named))
     {
-        why.push("it changes files outside the working folder");
+        why.push(if allowed.is_empty() {
+            "it changes files outside the working folder"
+        } else {
+            "it changes files outside the working folder and the paths its envelope allows"
+        });
     }
     if found.contains('d') {
         why.push("it changes a whole folder, with everything in it");
@@ -1749,8 +1833,9 @@ fn named_file(named: &str) -> Option<PathBuf> {
     })
 }
 
-/// How a task's tool call is judged. Only Claude Code agents have
-/// envelopes; any other harness's calls keep `classify_tool`'s class.
+/// How a task's tool call is judged. An agent without an envelope
+/// (`has_envelope`) keeps `classify_tool`'s class. Blocks where a call names
+/// files (each is looked up in a child process).
 pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -> Judgement {
     // a tool server's call: by the classes declared for it (tools.rs)
     if let Some(bridged) = super::tools::judge(state, task, tool) {
@@ -1762,13 +1847,38 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
     if let Some(acp) = super::acp::judge(state, task, tool, input) {
         return acp;
     }
-    let base = super::classify_call(tool, input);
-    let Some(agent) = task
+    let agent = task
         .agent_id
         .as_deref()
-        .and_then(|id| state.store.agent(id).ok().flatten())
-        .filter(super::has_envelope)
-    else {
+        .and_then(|id| state.store.agent(id).ok().flatten());
+    // a change of files Codex asks for (codex_app.rs) runs outside its
+    // sandbox: held to the folder its run was STARTED in and the paths its
+    // agent's envelope allows now — whatever harness the agent is set to by
+    // then, or whether there still is one
+    if tool == FILE_CHANGE {
+        let allowed: Vec<PathBuf> = agent
+            .iter()
+            .filter(|a| super::has_envelope(a))
+            .flat_map(|a| {
+                let env = Envelope::of(a).without_paths_into(state.home.root());
+                env.write_paths.into_iter().map(|p| super::expand_home(&p))
+            })
+            .collect();
+        let never = match &agent {
+            Some(agent) => super::codex::own_folders(agent),
+            None => vec![PathBuf::from("/")],
+        };
+        return judge_edit(
+            state,
+            launched(&task.id).as_ref().map(|r| r.cwd.as_path()),
+            &allowed,
+            &never,
+            &input[super::stdio::FILES],
+            true,
+        );
+    }
+    let base = super::classify_call(tool, input);
+    let Some(agent) = agent.filter(super::has_envelope) else {
         return Judgement::one(base);
     };
     // a writable path that has come to lead to the data home since it was
@@ -1910,7 +2020,7 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
         return Judgement::one(base);
     }
     // judged by what the running process has, not only the envelope now
-    let now_enf = enforcement(&env, cwd.as_deref());
+    let now_enf = enforcement_for(&agent, &env, cwd.as_deref());
     let enf = for_run(run.as_ref(), &env, &now_enf, cwd.as_deref());
     if fetch && (!enf.writes || input["dangerouslyDisableSandbox"] == json!(true)) {
         return Judgement {
@@ -1937,13 +2047,16 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
 pub fn view(state: &AppState, agent: &AgentRow) -> Value {
     let env = Envelope::of(agent);
     let cwd = super::workdir(&agent.config);
-    let enf = enforcement(&env, cwd.as_deref());
+    let enf = enforcement_for(agent, &env, cwd.as_deref());
+    let own = super::own_sandbox(agent);
     json!({
         "envelope": env,
         "set": agent.config.get(ENVELOPE_KEY).is_some_and(|e| !e.is_null()),
         "workdir": cwd.map(|c| c.display().to_string()),
         "enforcement": enf,
-        "support": sandbox_support(),
+        // whose sandbox holds it, and whether that one can be turned off
+        "own_sandbox": own,
+        "support": if own { super::codex::support() } else { sandbox_support() },
         "secrets_missing": env.secrets.iter()
             .filter(|n| std::env::var(run_secret_var(n)).ok().is_none_or(|v| v.trim().is_empty()))
             .collect::<Vec<_>>(),

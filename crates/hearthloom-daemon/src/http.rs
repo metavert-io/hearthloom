@@ -15449,6 +15449,7 @@ async fn agents_view(
             json!({"id": h.id, "label": h.label, "depth": h.depth, "runs": h.runs,
                         "good_for": h.good_for, "blurb": h.blurb,
                         "local_folder": h.local_folder, "envelope": h.envelope,
+                        "own_sandbox": h.own_sandbox, "presets": h.presets, "skills": h.skills,
                         "account_pool": h.account_pool, "connected_app": h.connected_app})
         })
         .collect();
@@ -15998,7 +15999,7 @@ async fn agents_charter_set(
     })))
 }
 
-/// The envelopes of the Claude Code agents configured on this node: as
+/// The envelopes of the Claude Code and Codex agents configured on this node: as
 /// set, and what holds of each here. Owner and an open vault.
 async fn agents_envelope_view(
     State(state): State<AppState>,
@@ -16028,12 +16029,13 @@ struct EnvelopeBody {
     /// the agent's id, or its exact name (configured on this node)
     id: String,
     /// the whole envelope; null puts back the default (open network,
-    /// sandbox off, no further writes, no secrets)
+    /// sandbox off, no further writes, no secrets; for a Codex agent no
+    /// network, its sandbox always on)
     #[serde(default)]
     envelope: Option<Value>,
 }
 
-/// Set a Claude Code agent's envelope. ONLY THE OWNER WITH THE VAULT OPEN;
+/// Set a Claude Code or Codex agent's envelope. ONLY THE OWNER WITH THE VAULT OPEN;
 /// node-local, so only for an agent configured on this node.
 async fn agents_envelope_set(
     State(state): State<AppState>,
@@ -16049,7 +16051,7 @@ async fn agents_envelope_set(
         .ok_or_else(|| bad_request("that agent lives on another node — set its envelope there"))?;
     if !crate::agents::has_envelope(&agent) {
         return Err(bad_request(
-            "only Claude Code agents run inside an envelope (Hearthloom can't see inside the others)",
+            "only Claude Code and Codex agents run inside an envelope (Hearthloom can't see inside the others)",
         ));
     }
     let checked = match &body.envelope {
@@ -17805,6 +17807,7 @@ async fn agents_tools_view(
             let b = crate::agents::tools::bridge_of(&a);
             json!({
                 "id": a.id, "name": a.name,
+                "takes_skills": crate::agents::takes_skills(&a),
                 "tools": b.tools.iter().map(|g| json!({
                     "server": g.server, "digest": g.digest, "at": g.at,
                     "tools": g.tools.iter().map(|t| json!({

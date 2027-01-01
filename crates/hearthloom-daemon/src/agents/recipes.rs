@@ -413,7 +413,13 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
     let here = state.store.agent(&agent.id).ok().flatten().is_some();
     if asks_for && !super::has_envelope(&agent) {
         missing.push(format!(
-            "skills and tool servers, which only Claude Code agents are given ({} isn't one)",
+            "skills and tool servers, which only Claude Code agents (and tool servers, Codex \
+             agents) are given ({} isn't one)",
+            agent.name
+        ));
+    } else if !r.skills.is_empty() && !super::takes_skills(&agent) {
+        missing.push(format!(
+            "skills, which only Claude Code agents are given ({} isn't one)",
             agent.name
         ));
     } else if asks_for && !here {

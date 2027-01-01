@@ -949,7 +949,7 @@ reported — no endpoint or credential is read), shown apart on the Agents
 page as "estimated (subscription)"; the Spend page and the node's own
 budget still count it as $0 — and,
 with `pause_at_budget` on, holds its queued tasks), the `read_commands`
-that count as reading for a Claude Code agent, and `ask_may_use`. Ask may
+that count as reading for a Claude Code or Codex agent, and `ask_may_use`. Ask may
 hand work only to agents whose switch is on: `agents::propose_with`
 refuses a delegate that names another with a task card and a denied
 dispatch approval, picks only among usable agents otherwise, and Ask's
@@ -1366,9 +1366,8 @@ order like a failed run.
 ### Agents: the ACP bridge
 
 A harness that speaks the Agent Client Protocol runs with Hearthloom as
-its client (daemon `agents/acp.rs`; profiles Antigravity's `agy acp` and
-Codex — codex-acp under Node, run only from its vetted, pinned install,
-`agents/codex.rs`, in its required read-only mode). The daemon starts it in the agent's working folder, opens a
+its client (daemon `agents/acp.rs`; its one profile is Antigravity's
+`agy acp`). The daemon starts it in the agent's working folder, opens a
 session, sends the brief as one prompt and keeps the agent's reply; every
 permission the agent asks for goes through `tool_permission`, answered
 with the agent's own once-only option. What it does without asking is
@@ -1381,10 +1380,25 @@ outright (`acp::judge`, asked by `envelope::judge`). Every run ends with
 while the harness was alive — those it started in sessions of their own
 too (`child_env::Descendants`) — and its group are killed.
 
+### Agents: Codex, run directly
+
+A Codex agent runs as `codex app-server`, started per run from the vetted,
+pinned install (daemon `agents/codex.rs`) and spoken to over stdio
+(`agents/codex_app.rs`). Its envelope becomes a Codex permission profile
+(`agents/codex_profile.rs`): the whole disk denied, then only what the run
+needs opened, so Codex's own sandbox holds every command. The thread is
+untrusted, which makes Codex ask before each command, file change and tool
+call; each goes through `tool_permission`, and the thread's reported
+settings are checked before the task is sent and whenever they change. The
+record and the tool bridge are handed over in the thread's start, never in
+an argument, a variable or a file. The process side (starting, reading
+lines, the stop and the deadline, ending all it started) is
+`agents/stdio.rs`, shared with the ACP bridge.
+
 ### Agents: tool servers and skills in runs
 
-A Claude Code run can be handed tool servers and skills (daemon
-`agents/tools.rs`). A tool server is an MCP server the owner registers
+A Claude Code run can be handed tool servers and skills, a Codex run tool
+servers (daemon `agents/tools.rs`). A tool server is an MCP server the owner registers
 (a node-local setting) and grants to an agent; the grant keeps the tool
 list the owner saw and its digest (in the agent's config, `bridge`,
 beside the envelope). The daemon starts each server for a run as a

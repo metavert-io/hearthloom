@@ -2658,14 +2658,13 @@ the design log 2026-07-14.
   would start itself). Nodes publish `roles.agent_checks`
   (`CHECKS_ROLE`); a draft says when the agent's host doesn't.
 - **THE ACP BRIDGE: HEARTHLOOM IS THE CLIENT, EVERY PERMISSION IS DECIDED,
-  NEVER "ALWAYS" (0.5.102, daemon `agents/acp.rs`, catalog `antigravity`, `codex`).**
+  NEVER "ALWAYS" (0.5.102, daemon `agents/acp.rs`, catalog `antigravity`).**
   A harness that speaks the Agent Client Protocol is started per run
   (`acp::Profile`, named by its catalog entry's `acp`: `agy acp
-  --disable-telemetry --sandbox` — never its skip-permissions flag — or
-  Codex, below) with `child_env::inherited()` plus only its profile's
-  variables, in a session of its own, and ended the same way at EVERY end
-  (`acp::end`: the turn's end, a stop seen on the 1.5 s tick, the time
-  limit, a failure): `session/cancel`, stdin closed, `GRACE`, noting its
+  --disable-telemetry --sandbox` — never its skip-permissions flag) with
+  `child_env::inherited()` plus only its profile's variables, in a session
+  of its own, and ended the same way at EVERY end (`stdio::Running::end`:
+  the turn's end, a stop seen on the 1.5 s tick, the time limit, a failure): `session/cancel`, stdin closed, `GRACE`, noting its
   descendants meanwhile, then each descendant noted and its own group
   killed (`child_env::Descendants` — a harness that starts commands with
   `setsid` leaves them outside its group and, once it ends, orphaned; only
@@ -2697,32 +2696,51 @@ the design log 2026-07-14.
   it. A harness that runs in a folder of this machine is `local_folder` in
   the catalog — file and script checks, the missing-folder warning and the
   dashboard key on that, never on `envelope` or the harness's id.
-  CODEX (catalog `codex`, daemon `agents/codex.rs`) RUNS ONLY THE VETTED
-  FILES: Node by absolute path running codex-acp's `dist/index.js` from
-  one install folder (`adapter_dir`, default
-  `~/.local/lib/hearthloom-codex/current`, made read-only by
-  `scripts/install-codex-acp.sh`), whose script and Codex binary are hashed
-  against `codex::PINS` before every start and in the test (off the
-  runtime), and whose wrapper (`codex-app-server`, adds `--strict-config`)
-  must read exactly `wrapper_text`; `CODEX_HOME` (`codex_home`, default
-  `~/.codex-hearthloom`) must hold `config.toml` and none of
-  `HOME_REFUSED`; `codex::FORBIDDEN_ENV` is dropped whatever adds it
-  (`acp::run_env`). Its profile requires the `read-only` mode
-  (`required_mode`: checked on `session/new` before the prompt, and on
-  every `current_mode_update` — a missing mode refuses: the adapter falls
-  back to "Auto review", a model approving in the owner's place), refuses
-  a working folder holding `.codex` (`refused_entries`, looked for with
-  `acp::present` in a child process, never following a link), decides
-  `acp:execute:*` as `other` with a card note (`unsandboxed_kinds`: an
-  approved Codex command runs outside its sandbox, with network) and
-  refuses `request_permissions` before any policy (`refused_tools`) — all
-  through `acp::judge`, which `envelope::judge` asks first; never match
-  the harness by name for these. Commands it runs unasked inside its
-  read-only, no-network sandbox can read the whole disk — the owner
-  accepted that; the deny-read permission profile is NOT in the install
-  until a supervised test. A new version is vetted first, then `PINS` and
-  the install script change together. `check()` looks for `auth.json`,
-  never opens it.
+- **CODEX IS RUN DIRECTLY: ITS OWN SANDBOX HOLDS THE ENVELOPE, HEARTHLOOM
+  DECIDES EVERY ACTION (daemon `agents/codex_app.rs` the conversation,
+  `codex_profile.rs` the sandbox, `codex.rs` the install, `stdio.rs` the
+  process side it shares with acp.rs).** `codex app-server` over stdio; no
+  adapter, no Node. Catalog: depth full, `envelope`, `own_sandbox` (always
+  on; an envelope never set is `strictest`, network none), not `presets`
+  (fetch, procedures) nor `skills`: gates ask `takes_presets` /
+  `takes_skills`, never `envelope` or the harness's id.
+  THE PROFILE ALWAYS HAS `:root = deny` — without it an approved command
+  runs outside the sandbox. What would open the disk, the home folder, the
+  data home, Codex's home or the install refuses the run before anything
+  starts (`too_wide`), and `clear_of` looks once more at the finished
+  rules. `.git`, `.codex`, `.claude` and `.agents` are denied by pattern at
+  every depth below a folder's own (`keep`), and in the temp folder (from
+  where one could be moved in). Never list the ones that exist as readable:
+  a pattern beats a path in Codex, so the pattern would have to go and a
+  new one could be made. The price: commands can't use a repository inside
+  the folder.
+  Hosts are named only with `features.network_proxy` on.
+  THE THREAD is `trust_level = untrusted`; never name an approval policy or
+  a sandbox mode, in config.toml or the thread: either one replaces the
+  profile or the asking. `held` checks what the thread REPORTS before the
+  prompt and at every settings notice. What can't be asked about is off,
+  and an item of a kind not known ends the run.
+  EVERY REQUEST IS ONE ACTION, ANSWERED ONCE: `accept` or `decline`, never
+  for the session, never an amendment; one that carries more (a network or
+  permission grant, a `grantRoot`) or isn't known is refused. Something
+  that ran without a yes ends the run. A FILE CHANGE (`FileChange`) is
+  judged by `envelope::judge_edit` on the paths of its `item/started` (an
+  approved one is applied by Codex OUTSIDE the profile, so this is all
+  that holds it), in the folder the run started in, whatever harness its
+  agent is on by then; judged again right before the answer.
+  TOKENS go in `thread/start`, over stdin, never an argument, a variable
+  or a file. A run is never made twice.
+  ONLY THE VETTED FILES RUN: both pinned files are hashed against
+  `codex::PINS` before every start and in the test, the wrapper must read
+  exactly `wrapper_text`, `config.toml` must hold `VETTED_CONFIG`'s
+  settings (`retire_old_lines` takes out the two it used to hold, only
+  when the rest is the vetted file) and the home none of `HOME_REFUSED`;
+  a working folder holding `.codex` is refused; `codex::FORBIDDEN_ENV` is
+  dropped whatever adds it. A new version is vetted first, then `PINS` and
+  the install script change together. The test proves the sign-in with
+  `account/rateLimits/read`, never by opening `auth.json`. Tests use the
+  stand-in in `codex_tests.rs`; none starts the real Codex unless run by
+  hand.
 - **THE TOOL BRIDGE: A TOOL SERVER IS THE DAEMON'S PROCESS, EVERY CALL IS
   DECIDED WHERE IT ARRIVES, EVERY RESULT TAINTS (0.5.102, daemon
   `agents/tools.rs`).** Servers are registered in a node-local setting

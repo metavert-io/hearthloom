@@ -33,6 +33,10 @@ pub mod claude_code;
 pub mod claude_pool;
 pub mod clearance;
 pub mod codex;
+pub mod codex_app;
+pub mod codex_profile;
+#[cfg(test)]
+mod codex_tests;
 pub mod connections;
 #[cfg(test)]
 mod connections_tests;
@@ -62,6 +66,7 @@ mod recipe_tests;
 pub mod recipes;
 #[cfg(test)]
 mod sees_tests;
+pub mod stdio;
 pub mod supervision;
 #[cfg(test)]
 mod supervision_tests;
@@ -96,9 +101,17 @@ pub struct Harness {
     pub good_for: &'static [&'static str],
     pub blurb: &'static str,
     /// Its runs are governed by an envelope (working folder, network, write
-    /// paths, run secrets, sandbox — envelope.rs): only such an agent keeps
-    /// a procedure or fetches under the fetch envelope.
+    /// paths, run secrets, sandbox — envelope.rs). Only such an agent is
+    /// given tool servers.
     pub envelope: bool,
+    /// That envelope is held by the harness's OWN sandbox, which is always
+    /// on (codex_profile.rs), not by Claude Code's settings. One that was
+    /// never set is the strictest there is, not an open one.
+    pub own_sandbox: bool,
+    /// It fetches under the fetch envelope and keeps a procedure.
+    pub presets: bool,
+    /// Its runs are handed the skills the owner grants (tools.rs).
+    pub skills: bool,
     /// Its runs take a seat on the Claude account pool (claude_pool.rs).
     pub account_pool: bool,
     /// A run ends when the harness reports back, not when the call that
@@ -301,6 +314,30 @@ impl HarnessBridge for AcpBridge {
     }
 }
 
+struct CodexBridge;
+impl HarnessBridge for CodexBridge {
+    fn run<'a>(
+        &'a self,
+        run: BridgeRun<'a>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<String>> + Send + 'a>>
+    {
+        Box::pin(codex_app::run(
+            run.state,
+            run.agent,
+            run.task,
+            run.token,
+            codex::pins_for(run.agent),
+        ))
+    }
+
+    fn check<'a>(
+        &'a self,
+        agent: &'a AgentRow,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'a>> {
+        Box::pin(codex_app::check(agent, codex::pins_for(agent)))
+    }
+}
+
 /// A connected app's "bridge": there is nothing to run. Every path that
 /// would start a task refuses it first (`dispatch`, `ask_may_not_use`,
 /// standing orders); this refuses one that got here anyway.
@@ -337,10 +374,26 @@ pub fn harness_of(agent: &AgentRow) -> Option<&'static Harness> {
     harness(&agent.harness)
 }
 
-/// Is this agent's run governed by an envelope (only then does it keep a
-/// procedure, fetch under the fetch envelope, or show an envelope)?
+/// Is this agent's run governed by an envelope (only then does it show one,
+/// or is it given tool servers)?
 pub fn has_envelope(agent: &AgentRow) -> bool {
     harness_of(agent).is_some_and(|h| h.envelope)
+}
+
+/// Is its envelope held by its harness's own sandbox (`Harness::own_sandbox`)?
+pub fn own_sandbox(agent: &AgentRow) -> bool {
+    harness_of(agent).is_some_and(|h| h.own_sandbox)
+}
+
+/// Can it fetch under the fetch envelope and keep a procedure
+/// (`Harness::presets`)?
+pub fn takes_presets(agent: &AgentRow) -> bool {
+    harness_of(agent).is_some_and(|h| h.presets)
+}
+
+/// Is it handed the skills it is granted (`Harness::skills`)?
+pub fn takes_skills(agent: &AgentRow) -> bool {
+    harness_of(agent).is_some_and(|h| h.skills)
 }
 
 pub const CATALOG: &[Harness] = &[
@@ -353,6 +406,9 @@ pub const CATALOG: &[Harness] = &[
         blurb: "Research, writing and work on files. Every action it wants to take comes back to \
                 Hearthloom for a decision.",
         envelope: true,
+        own_sandbox: false,
+        presets: true,
+        skills: true,
         account_pool: true,
         reports_later: false,
         stop_reach: None,
@@ -370,6 +426,9 @@ pub const CATALOG: &[Harness] = &[
         blurb: "A general assistant that learns skills and reaches your chat apps. Hearthloom \
                 decides whether a task is sent, and the commands Hermes flags as dangerous.",
         envelope: false,
+        own_sandbox: false,
+        presets: false,
+        skills: false,
         account_pool: false,
         reports_later: false,
         stop_reach: Some(
@@ -391,6 +450,9 @@ pub const CATALOG: &[Harness] = &[
                 whether a task is sent; inside OpenClaw its own approval settings apply. Install \
                 skills only from sources you trust — its public skill market has carried malware.",
         envelope: false,
+        own_sandbox: false,
+        presets: false,
+        skills: false,
         account_pool: false,
         reports_later: true,
         stop_reach: Some(
@@ -416,6 +478,9 @@ pub const CATALOG: &[Harness] = &[
                 asks permission for comes back to Hearthloom; what it reads, and its own hooks, it \
                 does without asking — so every action of its tasks asks you first.",
         envelope: false,
+        own_sandbox: false,
+        presets: false,
+        skills: false,
         account_pool: false,
         reports_later: false,
         stop_reach: None,
@@ -424,31 +489,31 @@ pub const CATALOG: &[Harness] = &[
         acp: Some(&acp::ANTIGRAVITY),
         connected_app: false,
     },
-    // Codex (OpenAI) through the same bridge, from its vetted install only
-    // (codex.rs). Partial like Antigravity: in its required read-only mode
-    // it runs ordinary commands unasked inside its own read-only, no-network
-    // sandbox — which can read any file the account can — and asks only for
-    // edits, network use and leaving the sandbox (decided as `other`).
+    // Codex (OpenAI), spoken to directly (codex_app.rs) from its vetted
+    // install only (codex.rs). Full: under its strict approval policy every
+    // command, change of files and tool call is asked about, and its own
+    // sandbox holds the envelope (codex_profile.rs).
     Harness {
         id: "codex",
         label: "Codex (OpenAI)",
-        depth: "partial",
+        depth: "full",
         runs: "on this Mac, in a folder you choose",
-        good_for: &["read", "files"],
+        good_for: &["read", "write_record", "files", "web"],
         blurb:
-            "OpenAI's Codex coding agent, through the Agent Client Protocol, from a vetted install \
-                (scripts/install-codex-acp.sh). Every file change, network use and command outside \
-                its sandbox comes back to Hearthloom; other commands run without asking inside \
-                Codex's read-only, no-network sandbox, which can read any file your account can — \
-                so its tasks count as having read outside words from the start, and every action \
-                asks you first.",
-        envelope: false,
+            "OpenAI's Codex coding agent, from a vetted install (scripts/install-codex-acp.sh). \
+                Every command, change of files and tool call it wants comes back to Hearthloom for \
+                a decision, and its commands run inside Codex's own sandbox, held to the envelope \
+                you set: no network until you allow it.",
+        envelope: true,
+        own_sandbox: true,
+        presets: false,
+        skills: false,
         account_pool: false,
         reports_later: false,
         stop_reach: None,
         local_folder: true,
-        bridge: &AcpBridge,
-        acp: Some(&acp::CODEX),
+        bridge: &CodexBridge,
+        acp: None,
         connected_app: false,
     },
     // A CONNECTED APP (connections.rs): ChatGPT, Claude, Claude Code, Codex
@@ -467,6 +532,9 @@ pub const CATALOG: &[Harness] = &[
                 what its clearance allows through Hearthloom's MCP endpoint, and what it offers \
                 waits for your yes. Hearthloom never hands it work.",
         envelope: false,
+        own_sandbox: false,
+        presets: false,
+        skills: false,
         account_pool: false,
         reports_later: false,
         stop_reach: None,
@@ -1318,8 +1386,16 @@ pub fn classify_tool(tool: &str) -> &'static str {
             "read"
         }
         "WebFetch" => "web",
-        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" | "Bash" | "BashOutput" | "KillShell"
-        | "KillBash" | "PowerShell" => "files",
+        "Write"
+        | "Edit"
+        | "MultiEdit"
+        | "NotebookEdit"
+        | "Bash"
+        | "BashOutput"
+        | "KillShell"
+        | "KillBash"
+        | "PowerShell"
+        | envelope::FILE_CHANGE => "files",
         "mcp__hearthloom__propose_memory" => "write_record",
         // the coordination tools (v79): a message is sent to someone; a
         // board write changes what Hearthloom holds. (Both are decided again
@@ -2368,9 +2444,9 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
     }
     // judged by the agent's ENVELOPE (envelope.rs): a Bash call by what it
     // could cross, decided under the strictest of its classes
-    // (an ACP harness's off the runtime: it can name many files, each looked
-    // up in a child process)
-    let judgement = if tool.starts_with("acp:") {
+    // (an edit that names its files off the runtime: there can be many, each
+    // looked up in a child process)
+    let judgement = if tool.starts_with("acp:") || tool == envelope::FILE_CHANGE {
         let (state, task) = (state.clone(), task.clone());
         let (tool, input) = (tool.to_string(), input.clone());
         let judged =
@@ -2896,6 +2972,11 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let token = issue_token(&task.id);
     let mut failure: Option<procedure::Failure> = None;
     let outcome = match &seat {
+        // kept from when it ran on Claude Code (orders.rs takes no new one)
+        _ if procedure_run && has_envelope(&agent) && !takes_presets(&agent) => Err(anyhow!(
+            "a {} agent can't run an approved procedure yet: only Claude Code agents keep one",
+            harness_of(&agent).map_or("", |h| h.label)
+        )),
         _ if procedure_run => match procedure::run(&state, &agent, &task).await {
             Ok(report) => Ok(match &report.json {
                 Some(_) => format!("```json\n{}\n```", report.text),

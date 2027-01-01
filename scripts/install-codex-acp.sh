@@ -1,22 +1,25 @@
 #!/bin/sh
-# Install the vetted Codex harness for Hearthloom's ACP bridge
-# (crates/hearthloom-daemon/src/agents/codex.rs).
+# Install the vetted Codex for Hearthloom's Codex agents
+# (crates/hearthloom-daemon/src/agents/codex.rs). The name is from when Codex
+# ran through an adapter: Hearthloom runs the binary itself now, and still
+# checks both pinned files.
 #
 # What it does, all under your home folder:
 #   1. downloads the two pinned npm tarballs —
-#      @agentclientprotocol/codex-acp 2.12.1 (the adapter, a Node script) and
+#      @agentclientprotocol/codex-acp 2.12.1 (the adapter, no longer run) and
 #      @openai/codex 0.172.0 for Apple silicon (OpenAI's binary) — and checks
 #      each against the sha512 the registry published (and the vetting
 #      recorded) before anything is unpacked;
 #   2. unpacks them into a versioned folder under
-#      ~/.local/lib/hearthloom-codex/, checks the sha256 of the two files
-#      that run, and checks the binary's signature (codesign --verify
+#      ~/.local/lib/hearthloom-codex/, checks the sha256 of the two pinned
+#      files, and checks the binary's signature (codesign --verify
 #      --strict, OpenAI's TeamIdentifier 2DC432GLL2);
 #   3. writes the wrapper `codex-app-server` (the binary + --strict-config),
 #      makes the whole folder read-only and points `current` at it;
 #   4. creates ~/.codex-hearthloom (mode 0700), Codex's own home for
 #      Hearthloom, and writes its config.toml from the vetted profile ONLY if
-#      there is none (an existing one is left as it is);
+#      there is none (an existing one is left as it is; Hearthloom itself
+#      takes two retired settings out of an older one);
 #   5. prints the one sign-in command for you to run yourself. Hearthloom
 #      never signs in for you and never reads the sign-in.
 #

@@ -681,9 +681,10 @@ mod tests {
             ("agents/procedure.rs", include_str!("agents/procedure.rs")),
             // the read of a working folder's settings
             ("agents/envelope.rs", include_str!("agents/envelope.rs")),
-            // an ACP harness, and Codex's version check
+            // an ACP harness's version check; every harness spoken to over
+            // stdio (Codex too)
             ("agents/acp.rs", include_str!("agents/acp.rs")),
-            ("agents/codex.rs", include_str!("agents/codex.rs")),
+            ("agents/stdio.rs", include_str!("agents/stdio.rs")),
         ] {
             let starts = src.matches("Command::new(").count();
             let clears = src.matches(".env_clear()").count();

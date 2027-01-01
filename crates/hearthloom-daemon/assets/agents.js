@@ -583,7 +583,7 @@ function skillsCard() {
 }
 // which Claude Code agents' runs get an adopted skill, and handing it on
 function skillHandTo(id) {
-  const agents = (data.tools?.agents || []);
+  const agents = (data.tools?.agents || []).filter((a) => a.takes_skills);
   if (!agents.length) return "";
   return `<div class="tend-actions" style="flex-wrap:wrap">${agents.map((a) => {
     const has = (a.skills || []).includes(id);
@@ -593,7 +593,7 @@ function skillHandTo(id) {
 }
 
 /* ————— tool servers (0.5.102, agents/tools.rs): programs Hearthloom starts
-   for a Claude Code agent's run, every call decided by Hearthloom under the
+   for a Claude Code or Codex agent's run, every call decided by Hearthloom under the
    kinds of action you declare, its result fenced and the task tainted ————— */
 function toolsCard() {
   const t = data.tools || {};
@@ -617,7 +617,7 @@ function toolsCard() {
           ? `inside the sandbox${s.network ? ", with the network" : ", no network"}${s.writes_workdir ? ", may write in the working folder" : ""}`
           : "<b>outside any sandbox</b>: it runs as your account does"}${s.one_at_a_time ? " · one task at a time" : ""}</p>
       ${agents.length ? `<div class="tend-actions" style="flex-wrap:wrap">${grants}</div>`
-        : `<p class="meta">Only Claude Code agents use tool servers through Hearthloom.</p>`}</div>`;
+        : `<p class="meta">Only Claude Code and Codex agents use tool servers through Hearthloom.</p>`}</div>`;
   }).join("");
   const classes = Object.keys(CLASS_LABEL).map((c) => `<label class="meta"><input type="checkbox" data-tool-class="${esc(c)}"> ${esc(CLASS_LABEL[c])}</label>`).join(" ");
   return `<div class="card"><p class="meta">A tool server is a program Hearthloom starts for an agent's run (an MCP
@@ -891,7 +891,7 @@ function wireRecipes(body) {
 /* ————— what an agent is for (its charter, v75) —————
    Role and strengths are what Ask reads to pick an agent; the budget
    alerts at 80% and 100% (and can hold its new tasks); read commands are
-   the Bash commands a Claude Code agent may run as "reading". Ask uses
+   the commands a Claude Code or Codex agent may run as "reading". Ask uses
    an agent only when its switch is on. It follows the agent to any of
    your machines. */
 function charterSection(id, c = {}, harness) {
@@ -928,7 +928,7 @@ function charterSection(id, c = {}, harness) {
       ${harnessOf(harness).envelope ? `
       <label class="meta agent-field" style="display:block">commands that count as reading — one per line
         <textarea class="charter-reads" rows="3" placeholder="git log&#10;git status&#10;cargo tree">${esc(lines(c.read_commands))}</textarea></label>
-      <details class="meta"><summary>What counts</summary>A Bash call that is one of these, read as plain words — no pipes, chaining, redirection,
+      <details class="meta"><summary>What counts</summary>A command that is one of these, read as plain words — no pipes, chaining, redirection,
         variables or wildcards — is judged as "Look things up" instead of "Change files & run commands", when nothing
         about it crosses the agent's envelope. Only the whole line counts, word for word — never the line with more
         words after it, since any word can make a reading command write: an option
@@ -940,15 +940,15 @@ function charterSection(id, c = {}, harness) {
     </div>`;
 }
 
-/* ————— where a Claude Code agent runs (its envelope, v75) —————
+/* ————— where a Claude Code or Codex agent runs (its envelope, v75) —————
    Node-local: the network it may reach, the folders it may write besides
    its working folder, the run secrets its runs get, and Claude Code's own
-   sandbox. What this machine can't hold is said plainly, and decisions
+   sandbox (Codex's is always on: no switch). What this machine can't hold is said plainly, and decisions
    treat it as not held. */
 const NETWORK = {
-  none: ["none", "no host at all; WebFetch and WebSearch are refused"],
+  none: ["none", "no host at all; its web tools are refused"],
   allowlist: ["only these hosts", "the hosts listed below"],
-  open: ["open", "any host — what an agent without an envelope has"],
+  open: ["open", "any host"],
 };
 
 function envelopeSection(entry) {
@@ -991,10 +991,11 @@ function envelopeSection(entry) {
         <button class="btn btn-quiet env-secret-add">Seal it</button>
         ${(data.run_secrets || []).length ? `<button class="btn btn-quiet env-secret-forget">Forget one…</button>` : ""}
       </div>
+      ${v.own_sandbox ? `<p class="meta">Codex's own sandbox holds every command to this envelope. It is always on.</p>` : `
       <label class="meta" style="display:block; margin-top:var(--s1)">
         <input type="checkbox" class="env-sandbox" ${e.sandbox ? "checked" : ""}> Claude Code's sandbox on —
         ${data.sandbox_support?.sandbox ? "it holds commands' writes and network to the envelope"
-          : esc(`it can't run on this machine (${data.sandbox_support?.why || "unsupported"}), so it's treated as off`)}</label>
+          : esc(`it can't run on this machine (${data.sandbox_support?.why || "unsupported"}), so it's treated as off`)}</label>`}
       <div class="searchbar" style="flex-wrap:wrap">
         <button class="btn btn-quiet env-save">Save where it runs</button>
         ${v.set ? `<button class="btn btn-quiet env-reset">Back to the default…</button>` : ""}
@@ -1010,7 +1011,7 @@ function envelopeSection(entry) {
    start where it can't run); a second is told what it brought back as quoted data,
    and asks for your OK before it runs. */
 function chainCard() {
-  const fetchers = (data.agents || []).filter((e) => harnessOf(e.agent.harness).envelope && e.agent.enabled);
+  const fetchers = (data.agents || []).filter((e) => harnessOf(e.agent.harness).presets && e.agent.enabled);
   const actors = [...(data.agents || []).map((e) => e.agent), ...(data.elsewhere || [])]
     .filter((a) => a.enabled && !harnessOf(a.harness).connected_app);
   if (!fetchers.length) {
@@ -1088,7 +1089,7 @@ function orderRow(o) {
 function ordersSection(agent) {
   const list = (data.orders || []).filter((o) => o.order.agent_id === agent.id);
   const adding = ui.addingOrder === agent.id;
-  const claude = Boolean(harnessOf(agent.harness).envelope);
+  const claude = Boolean(harnessOf(agent.harness).presets);
   const needs = (data.classes || []).filter((c) => c !== "other").map((c) => `
     <label class="meta"><input type="checkbox" class="order-need" value="${esc(c)}" ${c === "read" ? "checked" : ""}>
       ${esc(CLASS_LABEL[c] || c)}</label>`).join("");
@@ -1892,7 +1893,7 @@ function wire(body) {
     };
   });
 
-  // envelopes — this machine's Claude Code agents
+  // envelopes — this machine's Claude Code and Codex agents
   body.querySelectorAll("[data-agent] .agent-envelope").forEach((box) => {
     const id = box.closest("[data-agent]").dataset.agent;
     const envNote = box.querySelector(".env-note");
@@ -1910,7 +1911,8 @@ function wire(body) {
         hosts: network === "allowlist" ? lineList(box.querySelector(".env-hosts")) : [],
         write_paths: lineList(box.querySelector(".env-writes")),
         secrets: [...box.querySelectorAll(".env-secret:checked")].map((b) => b.value),
-        sandbox: box.querySelector(".env-sandbox").checked,
+        // no switch where the sandbox is always on
+        sandbox: box.querySelector(".env-sandbox")?.checked ?? true,
       };
       const had = data.agents.find((x) => x.agent.id === id)?.envelope?.envelope?.secrets || [];
       const added = envelope.secrets.filter((n) => !had.includes(n));
@@ -1929,7 +1931,9 @@ function wire(body) {
     if (reset) reset.onclick = async () => {
       const ok = await confirmDanger({
         title: "Put this agent's envelope back to the default?",
-        body: "The network opens, the sandbox goes off, and it gets no secrets and no folders besides its own.",
+        body: data.agents.find((x) => x.agent.id === id)?.envelope?.own_sandbox
+          ? "The network closes, and it gets no secrets and no folders besides its own."
+          : "The network opens, the sandbox goes off, and it gets no secrets and no folders besides its own.",
         action: "put it back",
       });
       if (ok && await post("/v1/agents/envelope", { id, envelope: null }, envNote)) reopen("back to the default");
