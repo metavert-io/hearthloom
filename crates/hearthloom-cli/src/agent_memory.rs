@@ -139,16 +139,15 @@ fn changed(view: &Value, removed: bool) -> String {
 }
 
 pub async fn memory(client: &Client, agent: &str, change: &Change, as_json: bool) -> Result<()> {
-    // an id says whose it is by itself, and the answer names the agent
     let (view, said) = match (&change.remove, &change.restore) {
         (Some(id), _) => {
-            let body = json!({ "id": id });
+            let body = json!({"id": id, "agent": agent});
             let view = client.post("/v1/agents/guidance/remove", &body).await?;
             let said = changed(&view, true);
             (view, said)
         }
         (None, Some(id)) => {
-            let body = json!({ "id": id });
+            let body = json!({"id": id, "agent": agent});
             let view = client.post("/v1/agents/guidance/restore", &body).await?;
             let said = changed(&view, false);
             (view, said)

@@ -70,9 +70,6 @@ pub struct Guidance {
 
 #[derive(Debug, Clone, Default)]
 pub struct NewGuidance {
-    /// Its id, for a caller that must be able to find it again. A new one
-    /// otherwise.
-    pub id: Option<String>,
     pub agent: String,
     pub words: String,
     pub via: String,
@@ -112,7 +109,7 @@ fn row_of(r: &rusqlite::Row<'_>) -> rusqlite::Result<Guidance> {
     })
 }
 
-fn one(conn: &Connection, id: &str) -> Result<Option<Guidance>> {
+pub(super) fn one(conn: &Connection, id: &str) -> Result<Option<Guidance>> {
     conn.query_row(
         &format!("SELECT {COLS} FROM agent_guidance WHERE id = ?1"),
         [id],
@@ -209,6 +206,115 @@ pub(super) fn forget_all(conn: &Connection, actor: &Actor, agent: &str) -> Resul
     Ok(())
 }
 
+/// Add what the owner said, in the caller's transaction (which commits).
+pub(super) fn add(conn: &Connection, actor: &Actor, new: &NewGuidance) -> Result<Told> {
+    let words = new.words.trim();
+    if words.is_empty() {
+        bail!("say what it should remember");
+    }
+    let long = words.chars().count();
+    if long > GUIDANCE_CHARS {
+        bail!(
+            "that is {long} characters, and the most at once is {GUIDANCE_CHARS}: say it \
+             shorter, or in two parts"
+        );
+    }
+    let all = of(conn, &new.agent)?;
+    let replaced = match new.replaces.as_deref() {
+        None => None,
+        Some(id) => match all.iter().find(|g| g.id == id) {
+            Some(held) if held.live => Some(held),
+            Some(_) => bail!("that was taken back already"),
+            None => bail!("it was never told that"),
+        },
+    };
+    let others: Vec<&Guidance> = all
+        .iter()
+        .filter(|g| g.live && replaced.is_none_or(|r| r.id != g.id))
+        .collect();
+    if let Some(held) = others.iter().find(|g| same_words(&g.words, words)) {
+        // what it replaces still goes: the two now say the same
+        if let Some(old) = replaced {
+            now_is(conn, actor, old, false)?;
+        }
+        return Ok(Told::Known((*held).clone()));
+    }
+    fits(&others, words)?;
+    let id = format!("gd_{}", uuid::Uuid::new_v4().simple());
+    // which of two holds must never hang on their being said within one
+    // second, as these stamps count
+    let now = now_utc();
+    let mut said = new.at.clone().unwrap_or_else(|| now.clone());
+    while all.iter().any(|g| g.created_at == said) {
+        said = a_second_past(&said)?;
+    }
+    conn.execute(
+        "INSERT INTO agent_guidance (id, agent_id, words, via, place, state, replaces,
+             created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'live', ?6, ?7, ?8)",
+        rusqlite::params![
+            id,
+            new.agent,
+            words,
+            new.via,
+            new.place,
+            new.replaces,
+            said,
+            now
+        ],
+    )?;
+    super::journal_row(
+        conn,
+        actor,
+        "agent_guidance",
+        "agent_guidance",
+        &id,
+        "create",
+    )?;
+    record_mutation(
+        conn,
+        actor,
+        "agent_guidance_added",
+        &format!("agent_guidance_added:{id}"),
+        &json!({"id": id, "agent": new.agent, "via": new.via}),
+    )?;
+    if let Some(old) = replaced {
+        now_is(conn, actor, old, false)?;
+    }
+    match one(conn, &id)? {
+        Some(row) => Ok(Told::Kept(row)),
+        None => bail!("what it was told vanished after the write"),
+    }
+}
+
+/// `Store::agent_guidance_remove`, in the caller's transaction.
+pub(super) fn take_back(conn: &Connection, actor: &Actor, id: &str) -> Result<Option<Guidance>> {
+    let Some(held) = one(conn, id)? else {
+        return Ok(None);
+    };
+    if held.live {
+        now_is(conn, actor, &held, false)?;
+    }
+    one(conn, id)
+}
+
+/// `Store::agent_guidance_restore`, in the caller's transaction.
+pub(super) fn put_back(conn: &Connection, actor: &Actor, id: &str) -> Result<Option<Guidance>> {
+    let Some(held) = one(conn, id)? else {
+        return Ok(None);
+    };
+    if !held.live {
+        let all = of(conn, &held.agent_id)?;
+        let live: Vec<&Guidance> = all.iter().filter(|g| g.live).collect();
+        if live.iter().any(|g| same_words(&g.words, &held.words)) {
+            bail!("it goes by the same words already");
+        }
+        fits(&live, &held.words)?;
+        now_is(conn, actor, &held, true)?;
+    }
+    one(conn, id)
+}
+
 impl Store {
     /// What an agent goes by, the newest first.
     pub fn agent_guidance(&self, agent: &str) -> Result<Vec<Guidance>> {
@@ -230,98 +336,13 @@ impl Store {
     }
 
     /// THE OWNER TELLS AN AGENT SOMETHING. The caller has made sure the words
-    /// are the owner's own. The limits are counted in this transaction. An
-    /// `id` already here is that row, whatever became of it since.
+    /// are the owner's own. The limits are counted in this transaction.
     pub fn agent_guidance_add(&self, actor: &Actor, new: &NewGuidance) -> Result<Told> {
-        let words = new.words.trim();
-        if words.is_empty() {
-            bail!("say what it should remember");
-        }
-        let long = words.chars().count();
-        if long > GUIDANCE_CHARS {
-            bail!(
-                "that is {long} characters, and the most at once is {GUIDANCE_CHARS}: say it \
-                 shorter, or in two parts"
-            );
-        }
         let mut conn = self.lock();
         let conn = conn.transaction()?;
-        if let Some(held) = new.id.as_deref().map(|id| one(&conn, id)).transpose()? {
-            if let Some(held) = held {
-                return Ok(Told::Known(held));
-            }
-        }
-        let all = of(&conn, &new.agent)?;
-        let replaced = match new.replaces.as_deref() {
-            None => None,
-            Some(id) => match all.iter().find(|g| g.id == id) {
-                Some(held) if held.live => Some(held),
-                Some(_) => bail!("that was taken back already"),
-                None => bail!("it was never told that"),
-            },
-        };
-        let others: Vec<&Guidance> = all
-            .iter()
-            .filter(|g| g.live && replaced.is_none_or(|r| r.id != g.id))
-            .collect();
-        if let Some(held) = others.iter().find(|g| same_words(&g.words, words)) {
-            // what it replaces still goes: the two now say the same
-            if let Some(old) = replaced {
-                now_is(&conn, actor, old, false)?;
-            }
-            let held = (*held).clone();
-            conn.commit()?;
-            return Ok(Told::Known(held));
-        }
-        fits(&others, words)?;
-        let id =
-            (new.id.clone()).unwrap_or_else(|| format!("gd_{}", uuid::Uuid::new_v4().simple()));
-        // which of two holds must never hang on their being said within one
-        // second, as these stamps count
-        let now = now_utc();
-        let mut said = new.at.clone().unwrap_or_else(|| now.clone());
-        while all.iter().any(|g| g.created_at == said) {
-            said = a_second_past(&said)?;
-        }
-        conn.execute(
-            "INSERT INTO agent_guidance (id, agent_id, words, via, place, state, replaces,
-                 created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'live', ?6, ?7, ?8)",
-            rusqlite::params![
-                id,
-                new.agent,
-                words,
-                new.via,
-                new.place,
-                new.replaces,
-                said,
-                now
-            ],
-        )?;
-        super::journal_row(
-            &conn,
-            actor,
-            "agent_guidance",
-            "agent_guidance",
-            &id,
-            "create",
-        )?;
-        record_mutation(
-            &conn,
-            actor,
-            "agent_guidance_added",
-            &format!("agent_guidance_added:{id}"),
-            &json!({"id": id, "agent": new.agent, "via": new.via}),
-        )?;
-        if let Some(old) = replaced {
-            now_is(&conn, actor, old, false)?;
-        }
-        let row = one(&conn, &id)?;
+        let told = add(&conn, actor, new)?;
         conn.commit()?;
-        match row {
-            Some(row) => Ok(Told::Kept(row)),
-            None => bail!("what it was told vanished after the write"),
-        }
+        Ok(told)
     }
 
     /// Take something back: it goes by it no longer. None when it was never
@@ -329,13 +350,7 @@ impl Store {
     pub fn agent_guidance_remove(&self, actor: &Actor, id: &str) -> Result<Option<Guidance>> {
         let mut conn = self.lock();
         let conn = conn.transaction()?;
-        let Some(held) = one(&conn, id)? else {
-            return Ok(None);
-        };
-        if held.live {
-            now_is(&conn, actor, &held, false)?;
-        }
-        let row = one(&conn, id)?;
+        let row = take_back(&conn, actor, id)?;
         conn.commit()?;
         Ok(row)
     }
@@ -344,19 +359,7 @@ impl Store {
     pub fn agent_guidance_restore(&self, actor: &Actor, id: &str) -> Result<Option<Guidance>> {
         let mut conn = self.lock();
         let conn = conn.transaction()?;
-        let Some(held) = one(&conn, id)? else {
-            return Ok(None);
-        };
-        if !held.live {
-            let all = of(&conn, &held.agent_id)?;
-            let live: Vec<&Guidance> = all.iter().filter(|g| g.live).collect();
-            if live.iter().any(|g| same_words(&g.words, &held.words)) {
-                bail!("it goes by the same words already");
-            }
-            fits(&live, &held.words)?;
-            now_is(&conn, actor, &held, true)?;
-        }
-        let row = one(&conn, id)?;
+        let row = put_back(&conn, actor, id)?;
         conn.commit()?;
         Ok(row)
     }
@@ -483,23 +486,6 @@ mod tests {
         // and then the old one has no place to go back to
         let why = s.agent_guidance_restore(&owner(), &first.id).unwrap_err();
         assert!(why.to_string().contains("same words"), "{why}");
-    }
-
-    /// A caller that names the row finds it again: telling twice is once.
-    #[test]
-    fn test_an_id_given_twice_is_one_row() {
-        let s = Store::open_in_memory().unwrap();
-        let mut new = said("ag_one", "Write short posts.");
-        new.id = Some("gd_given".into());
-        assert!(matches!(
-            s.agent_guidance_add(&owner(), &new).unwrap(),
-            Told::Kept(_)
-        ));
-        s.agent_guidance_remove(&owner(), "gd_given").unwrap();
-        // whatever became of it since
-        let held = s.agent_guidance_add(&owner(), &new).unwrap();
-        assert!(matches!(&held, Told::Known(g) if !g.live), "{held:?}");
-        assert!(goes_by(&s, "ag_one").is_empty());
     }
 
     #[test]

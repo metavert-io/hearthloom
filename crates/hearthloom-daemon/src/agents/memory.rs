@@ -153,6 +153,24 @@ struct Tell {
 struct Which {
     /// one thing it was told (`gd_…`)
     id: String,
+    /// Whose it is, by id or name, for a caller that means one agent: an id
+    /// of another's is refused then. The id alone is enough.
+    #[serde(default)]
+    agent: Option<String>,
+}
+
+fn its(state: &AppState, which: &Which) -> Result<(), ApiError> {
+    let Some(agent) = &which.agent else {
+        return Ok(());
+    };
+    let agent = agent_by_id_or_name(state, agent)?;
+    match state.store.agent_guidance_get(&which.id)? {
+        Some(row) if row.agent_id != agent.id => Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("that isn't something {} was told", agent.name),
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn one(row: &Guidance) -> Value {
@@ -234,6 +252,7 @@ async fn remove(
     Json(which): Json<Which>,
 ) -> Result<Json<Value>, ApiError> {
     may(&state, &auth)?;
+    its(&state, &which)?;
     changed(
         &state,
         state.store.agent_guidance_remove(&owner(), &which.id),
@@ -246,6 +265,7 @@ async fn restore(
     Json(which): Json<Which>,
 ) -> Result<Json<Value>, ApiError> {
     may(&state, &auth)?;
+    its(&state, &which)?;
     changed(
         &state,
         state.store.agent_guidance_restore(&owner(), &which.id),

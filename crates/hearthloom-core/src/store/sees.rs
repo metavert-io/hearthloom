@@ -446,6 +446,37 @@ impl Sees {
         self
     }
 
+    /// WHAT BOTH SHOW: each kind at the lower of its two levels. One that
+    /// either said no to hides its saved copies (`saved_hidden`); one that
+    /// only one of them decided, with a yes, is off and stays undecided.
+    pub fn and(&self, other: &Sees) -> Self {
+        let mut levels = BTreeMap::new();
+        for k in switched_kinds() {
+            let (mine, theirs) = (self.level(k.id), other.level(k.id));
+            let lower = match k.rank(mine) <= k.rank(theirs) {
+                true => mine,
+                false => theirs,
+            };
+            let (i, they) = (self.decided(k.id), other.decided(k.id));
+            if (i && they) || (i && mine != k.most()) || (they && theirs != k.most()) {
+                levels.insert(k.id.to_string(), lower.to_string());
+            }
+        }
+        Sees {
+            levels,
+            unreadable: false,
+        }
+    }
+
+    /// These, with this one kind as `other` has it.
+    pub fn with_kind_of(mut self, kind: &str, other: &Sees) -> Self {
+        match other.decided(kind) {
+            true => (self.levels).insert(kind.to_string(), other.level(kind).to_string()),
+            false => self.levels.remove(kind),
+        };
+        self
+    }
+
     /// The level of a switched kind: `off` for one never decided, one this
     /// build doesn't know, and a level it doesn't know.
     pub fn level(&self, kind: &str) -> &'static str {
@@ -958,6 +989,36 @@ mod tests {
         let status = sees(json!({"agents": "status"}));
         assert!(status.reaches("agents", "status") && !status.reaches("agents", "reports"));
         assert!(sees(json!({"agents": true})).reaches("agents", "status"));
+    }
+
+    /// TWO READERS' KINDS JOINED: never more than either shows, and what one
+    /// of them said no to stays hidden in its saved copies too.
+    #[test]
+    fn test_what_two_show_is_the_less_of_each() {
+        let a = sees(json!({"notes": "on", "tasks": "on", "agents": "reports", "usage": "on"}));
+        let b = sees(json!({"notes": "on", "tasks": "off", "agents": "status", "origin": "on"}));
+        for both in [a.and(&b), b.and(&a)] {
+            assert_eq!(both.level("notes"), "on");
+            assert_eq!(both.level("agents"), "status");
+            for off in ["tasks", "origin", "usage"] {
+                assert!(!both.on(off), "{off}");
+            }
+            // a yes of one alone decides nothing, so hides nothing
+            assert!(both.decided("tasks") && !both.decided("usage") && !both.decided("origin"));
+            let hidden = both.hides_saved(None).unwrap().sources;
+            assert_eq!(hidden, ["desk", "agent"]);
+            let asked = both.with_kind_of("agents", &a);
+            assert_eq!(asked.level("agents"), "reports");
+            assert!(!asked.with_kind_of("agents", &Sees::default()).decided("agents"));
+        }
+        // one that can't be read opens nothing, and hides the copies
+        let odd = Sees::from_stored("not json");
+        for both in [Sees::everything().and(&odd), odd.and(&Sees::everything())] {
+            assert!(!both.any());
+            assert_eq!(both.hides_saved(None), Sees::nothing().hides_saved(None));
+        }
+        assert!(!Sees::default().and(&Sees::everything()).any());
+        assert_eq!(Sees::default().and(&Sees::everything()).hides_saved(None), None);
     }
 
     /// THE LABEL NAMES WHAT IS OFF, and says "everything but the vault"

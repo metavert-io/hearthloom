@@ -99,8 +99,8 @@ pub use browse::{
 };
 pub use cascades::{CascadeContext, CascadeSeed};
 pub use channels::{
-    ChannelAsk, ChannelPlace, ChannelProblem, ChannelSenders, MessagingChannel, OutboxRow,
-    QuietHours, Sent, CHANNEL_WAIT_HOURS, NOT_ITS,
+    AskTold, ChannelAsk, ChannelPlace, ChannelProblem, ChannelSenders, MessagingChannel, OutboxRow,
+    QuietHours, Sent, Tells, CHANNEL_WAIT_HOURS, NOT_ITS,
 };
 pub use charters::{check_read_command, plain_command_words, read_command_match, Charter};
 pub use checks::{merge_results, CheckResult, TaskChecks};
@@ -3467,6 +3467,9 @@ impl Store {
             conn.execute_batch(guidance::DDL)?;
             // how much of it a run had in front of it (`AgentTaskRow.told`)
             add_missing_columns(&conn, &[("agent_tasks", "told", "TEXT")])?;
+            // whose own place a question in a messaging channel was written
+            // in, and what it did to what that agent was told
+            add_missing_columns(&conn, channels::ASK_AGENT_COLUMNS)?;
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

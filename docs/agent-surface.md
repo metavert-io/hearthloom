@@ -159,7 +159,8 @@ what an agent learned belongs in its report.
 HTTP, owner only, vault open: `GET /v1/agents/guidance?id=<agent>`,
 `POST /v1/agents/guidance` (`{id, words, replaces?}`, `replaces` being the
 `gd_…` id these words take the place of), and
-`POST /v1/agents/guidance/remove` and `/restore` (`{id: "gd_…"}`). Each
+`POST /v1/agents/guidance/remove` and `/restore` (`{id: "gd_…", agent?}`,
+with `agent` refusing an id that isn't that agent's). Each
 answers with everything the agent goes by now (`told`), what was taken back
 (`removed`) and the limits (`most`). `host_keeps_it: false` means that the
 node the agent lives on is too old to follow it yet. A run's `told`

@@ -25,6 +25,12 @@
 //! as a question, in which thread, and the conversation of Ask's it went on
 //! in. No words: those are in `ask_log`, like any question's. A message is
 //! taken once, whoever brings it again. Kept on the host alone, a few days.
+//!
+//! AN AGENT'S OWN PLACE (v91, `agent_at`): what the owner writes there is for
+//! that agent. Whose it was is kept with the message (`channel_asks.agent`)
+//! and compared again at every step, and so is what the message did to what
+//! the agent was told (`told`, `AskTold`): that change is made in the same
+//! store operation that looks whether the channel still stands.
 
 use std::collections::BTreeMap;
 
@@ -35,6 +41,7 @@ use serde_json::{json, Value};
 
 use super::charters::takes_stamp;
 use super::clearance::agent_id_shaped;
+use super::guidance::{self, Guidance, NewGuidance, Told};
 use super::{journal_row, record_mutation, Actor, Clearance, Sees, Store};
 use crate::one_line;
 use crate::time::now_utc;
@@ -171,6 +178,19 @@ impl MessagingChannel {
         self.places.get(agent).unwrap_or(&self.place)
     }
 
+    /// WHOSE PLACE THIS IS: the one agent that has it as its own, of those
+    /// that `run` (one that is gone can have left its choice behind). Nobody's:
+    /// the direct messages, the place all of them write to, and one that two
+    /// have.
+    pub fn agent_at(&self, place: &str, runs: &dyn Fn(&str) -> bool) -> Option<&str> {
+        if place == self.dm || place == self.place.id {
+            return None;
+        }
+        let mut its = self.places.iter().filter(|(a, p)| p.id == place && runs(a));
+        let first = its.next()?;
+        its.next().is_none().then_some(first.0.as_str())
+    }
+
     /// Not paired: nobody, nowhere.
     pub fn unpair(&mut self) {
         self.person = None;
@@ -183,8 +203,41 @@ impl MessagingChannel {
     }
 }
 
+/// What a message in an agent's own place did to what that agent was told, or
+/// would do once the owner says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskTold {
+    /// Offered: to keep these words.
+    Keep(String),
+    /// Offered: to take this one back (`gd_…`, like all those below).
+    Forget(String),
+    /// Done. It was kept …
+    Kept(String),
+    /// … or had been told already …
+    Known(String),
+    /// … or was taken back.
+    Forgot(String),
+    /// Undone: what was kept, and what was taken back.
+    Unkept(String),
+    Unforgot(String),
+}
+
+/// What the owner says about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tells<'a> {
+    /// Keep these words, said then (RFC 3339, UTC, seconds).
+    Words(&'a str, &'a str),
+    /// Yes to what this thread offered last, if that was to keep words (said
+    /// then), or to take one back.
+    Keep(&'a str),
+    Forget,
+    /// The last of these things done in this thread is undone.
+    Undo,
+}
+
 /// A message taken as a question.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ChannelAsk {
     pub channel: String,
     /// The provider's ids: the message in its place, and the first message
@@ -201,6 +254,9 @@ pub struct ChannelAsk {
     /// Its turn of the conversation (`ask_log`).
     pub ask: Option<String>,
     pub at: String,
+    /// The agent whose own place it was written in.
+    pub agent: Option<String>,
+    pub told: Option<AskTold>,
 }
 
 /// What becomes of one line in one channel.
@@ -251,7 +307,7 @@ pub enum Sent {
 const COLS: &str = "id, provider, workspace, workspace_name, bot, host, host_name, claimed_at, \
      person, dm, place, places, since, paused, closed, clearance, senders, quiet, problem, updated_at, \
      ask_since, sees";
-const ASK_COLS: &str = "channel, place, message, thread, sign, state, ask, at";
+const ASK_COLS: &str = "channel, place, message, thread, sign, state, ask, at, agent, told";
 const OUT_COLS: &str = "channel, line, agent, thread, state, why, attempts, next_at, tried_at, \
      place, root, queued_at, updated_at";
 
@@ -315,6 +371,11 @@ pub(super) const ASK_COLUMNS: &[(&str, &str, &str)] = &[
     ("channels", "ask_since", "TEXT"),
     ("channels", "sees", "TEXT NOT NULL DEFAULT '{}'"),
 ];
+/// v91: an agent's own place.
+pub(super) const ASK_AGENT_COLUMNS: &[(&str, &str, &str)] = &[
+    ("channel_asks", "agent", "TEXT"),
+    ("channel_asks", "told", "TEXT"),
+];
 
 fn short(text: &str, most: usize) -> String {
     one_line(text).chars().take(most).collect()
@@ -365,6 +426,10 @@ fn row_to_ask(r: &rusqlite::Row<'_>) -> rusqlite::Result<ChannelAsk> {
         state: r.get(5)?,
         ask: r.get(6)?,
         at: r.get(7)?,
+        agent: r.get(8)?,
+        told: r
+            .get::<_, Option<String>>(9)?
+            .and_then(|t| serde_json::from_str(&t).ok()),
     })
 }
 
@@ -478,6 +543,45 @@ fn stamp_past(held: &str) -> String {
         .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
         .unwrap_or_default();
     now_utc().max(next)
+}
+
+/// Does the channel stand as the caller saw it, and is the place whose it was?
+fn stands(
+    conn: &Connection,
+    seen: &MessagingChannel,
+    row: &ChannelAsk,
+    runs: &dyn Fn(&str) -> bool,
+) -> Result<bool> {
+    Ok(channel_in(conn, &seen.id)?.is_some_and(|c| {
+        c.answers()
+            && c.uses(&row.place)
+            && c.host == seen.host
+            && c.claimed_at == seen.claimed_at
+            && c.person == seen.person
+            && c.ask_since == seen.ask_since
+            && c.agent_at(&row.place, runs) == row.agent.as_deref()
+    }))
+}
+
+fn asks_in(conn: &Connection, channel: &str, place: &str, thread: &str) -> Result<Vec<ChannelAsk>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ASK_COLS} FROM channel_asks
+         WHERE channel = ?1 AND place = ?2 AND thread = ?3 ORDER BY at DESC, rowid DESC"
+    ))?;
+    let rows = stmt.query_map([channel, place, thread], row_to_ask)?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(Into::into)
+}
+
+/// Those of the last day in a place, whatever their thread.
+fn asks_lately(conn: &Connection, channel: &str, place: &str) -> Result<Vec<ChannelAsk>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ASK_COLS} FROM channel_asks
+         WHERE channel = ?1 AND place = ?2 AND at >= ?3 ORDER BY at DESC, rowid DESC"
+    ))?;
+    let rows = stmt.query_map([channel, place, &at_offset(-24 * 3600)], row_to_ask)?;
+    rows.collect::<std::result::Result<_, _>>()
+        .map_err(Into::into)
 }
 
 /// Give each of the lines a channel is to send its row. Returns how many.
@@ -713,38 +817,138 @@ impl Store {
     }
 
     /// TAKE A MESSAGE AS A QUESTION, once: false when it was taken before, or
-    /// the channel no longer stands as the caller saw it.
+    /// the channel no longer stands as the caller saw it. `row`: where it was
+    /// written, and whose place that was. `runs`: is this an agent there is?
     pub fn channel_ask_take(
         &self,
         seen: &MessagingChannel,
-        place: &str,
-        message: &str,
-        thread: &str,
+        row: &ChannelAsk,
+        runs: &dyn Fn(&str) -> bool,
     ) -> Result<bool> {
         let mut conn = self.lock();
         let conn = conn.transaction()?;
-        let stands = channel_in(&conn, &seen.id)?.is_some_and(|c| {
-            c.answers()
-                && c.uses(place)
-                && c.host == seen.host
-                && c.claimed_at == seen.claimed_at
-                && c.person == seen.person
-                && c.ask_since == seen.ask_since
-        });
-        let taken = stands
+        let taken = stands(&conn, seen, row, runs)?
             && conn.execute(
-                "INSERT OR IGNORE INTO channel_asks (channel, place, message, thread, state, at)
-                 VALUES (?1, ?2, ?3, ?4, 'open', ?5)",
-                [&seen.id, place, message, thread, &now_utc()],
+                "INSERT OR IGNORE INTO channel_asks
+                     (channel, place, message, thread, state, at, agent)
+                 VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6)",
+                rusqlite::params![
+                    seen.id,
+                    row.place,
+                    row.message,
+                    row.thread,
+                    now_utc(),
+                    row.agent
+                ],
             )? > 0;
         conn.commit()?;
         Ok(taken)
     }
 
-    /// Keep what is known of it since: `sign`, `ask` and `state` as they are.
+    /// WHAT THE OWNER SAYS IN AN AGENT'S OWN PLACE CHANGES WHAT IT WAS TOLD,
+    /// while the channel stands as the caller saw it and this message is being
+    /// dealt with. What was done is kept with the message in the same store
+    /// operation, so it is done once and can be said after a restart. None:
+    /// there is nothing this applies to. An error is a limit, in words for
+    /// the owner, or this node's own.
+    pub fn channel_ask_tells(
+        &self,
+        actor: &Actor,
+        seen: &MessagingChannel,
+        row: &ChannelAsk,
+        runs: &dyn Fn(&str) -> bool,
+        tells: Tells<'_>,
+    ) -> Result<Option<(AskTold, Guidance)>> {
+        let Some(agent) = row.agent.clone() else {
+            return Ok(None);
+        };
+        let mut conn = self.lock();
+        let conn = conn.transaction()?;
+        let rows = match row.thread == row.message {
+            false => asks_in(&conn, &row.channel, &row.place, &row.thread)?,
+            // not in a thread, it is about what was said in any, lately
+            true => asks_lately(&conn, &row.channel, &row.place)?,
+        };
+        let open = |r: &ChannelAsk| r.message == row.message && r.state == "open";
+        if !rows.iter().any(open) || !stands(&conn, seen, row, runs)? {
+            return Ok(None);
+        }
+        // what earlier messages did or offered, the newest first
+        let before: Vec<&AskTold> = (rows.iter())
+            .filter(|r| r.message != row.message && r.agent == row.agent)
+            .filter_map(|r| r.told.as_ref())
+            .collect();
+        let keep = |words: &str, at: &str| -> Result<(AskTold, Guidance)> {
+            let new = NewGuidance {
+                agent: agent.clone(),
+                words: words.into(),
+                via: row.channel.clone(),
+                place: row.place.clone(),
+                at: Some(at.into()),
+                replaces: None,
+            };
+            Ok(match guidance::add(&conn, actor, &new)? {
+                Told::Kept(g) => (AskTold::Kept(g.id.clone()), g),
+                Told::Known(g) => (AskTold::Known(g.id.clone()), g),
+            })
+        };
+        // one of this agent's, going by it now or not
+        let its = |id: &str, live: bool| -> Result<bool> {
+            let held = guidance::one(&conn, id)?;
+            Ok(held.is_some_and(|g| g.agent_id == agent && g.live == live))
+        };
+        let done = match tells {
+            Tells::Words(words, at) => Some(keep(words, at)?),
+            Tells::Keep(at) => match before.first() {
+                Some(AskTold::Keep(words)) => Some(keep(words, at)?),
+                _ => None,
+            },
+            Tells::Forget => match before.first() {
+                Some(AskTold::Forget(id)) if its(id, true)? => {
+                    guidance::take_back(&conn, actor, id)?.map(|g| (AskTold::Forgot(id.clone()), g))
+                }
+                _ => None,
+            },
+            Tells::Undo => {
+                let mut undone = None;
+                for told in before {
+                    undone = match told {
+                        AskTold::Kept(id) if its(id, true)? => {
+                            guidance::take_back(&conn, actor, id)?
+                                .map(|g| (AskTold::Unkept(id.clone()), g))
+                        }
+                        AskTold::Forgot(id) if its(id, false)? => {
+                            guidance::put_back(&conn, actor, id)?
+                                .map(|g| (AskTold::Unforgot(id.clone()), g))
+                        }
+                        _ => continue,
+                    };
+                    break;
+                }
+                undone
+            }
+        };
+        if let Some((told, _)) = &done {
+            conn.execute(
+                "UPDATE channel_asks SET told = ?4
+                 WHERE channel = ?1 AND place = ?2 AND message = ?3",
+                rusqlite::params![
+                    row.channel,
+                    row.place,
+                    row.message,
+                    json!(told).to_string()
+                ],
+            )?;
+        }
+        conn.commit()?;
+        Ok(done)
+    }
+
+    /// Keep what is known of it since: `sign`, `ask`, `state` and `told` as
+    /// they are.
     pub fn channel_ask_note(&self, row: &ChannelAsk) -> Result<()> {
         self.lock().execute(
-            "UPDATE channel_asks SET sign = ?4, ask = ?5, state = ?6
+            "UPDATE channel_asks SET sign = ?4, ask = ?5, state = ?6, told = ?7
              WHERE channel = ?1 AND place = ?2 AND message = ?3",
             rusqlite::params![
                 row.channel,
@@ -752,7 +956,8 @@ impl Store {
                 row.message,
                 row.sign,
                 row.ask,
-                row.state
+                row.state,
+                row.told.as_ref().map(|t| json!(t).to_string()),
             ],
         )?;
         Ok(())
@@ -765,14 +970,7 @@ impl Store {
         place: &str,
         thread: &str,
     ) -> Result<Vec<ChannelAsk>> {
-        let conn = self.lock();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT {ASK_COLS} FROM channel_asks
-             WHERE channel = ?1 AND place = ?2 AND thread = ?3 ORDER BY at DESC, rowid DESC"
-        ))?;
-        let rows = stmt.query_map([channel, place, thread], row_to_ask)?;
-        rows.collect::<std::result::Result<_, _>>()
-            .map_err(Into::into)
+        asks_in(&self.lock(), channel, place, thread)
     }
 
     /// A message of the bot's own began a thread: a reply there is for it.
@@ -819,25 +1017,40 @@ impl Store {
         Ok(gone)
     }
 
-    /// The thread of the log a place's thread stands for, and its lines that
-    /// were sent there, the newest first.
+    /// WHAT A PLACE'S THREAD IS ABOUT: the threads of the log that stand in
+    /// it, the jobs asked for there among them, and the lines sent there. The
+    /// newest first, both.
     pub fn outbox_about(
         &self,
         channel: &str,
         place: &str,
         root: &str,
-    ) -> Result<Option<(String, Vec<String>)>> {
+    ) -> Result<(Vec<String>, Vec<String>)> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT thread, line FROM channel_outbox
-             WHERE channel = ?1 AND place = ?2 AND root = ?3 AND state = 'sent'
-             ORDER BY updated_at DESC, line",
-        )?;
-        let rows: Vec<(String, String)> = stmt
+        let sent: Vec<(String, String)> = conn
+            .prepare(
+                "SELECT thread, line FROM channel_outbox
+                 WHERE channel = ?1 AND place = ?2 AND root = ?3 AND state = 'sent'
+                 ORDER BY updated_at DESC, line",
+            )?
             .query_map([channel, place, root], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<_, _>>()?;
-        let thread = rows.first().map(|(thread, _)| thread.clone());
-        Ok(thread.map(|t| (t, rows.into_iter().map(|(_, line)| line).collect())))
+        let asked: Vec<String> = conn
+            .prepare(
+                "SELECT t.id FROM channel_asks a JOIN agent_tasks t ON t.ask_id = a.ask
+                 WHERE a.channel = ?1 AND a.place = ?2 AND a.thread = ?3
+                 ORDER BY t.created_at DESC, t.rowid DESC",
+            )?
+            .query_map([channel, place, root], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()?;
+        let (of, lines): (Vec<String>, Vec<String>) = sent.into_iter().unzip();
+        let mut threads: Vec<String> = Vec::new();
+        for thread in of.into_iter().chain(asked) {
+            if !threads.contains(&thread) {
+                threads.push(thread);
+            }
+        }
+        Ok((threads, lines))
     }
 
     fn problem_is(
@@ -974,9 +1187,11 @@ impl Store {
         put_out(&conn, &now)
     }
 
-    /// The first message of a thread already begun in this place.
+    /// The first message of a thread already begun in this place: where a
+    /// line of it went, or the thread the job was asked for in.
     pub fn outbox_root(&self, channel: &str, place: &str, thread: &str) -> Result<Option<String>> {
-        self.lock()
+        let conn = self.lock();
+        let begun: Option<String> = conn
             .query_row(
                 "SELECT root FROM channel_outbox
                  WHERE channel = ?1 AND thread = ?3 AND place = ?2 AND state = 'sent'
@@ -985,15 +1200,31 @@ impl Store {
                 [channel, place, thread],
                 |r| r.get(0),
             )
-            .optional()
-            .map_err(Into::into)
+            .optional()?;
+        if begun.is_some() {
+            return Ok(begun);
+        }
+        conn.query_row(
+            "SELECT a.thread FROM agent_tasks t JOIN channel_asks a ON a.ask = t.ask_id
+             WHERE t.id = ?3 AND a.channel = ?1 AND a.place = ?2 LIMIT 1",
+            [channel, place, thread],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(Into::into)
     }
 
     /// Its first message is gone: the next one begins a new thread.
     pub fn outbox_root_gone(&self, channel: &str, place: &str, thread: &str) -> Result<()> {
-        self.lock().execute(
+        let conn = self.lock();
+        conn.execute(
             "UPDATE channel_outbox SET root = NULL
              WHERE channel = ?1 AND thread = ?3 AND place = ?2 AND state = 'sent'",
+            [channel, place, thread],
+        )?;
+        conn.execute(
+            "UPDATE channel_asks SET ask = NULL WHERE channel = ?1 AND place = ?2
+               AND ask = (SELECT ask_id FROM agent_tasks WHERE id = ?3)",
             [channel, place, thread],
         )?;
         Ok(())
@@ -1405,19 +1636,39 @@ mod tests {
         assert!(row.person.is_none() && !row.sends());
     }
 
+    fn there(place: &str, message: &str, thread: &str, agent: Option<&str>) -> ChannelAsk {
+        ChannelAsk {
+            channel: "chat".into(),
+            place: place.into(),
+            message: message.into(),
+            thread: thread.into(),
+            state: "open".into(),
+            agent: agent.map(String::from),
+            ..Default::default()
+        }
+    }
+
+    fn anyone(_: &str) -> bool {
+        true
+    }
+
     /// A message is taken once, and only while it is asked there.
     #[test]
     fn test_a_message_is_taken_as_a_question_once() {
         let (store, _tmp) = test_store();
+        let takes = |seen: &MessagingChannel, place: &str, message: &str, thread: &str| {
+            let row = there(place, message, thread, None);
+            store.channel_ask_take(seen, &row, &anyone).unwrap()
+        };
         let off = paired(&store, "here");
-        assert!(!store.channel_ask_take(&off, "dm", "1", "1").unwrap());
+        assert!(!takes(&off, "dm", "1", "1"));
         let on = change(&store, "here", false, None, |c| {
             c.ask_since = Some(now_utc())
         });
-        assert!(!store.channel_ask_take(&on, "elsewhere", "1", "1").unwrap());
-        assert!(store.channel_ask_take(&on, "dm", "1", "1").unwrap());
-        assert!(!store.channel_ask_take(&on, "dm", "1", "1").unwrap());
-        assert!(store.channel_ask_take(&on, "dm", "2", "1").unwrap());
+        assert!(!takes(&on, "elsewhere", "1", "1"));
+        assert!(takes(&on, "dm", "1", "1"));
+        assert!(!takes(&on, "dm", "1", "1"));
+        assert!(takes(&on, "dm", "2", "1"));
         let open = store.channel_asks_open("chat").unwrap();
         assert_eq!(open.len(), 2);
         let mut first = open[0].clone();
@@ -1427,10 +1678,246 @@ mod tests {
         assert_eq!(store.channel_asks_in("chat", "dm", "1").unwrap().len(), 2);
         // off and on again, it isn't the one that was seen
         change(&store, "here", false, None, |c| c.ask_since = None);
-        assert!(!store.channel_ask_take(&on, "dm", "3", "3").unwrap());
+        assert!(!takes(&on, "dm", "3", "3"));
         // whoever is paired next carries nothing on
         change(&store, "here", true, None, |c| c.unpair());
         assert!(store.channel_asks_in("chat", "dm", "1").unwrap().is_empty());
+    }
+
+    /// A channel that answers, with a place of Scout's own.
+    fn scouts(store: &Store) -> MessagingChannel {
+        paired(store, "here");
+        change(store, "here", false, None, |c| {
+            c.ask_since = Some(now_utc());
+            let (id, name) = ("room".into(), "scout".into());
+            c.places
+                .insert("ag_scout".into(), ChannelPlace { id, name });
+        })
+    }
+
+    /// Whose place it is: one agent's that is there, and never the direct
+    /// messages or the place all of them write to.
+    #[test]
+    fn test_a_place_is_one_agents_own() {
+        let (store, _tmp) = test_store();
+        let mut c = scouts(&store);
+        assert_eq!(c.agent_at("room", &anyone), Some("ag_scout"));
+        assert_eq!(c.agent_at("dm", &anyone), None);
+        assert_eq!(c.agent_at("room", &|a| a != "ag_scout"), None);
+        // one that is gone left its choice behind; one that is there shares it
+        let room = c.places["ag_scout"].clone();
+        c.places.insert("ag_other".into(), room.clone());
+        assert_eq!(c.agent_at("room", &|a| a == "ag_other"), Some("ag_other"));
+        assert_eq!(c.agent_at("room", &anyone), None);
+        c.places.remove("ag_other");
+        c.place = room;
+        assert_eq!(c.agent_at("room", &anyone), None);
+        // what was written there for it isn't taken for anyone else
+        let seen = store.channel("chat").unwrap().unwrap();
+        for (agent, taken) in [(None, false), (Some("ag_other"), false), (Some("ag_scout"), true)] {
+            let row = there("room", "1", "1", agent);
+            let got = store.channel_ask_take(&seen, &row, &anyone).unwrap();
+            assert_eq!(got, taken, "{agent:?}");
+        }
+        let held = store.channel_asks_in("chat", "room", "1").unwrap();
+        assert_eq!(held[0].agent.as_deref(), Some("ag_scout"));
+    }
+
+    struct Said<'a> {
+        store: &'a Store,
+        seen: MessagingChannel,
+    }
+
+    impl Said<'_> {
+        /// The owner writes this message, and it is done with.
+        fn says(&self, message: &str, thread: &str, tells: Tells) -> Option<(AskTold, Guidance)> {
+            let mut row = there("room", message, thread, Some("ag_scout"));
+            assert!((self.store)
+                .channel_ask_take(&self.seen, &row, &anyone)
+                .unwrap());
+            let tell = |row: &ChannelAsk| {
+                (self.store)
+                    .channel_ask_tells(&owner(), &self.seen, row, &anyone, tells)
+                    .unwrap()
+            };
+            let done = tell(&row);
+            let held = self.store.channel_asks_in("chat", "room", thread).unwrap();
+            let held = held.into_iter().find(|r| r.message == message).unwrap();
+            assert_eq!(held.told, done.as_ref().map(|(told, _)| told.clone()));
+            (row.state, row.told) = ("done".into(), held.told);
+            self.store.channel_ask_note(&row).unwrap();
+            // and then no more
+            assert_eq!(tell(&row), None);
+            done
+        }
+
+        /// What was offered with this message.
+        fn offers(&self, message: &str, thread: &str, offer: AskTold) {
+            let mut row = there("room", message, thread, Some("ag_scout"));
+            assert!((self.store)
+                .channel_ask_take(&self.seen, &row, &anyone)
+                .unwrap());
+            (row.state, row.told) = ("done".into(), Some(offer));
+            self.store.channel_ask_note(&row).unwrap();
+        }
+
+        fn goes_by(&self) -> Vec<String> {
+            let held = self.store.agent_guidance("ag_scout").unwrap();
+            held.into_iter().map(|g| g.words).collect()
+        }
+    }
+
+    const THEN: &str = "2026-05-01T08:00:00Z";
+
+    /// What is said in its own place is kept with where and when it was said,
+    /// and `undo` goes back one thing at a time, in this thread.
+    #[test]
+    fn test_what_is_said_in_its_place_is_kept_and_undone() {
+        let (store, _tmp) = test_store();
+        let seen = scouts(&store);
+        let s = Said {
+            store: &store,
+            seen,
+        };
+        assert_eq!(s.says("1", "0", Tells::Undo), None);
+        let (told, kept) = s.says("2", "0", Tells::Words("Be brief.", THEN)).unwrap();
+        assert_eq!(told, AskTold::Kept(kept.id.clone()));
+        assert_eq!(
+            (kept.via.as_str(), kept.place.as_str(), kept.created_at.as_str()),
+            ("chat", "room", THEN)
+        );
+        let (known, _) = s.says("3", "0", Tells::Words("be brief", THEN)).unwrap();
+        assert_eq!(known, AskTold::Known(kept.id.clone()));
+        s.says("4", "0", Tells::Words("Count in metres.", THEN));
+        assert_eq!(s.goes_by(), ["Count in metres.", "Be brief."]);
+        // another thread's are its own
+        assert_eq!(s.says("6", "5", Tells::Undo), None);
+        let (_, undone) = s.says("7", "0", Tells::Undo).unwrap();
+        assert_eq!(undone.words, "Count in metres.");
+        let (told, undone) = s.says("8", "0", Tells::Undo).unwrap();
+        assert_eq!(told, AskTold::Unkept(undone.id.clone()));
+        assert_eq!(undone.words, "Be brief.");
+        assert_eq!(s.says("9", "0", Tells::Undo), None);
+        assert!(s.goes_by().is_empty());
+        // a limit is said, and nothing is kept or noted
+        let long = "x".repeat(601);
+        let row = there("room", "10", "0", Some("ag_scout"));
+        assert!(store.channel_ask_take(&s.seen, &row, &anyone).unwrap());
+        let words = Tells::Words(&long, THEN);
+        let why = (store.channel_ask_tells(&owner(), &s.seen, &row, &anyone, words)).unwrap_err();
+        assert!(why.to_string().contains("the most at once"), "{why}");
+        assert!(store.channel_asks_in("chat", "room", "0").unwrap()[0]
+            .told
+            .is_none());
+    }
+
+    /// `keep` and `forget` say yes to what was offered last, and only that.
+    #[test]
+    fn test_yes_is_to_what_was_offered_last() {
+        let (store, _tmp) = test_store();
+        let seen = scouts(&store);
+        let s = Said {
+            store: &store,
+            seen,
+        };
+        assert_eq!(s.says("1", "0", Tells::Keep(THEN)), None);
+        s.offers("2", "0", AskTold::Keep("Be brief.".into()));
+        assert_eq!(s.says("3", "0", Tells::Forget), None);
+        let (told, kept) = s.says("4", "0", Tells::Keep(THEN)).unwrap();
+        assert_eq!(told, AskTold::Kept(kept.id.clone()));
+        assert_eq!(s.says("5", "0", Tells::Keep(THEN)), None);
+
+        s.offers("6", "0", AskTold::Forget(kept.id.clone()));
+        assert_eq!(s.says("7", "0", Tells::Keep(THEN)), None);
+        let (told, _) = s.says("8", "0", Tells::Forget).unwrap();
+        assert_eq!(told, AskTold::Forgot(kept.id.clone()));
+        assert!(s.goes_by().is_empty());
+        let (told, _) = s.says("9", "0", Tells::Undo).unwrap();
+        assert_eq!(told, AskTold::Unforgot(kept.id.clone()));
+        assert_eq!(s.goes_by(), ["Be brief."]);
+        // before that, it was kept here
+        let (told, _) = s.says("10", "0", Tells::Undo).unwrap();
+        assert_eq!(told, AskTold::Unkept(kept.id));
+
+        // not in a thread, it is about the last one in any
+        s.offers("12", "11", AskTold::Keep("Cite a source.".into()));
+        assert!(s.says("13", "13", Tells::Keep(THEN)).is_some());
+        assert!(s.says("14", "14", Tells::Undo).is_some());
+        // one of another agent's isn't its to take back
+        let other = NewGuidance {
+            agent: "ag_other".into(),
+            words: "Be loud.".into(),
+            ..Default::default()
+        };
+        let other = store.agent_guidance_add(&owner(), &other).unwrap();
+        s.offers("15", "0", AskTold::Forget(other.row().id.clone()));
+        assert_eq!(s.says("16", "0", Tells::Forget), None);
+        assert!(store.agent_guidance("ag_other").unwrap()[0].live);
+    }
+
+    /// Nothing is changed once the channel isn't what it was: switched off,
+    /// someone else's, or the place another agent's.
+    #[test]
+    fn test_a_place_that_changed_hands_keeps_nothing() {
+        let (store, _tmp) = test_store();
+        let seen = scouts(&store);
+        let row = there("room", "1", "1", Some("ag_scout"));
+        assert!(store.channel_ask_take(&seen, &row, &anyone).unwrap());
+        let words = Tells::Words("Be brief.", THEN);
+        let tell = |runs: &dyn Fn(&str) -> bool| {
+            (store.channel_ask_tells(&owner(), &seen, &row, runs, words)).unwrap()
+        };
+        assert_eq!(tell(&|_| false), None);
+        change(&store, "here", false, None, |c| {
+            let room = c.places.remove("ag_scout").unwrap();
+            c.places.insert("ag_other".into(), room);
+        });
+        assert_eq!(tell(&anyone), None);
+        let back = |c: &mut MessagingChannel| {
+            let room = c.places.remove("ag_other").unwrap();
+            c.places.insert("ag_scout".into(), room);
+        };
+        change(&store, "here", false, None, back);
+        change(&store, "here", false, None, |c| c.paused = true);
+        assert_eq!(tell(&anyone), None);
+        change(&store, "here", false, None, |c| c.paused = false);
+        assert!(tell(&anyone).is_some());
+        // a place of no agent's own changes nothing of any
+        let dm = there("dm", "1", "1", None);
+        assert!(store.channel_ask_take(&seen, &dm, &anyone).unwrap());
+        let told = store.channel_ask_tells(&owner(), &seen, &dm, &anyone, words);
+        assert_eq!(told.unwrap(), None);
+    }
+
+    /// A job asked for in a thread belongs to it: its lines go there from the
+    /// first, until that thread is gone.
+    #[test]
+    fn test_a_job_belongs_to_the_thread_it_was_asked_for_in() {
+        let (store, _tmp) = test_store();
+        let seen = scouts(&store);
+        let asker = Actor::new("agent:channel:chat");
+        let ask = store.ask_start(&asker, "count the boats", None).unwrap();
+        let mut row = there("room", "7", "5", Some("ag_scout"));
+        assert!(store.channel_ask_take(&seen, &row, &anyone).unwrap());
+        row.ask = Some(ask.clone());
+        store.channel_ask_note(&row).unwrap();
+        let job = |ask: Option<&str>| {
+            let agent = Some("ag_scout");
+            let made =
+                store.create_agent_task(&owner(), ask, agent, "count", "count", &[], None, false);
+            made.unwrap().id
+        };
+        let (its, other) = (job(Some(&ask)), job(None));
+        let root = |place: &str, job: &str| store.outbox_root("chat", place, job).unwrap();
+        assert_eq!(root("room", &its).as_deref(), Some("5"));
+        assert_eq!(root("room", &other), None);
+        assert_eq!(root("dm", &its), None);
+        let about = |root: &str| store.outbox_about("chat", "room", root).unwrap();
+        assert_eq!(about("5"), (vec![its.clone()], vec![]));
+        assert_eq!(about("7"), (vec![], vec![]));
+        store.outbox_root_gone("chat", "room", &its).unwrap();
+        assert_eq!(root("room", &its), None);
+        assert_eq!(about("5"), (vec![], vec![]));
     }
 
     /// The channel's own conversations go after their days; one the owner

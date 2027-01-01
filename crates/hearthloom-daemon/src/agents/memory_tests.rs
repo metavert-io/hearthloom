@@ -321,7 +321,14 @@ async fn test_each_change_answers_with_the_whole_list() {
     assert_eq!(changed["told"].as_array().unwrap().len(), 1);
     assert_eq!(changed["removed"][0]["id"], first);
 
-    let (_, back) = post("/v1/agents/guidance/restore", json!({"id": first})).await;
+    // named with its agent, an id of another's is refused
+    new_agent(&state, "Kestrel", json!({}));
+    let others = json!({"id": first, "agent": "Kestrel"});
+    let (status, said) = post("/v1/agents/guidance/restore", others).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{said}");
+
+    let its = json!({"id": first, "agent": "Scout"});
+    let (_, back) = post("/v1/agents/guidance/restore", its).await;
     assert_eq!(back["changed"]["live"], true);
     assert_eq!(back["told"].as_array().unwrap().len(), 2);
     let (_, gone) = post("/v1/agents/guidance/remove", json!({"id": first})).await;

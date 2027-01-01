@@ -74,7 +74,7 @@ export function memoryBody(view) {
 }
 
 export const memorySection = (id) =>
-  `<section class="agent-memory" data-memory-of="${esc(id)}"><p class="meta">Loading…</p></section>`;
+  `<section class="memory-tab" data-memory-of="${esc(id)}"><p class="meta">Loading…</p></section>`;
 
 /// What is typed and not kept yet, per agent, so that no repaint, failed save or look at another page
 /// loses it: a new thing, and each change begun. Held only in this page, and gone with the vault.
