@@ -129,7 +129,7 @@ export async function loadDirectoryStates(api, set) {
   };
   await Promise.all([
     read("privacy", "/v1/vault", (s) => [s.locked ? "Vault locked" : "Vault open"]),
-    read("ai", CONNECTION_PATHS.ai, (s) => [s.active_provider || (s.configured ? "Waiting for restart" : "Not set up"), !!s.blocked || !s.active]),
+    read("ai", CONNECTION_PATHS.ai, (s) => [s.blocked ? "Needs attention" : s.active ? s.active_provider || "Active" : s.configured ? "Waiting for restart" : "Not set up", !!s.blocked || !s.active]),
     read("background", "/v1/settings/automations", (s) => {
       const active = s.automations.filter((a) => a.enabled);
       const running = active.filter((a) => a.running).length;
@@ -149,7 +149,7 @@ export async function loadDirectoryStates(api, set) {
         const states = Object.fromEntries(entries);
         if (states.apps?.locked) { value("connections", "Unlock to see connections"); return; }
         const connected = connectedRows(states), attention = connected.filter((r) => r.attention).length;
-        value("connections", `${connected.filter((r) => r.id !== "ai" || states.ai?.active || states.ai?.configured).length} connections${attention ? ` · ${attention} need attention` : ""}`, !!attention);
+        value("connections", `${connected.filter((r) => r.id !== "ai" || states.ai?.active || states.ai?.configured).length} connections${attention ? ` · ${attention} need${attention === 1 ? "s" : ""} attention` : ""}`, !!attention);
       } catch { /* No total is better than a partial count. */ }
     })(),
   ]);
