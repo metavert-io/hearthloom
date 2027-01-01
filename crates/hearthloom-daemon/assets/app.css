@@ -2514,6 +2514,16 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .log-line .log-went { margin-top: 6px; }
 .log-went.is-failed { color: var(--bad); }
 
+/* the channel that is one agent's own (messages.js) */
+.agent-places { max-width: 72ch; overflow-wrap: anywhere; }
+.agent-places p { margin: 0 0 var(--s2); line-height: 1.5; }
+.agent-places label { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s3); color: var(--ink); }
+.agent-places select { min-height: 44px; max-width: 100%; font-size: 16px; }
+.agent-places .linkish { min-height: 44px; padding: 0 8px; color: var(--accent); }
+.place-acts { display: flex; flex-wrap: wrap; gap: var(--s2); margin: 0 0 var(--s2); }
+.place-acts .btn { min-height: 44px; }
+.place-said:empty { display: none; }
+
 /* what you told an agent (agent-memory.js) */
 .memory-tab { max-width: 72ch; overflow-wrap: anywhere; }
 .memory-tell { display: block; color: var(--ink); scroll-margin-top: 80px; }

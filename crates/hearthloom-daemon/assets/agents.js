@@ -13,7 +13,7 @@ import { accessSummary, actionSummary, effectiveRules, retainGroups, restoreGrou
 import { decisions, decisionLine, ownerChecks, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { connectionsSection, wireConnections } from "/assets/connections.js";
 import { anySees, seesSection, wireSees } from "/assets/sees.js";
-import { commsSection, logSection, newestLine, wireComms, wireLog } from "/assets/messages.js";
+import { commsSection, logSection, newestLine, placeSection, wireComms, wireLog, wirePlaces } from "/assets/messages.js";
 import { memorySection, toldLine, wireMemory } from "/assets/agent-memory.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
@@ -450,7 +450,7 @@ function paint() {
     else if (tab === "work") content += `${rosterDetail(a)}<a class="section-link" href="#/agents/schedules">Schedules</a>
       <a class="section-link" href="#/agents/recipes">Assign work with a recipe or fetch, then act</a>`;
     else if (tab === "results") content += d.locked ? restricted : `${activity(part)}${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard(false, a.name)}`;
-    else if (tab === "messages") content += `<h2 class="section-title">${esc(a.name)}</h2>` + (d.locked ? "" : commsSection((entry || (d.elsewhere || []).find((e) => e.id === part))?.comms, part)) + logSection(part);
+    else if (tab === "messages") content += `<h2 class="section-title">${esc(a.name)}</h2>${a.connected_app ? "" : placeSection(part)}` + (d.locked ? "" : commsSection((entry || (d.elsewhere || []).find((e) => e.id === part))?.comms, part)) + logSection(part);
     else if (d.locked) content += restricted;
     else if ((entry && harnessOf(entry.agent.harness).connected_app) || (tab === "memory" && a.connected_app)) content += `<a href="#/agents/connections">Open Connected apps to change this connection</a>`;
     else if (tab === "memory") content += `<h2 class="section-title">${esc(a.name)}</h2>${memorySection(part)}`;
@@ -476,6 +476,7 @@ function paint() {
   wireDirty(body);
   wireLog(body, { api, when: localTime });
   wireComms(body, { apiPost });
+  wirePlaces(body, { api, apiPost });
   wireMemory(body, { api, apiPost });
   if (part === "connections" && !d.locked && !failed("connected apps")) wireConnections(body, { api, apiPost, confirmDanger,
     list: d.connections, reload: (fetch) => fetch ? load() : paint() });
