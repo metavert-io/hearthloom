@@ -65,13 +65,7 @@ fn store_key(base_url: &str, key: &str) -> Result<()> {
         Ok(())
     } else {
         let path = key_file_path(base_url);
-        std::fs::write(&path, key)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        }
-        Ok(())
+        hearthloom_core::secrets::write_private(&path, key.as_bytes())
     }
 }
 
@@ -171,7 +165,22 @@ pub async fn auth_login(base_url: &str, email: Option<String>) -> Result<()> {
         .get("secret")
         .and_then(|s| s.as_str())
         .ok_or_else(|| anyhow!("key mint failed: {minted}"))?;
-    store_key(base_url, secret)?;
+    if let Err(e) = store_key(base_url, secret) {
+        // nobody holds it now: it shouldn't stay good
+        let revoked = http
+            .post(format!("{base_url}/v1/keys/self-revoke"))
+            .bearer_auth(secret)
+            .json(&json!({"actor": ACTOR}))
+            .send()
+            .await
+            .is_ok_and(|res| res.status().is_success());
+        if revoked {
+            return Err(e.context("not signed in: the new key couldn't be kept, and was revoked"));
+        }
+        return Err(e.context(format!(
+            "not signed in: the new key couldn't be kept. Revoke cli:{host} in ☰ → API Keys"
+        )));
+    }
     println!(
         "✓ signed in — a key named cli:{host} now lives in your {} (revoke it any time in ☰ → API Keys)",
         if cfg!(target_os = "macos") { "login keychain" } else { "~/.hearthloom/cli-key file" }

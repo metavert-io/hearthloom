@@ -11,9 +11,12 @@ pin release tags, never a branch.
 ### Security
 - On a Mac, a new key goes to the keychain without being on a command line,
   where other programs of the same user could read it for a moment.
+- Elsewhere, the file of a new key or setting is closed to other users from the
+  start, not just after it is written.
+- `hearthloom auth login` revokes the key it just made when it can't be kept.
 
 ### Fixed
-- A keychain that doesn't answer no longer leaves Hearthloom waiting for good.
+- Saving a key to a keychain that doesn't answer gives up after two minutes.
 
 ## 0.5.111 — 2026-12-31
 
