@@ -232,10 +232,12 @@ fn told_line(name: &str, told: &AskTold, said: &str) -> String {
         AskTold::Forgot(_) => {
             format!("{name} won't go by this any more: {short} Reply \"undo\" to put it back.")
         }
-        AskTold::Unkept(_) => {
-            format!("Taken back. {name} won't go by this any more: {short}")
+        AskTold::Unkept(_) => format!(
+            "Taken back. {name} won't go by this any more: {short} Reply \"undo\" to put it back."
+        ),
+        AskTold::Unforgot(_) => {
+            format!("Put back. {name} goes by this again: {short} Reply \"undo\" to take it back.")
         }
-        AskTold::Unforgot(_) => format!("Put back. {name} goes by this again: {short}"),
     }
 }
 
@@ -308,9 +310,34 @@ fn command(text: &str) -> Option<Command<'_>> {
         }
     }
     let rest = after_word(text, "remember")?;
-    let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || ":,-–—".contains(c));
-    let rest = after_word(rest, "that").unwrap_or(rest).trim();
-    (!rest.is_empty() && !rest.contains('?')).then_some(Command::Remember(rest))
+    let rest = after_word(rest.trim_start(), "that").unwrap_or(rest);
+    let said = match after_a_colon(rest) {
+        // word for word, whatever it is
+        Some(words) => words.trim(),
+        None if asks(rest) => return None,
+        None => {
+            let apart = |c: char| c.is_whitespace() || ",–—".contains(c);
+            let words = rest.trim_matches(apart);
+            words.strip_prefix("- ").unwrap_or(words).trim()
+        }
+    };
+    (!said.is_empty()).then_some(Command::Remember(said))
+}
+
+/// What comes after the colon that `text` begins with. The one of an emoji's
+/// name (":boat:") is none.
+fn after_a_colon(text: &str) -> Option<&str> {
+    let words = text.trim_start().strip_prefix(':')?;
+    let apart = text.len() > words.len() + 1;
+    (!apart || words.is_empty() || words.starts_with(char::is_whitespace)).then_some(words)
+}
+
+/// Is there a question in it? The mark inside an address is none.
+fn asks(text: &str) -> bool {
+    text.split_whitespace().any(|word| {
+        let after = word.rsplit_once('?').map(|(_, after)| after);
+        after.is_some_and(|after| !after.contains(char::is_alphanumeric))
+    })
 }
 
 /// What comes after `word`, when `text` begins with it.
@@ -535,11 +562,16 @@ impl Asked {
         });
         let asked = asked.await.map_err(anyhow::Error::from).and_then(|a| a);
         let (st, id, job) = (self.state.clone(), agent.id.clone(), job.clone());
+        let (seen, row) = (self.seen.clone(), self.row.clone());
         let there = self.adapter.name();
         let made = match asked {
             Ok(asked) => {
                 let make = move || {
-                    let card = propose_from_channel(&st, &id, &ask, there, &asked, &job)?;
+                    let stands = || {
+                        let runs = ids_that_run(&st, &seen, &row.place);
+                        (st.store).channel_ask_stands(&seen, &row, &|id| runs.contains(id))
+                    };
+                    let card = propose_from_channel(&st, &id, &ask, there, &asked, &job, &stands)?;
                     Ok::<_, anyhow::Error>((card, asked))
                 };
                 let made = tokio::task::spawn_blocking(make).await;
@@ -625,10 +657,6 @@ mod tests {
                 Command::Remember("I'm away in March"),
             ),
             (
-                "remember, that buoy is red",
-                Command::Remember("buoy is red"),
-            ),
-            (
                 "REMEMBER no emojis\nand no tables",
                 Command::Remember("no emojis\nand no tables"),
             ),
@@ -636,11 +664,39 @@ mod tests {
         ] {
             assert_eq!(command(text), Some(what), "{text}");
         }
+        for (text, kept) in [
+            // "that" is the owner's own word where it isn't the command's
+            ("remember, that buoy is red", "that buoy is red"),
+            ("remember - that buoy is red", "that buoy is red"),
+            ("remember: that buoy is red", "that buoy is red"),
+            ("remember that: that buoy is red", "that buoy is red"),
+            ("remember -5 is cold", "-5 is cold"),
+            ("remember — no emojis", "no emojis"),
+            // after a colon, whatever it is
+            ("remember: why?", "why?"),
+            ("Remember : ask \"who?\" first", "ask \"who?\" first"),
+            ("remember:- no emojis", "- no emojis"),
+            ("remember: undo", "undo"),
+            // what is no question, and what is no colon
+            (
+                "remember to read https://x.example/?q=1",
+                "to read https://x.example/?q=1",
+            ),
+            ("remember :boat: means ready", ":boat: means ready"),
+            ("remember that :boat: means ready", ":boat: means ready"),
+        ] {
+            assert_eq!(command(text), Some(Command::Remember(kept)), "{text}");
+        }
         for ordinary in [
             "",
             "remember",
             "remember: ",
+            "remember that:",
+            "remember, ",
+            "remember?",
             "remember when we counted the boats?",
+            "remember the boats? They're red.",
+            "remember that (the boats?)",
             "remembering the boats",
             "Do you remember the boats",
             "keep going",

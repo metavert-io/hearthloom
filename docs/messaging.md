@@ -157,18 +157,20 @@ card has the same choice for every agent: **What it shows, where and when** →
   what was last said there.
 - **It keeps what you tell it.** Say "From now on, sign with A.H." and it goes
   by that, in its jobs too. It shows what it kept, always in your own words.
-  Reply `undo` to take it back. If it would keep only a part of what you wrote,
-  or drop something you told it before, it asks first: reply `keep` or
-  `forget`. To leave no doubt, write `remember:` and then the words, at most
-  600 characters. All of it is on the agent's Memory tab. What you quote or
-  forward is never kept.
+  Reply `undo` to take the last thing back, and `undo` again to put it back. If
+  it would keep only a part of what you wrote, or drop something you told it
+  before, it asks first: reply `keep` or `forget`. To leave no doubt, write
+  `remember:` and then the words, at most 600 characters. They are kept word for
+  word. All of it is on the agent's Memory tab. What you quote or forward is
+  never kept.
 - **Work waits for your OK.** Ask it to do something, and it puts up a job.
   Nothing starts until you approve it in Hearthloom, whatever the agent's rules
   say. What comes of it is told in the same thread.
 - **The agent itself isn't started to answer.** Hearthloom answers for it, with
   the AI provider of the node that sends, wherever the agent lives.
-- **When it doesn't answer.** If the agent is stopped or switched off, you are
-  told so, and only `remember:` and `undo` still work. A channel that two agents
+- **When it doesn't answer.** If the agent is stopped or switched off, or its
+  channel may show nothing, you are told so, and only `remember:` and `undo`
+  still work. A channel that two agents
   share, or that all of them write to, is nobody's own: there Ask answers, in the
   bot's threads. A connected app is asked in its own app.
 

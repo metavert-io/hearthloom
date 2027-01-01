@@ -640,10 +640,12 @@ console.log("Connection cards passed.");
   };
   let kept = [thing("gd_2", "Use metres."), thing("gd_1", "Be brief.")];
   let fail = "";
+  let slow = null;
   const posts = [];
   const answer = (more = {}) => ({ agent: { id: "ag_0", name: "Scout <1>" }, most: { chars: 600 }, host_keeps_it: false, told: [...kept], removed: [], ...more });
   const apiPost = async (url, b) => {
     posts.push([url, b]);
+    await slow;
     if (fail) throw new Error(fail);
     if (url.endsWith("/remove")) kept = kept.filter((t) => t.id !== b.id);
     else if (url.endsWith("/restore")) kept = [...kept, thing(b.id, "Be brief.")];
@@ -690,6 +692,32 @@ console.log("Connection cards passed.");
   await p.click("edit", "gd_1");
   await p.click("save");
   assert.equal(posts.length, before, "the same words aren't said again");
+
+  // left while a save is on its way: what is typed in the tab opened again outlives its answer
+  const late = async (act) => {
+    let go;
+    slow = new Promise((r) => { go = r; });
+    const saving = p.click("save");
+    p.el.isConnected = false;
+    p = await open();
+    await act?.();
+    go();
+    await saving;
+    slow = null;
+    p = await open();
+    return p.box();
+  };
+  p.type("Write in the morning.");
+  assert.equal(await late(), "", "what was sent is gone");
+  p.type("Write at noon.");
+  const more = "Write at noon. Never on Sundays.";
+  assert.equal(await late(() => p.type(more)), more, "what was typed since isn't");
+  p.type("");
+  await p.click("edit", "gd_1");
+  p.type("Be short.");
+  assert.equal(await late(() => p.type("Be kind.")), "Be kind.", "nor in a change begun");
+  assert.equal(p.save(), "Remember this", "a new thing now: what it changed is gone");
+  p.type("");
 
   vault.turn(true);
   assert.equal(p.el.innerHTML, "", "a lock takes the words away");

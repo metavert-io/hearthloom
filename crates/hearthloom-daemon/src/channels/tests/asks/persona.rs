@@ -4,6 +4,7 @@
 use hearthloom_core::store::{AgentTaskRow, Clearance, NewGuidance, Sees};
 
 use super::*;
+use crate::agents::propose_from_channel;
 
 /// Scout's own channel.
 const ITS: &str = "C0SCOUT";
@@ -207,7 +208,7 @@ async fn test_it_answers_as_itself_in_its_own_channel() {
 
 /// TOLD SOMETHING TO GO BY, it is the owner's own text that is kept, whole;
 /// Hearthloom says so, the next question comes with it, and "undo" takes it
-/// back without a model.
+/// back without a model, and once more puts it back.
 #[tokio::test]
 async fn test_what_it_is_told_is_kept_and_undone() {
     let (state, fake, model, scout, _tmp) = scouts().await;
@@ -227,16 +228,39 @@ async fn test_what_it_is_told_is_kept_and_undone() {
     let asked = model.script.seen_len();
     writes(&state, &fake, "Undo.", Some(&ts)).await;
     assert!(goes_by(&state, &scout).is_empty());
-    assert!(noted(&fake).starts_with("Taken back. Scout won't go by this any more:"));
-    assert_eq!(model.script.seen_len(), asked);
+    let back = format!("won't go by this any more: \"{SIGNED}\" Reply \"undo\" to put it back.");
+    assert_eq!(noted(&fake), format!("Taken back. Scout {back}"));
     // the page lists it among what was taken back
-    assert_eq!(
-        state.store.agent_guidance_removed(&scout.id).unwrap().len(),
-        1
-    );
-    // nothing is left to undo: an ordinary message
+    let removed = state.store.agent_guidance_removed(&scout.id).unwrap();
+    assert_eq!(removed.len(), 1);
     writes(&state, &fake, "undo", Some(&ts)).await;
-    assert_eq!(model.script.seen_len(), asked + 1);
+    assert_eq!(goes_by(&state, &scout), [SIGNED]);
+    let again = format!("goes by this again: \"{SIGNED}\" Reply \"undo\" to take it back.");
+    assert_eq!(noted(&fake), format!("Put back. Scout {again}"));
+    assert_eq!(model.script.seen_len(), asked);
+}
+
+/// "undo" IS ABOUT THE NEWEST THING ONLY. Where that can't be undone, it says
+/// so, and what was kept before it stays. With nothing to undo it is an
+/// ordinary message.
+#[tokio::test]
+async fn test_undo_says_what_it_cant_undo() {
+    let (state, fake, model, scout, _tmp) = scouts().await;
+    writes(&state, &fake, "undo", None).await;
+    assert_eq!(model.script.seen_len(), 1);
+    writes(&state, &fake, "remember: no emojis", None).await;
+    says(&model, "Well.", json!({"keep": "Never on Sundays."}));
+    writes(&state, &fake, "Hi! Never on Sundays. OK?", None).await;
+    assert!(noted(&fake).contains("Shall Scout remember this?"));
+    writes(&state, &fake, "undo", None).await;
+    let offered = "Nothing was changed: that was only asked, and nothing was done yet.";
+    assert_eq!(noted(&fake), offered);
+    writes(&state, &fake, "remember: No emojis.", None).await;
+    writes(&state, &fake, "undo", None).await;
+    let known = "Nothing was changed: it had been told that before, so there is nothing to undo.";
+    assert_eq!(noted(&fake), known);
+    assert_eq!(goes_by(&state, &scout), ["no emojis"]);
+    assert_eq!(model.script.seen_len(), 2);
 }
 
 fn at_of(ts: &str) -> String {
@@ -253,23 +277,24 @@ async fn test_remember_needs_no_model() {
     writes(&state, &fake, "Remember: no emojis", None).await;
     writes(&state, &fake, "remember no emojis.", None).await;
     assert!(noted(&fake).starts_with("Scout had been told that already: \"no emojis\""));
+    // after a colon even a question is kept, as Hearthloom says
+    writes(&state, &fake, "remember: why? comes first", None).await;
+    let cant = || view(&state).unwrap()["channels"][0]["channel"]["answers"]["cant"].clone();
+    assert_eq!(cant(), Value::Null);
     let none = json!({"clearance": {"memory": "none"}});
     settings(&state, "slack", &none).await.unwrap();
+    writes(&state, &fake, "how many boats?", None).await;
+    assert!(noted(&fake).starts_with("I may not show anything here."));
+    let why = cant().as_str().unwrap().to_string();
+    assert!(why.contains("questions aren't answered"), "{why}");
     writes(&state, &fake, "remember that I'm away in March", None).await;
-    assert_eq!(goes_by(&state, &scout), ["I'm away in March", "no emojis"]);
-    writes(
-        &state,
-        &fake,
-        &format!("remember {}", "x".repeat(700)),
-        None,
-    )
-    .await;
-    assert!(
-        noted(&fake).contains("the most at once is 600"),
-        "{}",
-        noted(&fake)
-    );
-    assert_eq!(goes_by(&state, &scout).len(), 2);
+    let kept = ["I'm away in March", "why? comes first", "no emojis"];
+    assert_eq!(goes_by(&state, &scout), kept);
+    let long = format!("remember {}", "x".repeat(700));
+    writes(&state, &fake, &long, None).await;
+    let note = noted(&fake);
+    assert!(note.contains("the most at once is 600"), "{note}");
+    assert_eq!(goes_by(&state, &scout), kept);
     assert_eq!(model.script.seen_len(), 0);
 }
 
@@ -485,6 +510,30 @@ async fn test_work_it_may_never_do_is_refused() {
     );
 }
 
+/// WHETHER WORK MAY STILL BE ASKED FOR THERE is asked last, right before the
+/// job is made: all before it takes a while.
+#[tokio::test]
+async fn test_no_job_is_made_where_none_may_be_asked_for_any_more() {
+    let (state, _fake, _model, scout, _tmp) = scouts().await;
+    let asked = crate::http::AskedInChannel {
+        request: "count the boats".into(),
+        sensitive: false,
+        tainted: None,
+        reads: Default::default(),
+    };
+    let wanted = json!({"task": "Count the boats.", "needs": []});
+    let make = |stands: bool| {
+        let stands = move || Ok(stands);
+        propose_from_channel(
+            &state, &scout.id, "ask_1", "Slack", &asked, &wanted, &stands,
+        )
+    };
+    let why = make(false).unwrap_err().to_string();
+    assert!(why.contains("changed in Hearthloom meanwhile"), "{why}");
+    assert!(jobs_of(&state, &scout).is_empty());
+    assert_eq!(make(true).unwrap()["task"]["status"], "proposed");
+}
+
 /// AN AGENT CLEARED FOR NOTHING still knows its own work, says once that it
 /// can read nothing, and a job asked of it has the owner's own words.
 #[tokio::test]
@@ -547,6 +596,30 @@ async fn test_it_reads_what_both_the_channel_and_the_agent_may() {
             "{channel} {agent}: {asked}"
         );
         assert!(!asked.contains(VAULT_TEXT));
+    }
+}
+
+/// LIMITED TO PARTS WITH NOTHING IN COMMON, it is told that it sees none of
+/// it, and the answer says why: not that there is nothing.
+#[tokio::test]
+async fn test_two_limits_with_nothing_in_common_are_said() {
+    let (state, fake, model, scout, _tmp) = scouts().await;
+    let notes = json!({"notes": "on"});
+    let less = json!({"clearance": areas(&["work"]), "sees": notes.clone()});
+    settings(&state, "slack", &less).await.unwrap();
+    for (its, sees_them) in [("family", false), ("work", true)] {
+        reads(&state, &scout, areas(&[its]), notes.clone());
+        says(&model, "Well.", json!({"needed": ["notes"]}));
+        writes(&state, &fake, "what do my notes say?", None).await;
+        let (system, _) = last_asked(&model);
+        let cant = system.split_once("What this asker can't see at all: ");
+        let cant = cant.unwrap().1.split_once(". If the question").unwrap().0;
+        for kind in ["(\"memories\")", "(\"notes\")"] {
+            assert_eq!(!cant.contains(kind), sees_them, "{its}: {cant}");
+        }
+        let last = said(&fake).last().unwrap().clone();
+        let why = last.contains("none of them in common");
+        assert_eq!(!why, sees_them, "{its}: {last}");
     }
 }
 

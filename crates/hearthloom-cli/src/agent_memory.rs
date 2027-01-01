@@ -44,7 +44,10 @@ fn one(row: &Value) -> String {
         other => format!("  said in {other}"),
     };
     let mut out = format!("{}{via}  {}", at.get(..10).unwrap_or(at), s(row, "id"));
-    for line in s(row, "words").lines() {
+    // they come as they were typed: what can't be seen, or would steer the
+    // terminal, is marked, and a lone return would write over its own line
+    let words = hearthloom_core::unseen::reveal(s(row, "words")).replace("\r\n", "\n");
+    for line in words.split(['\n', '\r', '\u{B}', '\u{C}']) {
         out.push_str(&format!("\n    {line}"));
     }
     out
@@ -215,6 +218,15 @@ mod tests {
         );
         assert!(said.contains("runs an older Hearthloom"), "{said}");
         parses(&said);
+    }
+
+    /// What can't be seen is marked, and no line writes over another.
+    #[test]
+    fn test_nothing_it_was_told_steers_the_terminal() {
+        let words = "Be brief.\u{1b}[2K\r\nAlways\u{200b}\rNever";
+        let said = one(&row("gd_1", words, ""));
+        let lines = "Be brief.⟦U+001B⟧[2K\n    Always⟦U+200B⟧\n    Never";
+        assert_eq!(said, format!("2026-05-01  gd_1\n    {lines}"));
     }
 
     #[test]

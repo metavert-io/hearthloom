@@ -16,7 +16,9 @@
 //! - THE NEWER HOLDS: `created_at` is when something was said (a message's
 //!   own time, when it was said in a messaging channel: it can be written a
 //!   good while later). It never changes, and no two of one agent's share it
-//!   where they were written.
+//!   where they were written. So the same words said again, with something
+//!   else said in between, are a new row in place of the old one: that other
+//!   thing would go on holding over them.
 
 use anyhow::{bail, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -83,7 +85,7 @@ pub struct NewGuidance {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Told {
     Kept(Guidance),
-    /// It had been told that already, in these words.
+    /// It had been told that already, in these words, and nothing since.
     Known(Guidance),
 }
 
@@ -232,15 +234,6 @@ pub(super) fn add(conn: &Connection, actor: &Actor, new: &NewGuidance) -> Result
         .iter()
         .filter(|g| g.live && replaced.is_none_or(|r| r.id != g.id))
         .collect();
-    if let Some(held) = others.iter().find(|g| same_words(&g.words, words)) {
-        // what it replaces still goes: the two now say the same
-        if let Some(old) = replaced {
-            now_is(conn, actor, old, false)?;
-        }
-        return Ok(Told::Known((*held).clone()));
-    }
-    fits(&others, words)?;
-    let id = format!("gd_{}", uuid::Uuid::new_v4().simple());
     // which of two holds must never hang on their being said within one
     // second, as these stamps count
     let now = now_utc();
@@ -248,6 +241,24 @@ pub(super) fn add(conn: &Connection, actor: &Actor, new: &NewGuidance) -> Result
     while all.iter().any(|g| g.created_at == said) {
         said = a_second_past(&said)?;
     }
+    let (same, others): (Vec<&Guidance>, Vec<&Guidance>) = others
+        .into_iter()
+        .partition(|g| same_words(&g.words, words));
+    // what goes for these words: the ones they change, and the same ones
+    // said before
+    let mut goes: Vec<&Guidance> = replaced.into_iter().collect();
+    if let Some(held) = same.first() {
+        let since = |g: &&Guidance| held.created_at < g.created_at && g.created_at < said;
+        if !others.iter().any(since) {
+            for old in goes {
+                now_is(conn, actor, old, false)?;
+            }
+            return Ok(Told::Known((*held).clone()));
+        }
+        goes.extend(&same);
+    }
+    fits(&others, words)?;
+    let id = format!("gd_{}", uuid::Uuid::new_v4().simple());
     conn.execute(
         "INSERT INTO agent_guidance (id, agent_id, words, via, place, state, replaces,
              created_at, updated_at)
@@ -258,7 +269,7 @@ pub(super) fn add(conn: &Connection, actor: &Actor, new: &NewGuidance) -> Result
             words,
             new.via,
             new.place,
-            new.replaces,
+            goes.first().map(|old| &old.id),
             said,
             now
         ],
@@ -278,7 +289,7 @@ pub(super) fn add(conn: &Connection, actor: &Actor, new: &NewGuidance) -> Result
         &format!("agent_guidance_added:{id}"),
         &json!({"id": id, "agent": new.agent, "via": new.via}),
     )?;
-    if let Some(old) = replaced {
+    for old in goes {
         now_is(conn, actor, old, false)?;
     }
     match one(conn, &id)? {
@@ -486,6 +497,57 @@ mod tests {
         // and then the old one has no place to go back to
         let why = s.agent_guidance_restore(&owner(), &first.id).unwrap_err();
         assert!(why.to_string().contains("same words"), "{why}");
+    }
+
+    /// Said again, the same words hold over what was said in between, told
+    /// anew or as what another is changed to.
+    #[test]
+    fn test_the_same_words_again_are_the_newest() {
+        let s = Store::open_in_memory().unwrap();
+        let first = tell(&s, "ag_one", "Count in metres.");
+        let feet = tell(&s, "ag_one", "Count in feet.");
+        let again = said("ag_one", "count in METRES");
+        let again = s.agent_guidance_add(&owner(), &again).unwrap();
+        assert!(matches!(again, Told::Kept(_)), "{again:?}");
+        assert_eq!(again.row().replaces.as_deref(), Some(first.id.as_str()));
+        assert_eq!(goes_by(&s, "ag_one"), ["count in METRES", "Count in feet."]);
+        assert_eq!(s.agent_guidance_removed("ag_one").unwrap()[0].id, first.id);
+
+        // another one changed to say the same
+        let yards = tell(&s, "ag_one", "Count in yards.");
+        let mut change = said("ag_one", "Count in feet.");
+        change.replaces = Some(yards.id.clone());
+        let changed = s.agent_guidance_add(&owner(), &change).unwrap();
+        assert_eq!(changed.row().replaces.as_deref(), Some(yards.id.as_str()));
+        assert_eq!(goes_by(&s, "ag_one"), ["Count in feet.", "count in METRES"]);
+        let gone: Vec<String> = (s.agent_guidance_removed("ag_one").unwrap())
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        assert!(gone.contains(&yards.id) && gone.contains(&feet.id));
+
+        // nothing holds over it any more: it is known
+        (s.agent_guidance_remove(&owner(), &changed.row().id)).unwrap();
+        let known = said("ag_one", "Count in metres");
+        let known = s.agent_guidance_add(&owner(), &known).unwrap();
+        assert_eq!(known, Told::Known(again.row().clone()));
+
+        // what counts is when each was written, not when it got here
+        for (words, when, kept) in [
+            ("Count in metres.", "09:00", true),
+            ("Count in feet.", "10:03", true),
+            ("Count in metres.", "10:00", false),
+            ("Count in metres.", "10:05", true),
+        ] {
+            let mut new = said("ag_two", words);
+            new.at = Some(format!("2026-05-01T{when}:00Z"));
+            let told = s.agent_guidance_add(&owner(), &new).unwrap();
+            assert_eq!(matches!(told, Told::Kept(_)), kept, "{words} {when}");
+        }
+        assert_eq!(
+            goes_by(&s, "ag_two"),
+            ["Count in metres.", "Count in feet."]
+        );
     }
 
     #[test]

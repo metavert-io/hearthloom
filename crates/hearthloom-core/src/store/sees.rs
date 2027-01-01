@@ -695,6 +695,54 @@ pub fn kinds_seen(clearance: &Clearance, sees: &Sees) -> Vec<KindSeen> {
         .collect()
 }
 
+const NONE_IN_BOTH: &str = "what may show in its channel and what it may read have none of them \
+                            in common. Changing either of the two in Hearthloom helps.";
+
+/// EVERY KIND WHERE TWO LIMITS HOLD AT ONCE, an agent's and its channel's,
+/// with `sees` what both switched on: off where either leaves it nothing to
+/// show, and where nothing of it can be in both. Which part of a kind that
+/// is has no short name, so `only` isn't said.
+pub fn kinds_in_both(one: &Clearance, other: &Clearance, sees: &Sees) -> Vec<KindSeen> {
+    let all = (kinds_seen(one, sees).into_iter()).zip(kinds_seen(other, sees));
+    all.map(|(mine, theirs)| {
+        let k = if mine.level == "off" { mine } else { theirs };
+        let apart = k.level != "off" && !meet(one, other, k.id);
+        KindSeen {
+            level: if apart { "off" } else { k.level },
+            why: k.why.or(apart.then_some(NONE_IN_BOTH)),
+            only: None,
+            ..k
+        }
+    })
+    .collect()
+}
+
+/// Can one thing of this kind be within both? A memory has one life area and
+/// one source, and can belong to several projects.
+fn meet(one: &Clearance, other: &Clearance, kind: &str) -> bool {
+    // all it is limited to, None: no limit
+    let limits = |c: &Clearance| match c.memory {
+        MemoryLevel::All => None,
+        MemoryLevel::Compartments => Some(c.compartments.clone()),
+        // notes and tasks keep to these then
+        MemoryLevel::None => Some(areas_but_health()),
+    };
+    let (Some(one), Some(other)) = (limits(one), limits(other)) else {
+        return true;
+    };
+    let sort = |label: &str| label.split(':').next().unwrap_or_default().to_string();
+    let share = |what: &str| one.iter().any(|a| sort(a) == what && other.contains(a));
+    match kind {
+        "memories" => (one.iter()).any(|a| {
+            let fits = |b: &String| a == b || sort(a) != sort(b) || sort(a) == "project";
+            other.iter().any(fits)
+        }),
+        "notes" | "tasks" => share("area"),
+        "origin" => share("source"),
+        _ => true,
+    }
+}
+
 /// The names of what is off, as the label lists them: a kind on below its
 /// most names what is missing.
 fn missing(seen: &[KindSeen]) -> Vec<&'static str> {
@@ -1094,6 +1142,58 @@ mod tests {
         assert!(of("notes").why.is_some());
         assert_eq!(of("origin").level, "on", "its source is named");
         assert_eq!(of("usage").level, "on");
+    }
+
+    /// Under two limits a kind is on only where something of it can be within
+    /// both, whichever of the two comes first.
+    #[test]
+    fn test_two_limits_show_only_what_can_be_in_both() {
+        let to = |parts: &[&str]| cleared(json!({"memory": "compartments", "compartments": parts}));
+        let work = to(&["area:work"]);
+        for (one, other, on) in [
+            (&work, &work, vec!["memories", "notes", "tasks"]),
+            (&work, &to(&["area:family"]), vec![]),
+            (&work, &to(&["source:pressbook"]), vec!["memories"]),
+            (&to(&["source:git"]), &to(&["source:pressbook"]), vec![]),
+            (
+                &to(&["source:git", "area:family"]),
+                &to(&["source:git", "area:health"]),
+                vec!["memories", "origin"],
+            ),
+            (
+                &to(&["project:Pier"]),
+                &to(&["project:Quay"]),
+                vec!["memories"],
+            ),
+            (
+                &Clearance::all(),
+                &to(&["area:health"]),
+                vec!["memories", "health", "notes", "tasks"],
+            ),
+            (&Clearance::nothing(), &work, vec!["notes", "tasks"]),
+            (&Clearance::nothing(), &to(&["area:health"]), vec![]),
+        ] {
+            for (one, other) in [(one, other), (other, one)] {
+                let seen = kinds_in_both(one, other, &Sees::everything());
+                let shown = seen.iter().filter(|k| k.level != "off").map(|k| k.id);
+                let shown: Vec<&str> = shown.filter(|k| !["agents", "usage"].contains(k)).collect();
+                assert_eq!(shown, on, "{one:?} {other:?}");
+                assert_eq!(seen.len(), SEEN_KINDS.len());
+            }
+        }
+        let seen = kinds_in_both(&work, &to(&["area:family"]), &Sees::everything());
+        let of = |id: &str| seen.iter().find(|k| k.id == id).unwrap();
+        assert_eq!(
+            (of("notes").why, of("notes").set),
+            (Some(NONE_IN_BOTH), "on")
+        );
+        assert_eq!(of("memories").why, Some(NONE_IN_BOTH));
+        // switched off is no matter of the limits
+        let seen = kinds_in_both(&work, &to(&["area:family"]), &Sees::nothing());
+        assert!(seen
+            .iter()
+            .filter(|k| !k.by_clearance)
+            .all(|k| k.why.is_none()));
     }
 
     /// ITS OWN LAST-WRITER-WINS, like the stop's: newer wins, a tie goes to

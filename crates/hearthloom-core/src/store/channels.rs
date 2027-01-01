@@ -232,7 +232,7 @@ pub enum Tells<'a> {
     /// then), or to take one back.
     Keep(&'a str),
     Forget,
-    /// The last of these things done in this thread is undone.
+    /// The newest of these things in this thread is undone, an undoing too.
     Undo,
 }
 
@@ -909,24 +909,25 @@ impl Store {
                 }
                 _ => None,
             },
-            Tells::Undo => {
-                let mut undone = None;
-                for told in before {
-                    undone = match told {
-                        AskTold::Kept(id) if its(id, true)? => {
-                            guidance::take_back(&conn, actor, id)?
-                                .map(|g| (AskTold::Unkept(id.clone()), g))
-                        }
-                        AskTold::Forgot(id) if its(id, false)? => {
-                            guidance::put_back(&conn, actor, id)?
-                                .map(|g| (AskTold::Unforgot(id.clone()), g))
-                        }
-                        _ => continue,
-                    };
-                    break;
+            // THE NEWEST THING ALONE: one before it, which the owner isn't
+            // thinking of, is never undone in its place
+            Tells::Undo => match before.first() {
+                None => None,
+                Some(AskTold::Kept(id) | AskTold::Unforgot(id)) if its(id, true)? => {
+                    guidance::take_back(&conn, actor, id)?.map(|g| (AskTold::Unkept(id.clone()), g))
                 }
-                undone
-            }
+                Some(AskTold::Forgot(id) | AskTold::Unkept(id)) if its(id, false)? => {
+                    guidance::put_back(&conn, actor, id)?
+                        .map(|g| (AskTold::Unforgot(id.clone()), g))
+                }
+                Some(AskTold::Keep(_) | AskTold::Forget(_)) => {
+                    bail!("that was only asked, and nothing was done yet")
+                }
+                Some(AskTold::Known(_)) => {
+                    bail!("it had been told that before, so there is nothing to undo")
+                }
+                Some(_) => bail!("something else was done with it since"),
+            },
         };
         if let Some((told, _)) = &done {
             conn.execute(
@@ -937,6 +938,18 @@ impl Store {
         }
         conn.commit()?;
         Ok(done)
+    }
+
+    /// Does the channel stand as the caller saw it, and is the place still
+    /// whose it was? For what is done outside this store's own transactions,
+    /// asked right before it.
+    pub fn channel_ask_stands(
+        &self,
+        seen: &MessagingChannel,
+        row: &ChannelAsk,
+        runs: &dyn Fn(&str) -> bool,
+    ) -> Result<bool> {
+        stands(&self.lock(), seen, row, runs)
     }
 
     /// Keep what is known of it since: `sign`, `ask`, `state` and `told` as
@@ -1756,6 +1769,20 @@ mod tests {
             done
         }
 
+        /// Why this message of the owner's changes nothing.
+        fn refuses(&self, message: &str, thread: &str, tells: Tells) -> String {
+            let row = there("room", message, thread, Some("ag_scout"));
+            let store = self.store;
+            assert!(store.channel_ask_take(&self.seen, &row, &anyone).unwrap());
+            let why = store.channel_ask_tells(&owner(), &self.seen, &row, &anyone, tells);
+            let noted = store.channel_asks_in("chat", "room", thread).unwrap();
+            assert_eq!(
+                noted.iter().find(|r| r.message == message).unwrap().told,
+                None
+            );
+            why.unwrap_err().to_string()
+        }
+
         /// What was offered with this message.
         fn offers(&self, message: &str, thread: &str, offer: AskTold) {
             let mut row = there("room", message, thread, Some("ag_scout"));
@@ -1775,7 +1802,7 @@ mod tests {
     const THEN: &str = "2026-05-01T08:00:00Z";
 
     /// What is said in its own place is kept with where and when it was said,
-    /// and `undo` goes back one thing at a time, in this thread.
+    /// and `undo` takes back the newest thing in this thread, or puts it back.
     #[test]
     fn test_what_is_said_in_its_place_is_kept_and_undone() {
         let (store, _tmp) = test_store();
@@ -1797,27 +1824,53 @@ mod tests {
         );
         let (known, _) = s.says("3", "0", Tells::Words("be brief", THEN)).unwrap();
         assert_eq!(known, AskTold::Known(kept.id.clone()));
-        s.says("4", "0", Tells::Words("Count in metres.", THEN));
+        let (_, metres) = (s.says("4", "0", Tells::Words("Count in metres.", THEN))).unwrap();
         assert_eq!(s.goes_by(), ["Count in metres.", "Be brief."]);
         // another thread's are its own
         assert_eq!(s.says("6", "5", Tells::Undo), None);
-        let (_, undone) = s.says("7", "0", Tells::Undo).unwrap();
-        assert_eq!(undone.words, "Count in metres.");
-        let (told, undone) = s.says("8", "0", Tells::Undo).unwrap();
-        assert_eq!(told, AskTold::Unkept(undone.id.clone()));
-        assert_eq!(undone.words, "Be brief.");
-        assert_eq!(s.says("9", "0", Tells::Undo), None);
-        assert!(s.goes_by().is_empty());
+        let id = metres.id;
+        for (message, told, live) in [
+            ("7", AskTold::Unkept(id.clone()), false),
+            ("8", AskTold::Unforgot(id.clone()), true),
+            ("9", AskTold::Unkept(id), false),
+        ] {
+            let (did, undone) = s.says(message, "0", Tells::Undo).unwrap();
+            assert_eq!((did, undone.live), (told, live));
+            assert!(s.goes_by().contains(&"Be brief.".to_string()));
+        }
         // a limit is said, and nothing is kept or noted
-        let long = "x".repeat(601);
-        let row = there("room", "10", "0", Some("ag_scout"));
-        assert!(store.channel_ask_take(&s.seen, &row, &anyone).unwrap());
-        let words = Tells::Words(&long, THEN);
-        let why = (store.channel_ask_tells(&owner(), &s.seen, &row, &anyone, words)).unwrap_err();
-        assert!(why.to_string().contains("the most at once"), "{why}");
-        assert!(store.channel_asks_in("chat", "room", "0").unwrap()[0]
-            .told
-            .is_none());
+        let long = Tells::Words(&"x".repeat(601), THEN);
+        let why = s.refuses("10", "0", long);
+        assert!(why.contains("the most at once"), "{why}");
+    }
+
+    /// WHERE THE NEWEST THING CAN'T BE UNDONE, NOTHING IS: not the one before
+    /// it, which the owner isn't thinking of.
+    #[test]
+    fn test_undo_never_reaches_past_the_newest_thing() {
+        let (store, _tmp) = test_store();
+        let seen = scouts(&store);
+        let s = Said {
+            store: &store,
+            seen,
+        };
+        let signs = Tells::Words("Sign with A.H.", THEN);
+        let (_, kept) = s.says("1", "0", signs).unwrap();
+        let asked = "only asked";
+        s.offers("2", "0", AskTold::Keep("Be brief.".into()));
+        assert!(s.refuses("3", "0", Tells::Undo).contains(asked));
+        s.offers("4", "0", AskTold::Forget(kept.id.clone()));
+        assert!(s.refuses("5", "0", Tells::Undo).contains(asked));
+        s.says("6", "0", signs);
+        let why = s.refuses("7", "0", Tells::Undo);
+        assert!(why.contains("nothing to undo"), "{why}");
+        // beside the threads it is about the newest in any
+        assert!(s.refuses("8", "8", Tells::Undo).contains("nothing to undo"));
+        let (_, metres) = (s.says("9", "0", Tells::Words("Count in metres.", THEN))).unwrap();
+        store.agent_guidance_remove(&owner(), &metres.id).unwrap();
+        let why = s.refuses("10", "0", Tells::Undo);
+        assert!(why.contains("something else was done"), "{why}");
+        assert_eq!(s.goes_by(), ["Sign with A.H."]);
     }
 
     /// `keep` and `forget` say yes to what was offered last, and only that.
@@ -1844,7 +1897,7 @@ mod tests {
         let (told, _) = s.says("9", "0", Tells::Undo).unwrap();
         assert_eq!(told, AskTold::Unforgot(kept.id.clone()));
         assert_eq!(s.goes_by(), ["Be brief."]);
-        // before that, it was kept here
+        // and that undone, it is gone again
         let (told, _) = s.says("10", "0", Tells::Undo).unwrap();
         assert_eq!(told, AskTold::Unkept(kept.id));
 
@@ -1874,7 +1927,10 @@ mod tests {
         assert!(store.channel_ask_take(&seen, &row, &anyone).unwrap());
         let words = Tells::Words("Be brief.", THEN);
         let tell = |runs: &dyn Fn(&str) -> bool| {
-            (store.channel_ask_tells(&owner(), &seen, &row, runs, words)).unwrap()
+            let told = (store.channel_ask_tells(&owner(), &seen, &row, runs, words)).unwrap();
+            let stands = store.channel_ask_stands(&seen, &row, runs).unwrap();
+            assert_eq!(stands, told.is_some());
+            told
         };
         assert_eq!(tell(&|_| false), None);
         change(&store, "here", false, None, |c| {

@@ -105,6 +105,9 @@ const CHANGED: &str =
 const OTHERS_READ: &str = "Not answered: you aren't the only one who can read this.";
 const SHOWS_NOTHING: &str = "I may not show anything here. Choose what in Hearthloom, under \
                              Integrations.";
+/// …and what the page and the shell say of that.
+pub(super) const NO_ANSWERS: &str = "It may not show anything, so questions aren't answered. \
+                                     Choose what it may show, under Integrations.";
 
 /// A question's end may have arrived: it is looked for before it is sent.
 const SENDING: &str = "sending";

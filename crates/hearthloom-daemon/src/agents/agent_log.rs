@@ -395,12 +395,20 @@ pub fn app_reported(
     Ok(())
 }
 
+/// The words of that section's tag.
+const TAG: &[&str] = &["your", "report"];
+
 /// A task about to run is told how the owner wants its report written. Not
 /// stored, as the inbox references aren't, and never for a fetch or a
 /// procedure (nobody there writes a report). At the defaults nothing is
 /// added.
 pub fn with_comms(state: &AppState, agent: &AgentRow, mut task: AgentTaskRow) -> AgentTaskRow {
-    if super::envelope::is_fetch(&task) || task.preset.as_deref() == Some(PRESET_PROCEDURE) {
+    if task.preset.as_deref() == Some(PRESET_PROCEDURE) {
+        return task;
+    }
+    // what a brief quotes can't pass for this section, there or not
+    task.brief = crate::fence::defuse_tag(&task.brief, TAG);
+    if super::envelope::is_fetch(&task) {
         return task;
     }
     let comms = state.store.agent_comms(&agent.id).unwrap_or_default();
@@ -415,7 +423,7 @@ pub fn with_comms(state: &AppState, agent: &AgentRow, mut task: AgentTaskRow) ->
     if !comms.note.is_empty() {
         asks.push_str(&format!(
             "- The owner adds: {}\n",
-            crate::fence::outside(&comms.note, &["your", "report"])
+            crate::fence::outside(&comms.note, TAG)
         ));
         // written before an agent could be told things (memory.rs)
         if !task.told.is_null() {

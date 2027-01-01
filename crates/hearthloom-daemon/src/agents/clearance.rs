@@ -151,7 +151,7 @@ pub(crate) fn access_for_channel(state: &AppState, id: &str, clearance: &Clearan
             sees,
             clearance: clearance.clone(),
             areas,
-            answering: None,
+            ..Default::default()
         },
     }
 }
@@ -224,12 +224,14 @@ pub(crate) fn answers_as(state: &AppState, c: &MessagingChannel, agent: &str) ->
         None => KeyReads::Unlimited,
         Some(filter) => KeyReads::Within(filter),
     };
+    let (less, more) = less_first(channel.live.clearance.clone(), clearance);
     let others = KeyAccess {
         agent: channel.agent.clone(),
         reads,
         live: Live {
             sees: channel.live.sees.and(&sees),
-            clearance: narrower(&channel.live.clearance, &clearance),
+            clearance: less,
+            within: Some(more),
             areas,
             answering: None,
         },
@@ -257,33 +259,18 @@ fn saved_by(access: &KeyAccess) -> (&Sees, Option<&str>) {
     (&a.others.live.sees, shown.then_some(a.agent.as_str()))
 }
 
-/// Of two clearances, what both name. FOR WORDS ONLY (`Live::kinds`): what may
-/// be read is the two filters' to say, which can also meet in what neither
-/// names alike (an area, and a project in it).
-fn narrower(one: &Clearance, other: &Clearance) -> Clearance {
+/// Two limits that both hold, the one with less memory first (`Live.within`).
+fn less_first(one: Clearance, other: Clearance) -> (Clearance, Clearance) {
     let level = |c: &Clearance| match c.memory {
         MemoryLevel::None => 0,
         MemoryLevel::Compartments => 1,
         MemoryLevel::All => 2,
     };
-    let less = if level(one) <= level(other) {
-        one
+    if level(&one) <= level(&other) {
+        (one, other)
     } else {
-        other
-    };
-    let mut both = Clearance {
-        memory: less.memory,
-        compartments: less.compartments.clone(),
-        ..Default::default()
-    };
-    if level(one) == 1 && level(other) == 1 {
-        let shared = |c: &String| other.compartments.contains(c);
-        both.compartments.retain(shared);
-        if both.compartments.is_empty() {
-            both.compartments = other.compartments.clone();
-        }
+        (other, one)
     }
-    both
 }
 
 /// The scope such a read runs in: never the owner's, the vault shut, and
@@ -378,7 +365,7 @@ fn agent_access(
             sees,
             clearance,
             areas,
-            answering: None,
+            ..Default::default()
         },
     }
 }

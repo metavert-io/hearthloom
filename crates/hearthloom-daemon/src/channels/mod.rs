@@ -1416,12 +1416,17 @@ fn channel_view(
     seen.iter_mut()
         .filter(|_| !open)
         .for_each(|k| k.only = None);
+    // why no question there gets an answer, whoever it is for
+    let cant = match c.clearance.memory {
+        MemoryLevel::None => Some(ask::NO_ANSWERS.to_string()),
+        // this node has nothing to answer with
+        _ => (mine && state.llm.is_none()).then(|| crate::agents::ask_elsewhere(state).0),
+    };
     let answers = json!({
         "on": c.ask_since.is_some(), "since": c.ask_since,
         "kinds": crate::agents::looks::kinds_json(&seen),
         "kept_days": ask::KEEP_DAYS,
-        // this node has nothing to answer with
-        "cant": (mine && state.llm.is_none()).then(|| crate::agents::ask_elsewhere(state).0),
+        "cant": cant,
     });
     Ok(json!({
         "id": c.id, "status": status, "mine": mine, "answers": answers,

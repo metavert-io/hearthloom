@@ -6,7 +6,8 @@
 //!   owner said while a job waited counts for it, and what was taken back
 //!   doesn't. The job keeps how much there was (`AgentTaskRow.told`).
 //! - THE OWNER'S OWN WORDS, so they need no label and no check of the flow.
-//!   Nothing else may be put in this section.
+//!   Nothing else may be put in this section, and nothing a brief quotes can
+//!   pass for it.
 //! - IT GRANTS NOTHING, and says so: what an agent may read or do is decided
 //!   without it.
 //! - THE OWNER WITH THE VAULT OPEN, for all of it, as for a standing order:
@@ -100,7 +101,12 @@ pub(crate) fn as_itself(
 /// procedure has no model to tell. `task.told` says how much there was.
 pub fn with_memory(state: &AppState, agent: &AgentRow, mut task: AgentTaskRow) -> AgentTaskRow {
     task.told = Value::Null;
-    if super::envelope::is_fetch(&task) || task.preset.as_deref() == Some(PRESET_PROCEDURE) {
+    if task.preset.as_deref() == Some(PRESET_PROCEDURE) {
+        return task;
+    }
+    // whether there is such a section or not
+    task.brief = crate::fence::defuse_tag(&task.brief, TAG);
+    if super::envelope::is_fetch(&task) {
         return task;
     }
     let (role, rows) = kept_in_mind(state, agent);

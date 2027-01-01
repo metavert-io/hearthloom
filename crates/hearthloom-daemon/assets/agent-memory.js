@@ -145,7 +145,14 @@ export function wireMemory(body, { api, apiPost }) {
       const words = at(".memory-box").value;
       const replaces = draft.editing;
       if (!words.trim()) { say("Write what it should remember first."); at(".memory-box").focus(); return; }
-      const done = () => { if (replaces) { draft.changes.delete(replaces); draft.editing = null; } else draft.words = ""; };
+      const held = () => replaces ? draft.changes.get(replaces) : draft.words;
+      const sent = held();
+      const done = () => {
+        if (held() !== sent) return; // typed since, in this tab opened again: that stays
+        if (!replaces) { draft.words = ""; return; }
+        draft.changes.delete(replaces);
+        if (draft.editing === replaces) draft.editing = null;
+      };
       if (replaces && words.trim() === view.told.find((t) => t.id === replaces)?.words) { done(); draw(); say("Nothing changed."); return; }
       await send("/v1/agents/guidance", { id: agent, words, ...(replaces ? { replaces } : {}) }, (answer) => {
         done();

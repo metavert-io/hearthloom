@@ -1802,7 +1802,8 @@ pub fn propose_with(
 /// Hearthloom, whatever the agent's rules would let start: it was asked for
 /// through another company's service, and a model put it in words (`wanted`:
 /// `task`, `needs`). A rule that says never still refuses it. Its brief passes
-/// the flow check as Ask's does, or is the owner's own words.
+/// the flow check as Ask's does, or is the owner's own words. `stands`: may
+/// work still be asked for there, asked last, since all this takes a while?
 pub(crate) fn propose_from_channel(
     state: &AppState,
     agent_id: &str,
@@ -1810,6 +1811,7 @@ pub(crate) fn propose_from_channel(
     channel: &str,
     asked: &crate::http::AskedInChannel,
     wanted: &Value,
+    stands: &dyn Fn() -> Result<bool>,
 ) -> Result<Value> {
     let task = wanted["task"].as_str().unwrap_or("").trim();
     if task.is_empty() {
@@ -1833,6 +1835,9 @@ pub(crate) fn propose_from_channel(
     let tainted = asked.tainted.as_deref();
     let outside = tainted.map_or(&[][..], |_| &reads.taint_labels);
     let actor = Actor::new("system:ask");
+    if !stands()? {
+        return Err(anyhow!("something changed in Hearthloom meanwhile"));
+    }
     let job = state.store.create_agent_task_labelled(
         &actor,
         Some(ask_id),

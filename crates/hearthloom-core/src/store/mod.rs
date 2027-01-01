@@ -192,8 +192,8 @@ pub use retire::{
 };
 pub use search::SearchHit;
 pub use sees::{
-    and_list, areas_but_health, kinds_seen, seen_kind, sees_label, switched_kinds, KindSeen,
-    SeenKind, SeenLevel, Sees, TableKind, SEEN_KINDS, TABLE_KINDS,
+    and_list, areas_but_health, kinds_in_both, kinds_seen, seen_kind, sees_label, switched_kinds,
+    KindSeen, SeenKind, SeenLevel, Sees, TableKind, SEEN_KINDS, TABLE_KINDS,
 };
 pub use self_model::{Proposition, PROPOSITION_KINDS, SPHERES};
 pub use sharing::{EffectiveGrant, DEFAULT_FRIEND, SHAREABLE_KINDS, SHARE_CLASSES};

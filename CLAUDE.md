@@ -1060,7 +1060,10 @@ front of every run.
 - READ AS EACH RUN STARTS (`with_memory`, before `with_comms`), never stored
   with the job: what was said while a job waited counts, what was taken back
   doesn't. The job keeps HOW MUCH it had (`agent_tasks.told`), never the words.
-  None for a fetch run (it has the web) or a procedure (no model).
+  None for a fetch run (it has the web) or a procedure (no model). NOTHING A
+  BRIEF QUOTES MAY PASS FOR IT: the section's tag is defused in every brief a
+  model reads, whether there is such a section or not, and `with_comms` does the
+  same for its own.
 - THE OWNER WITH THE VAULT OPEN for all of it, reading too: on a node without a
   login a program on this computer passes for the owner, and an agent's shell
   could give itself lasting orders. ONE OTHER DOOR, adding and taking back only:
@@ -1068,15 +1071,17 @@ front of every run.
   provider says who wrote.
 - REMOVAL IS A STATE with a later stamp, never a DELETE; a changed one is a new
   row (`replaces`). Rows go only with the agent (`forget_all`).
-- THE NEWER HOLDS, by `created_at`, when it was said. Limits are counted in the
-  insert's transaction.
+- THE NEWER HOLDS, by `created_at`, when it was said. So the same words said
+  again, with something else said since, are a new row in place of the old one.
+  Limits are counted in the insert's transaction.
 - An older host gets it all once updated (role flag `GUIDANCE_ROLE`); until
   then it is kept and the page says so. Connected apps never run here, so they
   have none.
 - THE PAGE keeps what is typed in memory only, across repaints and failed
-  saves, and drops it with the lock. The server sends the words as they were
-  typed (Edit needs them so), and the page marks what can't be seen: its
-  `UNSEEN` is the set of core `unseen.rs`; change both.
+  saves, and drops it with the lock; a save's answer clears only what was sent.
+  The server sends the words as they were typed (Edit needs them so), and who
+  shows them marks what can't be seen: the shell with `unseen::reveal`, the page
+  with its `UNSEEN`, the set of core `unseen.rs`; change both.
 - `governance.comms.note` is the older box for the same wish: shown only while
   it has words. Don't give it new uses.
 
@@ -1213,12 +1218,14 @@ while a pairing code is live or answering is on.
   of the owner's there is for that agent, in a thread or not. Whose place it is
   stays with the row (`channel_asks.agent`) and is asked again in each
   transaction and before each step. `why_not_it` is THE ONE reason an agent isn't
-  who answers there: the page and the shell repeat it, never work it out.
+  who answers there, and `answers.cant` the one why no question in the channel is
+  answered: the page and the shell repeat them, never work them out.
   IT IS STILL THE RESTRICTED ASK, told who it is (`rlm::Persona`, built by
   `memory::as_itself`); the agent doesn't run for it and may live on another node.
   Without a persona the prompt stays byte for byte as it was. It reads what the
   channel AND the agent may (`clearance::answers_as`, from the synced governance
-  row). THE ONE EXCEPTION (`looks::Answering`): its OWN jobs and messages go by
+  row), and what it says it can see is worked out from both (`Live.within`, core
+  `kinds_in_both`). THE ONE EXCEPTION (`looks::Answering`): its OWN jobs and messages go by
   the channel's limit alone. ANOTHER agent's go by both, through
   `KeyAccess::for_work_of` and `sees_work_of`: never test the kind `agents` by
   itself in a look.
@@ -1226,12 +1233,17 @@ while a pairing code is live or answering is on.
   …", "keep", "forget" and "undo" need no model; else the model only says THAT a
   message tells it something. The whole message is kept at once; a part of it, or
   taking something back, is offered first. Nothing quoted, forwarded or previewed,
-  and no mention. `channel_ask_tells` does it and notes it on the row
-  (`channel_asks.told`) in one transaction, so it is done once and can be told
+  and no mention. After "remember:" the words are kept whatever they are, a
+  question too: Hearthloom tells the owner so. "undo" is about the newest of these
+  things in the thread ALONE, an undoing too: where that can't be undone it says
+  so, and never reaches past it. `channel_ask_tells` does it and notes it on the
+  row (`channel_asks.told`) in one transaction, so it is done once and can be told
   after a restart.
   WORK is a job of that agent's (`agents::propose_from_channel`): ALWAYS held for
-  the OK in Hearthloom, whatever its rules let start; `never` still refuses. Its
-  messages go into that question's thread (`outbox_root`, by `agent_tasks.ask_id`).
+  the OK in Hearthloom, whatever its rules let start; `never` still refuses.
+  Whether work may still be asked for there is asked right before it is made
+  (`channel_ask_stands`): what is behind it takes a while to read. Its messages
+  go into that question's thread (`outbox_root`, by `agent_tasks.ask_id`).
   What was kept, taken back or made is said by Hearthloom (`Own`), under the
   answer: the model's word for it counts for nothing.
 - `HEARTHLOOM_SLACK_API_URL` (tests) is taken only for `http://127.0.0.1:`.

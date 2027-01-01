@@ -32,9 +32,9 @@ use std::collections::BTreeMap;
 
 use anyhow::{anyhow, Result};
 use hearthloom_core::store::{
-    and_list, flow_check, kinds_seen, seen_kind, Actor, AgentLogRow, AgentRow, Channel, Clearance,
-    CompartmentFilter, ContentLabel, KindSeen, MemoryLevel, ReadScope, Sees, VirtualSourceDef,
-    AGENT_WORDS,
+    and_list, flow_check, kinds_in_both, kinds_seen, seen_kind, Actor, AgentLogRow, AgentRow,
+    Channel, Clearance, CompartmentFilter, ContentLabel, KindSeen, MemoryLevel, ReadScope, Sees,
+    VirtualSourceDef, AGENT_WORDS,
 };
 use serde_json::{json, Value};
 
@@ -51,6 +51,9 @@ use crate::AppState;
 pub struct Live {
     pub sees: Sees,
     pub clearance: Clearance,
+    /// A second limit that holds too, for one that answers under two: `clearance`
+    /// is then the one with less memory.
+    pub within: Option<Clearance>,
     /// The life areas its notes, tasks and goals keep to (None = every one
     /// but the vault).
     pub areas: Option<CompartmentFilter>,
@@ -276,7 +279,10 @@ impl From<anyhow::Error> for Refused {
 impl Live {
     /// Every kind as this reader has it.
     pub fn kinds(&self) -> Vec<KindSeen> {
-        kinds_seen(&self.clearance, &self.sees)
+        match &self.within {
+            Some(within) => kinds_in_both(&self.clearance, within, &self.sees),
+            None => kinds_seen(&self.clearance, &self.sees),
+        }
     }
 
     /// Is this kind on for it (memories and health by its clearance)?
