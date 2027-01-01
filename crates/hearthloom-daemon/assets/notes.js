@@ -268,7 +268,7 @@ export function taskDraft(id) {
   const url = `/v1/tasks/${encodeURIComponent(id)}`;
   // `state`: "" | saving | saved | failed | vault | missing | changed (by somebody else, `other` is theirs)
   const d = { note: null, rest: null, typed: null, sending: null, state: "", why: "", other: null, shut: false,
-    tell() {}, say() {}, noted() {}, shown: () => false };
+    tell() {}, say() {}, noted() {}, draw() {}, shown: () => false };
   let timer = 0, busy = null, leaving = false, told = false, sent = null;
   const set = (state, why = "") => {
     Object.assign(d, { state, why });
@@ -364,15 +364,21 @@ watchVault(document.documentElement, ({ locked }) => {
   }
 });
 
-const drawn = (note) => `<div class="md task-note-words">${note.writer === "owner" ? report(note.text, ownWords) : report(note.text)}</div>`;
+// `whole`: another's words as they were written, every one of them (a report leaves out what it has no
+// place for, such as a link's title)
+const drawn = (note, whole = false) => `<div class="md task-note-words${whole && note.writer !== "owner" ? " as-written" : ""}">${
+  note.writer === "owner" ? report(note.text, ownWords) : whole ? linked(note.text) : report(note.text)}</div>`;
 const WRITER = { agent: "Written by an agent, not by you", imported: "It came from elsewhere, not from you" };
 
 /// The note of one task, in `host`: read, then written right there. `none`: the list says it has none, so
-/// nothing is asked. `noted` hears what the note is after a save. Returns {close, again}.
-export function taskNote(host, id, { none = false, say = () => {}, noted = () => {} } = {}) {
+/// nothing is asked. `noted` hears what the note is after a save. `giving`: inside the dialog that gives the
+/// task, which has read it; the same note may be open in the list under it, and goes on there after.
+/// Returns {close, again}.
+export function taskNote(host, id, { none = false, giving = false, say = () => {}, noted = () => {} } = {}) {
   const d = taskDraft(id);
+  const under = giving && { tell: d.tell, say: d.say, noted: d.noted, draw: d.draw, shown: d.shown };
   const box = () => host.querySelector(".task-note-text");
-  const rest = () => d.rest ? `<div class="md task-note-words">${report(d.rest)}</div>` : "";
+  const rest = () => d.rest && !giving ? `<div class="md task-note-words">${report(d.rest)}</div>` : "";
   const view = () => {
     const n = d.note, here = n?.state === "here";
     host.classList.remove("editing");
@@ -381,7 +387,7 @@ export function taskNote(host, id, { none = false, say = () => {}, noted = () =>
         : `${d.state === "saved" ? "Saved. One of your privacy rules put it in your vault." : "Its note is in your vault."} Unlock the vault to read it.`}</p>`
       : `<div class="task-note-head">${here ? "<b>Note</b>" : ""}
           <button type="button" class="btn btn-quiet task-note-edit">${here ? "Edit note" : "Add a note"}</button>
-          ${WRITER[n?.writer] ? `<span class="meta">${WRITER[n.writer]}</span>` : ""}</div>${here ? drawn(n) : ""}`);
+          ${WRITER[n?.writer] ? `<span class="meta">${WRITER[n.writer]}</span>` : ""}</div>${here ? drawn(n, giving) : ""}`);
     const button = host.querySelector(".task-note-edit");
     if (button) button.onclick = () => edit(true);
   };
@@ -400,7 +406,7 @@ export function taskNote(host, id, { none = false, say = () => {}, noted = () =>
     other.hidden = d.state !== "changed";
     if (other.hidden) { other.innerHTML = ""; return; }
     if (other.innerHTML) return;
-    other.innerHTML = `${d.other ? `<p class="meta">What it says now:</p>${drawn(d.other)}` : ""}
+    other.innerHTML = `${d.other ? `<p class="meta">What it says now:</p>${drawn(d.other, giving)}` : ""}
       <div class="task-note-foot"><button type="button" class="btn task-note-mine">Keep mine</button>
         <button type="button" class="btn btn-quiet task-note-theirs">${d.other ? "Use the other one" : "Leave it out"}</button></div>`;
     other.querySelector(".task-note-mine").onclick = () => { d.type(box().value); d.keepMine(); box().focus({ preventScroll: true }); };
@@ -447,16 +453,25 @@ export function taskNote(host, id, { none = false, say = () => {}, noted = () =>
     }
     if (d.typed !== null) { edit(false); return; }
     d.state = "";
+    if (giving) { view(); return; }
     if (none) { Object.assign(d, { note: null, rest: null }); view(); return; }
     host.innerHTML = `<p class="meta">Loading its note…</p>`;
     try { await d.look(); } catch { loadError(host, "its note", open); return; }
     if (!box()) view();
   };
-  Object.assign(d, { tell, say, noted, shown: () => host.isConnected && !!box() });
+  const draw = () => {
+    if (!host.isConnected) return;
+    if (!box()) view();
+    else if (d.typed === null) box().value = textOf(d.note);
+  };
+  Object.assign(d, { tell, say, noted, draw, shown: () => host.isConnected && !!box() });
   open();
   return {
     /// The task is being closed: what is in the box is saved.
-    close() { if (box()) { d.type(box().value); d.save(true); } },
+    close() {
+      if (box()) { d.type(box().value); d.save(true); }
+      if (under) { Object.assign(d, under); d.draw(); d.tell(); }
+    },
     /// The list was drawn again: look whether the note is still what shows.
     async again() {
       const was = JSON.stringify([d.note, d.rest]);

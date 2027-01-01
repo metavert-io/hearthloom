@@ -2430,6 +2430,40 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
   .give-card button { min-height: 44px; }
 }
 
+/* the note a task is given with, and a task suggested for an agent (handoff.js, supervision.js jobCard) */
+.give-with { display: flex; align-items: center; gap: var(--s2); min-height: 36px; margin-top: var(--s2); font-size: 15px; color: var(--ink); cursor: pointer; }
+.give-with[hidden], .give-away[hidden], .job-full[hidden], .job-error[hidden] { display: none; }
+.give-with input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
+.give-its-note:not(:empty) { margin-bottom: var(--s4); }
+.give-its-note > .task-note-head { margin: var(--s3) 0 var(--s1); font-size: 14px; }
+.give-note { max-height: min(38vh, 340px); overflow-y: auto; padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: 8px; color: var(--ink); font-size: 15px; }
+.give-note:focus-visible { outline: 2px solid var(--accent); }
+.give-note .task-note { margin: 0; }
+.give-note p { font-size: inherit; color: inherit; margin: var(--s2) 0; }
+.give-card .meta { font-size: 14px; }
+.give-card .task-note-words a { color: var(--accent); }
+.as-written { white-space: pre-wrap; overflow-wrap: anywhere; }
+.give-card [aria-disabled="true"], .job-card[aria-busy="true"] .btn { opacity: 0.6; }
+.give-card .confirm-actions { flex-wrap: wrap; }
+.give-card .give-mine { margin-right: auto; }
+.summary-list .job-card { padding: var(--s3) 0; scroll-margin-top: 80px; }
+.job-card:focus { outline: none; }
+.job-card:focus-visible { outline: 2px solid var(--accent-soft); outline-offset: 4px; border-radius: 4px; }
+.job-card p { margin: 0; }
+.job-line { font-size: 17px; line-height: 1.45; }
+.job-line b { margin-right: var(--s2); }
+.job-card a.web-link { display: inline; min-width: 0; min-height: 0; color: var(--accent); text-decoration: underline; }
+.job-full { margin: var(--s3) 0; padding-left: var(--s3); border-left: 2px solid var(--line); }
+.job-full:focus { outline: none; }
+.job-full > p + p, .job-full > div + p { margin-top: var(--s3); }
+.job-error { color: var(--bad); }
+.job-card .job-error { margin-top: var(--s2); }
+.job-acts { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2); margin-top: var(--s2); }
+.summary-list .job-acts .btn { justify-content: center; padding: 4px 14px; font-size: 15px; }
+.summary-list .job-acts .linkish { padding: 0; font-size: 15px; text-decoration: underline; }
+.job-said { margin: 0 0 var(--s2); }
+.job-said:empty { display: none; }
+
 /* whose turn: the switch over the to-do list */
 .work-tabs { display: flex; flex-wrap: wrap; gap: 4px; margin: var(--s2) 0; }
 .work-tabs button { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 12px; font: 400 14px var(--font-body); color: var(--ink-mute); background: none; border: 1px solid transparent; border-radius: 999px; cursor: pointer; }

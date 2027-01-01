@@ -8,7 +8,7 @@ const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..
 const { esc, linked, marked, report } = await import(pathToFileURL(path.join(assets, "words.js")).href);
 const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
-const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark, noteMark};`)();
+const summaries = new Function("esc", "linked", "marked", `${source("supervision.js")}\nreturn {decisions, jobCard, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark, noteMark};`)(esc, linked, marked);
 const sees = new Function(`${source("sees.js")}\nreturn {anySees, changedSees, endsItsKey, seesSection, seesSwitches, setSees, wireSees};`)();
 // the vault's lock as the page sees it: `turn` is a change of it
 const vault = { epoch: 0, watchers: [], vaultEpoch: () => vault.epoch, watchVault: (_, change) => vault.watchers.push(change),
@@ -26,7 +26,7 @@ const context = { ...summaries, ...configuration, ...access, focusHeading() {}, 
   commsSection: told.commsSection, logSection: told.logSection, newestLine: told.newestLine, wireComms() {}, wireLog() {},
   placeSection: told.placeSection, wirePlaces() {},
   memorySection: memory.memorySection, toldLine: memory.toldLine, wireMemory() {}, connectionsSection: () => "", wireConnections() {},
-  location: { hash: "#/agents" }, CSS: { escape: (s) => s } };
+  drawJobs: (_, draw) => draw(), location: { hash: "#/agents" }, CSS: { escape: (s) => s } };
 // Give the renderer its DOM host without adding a production test export.
 const render = new Function(...Object.keys(context), "argumentsTarget", `${source("agents.js")}
   return {approvalRows, rosterCard, agentCard, paint, mount,
@@ -96,6 +96,30 @@ assert.equal((decisions.match(/<li>/g) || []).length, 3);
 assert.match(decisions, /zone-count">111</);
 assert.doesNotMatch(decisions, /data-yes/);
 assert.match(decisions, /&lt;unsafe&gt;/);
+// a task somebody suggests for an agent: who, what in quotes, who says so, that nothing runs, and the answers
+const job = {kind: "job", id: "ao_1", agent: "Marketing lead", agent_id: "ag_0", cannot: null, from: "Chat <app>",
+  what: "Write <b>three</b> posts\u202e, see https://example.com/a", has_note: true, link: "#/agents/decisions"};
+const jobCard = summaries.jobCard(job);
+assert.match(jobCard, /<b>Marketing lead<\/b> <q>Write &lt;b&gt;three&lt;\/b&gt; posts<mark class="unseen">⟦U\+202E⟧<\/mark>, see <a class="web-link" href="https:\/\/example\.com\/a"/);
+assert.match(jobCard, /Suggested by Chat &lt;app&gt;\. Nothing has started\.<\/p>/);
+assert.deepEqual([...jobCard.matchAll(/data-act="(\w+)"/g)].map((m) => m[1]), ["start", "change", "dismiss", "read"]);
+assert.match(jobCard, />Start…</, "its instructions are read first");
+assert.match(summaries.jobCard({...job, has_note: false}), />Start</);
+assert.doesNotMatch(summaries.jobCard({...job, has_note: false}), /data-act="read"/);
+for (const [odd, says] of [[{agent: "Gard<en>er", agent_id: null}, /No agent yet<[\s\S]*You have no agent called “Gard&lt;en&gt;er”/],
+  [{agent: "", agent_id: null}, /It names no agent/], [{cannot: "Stopped. Start it again."}, /<b>Marketing lead<[\s\S]*Stopped\. Start it again\./]]) {
+  const html = summaries.jobCard({...job, ...odd});
+  assert.match(html, says);
+  assert.match(html, /data-act="change"[\s\S]*>Choose an agent</);
+  assert.doesNotMatch(html, /data-act="start"/);
+}
+const withJobs = {...digest, counts: {needs_you: 114, moved: 300}, needs_you: [job, {...job, id: "ao_2"}, ...digest.needs_you]};
+assert.match(summaries.decisions(withJobs, checks), /zone-count">115<[\s\S]*data-job="ao_1"[\s\S]*data-job="ao_2"[\s\S]*decision-row/);
+assert.equal((summaries.decisions(withJobs, checks).match(/<li[ >]/g) || []).length, 3);
+assert.equal(summaries.decisionLine(job), `Chat <app> suggests work for Marketing lead: ${job.what}`);
+render.state({...data, jobs: [job]}, "decisions");
+render.paint();
+assert.match(body.innerHTML, /<h3>Suggested tasks<\/h3>[\s\S]*data-job="ao_1"[\s\S]*Action approvals/);
 const updates = summaries.changed(digest);
 assert.equal((updates.match(/<li>/g) || []).length, 3);
 const closed = summaries.changed({...digest, since: "2026-01-01", moved: [{task: "at_1", request: "same work"}], counts: {moved: 1}},
@@ -126,11 +150,11 @@ const elements = new Map();
 const element = (key) => {
   if (!elements.has(key)) elements.set(key, {innerHTML: "", value: "", hidden: false, isConnected: true,
     querySelector: (q) => element(`${key} ${q}`), querySelectorAll: () => [],
-    addEventListener() {}, setAttribute() {}, focus() {}, classList: {add() {}} });
+    contains: () => false, addEventListener() {}, setAttribute() {}, focus() {}, classList: {add() {}} });
   return elements.get(key);
 };
 const home = {innerHTML: "", classList: {add() {}}, querySelector: (q) => element(q)};
-const handoff = new Function("containDialog", "agentMark", `${source("handoff.js")}\nreturn {EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, proposalBody, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark);
+const handoff = new Function("containDialog", "agentMark", "esc", "linked", "marked", "vaultEpoch", "document", `${source("handoff.js")}\nreturn {drawJobs, startedSays, EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, proposalBody, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark, esc, linked, marked, vault.vaultEpoch, {activeElement: null});
 // the notes page's own code, with a server, a clock and a page that are only played
 const server = {answer: null, asked: []}, clock = [], pageEvents = {};
 const tick = async () => { for (const t of clock.splice(0)) t.fire(); await new Promise((r) => setTimeout(r)); };
@@ -179,8 +203,11 @@ for (const all of ["title:", "Seats", "Prefers window seats", "extra:", "&lt;pay
 assert.match(proposal({title: "Pay <Ada>", text: "Prefers window seats"}), /Pay &lt;Ada&gt;[\s\S]*\[md Prefers window seats\]/);
 assert.doesNotMatch(proposal({title: "Prefers", text: "Prefers window seats"}), /<b>/, "a title its words already say");
 assert.match(proposal({text: 7, more: "x"}), /text:[\s\S]*7[\s\S]*more:/, "a text that isn't words is saved whole");
-assert.match(proposal({request: "Sort seeds", done_when: "dated", agent: "Gardener"}, {kind: "assignment"}),
-  /\[md Sort seeds\][\s\S]*Done when: dated[\s\S]*It suggests Gardener/);
+// what came of giving a suggested task, as the server says it
+for (const [made, says] of [[{status: "queued"}, /^Hand has it\.$/], [{status: "proposed"}, /OK before it starts/], [{status: "refused"}, /nothing started\. The task is on your list/],
+  [{waiting: true}, /next time it looks/], [{choosing: true}, /AI is choosing/], [{status: "queued", note_left: "Its note wasn't sent."}, /^Hand has it\. Its note wasn't sent\.$/]]) {
+  assert.match(handoff.startedSays("Hand", made), says);
+}
 const parts = handoff.groups([{id: "a"}, {id: "b"}], {tasks: {b: {side: "agent"}}, other: [{}], own: []});
 assert.deepEqual([parts.mine.length, parts.agents.length], [1, 1]);
 assert.match(handoff.workTabs(parts, "mine"), /data-tab="mine" aria-pressed="true"[\s\S]*With agents <span class="zone-count">2</);
@@ -220,6 +247,10 @@ for (const id of ["tasks", "projects", "notes", "decisions", "updates"]) {
 const homeHTML = snapshotHome();
 assert.ok(count(homeHTML) <= 46, count(homeHTML)); // five tick a task off, five give one to an agent, three part the list
 console.log(`Desk with every summary filled: ${count(homeHTML)} controls.`);
+// three suggested tasks at once: four controls each, and the link in its line
+const filled = {...fixtures, "/v1/agents/digest": {...digest, needs_you: [1, 2, 3].map((i) => ({...job, id: `ao_${i}`}))}};
+await desk.mount(home, {api: async (url) => filled[url]});
+assert.ok(count(snapshotHome()) <= 57, count(snapshotHome()));
 const demoFixtures = {...fixtures, "/v1/agents/digest": {counts: {needs_you: 0, moved: 0}, needs_you: [], moved: []},
   "/v1/agents/checks": {tasks: []}};
 await desk.mount(home, {api: async (url) => demoFixtures[url]});

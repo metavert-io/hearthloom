@@ -12,7 +12,7 @@ import { watchVault } from "/assets/configuration.js";
 import { esc, linked } from "/assets/words.js";
 import { handOver, openLinks } from "/assets/ember-shell.js";
 import {
-  EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, stepsOf, wireHandoffs, workTabs,
+  drawJobs, EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, stepsOf, wireHandoffs, workTabs,
 } from "/assets/handoff.js";
 
 let api, apiPost, confirmDanger, mdRender;
@@ -1542,6 +1542,7 @@ async function paintSupervisor(host) {
   };
   const needs = (i) => {
     if (i.kind === "approval") return `<b>${esc(i.agent)}</b> asks to ${link(i, esc(i.what))}: ${esc(i.summary)}`;
+    if (i.kind === "job") return `<b>${esc(i.from)}</b> suggests ${link(i, `work for ${esc(i.agent || "an agent")}`)}: “${esc(i.what)}”`;
     if (i.kind === "proposal") {
       return `<b>${esc(i.writer)}</b> proposes a post${i.target ? ` to ${esc(i.target)}` : ""} on ${link(i, esc(i.board))}`;
     }
@@ -2010,19 +2011,25 @@ async function mountHome(container) {
         + (d.notes?.length ? "" : `<p class="meta">No notes yet.</p>`);
     } catch { loadError(host, "notes", notes); }
   };
+  let looks = 0; // one look may answer after a later one
   const digest = async () => {
-    const updatesHost = get("home-updates"), decisionsHost = get("home-decisions");
+    const updatesHost = get("home-updates"), decisionsHost = get("home-decisions"), look = ++looks;
     try {
       const d = await api("/v1/agents/digest");
-      if (!updatesHost.isConnected) return;
+      if (!updatesHost.isConnected || look !== looks) return;
       latest = d;
       drawUpdates();
       try {
         const c = await api("/v1/agents/checks");
-        if (decisionsHost.isConnected) decisionsHost.innerHTML = decisions(d, c.tasks) + stuckLine(d);
-      } catch { if (decisionsHost.isConnected) loadError(decisionsHost, "decisions", digest); }
+        if (!decisionsHost.isConnected || look !== looks) return;
+        drawJobs(decisionsHost, () => { decisionsHost.innerHTML = decisions(d, c.tasks) + stuckLine(d); }, { api, apiPost,
+          answered: async ({ given, mine }) => {
+            if (given || mine) workTab = given ? "agents" : "mine";
+            await Promise.all([digest(), tasks()]);
+          } });
+      } catch { if (decisionsHost.isConnected && look === looks) loadError(decisionsHost, "decisions", digest); }
     } catch {
-      if (!updatesHost.isConnected) return;
+      if (!updatesHost.isConnected || look !== looks) return;
       loadError(updatesHost, "updates", digest);
       loadError(decisionsHost, "decisions", digest);
     }
@@ -2077,6 +2084,12 @@ async function mountHome(container) {
   };
   await Promise.all([tasks(), projects(), notes(), digest()]);
   if (!capture.isConnected) return;
+  // back from another window or device: what waits may have been answered there
+  const back = () => {
+    if (!capture.isConnected) globalThis.document.removeEventListener("visibilitychange", back);
+    else if (globalThis.document.visibilityState === "visible" && !container.querySelector('[data-job][aria-busy="true"]')) digest();
+  };
+  globalThis.document?.addEventListener("visibilitychange", back);
   const prefillRaw = sessionStorage.getItem("hl-desk-prefill");
   if (prefillRaw) {
     try {

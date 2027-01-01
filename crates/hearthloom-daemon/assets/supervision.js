@@ -1,5 +1,4 @@
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
-  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+import { esc, linked, marked } from "/assets/words.js";
 
 export const preview = (s, max = 120) => {
   const text = String(s || "").replace(/\s+/g, " ").trim();
@@ -27,6 +26,7 @@ export function decisionItems(digest, checks) {
 export function decisionLine(i) {
   if (i.kind === "approval") return `${i.agent}: ${i.what} — ${i.summary}`;
   if (i.kind === "check") return `${i.agent}: ${i.summary}`;
+  if (i.kind === "job") return `${i.from} suggests work for ${i.agent || "an agent"}: ${i.what}`;
   if (i.kind === "held_entry") return `${i.writer}: allow an entry on ${i.board}`;
   if (i.kind === "proposal") return `${i.writer}: answer a proposed post on ${i.board}`;
   return `${i.from} → ${i.to}: allow a message`;
@@ -62,6 +62,24 @@ function decisionParts(i) {
   return [i.from, "message", `Allow a message to ${i.to}`];
 }
 
+/// A TASK SOMEBODY SUGGESTS FOR AN AGENT (the digest's `job`): who would do what, who says so, and the
+/// owner's answers. Its words are another's, so they stand in quotes and never beside ours without them;
+/// `drawJobs` (handoff.js) makes it work.
+export function jobCard(j) {
+  const ready = j.agent_id && !j.cannot;
+  const why = ready ? "" : j.cannot || (j.agent ? `You have no agent called “${preview(j.agent, 80)}”.` : "It names no agent.");
+  const act = (name, label, quiet = true) => `<button type="button" class="btn${quiet ? " btn-quiet" : ""}" data-act="${name}"
+    aria-label="${esc(`${label}: ${preview(j.what, 80)}`)}">${label}</button>`;
+  return `<li class="job-card" data-job="${esc(j.id)}" tabindex="-1">
+    <p class="job-line"><b>${j.agent_id ? marked(preview(j.agent, 60)) : "No agent yet"}</b> <q>${linked(j.what)}</q></p>
+    <p class="meta">Suggested by ${marked(preview(j.from, 60))}. Nothing has started.${why ? ` ${marked(why)}` : ""}</p>
+    <div class="job-full" role="region" aria-label="Full instructions" tabindex="-1" hidden></div>
+    <p class="job-error" role="alert" hidden></p>
+    <div class="job-acts">${ready ? act("start", j.has_note ? "Start…" : "Start", false) : act("change", "Choose an agent", false)}
+      ${ready ? act("change", "Change") : ""}${act("dismiss", "Dismiss")}
+      ${j.has_note ? `<button type="button" class="linkish" data-act="read" aria-expanded="false">Full instructions</button>` : ""}</div></li>`;
+}
+
 export function decisions(digest, checks, limit = 3) {
   const items = decisionItems(digest, checks);
   const total = Number(digest.counts?.needs_you || 0) + ownerChecks(checks).length;
@@ -69,6 +87,7 @@ export function decisions(digest, checks, limit = 3) {
   if (!total) return `<p class="zone-clear">Nothing is waiting for you.</p>`;
   return `${zoneHead("decide", "Needs your decision", { count: total, href: "#/agents/decisions", link: "All decisions" })}
     <ul class="summary-list">${shown.map((i) => {
+      if (i.kind === "job") return jobCard(i);
       const [who, what, text] = decisionParts(i);
       return `<li><a class="decision-row" href="${esc(i.kind === "held_entry" || i.kind === "proposal"
         ? i.link : "#/agents/decisions")}"><b>${esc(preview(who, 40))}</b><span class="decision-text">${esc(preview(text, 120))}</span>
