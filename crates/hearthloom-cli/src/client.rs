@@ -10,6 +10,15 @@ use hearthloom_core::config::Config;
 use hearthloom_core::Home;
 use serde_json::Value;
 
+/// What is at the daemon's address.
+#[derive(Debug, PartialEq)]
+enum Found {
+    Up,
+    /// Something is, but it doesn't answer yet.
+    Slow,
+    Nothing,
+}
+
 pub struct Client {
     base_url: String,
     /// true = user pointed --url at another node; never auto-spawn
@@ -86,13 +95,46 @@ impl Client {
     }
 
     pub async fn daemon_running(&self) -> bool {
-        self.http
+        self.look().await == Found::Up
+    }
+
+    async fn look(&self) -> Found {
+        let asked = self
+            .http
             .get(format!("{}/health", self.base_url))
             .timeout(Duration::from_millis(1500))
             .send()
-            .await
-            .map(|r| r.status().is_success())
-            .unwrap_or(false)
+            .await;
+        match asked {
+            // refusing this key or busy, it is there: the command itself
+            // gets its answer, and says it
+            Ok(_) => Found::Up,
+            Err(e) if e.is_timeout() => Found::Slow,
+            Err(_) => Found::Nothing,
+        }
+    }
+
+    /// What a slow daemon comes to, in up to half a minute: Nothing once it
+    /// has been gone for two seconds (one that a service manager starts again
+    /// is back by then).
+    async fn wait_for_it(&self) -> Found {
+        let mut gone = 0;
+        let started = std::time::Instant::now();
+        // one that has just gone is seen out, however late it went
+        while gone > 0 || started.elapsed() < Duration::from_secs(30) {
+            match self.look().await {
+                Found::Up => return Found::Up,
+                Found::Slow => gone = 0,
+                Found::Nothing => {
+                    gone += 1;
+                    if gone == 10 {
+                        return Found::Nothing;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+        Found::Slow
     }
 
     /// Make sure a daemon is up, spawning one detached if necessary.
@@ -100,8 +142,23 @@ impl Client {
         if self.remote {
             return Ok(()); // someone else's machine — never spawn here
         }
-        if self.daemon_running().await {
-            return Ok(());
+        match self.look().await {
+            Found::Up => return Ok(()),
+            // busy, or still starting: another beside it would only find
+            // the port taken
+            Found::Slow => match self.wait_for_it().await {
+                Found::Up => return Ok(()),
+                Found::Slow => {
+                    return Err(anyhow!(
+                        "the daemon at {} is running but doesn't answer; try again in a moment, \
+                         or see {}",
+                        self.base_url,
+                        self.home.daemon_log_path().display()
+                    ))
+                }
+                Found::Nothing => {}
+            },
+            Found::Nothing => {}
         }
         let exe = std::env::current_exe().context("locating hearthloom binary")?;
         let log = std::fs::OpenOptions::new()
@@ -218,5 +275,39 @@ impl Client {
             return Err(anyhow!("{status}: {message}"));
         }
         Ok(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon too busy to answer is never taken for none: another would
+    /// be started beside it.
+    #[tokio::test]
+    async fn test_a_slow_daemon_is_not_a_missing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", silent.local_addr().unwrap());
+        let client = Client::with_url(Home::at(tmp.path()), Some(at)).unwrap();
+        assert_eq!(client.look().await, Found::Slow);
+        // gone while it was waited for: one may be started
+        drop(silent);
+        assert_eq!(client.look().await, Found::Nothing);
+        assert_eq!(client.wait_for_it().await, Found::Nothing);
+
+        // one that refuses this key is there all the same
+        let refuses = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", refuses.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut s, _) = refuses.accept().await.unwrap();
+            let _ = s.read(&mut [0; 2048]).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\n\r\n")
+                .await;
+        });
+        let client = Client::with_url(Home::at(tmp.path()), Some(at)).unwrap();
+        assert_eq!(client.look().await, Found::Up);
     }
 }

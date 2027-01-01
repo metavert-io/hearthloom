@@ -569,6 +569,131 @@ async fn test_a_write_tool_is_held_to_the_envelopes_paths() {
     }
 }
 
+/// A write tool's file is approved as it was: its card says where one
+/// outside really is, and one a link leads anywhere else by the time of the
+/// yes is refused, inside the folder or out of it.
+#[tokio::test]
+async fn test_a_write_lands_where_its_card_said() {
+    use std::os::unix::fs::symlink;
+    let (state, tmp) = state();
+    state
+        .store
+        .set_policy(
+            &owner(),
+            "global",
+            &json!({"modes": {"files": "ask", "other": "ask"}}),
+        )
+        .unwrap();
+    let work = tmp.path().join("work");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let away = elsewhere.path().canonicalize().unwrap();
+    for dir in [
+        work.join("one"),
+        work.join("two"),
+        away.join("first"),
+        away.join("second"),
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let hand = new_agent(&state, "Hand", "claude_code", json!({"workdir": work}));
+    let task = running_task(&state, &hand);
+    let link = work.join("link");
+    for (was, is) in [
+        (away.join("first"), away.join("first")),
+        (away.join("first"), away.join("second")),
+        (work.join("one"), work.join("one")),
+        (work.join("one"), work.join("two")),
+        (work.join("one"), away.join("first")),
+    ] {
+        let _ = std::fs::remove_file(&link);
+        symlink(&was, &link).unwrap();
+        let (st, id) = (state.clone(), task.id.clone());
+        let wait = tokio::spawn(async move {
+            tool_permission(
+                &st,
+                &id,
+                "Write",
+                &json!({"file_path": "link/x", "content": "a"}),
+            )
+            .await
+        });
+        let asked = pending(&state, 1).await;
+        let card = &asked[0];
+        if was.starts_with(&away) {
+            let shown = card["detail"]["envelope"].as_str().unwrap();
+            let lands = was.join("x").display().to_string();
+            assert!(shown.contains(&lands), "the card hides it: {shown}");
+        }
+        std::fs::remove_file(&link).unwrap();
+        symlink(&is, &link).unwrap();
+        decide_approval(&state, card["id"].as_str().unwrap(), true, "human:test").unwrap();
+        let (ok, why) = wait.await.unwrap();
+        assert_eq!(
+            ok,
+            was == is,
+            "{} then {}: {why}",
+            was.display(),
+            is.display()
+        );
+    }
+}
+
+/// What a write tool is told about a file that isn't what it seems: one in
+/// the home folder by `~`, one with another name elsewhere, and one outside
+/// named among many inside.
+#[tokio::test]
+async fn test_a_write_tools_files_are_what_they_seem() {
+    let (state, tmp) = state();
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let away = elsewhere.path().canonicalize().unwrap();
+    let hand = new_agent(&state, "Hand", "claude_code", json!({"workdir": work}));
+    let task = running_task(&state, &hand);
+    let judged = |input: Value| envelope::judge(&state, &task, "Write", &input);
+
+    for named in ["~/.zshrc", " ~/.zshrc", "~", "~someone/.zshrc"] {
+        let of_home = judged(json!({"file_path": named}));
+        assert!(
+            of_home.refuse.is_some() || of_home.classes != ["files"],
+            "{named}: {of_home:?}"
+        );
+    }
+
+    std::fs::write(away.join("kept"), "a").unwrap();
+    std::fs::hard_link(away.join("kept"), work.join("linked")).unwrap();
+    std::fs::write(work.join("plain"), "a").unwrap();
+    let linked = judged(json!({"file_path": "linked"}));
+    assert_eq!(linked.classes, ["other", "files"]);
+    assert!(linked.why.unwrap().contains("another name"));
+    assert_eq!(judged(json!({"file_path": "plain"})).classes, ["files"]);
+    // beside a file outside, or outside itself
+    let note = away.join("note").display().to_string();
+    let beside = judged(json!({"file_path": "linked", "other_path": note}));
+    assert!(beside.why.unwrap().contains("another name"));
+    let before = judged(json!({"file_path": note}));
+    assert!(!before.why.as_ref().unwrap().contains("another name"));
+    std::fs::hard_link(away.join("kept"), away.join("note")).unwrap();
+    assert_ne!(
+        before,
+        judged(json!({"file_path": note})),
+        "swapped while asked"
+    );
+
+    let target = away.join("target");
+    let mut many = json!({"file_path": target.display().to_string()});
+    for i in 0..12 {
+        many[format!("a{i}_path")] = json!("plain");
+    }
+    let why = judged(many.clone()).why.unwrap();
+    assert!(why.contains(&target.display().to_string()), "{why}");
+    assert!(!why.contains("plain"), "{why}");
+    for i in 12..30 {
+        many[format!("a{i}_path")] = json!("plain");
+    }
+    assert!(judged(many).refuse.is_some());
+}
+
 /// The bridge hands Claude Code the envelope: the settings file (the
 /// sandbox, its paths and hosts, never auto-allowing, no way out of the
 /// sandbox, WebFetch denied with the network shut) and an environment of
@@ -817,6 +942,16 @@ async fn test_a_fetch_feeds_an_acting_task_only_as_fenced_data() {
     )
     .await;
     assert!(!ok, "no way out through ..");
+    // nor through a second name of a file elsewhere
+    std::fs::write(work.join("kept"), "a").unwrap();
+    std::fs::hard_link(
+        work.join("kept"),
+        envelope::scratch_dir(&state, &fetch_id).join("linked"),
+    )
+    .unwrap();
+    let linked = json!({"file_path": "linked"});
+    let (ok, why) = tool_permission(&state, &fetch_id, "Write", &linked).await;
+    assert!(!ok && why.contains("scratch"), "{why}");
     // a command runs only while the sandbox holds it: with no run that was
     // started under it, even "change files: do it" refuses
     let escape = json!({"command": format!("touch {}", work.join("escaped").display())});

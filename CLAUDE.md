@@ -2688,7 +2688,10 @@ the design log 2026-07-14.
   `other`) — never by its tool's name; the answer is the agent's own `allow_once`
   or `reject_once` option (`option_for` — never an `*_always`, which would
   let later calls skip Hearthloom; a reject falls back to `reject_always`,
-  an allow to nothing: cancelled). Its depth is `partial` (it reads and
+  an allow to nothing: cancelled). The model can ask for a command OUTSIDE
+  `--sandbox` by an argument the request's title doesn't show
+  (`BypassSandbox`): `Profile::refused_args` refuses it before any policy
+  (0.5.114). Its depth is `partial` (it reads and
   runs its own hooks unasked): tainted from the start (`taint_if_unseen`)
   and judged at dispatch on everything it can do (`dispatch_classes`). It has
   NO ENVELOPE, so it doesn't go through `run_plan` (the envelope's planner):
@@ -2742,7 +2745,8 @@ the design log 2026-07-14.
   agent is on by then. THE YES IS FOR WHERE EACH FILE LANDS
   (`Judgement::lands`): the card names it when it is outside, and
   `decide_tool` judges again after the yes — anything but the very same
-  landings is refused (an ACP harness's edits too).
+  landings is refused (an ACP harness's edits too, and Claude Code's write
+  tools).
   A YES IS FOR ONE NAMED ACTION, ONCE: no item id, no approval; an item is
   asked about once, and one that begins again, runs again or runs another
   command ends the run. What arrives before `turn/start` is answered waits

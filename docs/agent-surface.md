@@ -855,6 +855,8 @@ the PATH). A run:
   files, `fetch` → web, anything else → other), unless the harness's
   profile says more, and the answer is the agent's own
   "allow once" or "reject once" option, never an "always" one;
+- refuses a command that asks to leave the agent's sandbox
+  (`BypassSandbox`) before any policy;
 - offers no file or terminal methods of the client's own;
 - ends the same way every time — its turn finished, a stop, the time
   limit, a failure: `session/cancel`, its input closed, a few seconds'

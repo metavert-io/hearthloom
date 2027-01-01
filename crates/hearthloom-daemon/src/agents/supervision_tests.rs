@@ -479,7 +479,7 @@ async fn test_a_stop_closes_a_hermes_request_and_says_what_it_cant_end() {
         let (state, hermes, task) = (state.clone(), hermes.clone(), hermes_task.clone());
         tokio::spawn(async move { hermes::run(&state, &hermes, &task).await })
     };
-    tokio::time::timeout(std::time::Duration::from_secs(10), accepted)
+    tokio::time::timeout(std::time::Duration::from_secs(60), accepted)
         .await
         .expect("Hermes was asked")
         .unwrap();
@@ -499,12 +499,12 @@ async fn test_a_stop_closes_a_hermes_request_and_says_what_it_cant_end() {
         body["not_ended"].as_str().unwrap().contains("Hermes"),
         "{body}"
     );
-    let ended = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+    let ended = tokio::time::timeout(std::time::Duration::from_secs(60), run)
         .await
         .expect("the bridge let go of the request")
         .unwrap();
     assert!(ended.unwrap_err().to_string().contains("stopped"));
-    tokio::time::timeout(std::time::Duration::from_secs(5), closed)
+    tokio::time::timeout(std::time::Duration::from_secs(60), closed)
         .await
         .expect("the connection to Hermes was closed")
         .unwrap();

@@ -2469,16 +2469,10 @@ async fn decide_tool(state: &AppState, task_id: &str, tool: &str, input: &Value)
     }
     // judged by the agent's ENVELOPE (envelope.rs): a Bash call by what it
     // could cross, decided under the strictest of its classes
-    // (an edit that names its files off the runtime: there can be many, each
-    // looked up in a child process)
-    let apart = tool.starts_with("acp:") || tool == envelope::FILE_CHANGE;
-    let judgement = if apart {
-        match judge_apart(state, &task, tool, input).await {
-            Some(judgement) => judgement,
-            None => return (false, "the action could not be checked".into()),
-        }
-    } else {
-        envelope::judge(state, &task, tool, input)
+    // (off the runtime: the files a call names, and the folder's settings,
+    // are each looked up in a child process)
+    let Some(judgement) = judge_apart(state, &task, tool, input).await else {
+        return (false, "the action could not be checked".into());
     };
     let (allowed, reason) = decide_judged(state, &task, tool, input, judgement.clone()).await;
     if !allowed || judgement.lands.is_empty() {
@@ -2514,9 +2508,15 @@ async fn judge_apart(
 ) -> Option<envelope::Judgement> {
     let (state, task) = (state.clone(), task.clone());
     let (tool, input) = (tool.to_string(), input.clone());
-    tokio::task::spawn_blocking(move || envelope::judge(&state, &task, &tool, &input))
-        .await
-        .ok()
+    #[cfg(test)]
+    let pretend = envelope::pretended();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        pretend();
+        envelope::judge(&state, &task, &tool, &input)
+    })
+    .await
+    .ok()
 }
 
 /// A one-line title for an action (notifications, lists). The card shows

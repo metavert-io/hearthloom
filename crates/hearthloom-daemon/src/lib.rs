@@ -300,6 +300,16 @@ fn load_embedder(config: &Config, home: &Home) -> Result<Option<Arc<Embedder>>> 
 pub async fn run(home: Home) -> Result<()> {
     home.init()?;
     let config = Config::load(&home.config_dir())?;
+    // THE PORT FIRST: a second daemon stops here, before it has touched the
+    // record (a restore put in place, a schema migrated) or started a pass
+    // or an agent beside the one that is running. Whoever asks meanwhile
+    // waits until this one serves.
+    let addr: SocketAddr = format!("{}:{}", config.daemon.host, config.daemon.port)
+        .parse()
+        .context("bad daemon host/port")?;
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("binding {addr} (is another daemon running?)"))?;
     // Optional APM: Config::load just decrypted the sealed env, so
     // SENTRY_DSN (if the operator configured one) is now visible. No
     // DSN → None and everything downstream is a no-op. The guard lives
@@ -428,13 +438,7 @@ pub async fn run(home: Home) -> Result<()> {
         });
     }
 
-    let addr: SocketAddr = format!("{}:{}", config.daemon.host, config.daemon.port)
-        .parse()
-        .context("bad daemon host/port")?;
     let app = http::router(state);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("binding {addr} (is another daemon running?)"))?;
     tracing::info!("hearthloom daemon listening on http://{addr}");
     // the peer's address reaches handlers that must know a request came
     // from this machine itself (the setup code)
@@ -450,6 +454,26 @@ pub async fn run(home: Home) -> Result<()> {
 mod tests {
     use super::*;
     use hearthloom_core::provider::Tier;
+
+    /// A daemon that finds its port taken stops before it opens the record.
+    #[tokio::test]
+    async fn test_a_second_daemon_never_opens_the_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::at(tmp.path());
+        home.init().unwrap();
+        let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = first.local_addr().unwrap().port();
+        std::fs::write(
+            home.config_dir().join("development.yaml"),
+            format!("daemon:\n  host: 127.0.0.1\n  port: {port}\n"),
+        )
+        .unwrap();
+        let db = home.db_path();
+        let _ = std::fs::remove_file(&db);
+        let err = run(home).await.unwrap_err();
+        assert!(err.to_string().contains("another daemon"), "{err:#}");
+        assert!(!db.exists(), "it opened the record first");
+    }
 
     #[test]
     fn test_resolve_llm_routes_a_tier() {
