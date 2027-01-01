@@ -399,12 +399,14 @@ async fn test_only_the_owner_asking_now_is_heard() {
     // long on, so only its age keeps an old one out
     let ts = asks(&state, &fake, "the one that counts, please").await;
     assert_eq!(model.script.seen_len(), 1);
+    let posts = fake.world().posts.clone();
+    assert_eq!(posts.len(), 1, "{posts:#?}");
+    assert_eq!(posts[0]["thread_ts"], ts.as_str());
+    // every one was acknowledged all the same. Each acknowledgement leaves
+    // before its message is handed over, but can arrive after the answer
+    until("the acknowledgements", || fake.world().acks.len() >= 17).await;
     let w = fake.world();
-    assert_eq!(w.posts.len(), 1, "{:#?}", w.posts);
-    assert_eq!(w.posts[0]["thread_ts"], ts.as_str());
-    // every one was acknowledged all the same
     assert_eq!(w.acks.len(), w.acks.iter().collect::<HashSet<_>>().len());
-    assert!(w.acks.len() >= 17, "{:?}", w.acks);
 }
 
 /// An old message is left alone by its age too, however long it has been on.

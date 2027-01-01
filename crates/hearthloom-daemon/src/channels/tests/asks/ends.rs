@@ -101,8 +101,33 @@ async fn test_a_busy_slack_is_waited_for() {
         let began = Instant::now();
         asks(&state, &fake, ASKED).await;
         assert_eq!(said(&fake), [SAYS], "{method}");
-        let waits = if method == "chat.postMessage" { 1 } else { 2 };
-        assert!(began.elapsed() >= Duration::from_secs(waits), "{method}");
+        // the sign's wait counts for the answer too
+        assert!(began.elapsed() >= Duration::from_secs(2), "{method}");
+    }
+}
+
+/// THE ANSWER'S OWN SENDING WAS LOST, and its thread can't be looked through:
+/// it isn't sent again, the page says what is wrong, and once that is put
+/// right the answer is found and the sign goes.
+#[tokio::test]
+async fn test_an_answer_that_cant_be_looked_for_waits() {
+    for code in ["missing_scope", "not_allowed_token_type", "token_revoked"] {
+        let (state, fake, model, _tmp) = answering().await;
+        let ts = being_looked_up(&fake, &model).await;
+        let refusal = ("conversations.replies".to_string(), code.to_string());
+        fake.world().refuses.extend([refusal]);
+        fake.world().fails.push_back(Fail::Swallow);
+        model.through.add_permits(1);
+        until("it to be left", || nobody_is_at_it(&state)).await;
+        assert_eq!(problem(&state)["tokens"], true, "{code}");
+        later(&state).await;
+        assert!(!is_over(&state, &ts), "{code}");
+        assert_eq!(said(&fake), [LOOKING, SAYS], "{code}");
+        all_well(&fake);
+        later(&state).await;
+        assert!(is_over(&state, &ts), "{code}");
+        assert_eq!(said(&fake), [SAYS], "{code}");
+        assert_eq!(model.script.seen_len(), 1);
     }
 }
 

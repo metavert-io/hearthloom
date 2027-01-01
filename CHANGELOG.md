@@ -6,6 +6,14 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## 0.5.111 — 2026-12-31
+
+### Fixed
+- **Answers in Slack** wait as long as Slack asks for, also when it was
+  "Looking…" that Slack was too busy to take.
+- When a thread is too long to tell whether an answer arrived in it, the thread
+  and the card say so, not that it couldn't be sent.
+
 ## 0.5.110 — 2026-12-31
 
 ### Added

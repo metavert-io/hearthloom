@@ -88,6 +88,7 @@ const FAILED: &str =
     "That didn't work: I got no answer from the AI provider. Ask again in a while.";
 const CUT_OFF: &str = "I was cut off before I could answer. Ask again.";
 const NOT_SENT: &str = "I have an answer, but couldn't send it here.";
+const NOT_KNOWN: &str = "I can't tell whether my answer arrived here.";
 const SWITCHED_OFF: &str = "Not answered: this was switched off in Hearthloom.";
 const CHANGED: &str =
     "Not answered here: what this may show changed while I was looking, or I can't tell whether \
@@ -360,6 +361,7 @@ pub(super) fn hear(
         seen: c,
         m,
         may_have_sign: false,
+        not_before: None,
     };
     if !place_in_line.counted {
         // too many at once: said, and that is the end of it
@@ -429,6 +431,8 @@ struct Asked {
     row: ChannelAsk,
     /// A sign may be there that this doesn't know of.
     may_have_sign: bool,
+    /// The provider was busy with the sign: nothing more is sent before this.
+    not_before: Option<Instant>,
 }
 
 /// What goes back, and what of it has to be asked again before it does.
@@ -545,8 +549,9 @@ impl Asked {
                 self.end();
                 return;
             }
-            // it goes without one
-            Err(Fault::Busy(_) | Fault::Down(_) | Fault::Message(_)) => {}
+            // it goes without one; the answer waits as long as the sign had to
+            Err(Fault::Busy(time)) => self.not_before = Some(Instant::now() + time),
+            Err(Fault::Down(_) | Fault::Message(_)) => {}
         }
         self.note();
         let turn = turn.await;
@@ -562,6 +567,13 @@ impl Asked {
     async fn see_through<T>(&mut self, reply: &Reply, turn: T) {
         let limit = runtime(&self.state).limits.lock().unwrap().sending;
         let (began, mut tries, mut turn) = (Instant::now(), 0, Some(turn));
+        let wait = (self.not_before.take()).map(|at| at.saturating_duration_since(began));
+        if let Some(wait) = wait.filter(|wait| !wait.is_zero()) {
+            turn.take();
+            if !self.again(&Fault::Busy(wait), tries, began, limit).await {
+                return;
+            }
+        }
         while let Err(fault) = self.attempt(reply).await {
             turn.take();
             tries += 1;
@@ -704,7 +716,10 @@ impl Asked {
                 Ok(None) => self.row.state = "open".into(),
                 Err(Fault::Thread) => return self.take_sign_away(NOT_ANSWERED).await,
                 // it can't be looked for, so it isn't sent again
-                Err(Fault::Message(_)) => return self.sign_says(NOT_SENT).await,
+                Err(fault @ Fault::Message(_)) => {
+                    self.tell(&fault);
+                    return self.sign_says(NOT_KNOWN).await;
+                }
                 Err(fault) => return Err(fault),
             }
         }
@@ -1096,6 +1111,7 @@ pub(super) async fn left_over(state: &AppState) {
                 m,
                 row,
                 may_have_sign: true,
+                not_before: None,
             };
             let reply = Reply::Plain(asked.cut_short());
             if let Err(fault) = asked.attempt(&reply).await {
