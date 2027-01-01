@@ -635,12 +635,17 @@ fn test_a_link_in_the_folder_opens_nothing_outside_it() {
     symlink("/nowhere/at/all", work.join(".gemini")).unwrap();
     let rules = b.rules(&Envelope::strictest());
     let own = &rules[":workspace_roots"];
-    for (path, pattern) in [(".claude", ".claud[e]"), (".gemini", ".gemin[i]")] {
+    // one leading inside too: a rule by path would hold `shared`, not the link
+    for (path, pattern) in [
+        (".claude", ".claud[e]"),
+        (".gemini", ".gemin[i]"),
+        (".agents", ".agent[s]"),
+    ] {
         assert!(own.get(path).is_none(), "{path} would open where it leads");
         assert_eq!(own[pattern], "deny");
         assert_eq!(own[format!("{pattern}/**")], "deny");
     }
-    assert_eq!(own[".agents"], "read");
+    assert_eq!(own[".codex"], "read");
     assert!(rules.get(away.display().to_string()).is_none());
 
     std::fs::create_dir_all(work.join(".git")).unwrap();
@@ -790,6 +795,22 @@ fn test_a_linked_worktree_opens_only_its_own_repositorys_parts() {
     claims("whole", format!("gitdir: {}\n", common.display()));
     claims("odd", "nothing of the kind\n".into());
 
+    // its own folder there renamed by hand (git makes only plain names) to
+    // what Codex would read as a pattern
+    let then = b.root.join("third").display().to_string();
+    git(&main, &["worktree", "add", "-q", &then, "-b", "pattern"]);
+    let odd = common.join("worktrees/thir[d]");
+    std::fs::rename(common.join("worktrees/third"), &odd).unwrap();
+    std::fs::write(
+        Path::new(&then).join(".git"),
+        format!("gitdir: {}\n", odd.display()),
+    )
+    .unwrap();
+    let plan = b.plan(&Envelope::strictest(), Path::new(&then)).unwrap();
+    assert!(plan.notes.iter().any(|n| n.contains("Git won't work")));
+    let opened = plan.profile["filesystem"].as_object().unwrap();
+    assert!(!opened.keys().any(|p| Path::new(p).starts_with(&main)));
+
     // a repository in Hearthloom's own data stays closed
     let data = b.state.home.root().join("repo");
     std::fs::create_dir_all(&data).unwrap();
@@ -811,6 +832,25 @@ fn test_a_linked_worktree_opens_only_its_own_repositorys_parts() {
     assert!(plan.notes.iter().any(|n| n.contains("Git won't work")));
     let opened = plan.profile["filesystem"].as_object().unwrap();
     assert!(!opened.keys().any(|p| Path::new(p).starts_with(&data)));
+}
+
+/// (2) A writable path the agent is to make itself doesn't stop a run, and
+/// is held to the same rules.
+#[test]
+fn test_a_writable_folder_still_to_be_made_is_held_too() {
+    let b = Bench::new();
+    let out = b.root.join("dist");
+    let env = Envelope {
+        write_paths: vec![out.display().to_string()],
+        ..Envelope::strictest()
+    };
+    let rules = b.rules(&env);
+    assert!(!out.exists());
+    let real = b.root.canonicalize().unwrap().join("dist");
+    let rule = |p: &str| &rules[real.join(p).display().to_string()];
+    assert_eq!(rules[real.display().to_string()], "write");
+    assert_eq!(rule(".claude"), "read");
+    assert_eq!(rule("*/**/.claude"), "deny");
 }
 
 /// (2) Git's settings in the home folder: a linked file is opened where it
@@ -1015,6 +1055,8 @@ async fn test_a_thread_is_opened_untrusted_with_the_rest_off() {
     assert_eq!(sent["permissions"], "hearthloom");
     assert_eq!(sent["model"], "gpt-x");
     let config = &sent["config"];
+    // without it no signed-in turn gets to the model (only a real one shows)
+    assert_eq!(config["default_permissions"], "hearthloom");
     assert_eq!(config["model_reasoning_effort"], "high");
     assert_eq!(config["projects"][&work]["trust_level"], "untrusted");
     assert_eq!(config["project_doc_max_bytes"], 0);
@@ -1432,6 +1474,23 @@ async fn test_a_yes_is_for_one_named_action_once() {
         (
             "another command",
             vec![command(&b, "c1", "ls"), ran(&b, "c1", "rm x")],
+            "another command",
+        ),
+        (
+            "an edit, on a command's yes",
+            vec![command(&b, "f1", "ls"), applied.clone()],
+            "changed files without asking",
+        ),
+        (
+            "a command, on an edit's yes",
+            vec![
+                edited[0].clone(),
+                edited[1].clone(),
+                done(
+                    json!({"type": "commandExecution", "id": "f1", "status": "completed",
+                            "exitCode": 0}),
+                ),
+            ],
             "another command",
         ),
         (

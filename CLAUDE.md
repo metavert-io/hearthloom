@@ -2717,7 +2717,7 @@ the design log 2026-07-14.
   (`keep`), and in the temp folder (from where one could be moved in).
   A RULE BY PATH IS A RULE FOR WHERE THE PATH LEADS: a repository can carry
   `.claude` as a link to anywhere, and `read` on it would open that — a
-  link that leads out is denied by pattern instead. Never list the ones that exist as readable:
+  link (wherever it leads) is denied by pattern instead. Never list the ones that exist as readable:
   a pattern beats a path in Codex, so the pattern would have to go and a
   new one could be made. The price: commands can't use a repository inside
   the folder, and a writable path that HOLDS the working folder is refused

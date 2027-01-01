@@ -219,8 +219,10 @@ fn checked(path: &Path, what: &str, closed: &Closed, install: &Install) -> Resul
 /// names), and what its `.git` is: one a line, `link <name>`, then
 /// `git own` (a folder), `git linked`, its own git folder and the
 /// repository's (a worktree `git worktree add` made, whose two pointers name
-/// each other), `git elsewhere` (any other file or link), or nothing.
-const LOOK: &str = r#"cd -P -- "$1" || exit 3
+/// each other), `git elsewhere` (any other file or link), or nothing — as for
+/// a folder that isn't there yet, which the run may make.
+const LOOK: &str = r#"[ -e "$1" ] || [ -L "$1" ] || exit 0
+cd -P -- "$1" || exit 3
 shift
 for n; do [ -L "$n" ] && printf 'link %s\n' "$n"; done
 if [ -d .git ] && [ ! -L .git ]; then echo 'git own'; exit 0; fi
@@ -309,8 +311,9 @@ struct Kept {
 /// under it.
 ///
 /// Its own are read (and a commit's parts of its `.git` written) — BUT ONE
-/// THAT IS A LINK LEADING OUT of the folder, which a repository can carry:
-/// Codex would open what it leads to, so it is denied by pattern, unread.
+/// THAT IS A LINK, which a repository can carry, is denied by pattern,
+/// unread: Codex takes a rule by path for what the link LEADS TO, so it
+/// would open that, or hold that and leave the link itself to be replaced.
 /// Deeper, each name is denied by pattern, there or not, so none can be
 /// made or changed — nor read, which leaves commands no use of a repository
 /// inside the folder. Listing those that exist instead would not do: in
@@ -356,9 +359,7 @@ fn keep(
     let (links, git) = look(root, &names).ok_or_else(untold)?;
     let mut kept = Kept::default();
     for name in NEVER_EDITED {
-        let leads_out = links.iter().any(|l| l == name)
-            && !root_at(&root.join(name)).is_some_and(|at| at.starts_with(root));
-        if leads_out {
+        if links.iter().any(|l| l == name) {
             let pattern = as_pattern(name);
             kept.own
                 .insert(key(&format!("{pattern}/**")), json!("deny"));
@@ -390,8 +391,11 @@ fn keep(
             let apart = !common.starts_with(root) && !root.starts_with(&common);
             let usable = apart
                 && own.parent() == Some(common.join("worktrees").as_path())
-                && checked(&common, "the repository", closed, install)
-                    .is_ok_and(|real| real == common);
+                // git gives its own folder a plain name, but one renamed to
+                // what Codex reads as a pattern would open others
+                && [&common, &own].into_iter().all(|at| {
+                    checked(at, "the repository", closed, install).is_ok_and(|real| real == *at)
+                });
             if !usable {
                 kept.note = Some(no_git(root));
                 return Ok(kept);

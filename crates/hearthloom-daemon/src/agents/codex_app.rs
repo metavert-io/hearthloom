@@ -144,6 +144,10 @@ fn thread_params(
     }
     let mut config = json!({
         "permissions": {NAME: plan.profile},
+        // named here as well as beside `cwd`: signed in, Codex reads the
+        // thread's config again before every model call, by itself, and
+        // refuses one that holds profiles and chooses none
+        "default_permissions": NAME,
         "projects": projects,
         "project_doc_max_bytes": 0,
         "web_search": "disabled",
@@ -677,7 +681,7 @@ impl Talk<'_> {
             "fileChange" => {
                 self.changes.retain(|(known, _)| known != id);
                 let yes = self.allowed.remove(id);
-                if status == "completed" && yes.is_none() {
+                if status == "completed" && yes != Some(an_edit()) {
                     return unasked("changed files");
                 }
             }
@@ -777,7 +781,11 @@ impl Talk<'_> {
                 self.did_something |= super::classify_call(&tool, &input) != "read";
             }
             Some(item) => {
-                self.allowed.insert(item, command_of(params));
+                let yes = match tool.as_str() {
+                    "Bash" => command_of(params),
+                    _ => an_edit(),
+                };
+                self.allowed.insert(item, yes);
                 self.did_something = true;
             }
         }
@@ -1012,9 +1020,15 @@ impl Talk<'_> {
 }
 
 /// The command an approval or an item names, and where it runs: what a yes
-/// was given for, and what ran. (Nothing, for a change of files.)
+/// was given for, and what ran.
 fn command_of(named: &Value) -> Value {
     json!([named["command"], named["cwd"]])
+}
+
+/// What a yes for a change of files is kept as: never what one for a command
+/// is, so neither is used for the other.
+fn an_edit() -> Value {
+    json!("edit")
 }
 
 /// Err for an item of a kind that is turned off for every run; Ok for one
