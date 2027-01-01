@@ -6,7 +6,7 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
-## Unreleased
+## 0.5.112 — 2027-01-01
 
 ### Changed
 - **Settings** is one list you can search in everyday words (backup, money),
