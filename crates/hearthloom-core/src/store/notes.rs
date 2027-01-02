@@ -1723,6 +1723,42 @@ fn board_snapshot_ref(id: &str, version: i64, owners: &[super::BoardEntryRow]) -
     source_ref
 }
 
+/// Write the search index, mentions and links of these notes again, from
+/// their rows and files: what a sync brought is found as what was written
+/// here. (A board's index is `reindex_board`'s.)
+pub(super) fn reindex_notes(
+    conn: &rusqlite::Connection,
+    home: &Home,
+    note_ids: &[&str],
+) -> Result<()> {
+    if note_ids.is_empty() {
+        return Ok(());
+    }
+    let ids = serde_json::to_string(note_ids)?;
+    // in one go: the index has no index on `note_id`, so each DELETE reads it
+    // from end to end
+    conn.execute(
+        "DELETE FROM notes_fts WHERE note_id IN (SELECT value FROM json_each(?1))",
+        [&ids],
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT id, title, path FROM notes_index
+         WHERE kind != 'board' AND id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = stmt.query_map([&ids], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows: Vec<(String, String, String)> = rows.collect::<std::result::Result<_, _>>()?;
+    for (id, title, path) in rows {
+        let body = home.read_note(&path).unwrap_or_default();
+        conn.execute(
+            "INSERT INTO notes_fts (title, body, note_id) VALUES (?1, ?2, ?3)",
+            rusqlite::params![title, body, id],
+        )?;
+        index_mentions(conn, &id, &format!("{title}\n{body}"))?;
+        index_wiki_links(conn, &id, &body)?;
+    }
+    Ok(())
+}
+
 /// Rebuild a note's wiki-links from its current body (derived, like
 /// note_mentions; an unknown title stays plain text — it may resolve
 /// on a later save once the target note exists).
