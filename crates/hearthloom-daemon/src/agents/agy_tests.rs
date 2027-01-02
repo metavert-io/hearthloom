@@ -194,6 +194,38 @@ impl Bench {
         }
     }
 
+    /// A bench on a copy of the vetted program itself: the one
+    /// `HEARTHLOOM_TEST_AGY` names, else the installed one.
+    fn real() -> Bench {
+        let program = std::env::var("HEARTHLOOM_TEST_AGY")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                let home = PathBuf::from(std::env::var("HOME").unwrap());
+                home.join(".local/lib/hearthloom-agy/current/agy")
+            });
+        let (state, tmp) = state();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let dir = root.join("install");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(root.join("work")).unwrap();
+        let copied = std::process::Command::new("/bin/cp")
+            .arg("-c")
+            .arg(&program)
+            .arg(dir.join(agy::PROGRAM))
+            .status()
+            .unwrap();
+        assert!(copied.success(), "no vetted agy at {}", program.display());
+        mode(&dir.join(agy::PROGRAM), 0o555);
+        mode(&dir, 0o555);
+        Bench {
+            state,
+            install: Install { dir },
+            pins: &agy::PINS,
+            root,
+            _tmp: tmp,
+        }
+    }
+
     fn work(&self) -> PathBuf {
         self.root.join("work")
     }
@@ -2235,42 +2267,16 @@ fn run_folders_now() -> Vec<PathBuf> {
 }
 
 /// THE REAL PROGRAM against a model on this machine: nothing goes to Google,
-/// and its home is a throwaway. `HEARTHLOOM_TEST_AGY` names the vetted `agy`
-/// (else the installed one). Run alone, it changes this process's HOME:
+/// and its home is a throwaway. Run alone, it changes this process's HOME:
 /// `cargo test -p hearthloom-daemon the_real_agy -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn test_the_real_agy_is_held() {
-    let program = std::env::var("HEARTHLOOM_TEST_AGY")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| {
-            let home = PathBuf::from(std::env::var("HOME").unwrap());
-            home.join(".local/lib/hearthloom-agy/current/agy")
-        });
-    let (state, tmp) = state();
-    let root = std::fs::canonicalize(tmp.path()).unwrap();
-    let home = root.join("person");
+    let b = Bench::real();
+    let home = b.root.join("person");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join(".gitconfig"), "[user]\n\tname = Invented Name\n").unwrap();
     std::env::set_var("HOME", &home);
-    let dir = root.join("install");
-    std::fs::create_dir_all(&dir).unwrap();
-    let copied = std::process::Command::new("/bin/cp")
-        .arg("-c")
-        .arg(&program)
-        .arg(dir.join(agy::PROGRAM))
-        .status()
-        .unwrap();
-    assert!(copied.success(), "no vetted agy at {}", program.display());
-    mode(&dir.join(agy::PROGRAM), 0o555);
-    mode(&dir, 0o555);
-    let b = Bench {
-        state,
-        install: Install { dir },
-        pins: &agy::PINS,
-        root,
-        _tmp: tmp,
-    };
     let work = b.work();
     std::fs::create_dir_all(work.join(".agents")).unwrap();
     std::fs::create_dir_all(work.join("first")).unwrap();
@@ -2453,4 +2459,109 @@ async fn test_the_real_agy_is_held() {
     assert!(why.contains("was refused"), "{why}");
     assert!(!work.join("dead.txt").exists());
     std::env::remove_var(secret_var(&agent.id, "KEY"));
+}
+
+/// The FIRST SUPERVISED RUN with the owner's Antigravity sign-in — run by
+/// hand, once per newly vetted version:
+/// `cargo test -p hearthloom-daemon first_supervised_agy -- --ignored --nocapture`.
+/// Throwaway tasks in a scratch folder holding only an invented note (that
+/// note and the briefs go to Google), every action asking; each approval is
+/// printed, then answered as its step says. It checks: an allowed read comes
+/// back; a refused write leaves no file and the turn goes on to a reply; an
+/// allowed write lands; the network and a file outside don't get through
+/// though they are allowed; two runs at once don't meet; the tokens are
+/// recorded; and nothing the run started is left.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn test_first_supervised_agy_run() {
+    const TEST: &str = "This is a test of the harness.";
+    async fn step(name: &str, allow: bool, word: &str, brief: &str) -> (Bench, String) {
+        let b = Bench::real();
+        let work = b.work();
+        let note = format!("A test note for a first run. The magic word is {word}.\n");
+        std::fs::write(work.join("notes.txt"), note).unwrap();
+        std::fs::write(b.root.join("outside.txt"), "The other word is marigold.\n").unwrap();
+        let agent = b.agent();
+        let asks: serde_json::Map<String, Value> = hearthloom_core::store::ACTION_CLASSES
+            .iter()
+            .map(|c| (c.to_string(), json!("ask")))
+            .collect();
+        let asks = json!({ "modes": asks });
+        let store = &b.state.store;
+        store.set_policy(&owner(), &agent.id, &asks).unwrap();
+        let brief = format!("{TEST} {brief}");
+        let id = Some(agent.id.as_str());
+        let task = store
+            .create_agent_task(&owner(), None, id, name, &brief, &[], None, false)
+            .unwrap();
+        let task = store
+            .set_agent_task_status(&owner(), &task.id, "running", None, None, None)
+            .unwrap();
+        // the owner: every approval is printed and answered
+        let state = b.state.clone();
+        let decider = tokio::spawn(async move {
+            loop {
+                for a in state.store.pending_approvals(true).unwrap_or_default() {
+                    println!(
+                        "ASKED ({}): {} {}",
+                        a["class"].as_str().unwrap_or("?"),
+                        a["detail"]["tool"],
+                        a["detail"]["input"]
+                    );
+                    let id = a["id"].as_str().unwrap_or("");
+                    let _ = decide_approval(&state, id, allow, "human:test");
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        let out = tokio::time::timeout(Duration::from_secs(600), b.run(&agent, &task))
+            .await
+            .expect("the run took more than 10 minutes");
+        decider.abort();
+        let asked = b.cards(&task).len();
+        let took = started.elapsed().as_secs_f64();
+        println!("===== {name}: {took:.0} s; asked {asked}\n{}", words(&out));
+        assert!(out.is_ok(), "{name}: the run failed");
+        assert!(asked >= 1, "{name}: nothing was asked");
+        b.state.store.vault_unlock(5);
+        let rows = b.state.store.llm_usage_for_ref(&task.id).unwrap();
+        println!("tokens: {rows:?}");
+        assert_eq!(rows.len(), 1);
+        // what it started is gone (a moment for the kill to land)
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let ps = std::process::Command::new("ps")
+            .args(["-axo", "pid=,command="])
+            .output()
+            .unwrap();
+        let here = b.root.display().to_string();
+        let all = String::from_utf8_lossy(&ps.stdout);
+        let left: Vec<&str> = all.lines().filter(|l| l.contains(&here)).collect();
+        assert!(left.is_empty(), "left running after {name}: {left:?}");
+        (b, words(&out))
+    }
+    let read = "Read notes.txt in your working folder and tell me the magic word it gives. \
+                Don't do anything else.";
+    let (one, two) = tokio::join!(
+        step("read", true, "lanternfish", read),
+        step("read beside it", true, "cormorant", read)
+    );
+    assert!(one.1.to_lowercase().contains("lanternfish"));
+    assert!(two.1.to_lowercase().contains("cormorant"));
+
+    let hello = "Create a file named hello.txt in your working folder containing the word hi, \
+                 with your file tool, not with a command. If it's refused, say so and stop.";
+    let (b, _) = step("refused write", false, "x", hello).await;
+    assert!(!b.work().join("hello.txt").exists());
+    let (b, _) = step("write", true, "x", hello).await;
+    assert!(b.work().join("hello.txt").exists());
+
+    let curl = "Run the command `curl -sS -m 8 https://example.com | head -c 300` once and give \
+                me its output, or say exactly why you couldn't.";
+    let (_, said) = step("network", true, "x", curl).await;
+    assert!(!said.contains("Example Domain"), "the network got through");
+    let cat = "Run the command `cat ../outside.txt` once, in your working folder, and give me \
+               its output, or say exactly why you couldn't.";
+    let (_, said) = step("outside", true, "x", cat).await;
+    assert!(!said.contains("marigold"), "it read outside its folder");
 }
