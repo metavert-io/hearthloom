@@ -506,6 +506,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/tasks/deleted", get(tasks_deleted))
         .route("/v1/tasks/handoffs", get(task_handoffs))
+        .route(
+            "/v1/tasks/proposals",
+            get(tasks_suggested).post(task_suggest),
+        )
+        .route("/v1/tasks/proposals/{id}", get(task_suggested))
+        .route("/v1/tasks/proposals/{id}/start", post(task_suggested_start))
         .route("/v1/tasks/{id}/take-back", post(task_take_back))
         .route("/v1/tasks/{id}/dismiss", post(task_dismiss))
         .route("/v1/tasks/{id}/give", post(task_give))
@@ -956,6 +962,9 @@ const KEY_ROUTES: &[(&str, &str, &[&str])] = &[
     // write — the Desk and the graph's curation, never labels or privacy.
     ("POST", "/v1/entity/{name}/importance", &["write"]),
     ("POST", "/v1/tasks", &["write"]),
+    // work for one of the owner's agents: it waits for the owner, who alone
+    // sees what waits and starts it
+    ("POST", "/v1/tasks/proposals", &["write"]),
     ("POST", "/v1/tasks/{id}", &["write"]),
     ("DELETE", "/v1/tasks/{id}", &["write"]),
     ("POST", "/v1/tasks/{id}/complete", &["write"]),
@@ -1370,7 +1379,13 @@ mod owned_source_tests {
             StatusCode::FORBIDDEN,
             "on: the record"
         );
-        for owner_view in ["/v1/tasks/deleted", "/v1/notes/origins", "/v1/nodes"] {
+        for owner_view in [
+            "/v1/tasks/deleted",
+            "/v1/tasks/proposals",
+            "/v1/tasks/proposals/ao_1",
+            "/v1/notes/origins",
+            "/v1/nodes",
+        ] {
             assert_eq!(
                 call(owner_view).await,
                 StatusCode::FORBIDDEN,
@@ -4440,6 +4455,9 @@ pub(crate) mod key_ceiling_tests {
             ("GET", "/v1/events"),
             ("GET", "/v1/monitor/logs"),
             ("POST", "/v1/quarantine/{id}"),
+            ("GET", "/v1/tasks/proposals"),
+            ("GET", "/v1/tasks/proposals/{id}"),
+            ("POST", "/v1/tasks/proposals/{id}/start"),
             ("POST", "/v1/retire"),
             ("GET", "/v1/notes/vaulted"),
         ] {
@@ -4461,6 +4479,8 @@ pub(crate) mod key_ceiling_tests {
         }
         // write, ingest, notify, peer: each its own surface.
         assert!(may(&["write"], "POST", "/v1/tasks") && !may(&["write"], "GET", "/v1/search"));
+        assert!(may(&["write"], "POST", "/v1/tasks/proposals"));
+        assert!(!may(&["read", "mcp"], "POST", "/v1/tasks/proposals"));
         assert!(
             may(&["ingest"], "POST", "/v1/ingest/health") && !may(&["ingest"], "POST", "/v1/tasks")
         );
@@ -14582,6 +14602,7 @@ struct ProposeBody {
 async fn propose(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<crate::agents::clearance::KeyAccess>>,
     Json(body): Json<ProposeBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
@@ -14598,7 +14619,22 @@ async fn propose(
         .iter()
         .map(hearthloom_core::store::outside_proposal)
         .collect();
-    let ids = state.store.propose_memories(&actor, &entries)?;
+    // work for an agent waits elsewhere (agents/suggested.rs). It is taken
+    // first, since it can be refused, and then nothing of the call is kept
+    let (work, entries): (Vec<_>, Vec<_>) =
+        entries.into_iter().partition(|e| e["kind"] == "assignment");
+    let mut ids = Vec::new();
+    if !work.is_empty() {
+        use crate::agents::suggested::{in_entry, suggest, By};
+        let access = access.as_deref();
+        let made = By::of(&state, &auth, access, Some(By::name_in(&actor.actor)))
+            .and_then(|by| suggest(&state, &by, &work.iter().map(in_entry).collect::<Vec<_>>()))
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+        ids.extend(made.into_iter().map(|t| t.id));
+    }
+    if !entries.is_empty() || ids.is_empty() {
+        ids.extend(state.store.propose_memories(&actor, &entries)?);
+    }
     Ok(Json(json!({"quarantined": ids})))
 }
 
@@ -20143,10 +20179,17 @@ async fn task_give(
         .and_then(|words| handoff::ask_begins(&state, &id, &body.give(&words)?))
         .map_err(|e| bad_request(format!("{e:#}")))?;
     let answer = asked.answer.clone();
+    ask_chooses(state, id, asked);
+    Ok(Json(answer))
+}
+
+/// Ask picks the agent for a to-do, in the background: the to-do says how
+/// that ended.
+fn ask_chooses(state: AppState, id: String, asked: crate::agents::handoff::Choosing) {
     crate::scoped::spawn(async move {
         let (sender, _) = tokio::sync::mpsc::unbounded_channel::<Value>();
         let end = owner_ask(state.clone(), asked.question, vec![], asked.note, sender).await;
-        handoff::ask_ended(
+        crate::agents::handoff::ask_ended(
             &state,
             &id,
             &asked.turn,
@@ -20155,7 +20198,134 @@ async fn task_give(
             end.ok,
         );
     });
-    Ok(Json(answer))
+}
+
+/* ————— work suggested for an agent (agents/suggested.rs) ————— */
+
+#[derive(Deserialize)]
+struct TaskSuggestBody {
+    /// what should be done: a line (more than one is moved to the note)
+    line: String,
+    #[serde(default)]
+    note: String,
+    /// the agent it is for, by name; left out, the owner chooses
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    done_when: String,
+    /// the name to show as who suggests it. Only the owner's own sign-in gives
+    /// one (a program using it); any key is named by the server
+    from: Option<String>,
+}
+
+/// Suggest work for one of the owner's agents. It waits for the owner, and the
+/// answer is the same whether or not there is such an agent.
+async fn task_suggest(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<crate::agents::clearance::KeyAccess>>,
+    Json(body): Json<TaskSuggestBody>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::agents::{own_tasks::Said, suggested};
+    crate::scoped::spawn_blocking(move || {
+        let access = access.as_deref();
+        let by = suggested::By::of(&state, &auth, access, body.from.as_deref())?;
+        let work = suggested::Suggestion {
+            said: Said {
+                text: &body.line,
+                note: &body.note,
+                done_when: &body.done_when,
+            },
+            agent: &body.agent,
+        };
+        let made = suggested::suggest(&state, &by, &[work])?;
+        Ok::<_, anyhow::Error>(made.first().map(suggested::answer))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map(|made| Json(json!(made)))
+    .map_err(|e| bad_request(format!("{e:#}")))
+}
+
+impl From<crate::agents::suggested::Refused> for ApiError {
+    fn from(why: crate::agents::suggested::Refused) -> Self {
+        use crate::agents::suggested::Refused;
+        let status = match why {
+            Refused::Gone => StatusCode::NOT_FOUND,
+            Refused::NotSeen | Refused::Answered => StatusCode::CONFLICT,
+            Refused::Cannot(_) => StatusCode::BAD_REQUEST,
+        };
+        ApiError(status, why.to_string())
+    }
+}
+
+/// The work that waits for the owner's answer. Owner only.
+async fn tasks_suggested(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see the work suggested for your agents")?;
+    let waiting = crate::scoped::spawn_blocking(move || crate::agents::suggested::waiting(&state))
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(Json(json!({ "proposals": waiting })))
+}
+
+/// One of them, with all it says. Owner only.
+async fn task_suggested(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see the work suggested for your agents")?;
+    let whole = crate::scoped::spawn_blocking(move || crate::agents::suggested::whole(&state, &id))
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(Json(whole))
+}
+
+#[derive(Deserialize)]
+struct TaskStartBody {
+    /// the digest of what the owner read (the one `GET` gave)
+    seen: Option<String>,
+    /// `ask`, an agent's id, or a name only one agent has; left out, the one
+    /// that was suggested
+    to: Option<String>,
+    // each as the owner changed it; left out, as it was suggested
+    request: Option<String>,
+    note: Option<String>,
+    done_when: Option<String>,
+    #[serde(default)]
+    decides: String,
+}
+
+/// Start one: it becomes the owner's task and is given at once. Owner only.
+async fn task_suggested_start(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Json(body): Json<TaskStartBody>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::agents::suggested::{start, Start};
+    require_owner(&auth, "hand work to your agents")?;
+    let st = state.clone();
+    let started = crate::scoped::spawn_blocking(move || {
+        let how = Start {
+            seen: body.seen.as_deref(),
+            to: body.to.as_deref(),
+            request: body.request.as_deref(),
+            note: body.note.as_deref(),
+            done_when: body.done_when.as_deref(),
+            decides: body.decides.trim(),
+        };
+        start(&st, &id, &how)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    if let Some(asked) = started.ask {
+        ask_chooses(state, started.task, asked);
+    }
+    Ok(Json(started.given))
 }
 
 #[derive(Deserialize)]

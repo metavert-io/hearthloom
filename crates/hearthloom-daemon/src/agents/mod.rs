@@ -80,6 +80,9 @@ pub mod run_keys;
 #[cfg(test)]
 mod sees_tests;
 pub mod stdio;
+pub mod suggested;
+#[cfg(test)]
+mod suggested_tests;
 pub mod supervision;
 #[cfg(test)]
 mod supervision_tests;

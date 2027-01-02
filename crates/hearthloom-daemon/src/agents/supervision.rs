@@ -1147,8 +1147,9 @@ pub fn digest(state: &AppState) -> Result<Value> {
         }
     }
 
-    // WHAT NEEDS THE OWNER: approvals, proposed posts and held entries on
-    // boards, held sends
+    // WHAT NEEDS THE OWNER: approvals first, since a run waits on each, then
+    // work suggested for an agent, proposed posts and held entries on boards,
+    // held sends
     let mut needs = Vec::new();
     // the newest listed, every one the viewer may see counted
     let (approvals, approvals_total) = state.store.pending_approvals_page(open, LISTED)?;
@@ -1163,6 +1164,10 @@ pub fn digest(state: &AppState) -> Result<Value> {
             "link": "#/agents",
         }));
     }
+    let mut jobs = super::suggested::waiting(state)?;
+    let jobs_unlisted = jobs.len().saturating_sub(LISTED);
+    jobs.truncate(LISTED);
+    needs.append(&mut jobs);
     // an entry's target and its waiting are the agent's words, which can
     // carry a memory: for a locked viewer, only an entry whose labels, read
     // again now, hold nothing of the vault — the line left out, and not
@@ -1242,7 +1247,11 @@ pub fn digest(state: &AppState) -> Result<Value> {
         "counts": {
             "moved": moved_total.max(moved.len()),
             "stuck": stuck.len() + stuck_unlisted,
-            "needs_you": needs.len() + approvals_unlisted + entries_unlisted + held_unlisted,
+            "needs_you": needs.len()
+                + jobs_unlisted
+                + approvals_unlisted
+                + entries_unlisted
+                + held_unlisted,
         },
         "moved": moved,
         "stuck": stuck,

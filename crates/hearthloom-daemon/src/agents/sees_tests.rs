@@ -15,15 +15,15 @@ use super::order_tests::{new_agent, owner, packed, state_at};
 use super::*;
 use crate::ask_restricted_tests::Script;
 
-struct World {
-    state: AppState,
-    script: Arc<Script>,
-    app: axum::Router,
+pub(super) struct World {
+    pub(super) state: AppState,
+    pub(super) script: Arc<Script>,
+    pub(super) app: axum::Router,
     admin: String,
     _tmp: tempfile::TempDir,
 }
 
-async fn call(
+pub(super) async fn call(
     app: &axum::Router,
     method: &str,
     uri: &str,
@@ -53,7 +53,7 @@ const REPORT: &str = "The fern beds need two bags of compost. DONE";
 /// A node with an invented garden: a note, a to-do, a goal, an agent with
 /// one finished and one waiting job, a folder read in place — and one thing
 /// of each kind in the vault.
-fn world() -> World {
+pub(super) fn world() -> World {
     let tmp = tempfile::tempdir().unwrap();
     let mut state = state_at(&tmp.path().join("home"));
     let script = Arc::new(Script::default());
@@ -159,12 +159,12 @@ fn run(state: &AppState, job: &str, ok: bool, said: &str) {
 }
 
 impl World {
-    async fn owner(&self, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn owner(&self, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
         call(&self.app, method, uri, body, &self.admin).await
     }
 
     /// A connection as the form makes it: (its id, its key).
-    async fn connect(&self, name: &str, reach: &str, more: Value) -> (String, String) {
+    pub(super) async fn connect(&self, name: &str, reach: &str, more: Value) -> (String, String) {
         let mut body = json!({"name": name, "client": "claude_code", "reach": reach,
                               "ask": true, "may_propose": true});
         for (k, v) in more.as_object().into_iter().flatten() {
@@ -185,7 +185,7 @@ impl World {
         out["result"].clone()
     }
 
-    async fn tool(&self, key: &str, name: &str, args: Value) -> Value {
+    pub(super) async fn tool(&self, key: &str, name: &str, args: Value) -> Value {
         self.rpc(key, "tools/call", json!({"name": name, "arguments": args}))
             .await
     }
@@ -695,89 +695,6 @@ async fn test_looking_changes_nothing() {
     )
     .await;
     assert_eq!(rows(), before);
-}
-
-/// WORK A CONNECTION PROPOSES ALWAYS WAITS, whatever the agent it names may
-/// do unasked; the answer never says whether there is such an agent. A yes
-/// can't save it as a memory: it becomes a to-do of the owner's, which goes
-/// to an agent by the usual hand-over.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_a_proposed_assignment_always_waits_for_the_owner() {
-    let w = world();
-    let (_, key) = w
-        .connect("planner", "none", json!({"sees": {"tasks": "on"}}))
-        .await;
-    let hand = w
-        .state
-        .store
-        .agents()
-        .unwrap()
-        .into_iter()
-        .find(|a| a.name == "Gardener")
-        .unwrap();
-    w.state
-        .store
-        .set_policy(
-            &owner(),
-            &hand.id,
-            &json!({"modes": {"read": "auto", "files": "auto"}}),
-        )
-        .unwrap();
-    let jobs = w.state.store.agent_tasks(50, true).unwrap().len();
-    let ask = |agent: &str| {
-        json!({"kind": "assignment", "entries": [
-            {"agent": agent, "request": "Mulch the fern beds #daily", "done_when": "it is mulched"}]})
-    };
-    let mut notes = Vec::new();
-    for agent in ["Gardener", "Nobody at all"] {
-        let out = w.tool(&key, "propose_memory", ask(agent)).await;
-        assert_eq!(out["isError"], false, "{out}");
-        notes.push(out["structuredContent"]["note"].clone());
-    }
-    assert_eq!(notes[0], notes[1], "never tells who exists");
-    let commit = w
-        .tool(
-            &key,
-            "propose_memory",
-            json!({"kind": "assignment", "mode": "commit",
-            "entries": [{"request": "now"}]}),
-        )
-        .await;
-    assert_eq!(commit["isError"], true, "{commit}");
-    assert_eq!(
-        w.state.store.agent_tasks(50, true).unwrap().len(),
-        jobs,
-        "nothing began"
-    );
-
-    let (_, waiting) = w.owner("GET", "/v1/quarantine", json!({})).await;
-    let first = &waiting["pending"][0];
-    assert_eq!(first["reads_like_work"], true, "{first}");
-    let uri = format!("/v1/quarantine/{}", first["id"].as_str().unwrap());
-    let decide = |how: &str| json!({"actor": "human:dashboard", "resolution": how});
-    let (status, _) = w.owner("POST", &uri, decide("accept")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "it is no memory");
-    let (status, made) = w.owner("POST", &uri, decide("todo")).await;
-    assert_eq!(status, StatusCode::OK, "{made}");
-    let id = made["task_id"].as_str().unwrap();
-    assert_eq!(
-        w.state.store.task(id).unwrap().unwrap().frequency,
-        "one-time"
-    );
-    assert_eq!(
-        w.state.store.agent_tasks(50, true).unwrap().len(),
-        jobs,
-        "a to-do, not a job"
-    );
-    let (status, given) = w
-        .owner(
-            "POST",
-            &format!("/v1/tasks/{id}/give"),
-            json!({"to": hand.id, "request": "Mulch the fern beds"}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{given}");
-    assert_eq!(w.state.store.agent_tasks(50, true).unwrap().len(), jobs + 1);
 }
 
 /// WHAT SAVING STORES is what the card shows (assets/handoff.js

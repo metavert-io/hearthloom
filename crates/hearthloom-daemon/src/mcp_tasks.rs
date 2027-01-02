@@ -12,6 +12,10 @@
 //!   `list`, `get`, and with write `add` and `done`, as on `/v1/tasks`. Of a
 //!   to-do an agent has it learns that much and how it stands, never which
 //!   agent: that isn't in its grant.
+//! - WORK FOR AN AGENT (`add` with `for_agent`), from any of them, is only
+//!   suggested: it is on nobody's list, and waits for the owner in Hearthloom
+//!   (agents/suggested.rs). The answer never tells whether there is such an
+//!   agent.
 //! - AN AGENT'S KEY (a connected app, or an agent with a key): the to-dos
 //!   the owner gave it, and of those only the words handed over, and the
 //!   tasks agents made that are its own (agents/own_tasks.rs): `add` makes
@@ -27,7 +31,8 @@ use serde_json::{json, Value};
 
 use crate::agents::clearance::{KeyAccess, KeyReads};
 use crate::agents::given_note::GiveNote;
-use crate::agents::{agent_log, handoff, own_tasks};
+use crate::agents::own_tasks::Said;
+use crate::agents::{agent_log, handoff, own_tasks, suggested};
 use crate::http::AuthInfo;
 use crate::task_words::TaskReach;
 use crate::AppState;
@@ -36,6 +41,8 @@ pub const NAME: &str = "tasks";
 
 /// The most to-dos one `list` shows of each group.
 const LISTED: usize = 50;
+
+const FOR_AGENT: &str = "add: suggest this as work for one of the owner's agents, by its name (blank: they choose). It waits for the owner, and nothing runs before they start it";
 
 /// What `initialize` tells a caller that has this tool.
 pub const GUIDANCE: &str = "tasks is the owner's to-do list and the work handed to their agents: list shows whose turn each one is.";
@@ -147,7 +154,13 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                 "string",
                 "add: who it is for. Yourself when left out; another agent on your talk list (name or id); or \"owner\", to propose it to them",
             );
-            "What the owner gave you to do, and the tasks agents make. \"list\" (default) shows your open to-dos (`to_do`: the owner's words, what done means and who decides it, and `details`, the note the owner sent with one; `details_gone` means ask the owner to give it again) and the tasks you made or another agent gave you (`own`: read one with \"get\"). \"add\" makes a task: for yourself, a note of what is left for a later run, which starts nothing; for another agent, work that usually waits for the owner's OK; for the owner, a proposal they may take or dismiss. Add few: there is a limit on how many are open and made in a day. Mark yours \"done\" as soon as what done means is so, or \"not_done\" if you can't or it no longer matters. \"tell\" keeps a short message for the owner while you work, when something can't wait for your final answer (which they get anyway, with when you started and finished): use it rarely, there is a limit for each run and each day. It is kept in Hearthloom, and the owner decides whether it also reaches them elsewhere. If the owner connected you as an app: \"start\" says you are on it, \"done\" says you finished (it closes the to-do, or asks the owner to check, as they chose), \"not_done\" hands it back. If Hearthloom runs you, your to-do is finished when your run ends: begin your final answer with DONE or NOT DONE."
+            field(
+                "note",
+                "string",
+                "add: everything whoever does it needs to know; keep text to one short line",
+            );
+            field("for_agent", "string", FOR_AGENT);
+            "What the owner gave you to do, and the tasks agents make. \"list\" (default) shows your open to-dos (`to_do`: the owner's words, what done means and who decides it, and `details`, the note the owner sent with one; `details_gone` means ask the owner to give it again) and the tasks you made or another agent gave you (`own`: read one with \"get\"). \"add\" makes a task: for yourself, a note of what is left for a later run, which starts nothing; for another agent, work that usually waits for the owner's OK; for the owner, a proposal they may take or dismiss. Work that one of the owner's other agents should do is suggested with `for_agent`: the owner reads it and starts it, or not. Add few: there is a limit on how many are open and made in a day. Mark yours \"done\" as soon as what done means is so, or \"not_done\" if you can't or it no longer matters. \"tell\" keeps a short message for the owner while you work, when something can't wait for your final answer (which they get anyway, with when you started and finished): use it rarely, there is a limit for each run and each day. It is kept in Hearthloom, and the owner decides whether it also reaches them elsewhere. If the owner connected you as an app: \"start\" says you are on it, \"done\" says you finished (it closes the to-do, or asks the owner to check, as they chose), \"not_done\" hands it back. If Hearthloom runs you, your to-do is finished when your run ends: begin your final answer with DONE or NOT DONE."
         }
         _ => {
             if caller.modes().contains(&"add") {
@@ -161,6 +174,7 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                     "string",
                     "add: everything longer than that line: details, steps, links. It is kept as the to-do's note",
                 );
+                field("for_agent", "string", FOR_AGENT);
             }
             if *caller == Caller::Owner {
                 field(
@@ -176,15 +190,18 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                 field(
                     "done_when",
                     "string",
-                    "give: what done means; with decides \"file\", the file it must leave",
+                    "give, and add with for_agent: what done means; with decides \"file\", the file it must leave",
                 );
                 fields["decides"] = json!({"type": "string", "enum": ["agent", "me", "file"],
                     "description": "give: who says it is done: the agent (default), the owner (\"me\"), or a file being there"});
                 fields["with_note"] = json!({"type": "boolean",
                     "description": "give: send the to-do's note too, whole (default true). One in the owner's vault never goes; the answer says so (`note_left`)"});
-                "The owner's to-do list, and the work handed to agents. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do), `with_agents` (handed over, with who has it and how it stands), `agents_own` (what agents are settling with each other) and `agents_own_tasks` (tasks agents made for themselves, for each other, or to propose to the owner; \"done\" ends one, \"take_back\" makes it the owner's). \"get\" shows one, with its note as `details`; \"add\" adds one for the owner; \"done\" ticks one off; \"give\" hands one to an agent, its note with it, which waits for the owner's OK in Hearthloom before anything runs; \"take_back\" stops the agent and returns it. A to-do is asked for here and stays until it is done."
+                "The owner's to-do list, and the work handed to agents. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do), `with_agents` (handed over, with who has it and how it stands), `agents_own` (what agents are settling with each other) and `agents_own_tasks` (tasks agents made for themselves, for each other, or to propose to the owner; \"done\" ends one, \"take_back\" makes it the owner's) and `suggested` (work suggested for an agent, which waits for the owner; only they start it, in Hearthloom). \"get\" shows one, with its note as `details`; \"add\" adds one for the owner, and with `for_agent` only suggests it, which is the way for work an agent should do; \"done\" ticks one off; \"give\" hands one to an agent, its note with it, which waits for the owner's OK in Hearthloom before anything runs; \"take_back\" stops the agent and returns it. A to-do is asked for here and stays until it is done."
             } else {
-                "The owner's to-do list. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do) and `with_agents` (someone else is on it, and how it stands). \"get\" shows one, with its note as `details` if you may read notes. With write access, \"add\" adds one for the owner and \"done\" ticks one off. Add only what the owner should do: work meant for one of their agents is proposed, with propose_memory and kind \"assignment\", never put on their list."
+                if caller.modes().contains(&"add") {
+                    field("done_when", "string", "add with for_agent: what done means");
+                }
+                "The owner's to-do list. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do) and `with_agents` (someone else is on it, and how it stands). \"get\" shows one, with its note as `details` if you may read notes. With write access, \"add\" adds one for the owner and \"done\" ticks one off; work one of the owner's agents should do isn't put on the list but suggested, with `for_agent`."
             }
         }
     };
@@ -205,6 +222,41 @@ fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 
 fn optional<'a>(args: &'a Value, key: &str) -> &'a str {
     args.get(key).and_then(|v| v.as_str()).unwrap_or("").trim()
+}
+
+/// Who the work is suggested for; None: it isn't work for an agent.
+fn for_agent_named(args: &Value) -> Result<Option<&str>> {
+    match &args["for_agent"] {
+        Value::Null => Ok(None),
+        Value::String(name) => Ok(Some(name.trim())),
+        _ => bail!("for_agent is the agent's name"),
+    }
+}
+
+/// `add` with `for_agent`.
+fn suggest(
+    state: &AppState,
+    auth: &AuthInfo,
+    access: Option<&KeyAccess>,
+    args: &Value,
+    agent: &str,
+) -> Result<Value> {
+    if !matches!(optional(args, "to"), "" | "owner") {
+        bail!("say for_agent or to, not both: for_agent is work the owner decides about");
+    }
+    let by = suggested::By::of(state, auth, access, Some(""))?;
+    let work = suggested::Suggestion {
+        said: Said {
+            text: text(args, "text")?,
+            note: optional(args, "note"),
+            done_when: optional(args, "done_when"),
+        },
+        agent,
+    };
+    let made = suggested::suggest(state, &by, &[work])?;
+    let mut out = suggested::answer(&made[0]);
+    out["note"] = json!("suggested to the owner: nothing runs until they start it in Hearthloom");
+    Ok(out)
 }
 
 /// Run it for a caller that sees it (`Nobody` never gets here).
@@ -234,6 +286,9 @@ pub fn call(
     }
     if let Caller::Agent(id) = caller {
         let access = access.ok_or_else(|| anyhow!("this key isn't an agent's"))?;
+        if let ("add", Some(agent)) = (mode, for_agent_named(args)?) {
+            return suggest(state, auth, Some(access), args, agent);
+        }
         return for_agent(state, access, id, mode, args);
     }
     // as on `/v1/tasks`: a scoped key reads nothing while the vault is open
@@ -246,6 +301,9 @@ pub fn call(
         "list" => list(state, caller, &reach),
         "get" => one(state, caller, &reach, text(args, "id")?),
         "add" => {
+            if let Some(agent) = for_agent_named(args)? {
+                return suggest(state, auth, access, args, agent);
+            }
             let made = state.store.add_task_text(
                 &actor,
                 &state.home,
@@ -346,8 +404,12 @@ fn for_agent(
             .ok_or_else(|| anyhow!("this key's agent doesn't live on this node"))
     };
     if mode == "add" {
-        let (what, when) = (text(args, "text")?, optional(args, "done_when"));
-        return own_tasks::add(state, &agent()?, what, when, optional(args, "to"));
+        let said = Said {
+            text: text(args, "text")?,
+            note: optional(args, "note"),
+            done_when: optional(args, "done_when"),
+        };
+        return own_tasks::add(state, &agent()?, said, optional(args, "to"));
     }
     if mode == "tell" {
         let what = text(args, "text")?;
@@ -388,10 +450,13 @@ fn row(caller: &Caller, task: &TaskRow, with: &Value) -> Value {
     out
 }
 
-/// A task an agent made, for the owner's model: the agent's words fenced.
+/// A task an agent made, or work suggested for one, for the owner's model:
+/// what its writer wrote is fenced (the name of an agent there is none of too).
 fn made_by_agent(task: &Value) -> Value {
     let mut out = task.clone();
-    for field in ["what", "done_when", "note"] {
+    let unknown = task["kind"] == "job" && task["agent_id"].is_null();
+    let fields = ["what", "details", "done_when", "note"];
+    for field in fields.into_iter().chain(unknown.then_some("agent")) {
         if let Some(words) = task[field].as_str().filter(|w| !w.is_empty()) {
             let words = crate::fence::outside(words, &["message"]);
             out[field] = json!(format!("<message>\n{words}\n</message>"));
@@ -432,6 +497,11 @@ fn details(state: &AppState, reach: &TaskReach, task: &TaskRow, out: &mut Value)
 }
 
 fn one(state: &AppState, caller: &Caller, reach: &TaskReach, id: &str) -> Result<Value> {
+    if *caller == Caller::Owner && is_agent_todo(id) {
+        if let Ok(waiting) = suggested::whole(state, id) {
+            return Ok(made_by_agent(&waiting));
+        }
+    }
     let view = handoff::view(state)?;
     if *caller == Caller::Owner && is_agent_todo(id) {
         return ["own_tasks", "own_ended"]
@@ -486,6 +556,8 @@ fn list(state: &AppState, caller: &Caller, reach: &TaskReach) -> Result<Value> {
             .take(LISTED)
             .map(made_by_agent)
             .collect();
+        let waiting = suggested::waiting(state)?;
+        out["suggested"] = waiting.iter().take(LISTED).map(made_by_agent).collect();
         out["finished_lately"] = view["finished"].clone();
         out["agents"] = view["agents"]
             .as_array()

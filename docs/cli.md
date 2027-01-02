@@ -704,8 +704,8 @@ hearthloom quarantine reject qr_123
 
 Reviews what agents propose. `accept` saves a memory and runs nothing;
 `todo` makes its words one of your to-dos, to do or to give to an agent
-(`hearthloom task give`). Work a connected app proposes can only be made a
-to-do or rejected. This is deliberately a human act — don't script it.
+(`hearthloom task give`). Work suggested for one of your agents isn't here but
+with your tasks (`hearthloom task list`). This is deliberately a human act — don't script it.
 
 ### `connections sees`, `agents sees` — what one can see
 
@@ -1000,6 +1000,7 @@ hearthloom task reopen ID
 hearthloom task list --agents-own          # tasks agents made, and what they are settling
 hearthloom task take-back ao_ID            # one an agent made becomes yours
 hearthloom task dismiss ao_ID              # or goes away; a run under way is stopped
+hearthloom task propose "compare the two quotes" --for Researcher --note-file brief.md
 ```
 
 A task is one short line; everything longer is its note. Words too long for
@@ -1024,6 +1025,16 @@ your OK.
 Tasks agents make for themselves, for each other or to propose to you have
 ids that start `ao_`. They are only in Agents' own; `show`, `done`,
 `take-back` and `dismiss` work on them.
+
+`propose` suggests work for one of your agents, as a program would: for a
+script that finds something an agent should do. It waits for you under "Needs
+your decision" in Hearthloom and nothing runs before you start it there. Put
+the work in one short line and everything the agent needs to know in the note
+(`--note TEXT`, or `--note-file FILE`, `-` for standard input); `--done-when`
+says what done means, and `--from` is the name shown as who suggests it ("the
+command line"). It doesn't say whether there is such an agent. `task list` ends
+with what waits, `task show ao_ID` prints all of it, `take-back` makes it your
+own task and `dismiss` ends it.
 
 Quick capture to the Desk; `#tags` (`#urgent`, `#today`, `#daily`,
 template names) and `@[mentions]` work exactly as they do there.

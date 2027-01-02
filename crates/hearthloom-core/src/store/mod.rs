@@ -171,8 +171,8 @@ pub use orders::{
     ORDER_BRIEF_CHARS, PRESET_PROCEDURE, RUN_KINDS,
 };
 pub use own_tasks::{
-    is_agent_todo, AgentTodoRow, NewAgentTodo, OPEN_TODOS, TODOS_A_DAY, TODO_CHARS, TODO_DEPTH,
-    TODO_KEEP_DAYS, TODO_OWNER, TODO_WHEN_CHARS,
+    is_agent_todo, suggested_name, AgentTodoRow, NewAgentTodo, OPEN_TODOS, TODOS_A_DAY, TODO_CHARS,
+    TODO_DEPTH, TODO_KEEP_DAYS, TODO_NOTE_CHARS, TODO_OWNER, TODO_WHEN_CHARS,
 };
 pub use owned::{
     git_author, git_commit_concern, git_commit_head, git_repo_key, key_of_ref, not_ownable_reason,
@@ -212,8 +212,8 @@ pub use supervision::{
 };
 pub use sync::{SyncPage, PEER_CURSOR_KEYS};
 pub use task_note::{
-    split_task, task_line, NewTask, NoteEdit, NoteMark, NoteOutOfReach, NoteText, Split, TaskEdit,
-    TaskNote, TaskText, TASK_LINE_CHARS,
+    split_task, split_work, task_line, NewTask, NoteEdit, NoteMark, NoteOutOfReach, NoteText,
+    Split, TaskEdit, TaskNote, TaskText, TASK_LINE_CHARS,
 };
 pub use tasks::{
     CompletionOutcome, DoneBy, HandedOver, TaskRow, TaskTemplate, TASK_FREQUENCIES, TASK_KINDS,
@@ -554,7 +554,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 91;
+const SCHEMA_VERSION: i64 = 92;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3509,6 +3509,22 @@ impl Store {
             // whose own place a question in a messaging channel was written
             // in, and what it did to what that agent was told
             add_missing_columns(&conn, channels::ASK_AGENT_COLUMNS)?;
+        }
+        if version < 92 {
+            // v92: a task an agent made has a note beside its line, and may be
+            // work it suggests for one of the owner's agents: `suggests`, the
+            // agent's name as written, '' for none, NULL = no such thing. Work
+            // that waited among the proposed memories is moved there. A goal's
+            // note is filed under the goal's id, and no longer its name.
+            add_missing_columns(
+                &conn,
+                &[
+                    ("agent_todos", "suggests", "TEXT"),
+                    ("agent_todos", "note", "TEXT NOT NULL DEFAULT ''"),
+                ],
+            )?;
+            own_tasks::take_in_assignments(&conn)?;
+            notes::repair_goal_notes(&conn, &Actor::new("system:migration"))?;
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

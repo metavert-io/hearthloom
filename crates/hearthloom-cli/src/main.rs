@@ -411,6 +411,25 @@ enum TaskCmd {
         #[command(flatten)]
         note: NoteWords,
     },
+    /// Suggest work for one of your agents, as a program would: it waits
+    /// for you under "Needs your decision" and nothing runs before you start
+    /// it. To hand work over yourself, use `task give`.
+    Propose {
+        /// What should be done, in one short line.
+        #[arg(required = true)]
+        line: Vec<String>,
+        /// The agent it is for, by name (left out: you choose).
+        #[arg(long = "for", default_value = "")]
+        agent: String,
+        #[command(flatten)]
+        note: NoteWords,
+        /// What done means.
+        #[arg(long, default_value = "")]
+        done_when: String,
+        /// The name shown as who suggests it.
+        #[arg(long, default_value = "the command line")]
+        from: String,
+    },
     /// The to-do list by whose turn it is: yours, with your agents, and
     /// agents' own (tasks they made, and what they are settling between
     /// themselves). A flag shows one part.
@@ -765,8 +784,8 @@ enum ConnectionsCmd {
         ask: bool,
         #[arg(long)]
         asks_per_day: Option<u32>,
-        /// Let it propose memories, and work for your agents (each waits
-        /// for your yes on Tend).
+        /// Let it propose memories, and suggest work for your agents (each
+        /// waits for your yes).
         #[arg(long)]
         may_propose: bool,
         /// How it signs in: oauth | key (left out: ChatGPT and, where OAuth
@@ -2677,6 +2696,21 @@ async fn main() -> Result<()> {
                 };
                 let client = Client::with_url(home, url.clone())?;
                 ops::task_edit(&client, &id, line, note, as_json).await?;
+            }
+            TaskCmd::Propose {
+                line,
+                agent,
+                note,
+                done_when,
+                from,
+            } => {
+                let note = note.read()?.unwrap_or_default();
+                let client = Client::with_url(home, url.clone())?;
+                let work = json!({
+                    "line": line.join(" "), "note": note, "agent": agent,
+                    "done_when": done_when, "from": from,
+                });
+                ops::task_propose(&client, &work, as_json).await?;
             }
             TaskCmd::List {
                 mine,

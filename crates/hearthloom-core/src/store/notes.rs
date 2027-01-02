@@ -1798,7 +1798,6 @@ pub(super) fn reindex_notes(
 ///
 /// Each row's stamp moves by one second, so that it wins over a copy on a
 /// node that hasn't done this yet, and the note doesn't look edited today.
-#[allow(dead_code)] // the schema's next version calls it
 pub(super) fn repair_goal_notes(conn: &rusqlite::Connection, actor: &Actor) -> Result<usize> {
     let mut stmt = conn.prepare(
         "SELECT n.id, i.id, n.updated_at FROM notes_index n JOIN intents i ON i.name = n.primary_for
@@ -3006,14 +3005,15 @@ mod tests {
         assert_eq!(filed(&page).0, "notion");
     }
 
-    /// The notes that were filed under a goal's name become the goal's: the
-    /// newest one, once.
+    /// Opening a file from before v92: the notes that were filed under a
+    /// goal's name become the goal's, the newest one, once.
     #[test]
     fn test_goal_notes_filed_by_name_are_repaired() {
         let tmp = tempfile::tempdir().unwrap();
         let home = Home::at(tmp.path());
         home.init().unwrap();
-        let store = Store::open_in_memory().unwrap();
+        let path = tmp.path().join("db");
+        let store = Store::open(&path).unwrap();
         let me = Actor::new("human:t");
         let goal = store.add_intent(&me, "garden", "garden retreat").unwrap();
         let boat = store.add_intent(&me, "boat", "a boat").unwrap();
@@ -3036,8 +3036,12 @@ mod tests {
         let extra = note("The sail", "boat", "2026-10-05");
         let other = note("Kitchen", "en_kitchen", "2026-10-01");
 
-        let repair = || repair_goal_notes(&store.lock(), &Actor::new("system:repair")).unwrap();
-        assert_eq!(repair(), 3);
+        store
+            .lock()
+            .execute_batch("PRAGMA user_version = 91;")
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
         let row = |id: &str| {
             let conn = store.lock();
             let sql = "SELECT primary_for, updated_at FROM notes_index WHERE id = ?1";
@@ -3052,7 +3056,8 @@ mod tests {
         assert_eq!(row(&right).0.as_deref(), Some(boat.as_str()));
         assert_eq!(row(&extra).0, None);
         assert_eq!(row(&other).0.as_deref(), Some("en_kitchen"));
-        assert_eq!(repair(), 0);
+        let again = repair_goal_notes(&store.lock(), &me).unwrap();
+        assert_eq!(again, 0);
         let goals = store.list_intents().unwrap();
         let named = goals.iter().find(|g| g.id == goal).unwrap();
         assert_eq!(named.primary_note.as_ref().unwrap().0, newer);
