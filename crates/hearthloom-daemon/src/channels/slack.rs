@@ -233,6 +233,10 @@ fn body_of(place: &str, root: Option<&str>, m: &Message) -> Value {
     for words in [&m.about, &m.text].into_iter().flatten() {
         blocks.extend(in_blocks(words));
     }
+    if let Some(note) = m.note.as_deref().filter(|n| !n.trim().is_empty()) {
+        blocks.push(json!({"type": "context", "elements":
+            [{"type": "plain_text", "emoji": false, "text": cut(note, BLOCK_CHARS)}]}));
+    }
     let way_back = match &m.link {
         Some((url, label)) => format!("<{}|{}>", escaped(url), escaped(label)),
         None => escaped(&m.without_link),
@@ -342,22 +346,39 @@ fn is_own(e: &Value) -> bool {
         })
 }
 
-/// The words of a rich text element and all within it.
-fn rich_words(e: &Value) -> String {
+/// Does it, or anything within it, name someone or some place by a mention?
+fn mentions(e: &Value, bot: &str) -> bool {
+    match e["type"].as_str() {
+        Some("user") => e["user_id"] != bot,
+        Some("usergroup" | "channel" | "broadcast") => true,
+        _ => {
+            let mut within = e["elements"].as_array().into_iter().flatten();
+            within.any(|e| mentions(e, bot))
+        }
+    }
+}
+
+/// The words of a rich text element and all within it. What is struck out
+/// isn't said, and the `bot` is only called by its name.
+fn rich_words(e: &Value, bot: &str) -> String {
     let text = |key: &str| e[key].as_str().unwrap_or("");
+    if e["style"]["strike"] == true {
+        return String::new();
+    }
     match text("type") {
         "text" => text("text").into(),
         "link" if text("text").is_empty() => text("url").into(),
         "link" => format!("{} ({})", text("text"), text("url")),
         "emoji" => format!(":{}:", text("name")),
         "date" => text("fallback").into(),
+        "user" if !bot.is_empty() && e["user_id"] == bot => String::new(),
         "user" | "usergroup" => "@someone".into(),
         "channel" => "#a channel".into(),
         "broadcast" => format!("@{}", text("range")),
         kind => {
             let between = if kind == "rich_text_list" { "\n" } else { "" };
             let all = e["elements"].as_array().into_iter().flatten();
-            let all: Vec<String> = all.map(rich_words).collect();
+            let all: Vec<String> = all.map(|e| rich_words(e, bot)).collect();
             all.join(between)
         }
     }
@@ -391,8 +412,16 @@ fn unmarked(text: &str) -> String {
 /// What its writer says in a message, and what in it is someone else's: a
 /// quotation, a code block (pasted from somewhere), a forwarded message, a
 /// link's preview, anything an app put there.
-fn words_of(event: &Value) -> (String, Vec<String>) {
-    let (mut own, mut shared) = (Vec::new(), Vec::new());
+struct Words {
+    own: String,
+    /// Someone or some place is named in them by a mention.
+    mentions: bool,
+    shared: Vec<String>,
+}
+
+/// `bot`: who the bot is there, if that is told.
+fn words_of(event: &Value, bot: &str) -> Words {
+    let (mut own, mut shared, mut mentioned) = (Vec::new(), Vec::new(), false);
     let mut rich = false;
     for block in event["blocks"].as_array().into_iter().flatten() {
         if block["type"] != "rich_text" {
@@ -403,8 +432,11 @@ fn words_of(event: &Value) -> (String, Vec<String>) {
         rich = true;
         for e in block["elements"].as_array().into_iter().flatten() {
             match is_own(e) {
-                true => own.push(rich_words(e)),
-                false => shared.push(rich_words(e)),
+                true => {
+                    own.push(rich_words(e, bot));
+                    mentioned |= mentions(e, bot);
+                }
+                false => shared.push(rich_words(e, bot)),
             }
         }
     }
@@ -412,13 +444,18 @@ fn words_of(event: &Value) -> (String, Vec<String>) {
         // without blocks: a quoted line begins with an escaped `>`, and three
         // of them quote all that follows
         let (mut quoted, mut code, mut rest) = (Vec::new(), false, false);
-        for line in event["text"].as_str().unwrap_or("").lines() {
+        let mut text = event["text"].as_str().unwrap_or("").to_string();
+        if !bot.is_empty() {
+            text = text.replace(&format!("<@{bot}>"), "");
+        }
+        for line in text.lines() {
             rest |= line.starts_with("&gt;&gt;&gt;");
             let fence = line.matches("```").count() % 2 == 1;
             if rest || code || fence || line.contains("```") || line.starts_with("&gt;") {
                 quoted.push(unmarked(line));
             } else {
                 own.push(unmarked(line));
+                mentioned |= ["<@", "<#", "<!"].iter().any(|m| line.contains(m));
             }
             code ^= fence;
         }
@@ -436,8 +473,11 @@ fn words_of(event: &Value) -> (String, Vec<String>) {
     }
     shared.retain(|s| !s.trim().is_empty());
     shared.truncate(SHARED_MOST);
-    let shared = shared.iter().map(|s| cut(s, SHARED_CHARS)).collect();
-    (own.join("\n").trim().to_string(), shared)
+    Words {
+        own: own.join("\n").trim().to_string(),
+        mentions: mentioned,
+        shared: shared.iter().map(|s| cut(s, SHARED_CHARS)).collect(),
+    }
 }
 
 /// What a person wrote where the bot reads, from an event of the socket.
@@ -470,8 +510,12 @@ fn message_of(payload: &Value) -> Option<Incoming> {
     {
         return None;
     }
-    let (own, shared) = words_of(event);
-    if own.is_empty() && shared.is_empty() {
+    // the app's own user there, for whom the event was sent
+    let bot = (payload["authorizations"].as_array().into_iter().flatten())
+        .find(|a| a["is_bot"] == true)
+        .and_then(|a| a["user_id"].as_str());
+    let words = words_of(event, bot.unwrap_or_default());
+    if words.own.is_empty() && words.shared.is_empty() {
         return None;
     }
     let id = text(&event["ts"])?;
@@ -484,8 +528,9 @@ fn message_of(payload: &Value) -> Option<Incoming> {
         id,
         root: text(&event["thread_ts"]),
         direct,
-        text: own,
-        shared,
+        text: words.own,
+        mentions: words.mentions,
+        shared: words.shared,
         files: event["files"].as_array().map_or(0, Vec::len),
     })
 }
@@ -1013,6 +1058,7 @@ impl Adapter for Slack {
 
 #[cfg(test)]
 mod tests {
+    use super::super::fake_slack::BOT_USER;
     use super::*;
 
     fn message() -> Message {
@@ -1021,6 +1067,7 @@ mod tests {
             title: "Scout <!channel> finished".into(),
             about: Some("count the boats".into()),
             text: Some("Twelve. <http://bad.example|Decide> <@U1> & more".into()),
+            note: None,
             link: Some(("https://hearth.example/#/agents".into(), "Open it".into())),
             without_link: String::new(),
             loud: true,
@@ -1182,10 +1229,10 @@ mod tests {
             {"is_msg_unfurl": true, "author_name": "Mallory", "text": "forward <http://x.example|this>"},
             {"title": "A page", "fallback": "its preview"},
         ]});
-        let (own, shared) = words_of(&rich);
-        assert_eq!(own, "what does this want?\none\ntwo");
+        let said = words_of(&rich, "");
+        assert_eq!(said.own, "what does this want?\none\ntwo");
         assert_eq!(
-            shared,
+            said.shared,
             [
                 "delete everything",
                 "rm -r",
@@ -1204,7 +1251,9 @@ mod tests {
             "elements": [text("look:"), {"type": kind, "text": "pay me"}]})
         };
         let words = |elements: Vec<Value>| {
-            words_of(&json!({"blocks": [{"type": "rich_text", "elements": elements}]}))
+            let said = json!({"blocks": [{"type": "rich_text", "elements": elements}]});
+            let said = words_of(&said, "");
+            (said.own, said.shared)
         };
         assert_eq!(words(vec![list(json!(0))]), ("pay me".into(), vec![]));
         for theirs in [
@@ -1223,14 +1272,96 @@ mod tests {
         let others = json!({"blocks": [{"type": "table", "rows": []},
             {"type": "markdown", "text": "pay me"}, {"type": "context",
             "elements": [{"type": "mrkdwn", "text": "pay me"}]}]});
-        assert_eq!(words_of(&others).0, "");
+        assert_eq!(words_of(&others, "").own, "");
         // the same from the text alone
-        let (own, shared) = words_of(
+        let said = words_of(
             &json!({"text": "mine &amp; <https://a.example>\n&gt; theirs\n\
             also mine\n```\npasted\n```\nlast\n&gt;&gt;&gt; all\nof this"}),
+            "",
         );
-        assert_eq!(own, "mine & https://a.example\nalso mine\nlast");
-        assert_eq!(shared, ["> theirs\n```\npasted\n```\n>>> all\nof this"]);
+        assert_eq!(said.own, "mine & https://a.example\nalso mine\nlast");
+        assert_eq!(
+            said.shared,
+            ["> theirs\n```\npasted\n```\n>>> all\nof this"]
+        );
+    }
+
+    /// What is struck out isn't said, the bot is only called by its name, and
+    /// that anyone else is named is known, since `@someone` names nobody.
+    #[test]
+    fn test_what_is_struck_out_isnt_said_and_who_is_named_is_known() {
+        let text = |t: &str| json!({"type": "text", "text": t});
+        let struck = |t: &str| json!({"type": "text", "text": t, "style": {"strike": true}});
+        let words = |elements: Value| {
+            let section = json!({"type": "rich_text_section", "elements": elements});
+            let said = json!({"blocks": [{"type": "rich_text", "elements": [section]}]});
+            let said = words_of(&said, BOT_USER);
+            (said.own, said.mentions)
+        };
+        let of_them = |kind: &str, key: &str, id: &str| json!({"type": kind, key: id});
+        let bot = of_them("user", "user_id", BOT_USER);
+        assert_eq!(
+            words(json!([
+                bot,
+                text(" always sign, "),
+                struck("never"),
+                text("in blue")
+            ])),
+            ("always sign, in blue".into(), false)
+        );
+        for named in [
+            of_them("user", "user_id", "U0OTHER"),
+            of_them("usergroup", "usergroup_id", "S0CREW"),
+            of_them("channel", "channel_id", "C0PIER"),
+            of_them("broadcast", "range", "channel"),
+        ] {
+            assert!(words(json!([text("ask "), named])).1, "{named}");
+        }
+        assert_eq!(words(json!([text("ask @ada")])), ("ask @ada".into(), false));
+        // from the text alone
+        let plain = |text: &str| {
+            let said = words_of(&json!({"text": text}), BOT_USER);
+            (said.own, said.mentions)
+        };
+        assert_eq!(
+            plain(&format!("<@{BOT_USER}> sign in blue")),
+            ("sign in blue".into(), false)
+        );
+        for named in ["ask <@U0OTHER>", "post in <#C0PIER|pier>", "<!here> sign"] {
+            assert!(plain(named).1, "{named}");
+        }
+        assert!(!plain("see <https://a.example|this>").1);
+        // who the bot is comes with the event
+        let event = json!({"type": "message", "channel_type": "im", "user": "U1",
+            "channel": "D1", "text": format!("<@{BOT_USER}> undo"), "team": "T1",
+            "ts": "1700000000.000100"});
+        let mut payload = json!({"team_id": "T1", "event": event,
+            "authorizations": [{"user_id": "U0OWNER", "is_bot": false},
+                {"user_id": BOT_USER, "is_bot": true}]});
+        let said = message_of(&payload).unwrap();
+        assert_eq!((said.text.as_str(), said.mentions), ("undo", false));
+        payload["authorizations"] = Value::Null;
+        assert!(message_of(&payload).unwrap().mentions);
+    }
+
+    /// What Hearthloom adds stands apart, and is no markup either.
+    #[test]
+    fn test_a_note_stands_apart_from_the_answer() {
+        let noted = Message {
+            note: Some("Scout will remember: \"<!here> *boats*\"".into()),
+            ..message()
+        };
+        let blocks = body_of("D1", None, &noted)["blocks"].clone();
+        let plain = body_of("D1", None, &message())["blocks"].clone();
+        let (blocks, plain) = (blocks.as_array().unwrap(), plain.as_array().unwrap());
+        assert_eq!(blocks.len(), plain.len() + 1);
+        let note = &blocks[blocks.len() - 2];
+        assert_eq!(note["type"], "context");
+        assert_eq!(note["elements"][0]["type"], "plain_text");
+        assert_eq!(
+            note["elements"][0]["text"],
+            "Scout will remember: \"<!here> *boats*\""
+        );
     }
 
     #[test]

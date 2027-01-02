@@ -53,6 +53,9 @@ pub mod hermes;
 mod injection_tests;
 pub mod jobs;
 pub mod looks;
+pub mod memory;
+#[cfg(test)]
+mod memory_tests;
 pub mod openclaw;
 #[cfg(test)]
 mod order_tests;
@@ -80,7 +83,9 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use anyhow::{anyhow, Result};
-use hearthloom_core::store::{decide_all, Actor, AgentRow, AgentTaskRow, Decision, ACTION_CLASSES};
+use hearthloom_core::store::{
+    decide_all, Actor, AgentRow, AgentTaskRow, Decision, NewAgentTask, ACTION_CLASSES,
+};
 use serde_json::{json, Value};
 
 use crate::AppState;
@@ -800,6 +805,9 @@ pub fn publish_self(state: &AppState) {
         "agent_sees": true,
         // keeps how an agent communicates (v88, `COMMS_ROLE`)
         "agent_comms": true,
+        // puts what the owner told an agent in front of its runs (v91,
+        // memory.rs `GUIDANCE_ROLE`)
+        "agent_guidance": true,
         // holds a Codex agent to its envelope, in Codex's own sandbox
         // (`CODEX_ENVELOPE_ROLE`)
         "agent_codex_envelope": true,
@@ -1789,6 +1797,65 @@ pub fn propose_with(
         return task_card(state, &task); // guidance, nothing dispatched
     };
     hand_over(state, &actor, &agent, &task, sensitive)
+}
+
+/// WORK THE OWNER ASKED AN AGENT FOR IN ITS OWN CHANNEL (`channels/ask/
+/// persona.rs`): a job of that agent's. IT ALWAYS WAITS FOR THE OWNER'S OK in
+/// Hearthloom, whatever the agent's rules would let start: it was asked for
+/// through another company's service, and a model put it in words (`wanted`:
+/// `task`, `needs`). A rule that says never still refuses it. Its brief passes
+/// the flow check as Ask's does, or is the owner's own words. `make`: its row,
+/// if work may still be asked for there (`Store::channel_ask_job`): all before
+/// it takes a while.
+pub(crate) fn propose_from_channel(
+    state: &AppState,
+    agent_id: &str,
+    ask_id: &str,
+    channel: &str,
+    asked: &crate::http::AskedInChannel,
+    wanted: &Value,
+    make: &dyn Fn(&Actor, &NewAgentTask<'_>) -> Result<Option<AgentTaskRow>>,
+) -> Result<Value> {
+    let task = wanted["task"].as_str().unwrap_or("").trim();
+    if task.is_empty() {
+        return Err(anyhow!("it didn't say what the job is"));
+    }
+    let agent = (all_agents(state).into_iter())
+        .map(|(a, _)| a)
+        .find(|a| a.id == agent_id)
+        .ok_or_else(|| anyhow!("that agent isn't there any more"))?;
+    if let Some(why) = handoff::cannot_take(state, &agent) {
+        return Err(anyhow!("{why}"));
+    }
+    let mut needs: Vec<String> = (wanted["needs"].as_array().into_iter().flatten())
+        .filter_map(|n| n.as_str().map(String::from))
+        .collect();
+    if needs.is_empty() {
+        needs.push("other".into());
+    }
+    let (request, reads, sensitive) = (&asked.request, &asked.reads, asked.sensitive);
+    let brief = clearance::brief_for(state, &agent, request, task, reads, sensitive);
+    let tainted = asked.tainted.as_deref();
+    let outside = tainted.map_or(&[][..], |_| &reads.taint_labels);
+    let actor = Actor::new("system:ask");
+    let job = NewAgentTask {
+        ask_id: Some(ask_id),
+        agent_id: Some(&agent.id),
+        request,
+        brief: &brief.text,
+        classes: &needs,
+        tainted,
+        sensitive,
+        taint_labels: outside,
+        brief_limited: brief.limited.as_deref(),
+        brief_labels: &brief.labels,
+    };
+    let job =
+        make(&actor, &job)?.ok_or_else(|| anyhow!("something changed in Hearthloom meanwhile"))?;
+    let why = format!("you asked for it in {channel}: work asked for there always waits for you");
+    let card = hand_over_held(state, &actor, &agent, &job, sensitive, Some(&why))?;
+    crate::bus::touch(state, "operational.changed");
+    Ok(card)
 }
 
 /// THE HAND-OVER: a task made for its agent goes to the dispatch decision
@@ -3011,6 +3078,8 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
     let task = clearance::brief_at_dispatch(&state, &agent, &task);
     // the messages waiting in its inbox, as references (coordination.rs)
     let task = coordination::with_inbox(&state, &agent, task);
+    // what it is for and what the owner told it (memory.rs)
+    let task = memory::with_memory(&state, &agent, task);
     // how the owner wants its report written (agent_log.rs)
     let task = agent_log::with_comms(&state, &agent, task);
     // a waiting note goes once the task runs
@@ -3042,6 +3111,7 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
         }
         _ => return,
     }
+    let _ = state.store.set_agent_task_told(&task.id, &task.told);
     taint_if_unseen(&state, &agent, &task.id);
     let token = issue_token(&task.id);
     let mut failure: Option<procedure::Failure> = None;

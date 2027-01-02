@@ -1,6 +1,9 @@
 // messages.js — what agents told you (Agents → Messages, and a tab on each agent's page), and how each
 // is asked to communicate. The server decides what this viewer may see and names every moment (core
 // store/agent_log.rs). A line sent on to a messaging channel says what became of it (channels.js).
+import { loadError } from "/assets/supervision.js";
+import { vaultEpoch, watchVault } from "/assets/configuration.js";
+
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const marked = (s) => esc(s).replace(/⟦U\+[0-9A-F]+⟧/g, (m) => `<mark class="unseen">${m}</mark>`);
@@ -120,7 +123,16 @@ function commsLine(comms) {
   return `${DETAIL[comms.detail]} detail · ${on.join(", ") || "only its own notes"}${comms.note ? " · your note" : ""}`;
 }
 
-/// HOW AN AGENT COMMUNICATES: its owner's three choices.
+/// The note on style from before Memory: shown only while it has words, and gone once saved empty.
+function noteRow(comms, id) {
+  const memory = `<a href="#/agents/${encodeURIComponent(id)}/memory">Memory</a>`;
+  if (!comms.note) return `<p class="meta comms-note">How should it write? Tell it in ${memory}.</p>`;
+  return `<div class="comms-row comms-note"><label><span>An earlier note</span>
+      <textarea class="comms-text" rows="3" maxlength="${Number(comms.choices.note_chars)}">${esc(comms.note)}</textarea></label>
+      <p class="meta">To tell it more, use ${memory}.</p></div>`;
+}
+
+/// HOW AN AGENT COMMUNICATES: its owner's choices.
 export function commsSection(comms, id) {
   if (!comms) return "";
   const c = comms.choices;
@@ -130,8 +142,7 @@ export function commsSection(comms, id) {
       `<option value="${esc(d)}" ${d === comms.detail ? "selected" : ""}>${esc(DETAIL[d] || d)}</option>`).join("")}</select></label>
     <fieldset class="comms-row"><legend>Tell me when it</legend>${c.moments.map((m) =>
       `<label><input type="checkbox" class="comms-moment" value="${esc(m.id)}" ${comms.moments.includes(m.id) ? "checked" : ""}> ${esc(m.label.toLowerCase())}</label>`).join("")}</fieldset>
-    <label class="comms-row comms-note"><span>Style, and what to always include</span>
-      <textarea class="comms-text" rows="3" maxlength="${Number(c.note_chars)}" placeholder="Plain words. Always say what it cost.">${esc(comms.note)}</textarea></label>
+    ${noteRow(comms, id)}
     <button class="btn comms-save">Save</button>
     <p class="meta">It shapes how reports are written, never what the agent may do.</p>
     <p class="meta comms-said" role="status" hidden></p></details>`;
@@ -143,17 +154,144 @@ export function wireComms(body, { apiPost }) {
     const said = el.querySelector(".comms-said");
     button.onclick = async () => {
       button.disabled = true;
+      const note = el.querySelector(".comms-text");
       try {
         const saved = await apiPost("/v1/agents/comms", { id: el.dataset.commsOf, comms: {
           detail: el.querySelector(".comms-detail").value,
           moments: [...el.querySelectorAll(".comms-moment:checked")].map((b) => b.value),
-          note: el.querySelector(".comms-text").value,
+          ...(note ? { note: note.value } : {}),
         } });
         said.textContent = "Saved. It follows this from its next run.";
         said.hidden = false;
         el.querySelector(".comms-sum").textContent = commsLine(saved.comms);
+        if (!saved.comms.note) el.querySelector(".comms-note").outerHTML = noteRow(saved.comms, el.dataset.commsOf);
       } catch (err) { said.textContent = err.message; said.hidden = false; }
       button.disabled = false;
     };
+  });
+}
+
+/* ————— the channel that is one agent's own ————— */
+
+/// Where an agent's messages go in each channel you paired, and the private one that can be its own: you
+/// write there and it answers (daemon channels/ask/persona.rs). `wirePlaces` fills it; with no channel
+/// paired there is nothing to say.
+export const placeSection = (id) => `<section class="agent-places" data-places-of="${esc(id)}"></section>`;
+
+/// Its own place; your direct messages are no agent's.
+const ownPlace = (c, agent) => [c.places?.[agent]].find((p) => p && !p.dm);
+/// A channel without its tokens counts while it still has a place to send to: it was paired.
+const isPaired = ({ channel: c }) => Boolean(c && c.status !== "connected" && c.place?.id);
+
+/// What is so now, in a line. Why it isn't the one who answers in its place is the server's to say (`why`).
+function placeSays(entry, agent) {
+  const c = entry.channel;
+  const name = esc(entry.name);
+  const own = ownPlace(c, agent);
+  const settings = (does) => `<a href="#/integrations/${encodeURIComponent(entry.id)}">${does}</a>`;
+  const stopped = c.status === "paused" ? `${name} is paused` : c.status === "no_tokens" ? `${name} ${settings("needs its tokens again")}` : "";
+  const sends = c.senders === "all" || c.senders.only.includes(agent);
+  if (!own) {
+    const to = c.places?.[agent]?.dm || c.place.dm ? "your direct messages" : `<b>${esc(c.place.name)}</b>`;
+    return `No ${name} channel of its own${stopped ? `. ${stopped}, so nothing is sent` : sends ? `: its messages go to ${to}` : ": its messages stay in Hearthloom"}.`;
+  }
+  const answers = stopped ? `${stopped}, so nothing is sent or answered there.`
+    : !c.answers.on ? `It doesn't answer there until you ${settings("turn answers on")}.`
+      : esc(c.places[agent].why || c.answers.cant || "Write there and it answers you.");
+  return `Its ${name} channel: <b>${esc(own.name)}</b>. ${answers}${stopped || sends ? "" : ` Its own messages stay in Hearthloom: ${settings("you left it out")}.`}`;
+}
+
+/// The private channels to choose from: its own, and those the provider shows (`found`).
+function placeChoices(c, agent, found = []) {
+  const own = ownPlace(c, agent);
+  const known = new Map([own, ...found].filter(Boolean).map((p) => [p.id, p.name]));
+  const shared = (id) => id === c.place.id || Object.entries(c.places || {}).some(([of, p]) => of !== agent && p.id === id);
+  return `<option value="">None of its own</option>${[...known].map(([id, name]) =>
+    `<option value="${esc(id)}" ${id === own?.id ? "selected" : ""}>${esc(name)}${shared(id) ? " (others write there too)" : ""}</option>`).join("")}`;
+}
+
+/// `changing`: the channel whose form is open.
+export function placeRows(view, agent, changing = "") {
+  const rows = view.channels.filter(isPaired).map((entry) => {
+    const c = entry.channel;
+    const open = entry.id === changing;
+    const way = open ? "" : !c.mine ? `<span class="meta">Change it on ${esc(c.host.name)}.</span>`
+      : !view.vault_open ? `<span class="meta">Unlock your vault to change it.</span>`
+        : `<button class="linkish" data-do="change" data-channel="${esc(entry.id)}">${ownPlace(c, agent) ? "Change" : "Choose one"}</button>`;
+    return `<p>${placeSays(entry, agent)} ${way}</p>${!open ? "" : `<form>
+      <label>${esc(entry.name)} channel <select>${placeChoices(c, agent)}</select></label>
+      <p class="meta">${esc(entry.setup.place)} <button type="button" class="linkish" data-do="look">Look again</button></p>
+      <div class="place-acts"><button class="btn">Save</button><button type="button" class="btn btn-quiet" data-do="cancel">Cancel</button></div></form>`}`;
+  });
+  return rows.length ? `${rows.join("")}<p class="meta place-said" role="status"></p>` : "";
+}
+
+export function wirePlaces(body, { api, apiPost }) {
+  body.querySelectorAll("[data-places-of]").forEach((el) => {
+    const agent = el.dataset.placesOf;
+    let view = null;
+    let changing = "";
+    let turn = 0;
+    const at = (selector) => el.querySelector(selector);
+    const here = (epoch) => el.isConnected && epoch === vaultEpoch();
+    const say = (text) => { const p = at(".place-said"); if (p) p.textContent = text.replace(/^./, (c) => c.toUpperCase()); };
+    const show = (channel = "") => { changing = channel; turn++; el.innerHTML = placeRows(view, agent, changing); };
+    const close = (said = "") => { show(); say(said); at('[data-do="change"]')?.focus(); };
+    const path = (what) => `/v1/channels/${encodeURIComponent(changing)}/${what}`;
+
+    /// What went wrong is said under the form, which keeps what was chosen. `work` gets whether the form is
+    /// still there; what it returns is said, unless something else was begun meanwhile.
+    const run = async (button, doing, work) => {
+      const epoch = vaultEpoch();
+      const mine = ++turn;
+      const live = () => here(epoch) && button.isConnected;
+      button.disabled = true;
+      say(doing);
+      const said = await work(live).catch((err) => err.message);
+      if (!live()) return;
+      button.disabled = false;
+      if (mine === turn) say(said || "");
+    };
+    const look = () => run(at('[data-do="look"]'), "Looking…", async (live) => {
+      const { places } = await api(path("places"));
+      if (!live()) return "";
+      const pick = at("select");
+      const chosen = pick.value;
+      pick.innerHTML = placeChoices(view.channels.find((e) => e.id === changing).channel, agent, places);
+      pick.value = chosen;
+      return places.length ? "" : "No private channel has Hearthloom in it yet.";
+    });
+    const save = () => {
+      const place = at("select").value;
+      if (place === (ownPlace(view.channels.find((e) => e.id === changing).channel, agent)?.id || "")) return close();
+      return run(at("form .btn"), "Saving…", async (live) => {
+        const answer = await apiPost(path("settings"), { places: { [agent]: place || null } });
+        if (!live()) return;
+        view = answer;
+        close("Saved.");
+      });
+    };
+
+    el.onclick = (event) => {
+      const button = event.target.closest("[data-do]");
+      if (!button) return undefined;
+      if (button.dataset.do === "cancel") return close();
+      if (button.dataset.do === "look") return look();
+      show(button.dataset.channel);
+      at("select").focus();
+      return look();
+    };
+    el.onsubmit = (event) => { event.preventDefault(); return save(); };
+
+    const load = async () => {
+      const epoch = vaultEpoch();
+      try {
+        const answer = await api("/v1/channels");
+        if (here(epoch)) { view = answer; show(); }
+      } catch { if (here(epoch)) loadError(el, "its channel", load); }
+    };
+    // who may change it goes with the lock, and so does a form begun
+    watchVault(el, () => { el.replaceChildren(); return load(); });
+    return load();
   });
 }

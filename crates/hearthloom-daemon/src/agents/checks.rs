@@ -21,7 +21,7 @@ const ACTOR: &str = "system:checks";
 /// can sit on a mount that never answers — read in a child process, given
 /// this long (`child_env::run_within`, the `mount_alive` pattern: never on
 /// a thread of the daemon, which a stuck read would hold for good).
-const FILE_CHECK_WAIT: Duration = Duration::from_secs(2);
+const FILE_CHECK_WAIT: Duration = crate::child_env::LOOK_WAIT;
 
 /// How much earlier than the task was made a file may be written and still
 /// count as its run's: stamps have whole seconds, and a disk's clock can

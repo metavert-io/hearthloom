@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::acp;
-use super::order_tests::{owner, state};
+use super::order_tests::{owner, state, with_the_owner};
 use super::*;
 
 /// A stand-in ACP agent: hello, a session, then a turn that asks to write a
@@ -946,7 +946,7 @@ async fn test_an_edit_lands_where_its_card_said() {
             }
         };
         let held = profile(&["linked"]);
-        let (out, ()) = tokio::join!(acp::run(&state, &agent, &task, &held), yes);
+        let out = with_the_owner(acp::run(&state, &agent, &task, &held), yes).await;
         let want = if moved {
             "permission: deny"
         } else {

@@ -263,6 +263,11 @@ pub const RAW_SQL_CLASSES: &[(&str, RawSqlClass, &str)] = &[
         "agents' words and results can quote the record",
     ),
     (
+        "agent_guidance",
+        Vault,
+        "what the owner told an agent can quote the record",
+    ),
+    (
         "agent_log",
         Vault,
         "what agents tell the owner can quote the record",

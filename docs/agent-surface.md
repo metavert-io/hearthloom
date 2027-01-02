@@ -130,8 +130,15 @@ too, as they chose (`docs/messaging.md`). An agent can't choose where, or
 see whether it was sent. The agent's policy for adding to Hearthloom must
 not be `never`; an agent may do it 5 times in a run and 20 times in 24 hours.
 
+The owner can also give an agent a Slack channel of its own and write to it
+there. Hearthloom answers for it, from what it is for, what it was told and its
+own jobs, and reads beyond that only what both the channel and the agent may.
+The agent isn't started for it, and no tool shows it what was said. Two things
+reach it: what the owner told it there, as in the next part, and work, as a job
+that always waits for the owner's OK in Hearthloom.
+
 The owner can say how an agent communicates: how much detail, which moments
-they want, and a note on style and what to always include. A run's brief then
+they want, and a note on style if they wrote one before Memory. A run's brief then
 ends with `<your_report>`, about how to write the final answer. It gives no
 access, allows no action, and names no one to send anything to.
 
@@ -145,6 +152,27 @@ job's report now, its own jobs included. Messages are kept 30 days.
 The shell has the same list (`hearthloom task`, docs/cli.md), and so does
 HTTP: `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`,
 `/take-back`, `/dismiss` (a task an agent made), `/complete`, `/uncomplete`.
+
+### What the owner told an agent
+
+The owner can tell an agent how they like things done and what it should
+know, on its page, in the shell or in its own Slack channel. A run's brief then
+has `<from_the_owner>` in it: what the agent is for,
+and what it was told, newest first, each with its day. Where two disagree, the
+newer holds, and it holds over an earlier note in `<your_report>`. It gives no
+access, allows no action and approves nothing. A fetch task and a procedure
+get none of it. An agent can't write it, and no tool reads or changes it:
+what an agent learned belongs in its report.
+
+HTTP, owner only, vault open: `GET /v1/agents/guidance?id=<agent>`,
+`POST /v1/agents/guidance` (`{id, words, replaces?}`, `replaces` being the
+`gd_…` id these words take the place of), and
+`POST /v1/agents/guidance/remove` and `/restore` (`{id: "gd_…", agent?}`,
+with `agent` refusing an id that isn't that agent's). Each
+answers with everything the agent goes by now (`told`), what was taken back
+(`removed`) and the limits (`most`). `host_keeps_it: false` means that the
+node the agent lives on is too old to follow it yet. A run's `told`
+(`{n, newest}`) says how much it had in front of it, never the words.
 
 ## CAN / MAY / WILL-ENFORCE
 

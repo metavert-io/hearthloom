@@ -6,6 +6,34 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## 0.5.116 — 2027-01-01
+
+### Added
+- **Tell an agent something once, and it remembers.** Each agent's page has a
+  Memory tab: say how you like things done, or what it should know, and it
+  follows that from its next job on. If two things disagree, the newer one
+  counts. You can change or remove each one, and undo a removal. It never
+  changes what the agent may read or do, and only you can add to it. A job's
+  result says how much of it the agent had. What the agent is for, as set on its
+  Setup tab, now reaches its jobs too. From the shell:
+  `hearthloom agents tell` and `hearthloom agents memory`. Schema v91:
+  `agent_guidance`, `agent_tasks.told`.
+- **Give an agent its own Slack channel, and talk with it there.** Make a
+  private channel, add Hearthloom to it, and choose it on the agent's Messages
+  tab. The agent's messages go there, and with **Answer me in Slack** on, it
+  answers what you write there: as itself, knowing what it is for, what you told
+  it and its own jobs. It keeps what you tell it, in your own words, and says so,
+  so that you can undo it. Ask it for work and it puts up a job, which always
+  waits for your OK in Hearthloom. It answers only you, only where no one else
+  can read, and reads no more than both the channel and the agent may. The page
+  and `hearthloom channels` say for each agent whether it answers there, or why
+  not. See `docs/messaging.md`. Schema v91: `channel_asks.agent`,
+  `channel_asks.told`.
+
+### Changed
+- The note on style under "How it communicates" shows only where you wrote one,
+  as an earlier note. New ones go in Memory.
+
 ## 0.5.115 — 2027-01-01
 
 ### Fixed

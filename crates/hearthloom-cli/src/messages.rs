@@ -33,7 +33,8 @@ pub struct Comms {
     /// didnt_finish, needs_you (or `none`).
     #[arg(long)]
     pub moments: Option<String>,
-    /// On style, and what to always include ("" clears it).
+    /// An earlier note on style ("" clears it). `agents tell` is the way to
+    /// tell it how to write.
     #[arg(long)]
     pub note: Option<String>,
 }

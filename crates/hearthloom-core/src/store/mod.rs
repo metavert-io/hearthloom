@@ -30,6 +30,7 @@ mod galaxy;
 mod graph;
 mod groups;
 mod growing;
+mod guidance;
 mod health;
 mod ingest_apply;
 mod ingest_log;
@@ -81,7 +82,7 @@ pub use agent_log::{
     NO_RESULT_WHY, REPORT_KEPT_FROM_AGENTS, TELLS_A_DAY, TELLS_A_RUN, TELL_CHARS,
 };
 pub use agents::{
-    decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, Policy, TaskStart,
+    decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, NewAgentTask, Policy, TaskStart,
     ACTION_CLASSES, BRIDGE_KEY, CHAIN_CLAIMED, ENVELOPE_KEY, HARNESSES, MAX_BRIEF_LABELS,
     MOVES_OUT_KEY, PRESETS, PRESET_FETCH, TASK_BRIEF_CHARS,
 };
@@ -98,8 +99,8 @@ pub use browse::{
 };
 pub use cascades::{CascadeContext, CascadeSeed};
 pub use channels::{
-    ChannelAsk, ChannelPlace, ChannelProblem, ChannelSenders, MessagingChannel, OutboxRow,
-    QuietHours, Sent, CHANNEL_WAIT_HOURS, NOT_ITS,
+    AskTold, ChannelAsk, ChannelPlace, ChannelProblem, ChannelSenders, MessagingChannel, OutboxRow,
+    QuietHours, Sent, Tells, CHANNEL_WAIT_HOURS, NOT_ITS,
 };
 pub use charters::{check_read_command, plain_command_words, read_command_match, Charter};
 pub use checks::{merge_results, CheckResult, TaskChecks};
@@ -134,6 +135,7 @@ pub use growing::{
     chat_lines, chrome_day_holds, chrome_named_ref, growing_copy, growing_items, GrowingCopy,
     GROWING_SOURCES,
 };
+pub use guidance::{Guidance, NewGuidance, Told, GUIDANCE_ALL_CHARS, GUIDANCE_CHARS};
 pub use health::{HealthSampleRow, StoredHealthSample};
 pub use ingest_apply::{mail_sender, same_record, OWNER_ONLY_SOURCES};
 pub use intents::{IntentMatch, IntentRow};
@@ -190,8 +192,8 @@ pub use retire::{
 };
 pub use search::SearchHit;
 pub use sees::{
-    and_list, areas_but_health, kinds_seen, seen_kind, sees_label, switched_kinds, KindSeen,
-    SeenKind, SeenLevel, Sees, TableKind, SEEN_KINDS, TABLE_KINDS,
+    and_list, areas_but_health, kinds_in_both, kinds_seen, seen_kind, sees_label, switched_kinds,
+    KindSeen, SeenKind, SeenLevel, Sees, TableKind, SEEN_KINDS, TABLE_KINDS,
 };
 pub use self_model::{Proposition, PROPOSITION_KINDS, SPHERES};
 pub use sharing::{EffectiveGrant, DEFAULT_FRIEND, SHAREABLE_KINDS, SHARE_CLASSES};
@@ -513,7 +515,7 @@ impl Drop for ReadScopeGuard {
     }
 }
 
-const SCHEMA_VERSION: i64 = 90;
+const SCHEMA_VERSION: i64 = 91;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3457,6 +3459,17 @@ impl Store {
             // on), and which messages were taken as questions (this node's).
             add_missing_columns(&conn, channels::ASK_COLUMNS)?;
             conn.execute_batch(channels::ASK_DDL)?;
+        }
+        if version < 91 {
+            // v91: what the owner told an agent, a row for each thing said
+            // (store/guidance.rs). On the operational mirror; a node without
+            // the table skips it, and gets all of it once it is updated.
+            conn.execute_batch(guidance::DDL)?;
+            // how much of it a run had in front of it (`AgentTaskRow.told`)
+            add_missing_columns(&conn, &[("agent_tasks", "told", "TEXT")])?;
+            // whose own place a question in a messaging channel was written
+            // in, and what it did to what that agent was told
+            add_missing_columns(&conn, channels::ASK_AGENT_COLUMNS)?;
         }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;

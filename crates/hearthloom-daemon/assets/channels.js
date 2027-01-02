@@ -81,7 +81,7 @@ function chooseForm(entry, view, found) {
     <p class="meta">${esc(entry.setup.place)} <button type="button" class="linkish" data-do="places">Look for private channels</button></p>
     <label class="chan-row"><span>Which agents</span><select class="chan-who"><option value="all">All of them</option>
       <option value="only" ${only ? "selected" : ""}>Only some</option></select></label>
-    <details class="chan-agents" ${only ? "open" : ""}><summary>Agents, one by one</summary>${view.agents.map((a) => `<div class="chan-agent" data-agent="${esc(a.id)}">
+    <details class="chan-agents" ${only ? "open" : ""}><summary>Give an agent its own channel, or leave it out</summary>${view.agents.map((a) => `<div class="chan-agent" data-agent="${esc(a.id)}">
       <label><input type="checkbox" class="chan-sends" ${!only || only.includes(a.id) ? "checked" : ""} ${only ? "" : "disabled"}> ${esc(a.name)}</label>
       <select class="chan-agent-place" aria-label="Where ${esc(a.name)}'s messages go">${placeOptions(c, placeId(c.places?.[a.id]), found, true)}</select></div>`).join("") || `<p class="meta">No agents yet.</p>`}</details>
     <div class="chan-row"><label><input type="checkbox" class="chan-quiet" ${q ? "checked" : ""}> Quiet hours</label>
@@ -112,8 +112,8 @@ function askSection(entry, view, ui) {
       <button class="btn btn-quiet" data-do="looks">Save</button></details>`;
   return `<section class="chan-ask"><label><input type="checkbox" role="switch" class="chan-answers" ${a.on ? "checked" : ""} ${why ? "disabled" : ""}>
       <b>Answer me in ${name}</b></label>
-    <p>Write to the bot, or reply in one of its threads, and Ask answers there.</p>
-    <p class="meta">Only you are answered, and only where no one else can read. An answer shows no more than you chose above, and nothing from your vault. It can't start, send or change anything. Questions go to your AI provider and stay in Ask's history for ${a.kept_days} days. While this is on, this node keeps a connection open to ${name}.</p>
+    <p>Write to the bot or in its threads, and Ask answers. In an agent's own channel, that agent answers and keeps what you tell it. Ask it for work, and that waits for your OK in Hearthloom.</p>
+    <p class="meta">Only you are answered, where no one else can read. An answer shows no more than you chose above, nothing from your vault. Questions go to your AI provider and stay in Ask's history for ${a.kept_days} days.</p>
     ${why ? `<p class="meta">${why}</p>` : ""}${a.on && a.cant ? `<p class="chan-problem" role="alert">${esc(a.cant)}</p>` : ""}${more}</section>`;
 }
 
@@ -170,7 +170,7 @@ export function channelCard(entry, view, ui = {}) {
         + `<div class="chan-acts" ${refused ? "hidden" : ""}>${c.status === "paused" ? `<button class="btn" data-do="resume">Resume</button>`
           : `<button class="btn" data-do="test">Send a test</button><button class="btn btn-quiet" data-do="pause">Pause</button>`}</div>`
         + (first ? step(3, "Choose what it may show", choose)
-          : `<details class="chan-more" ${ui.more ? "open" : ""}><summary>What it shows, and when <span class="meta">${esc(c.reads)}</span></summary>${choose}</details>`)
+          : `<details class="chan-more" ${ui.more ? "open" : ""}><summary>What it shows, where and when <span class="meta">${esc(c.reads)}</span></summary>${choose}</details>`)
         + askSection(entry, view, ui)
         + about + end;
     }

@@ -13,6 +13,7 @@ use super::*;
 use crate::ask_restricted_tests::Script;
 
 mod ends;
+mod persona;
 
 const LOOKING: &str = "Looking…";
 const PLAIN_TEXT: &str = "quayside ledger: the berth contract renews in march";

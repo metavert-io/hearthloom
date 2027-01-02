@@ -24,7 +24,7 @@ use hearthloom_core::store::{
 };
 use serde_json::{json, Value};
 
-use super::looks::{areas_of, Live};
+use super::looks::{areas_of, Answering, Live};
 use crate::AppState;
 use hearthloom_core::store::{Actor, AgentRow, AgentTaskRow, Sees};
 
@@ -151,12 +151,13 @@ pub(crate) fn access_for_channel(state: &AppState, id: &str, clearance: &Clearan
             sees,
             clearance: clearance.clone(),
             areas,
+            ..Default::default()
         },
     }
 }
 
 /// The name a messaging channel reads under, as an agent's id is an agent's.
-const CHANNEL: &str = "channel:";
+pub(super) const CHANNEL: &str = "channel:";
 
 pub(crate) fn channel_named(id: &str) -> String {
     format!("{CHANNEL}{id}")
@@ -179,6 +180,99 @@ pub(crate) fn access_for_answers(state: &AppState, c: &MessagingChannel) -> KeyA
     access
 }
 
+/// WHAT AN AGENT READS TO ANSWER THE OWNER IN ITS OWN CHANNEL: what the
+/// channel may show AND what the agent may read, the narrower of the two for
+/// every kind. Of the agent, what every node holds of it, since it may live on
+/// another; what of that can't be read, or is stopped, reads nothing. The
+/// asker stays the channel.
+///
+/// ONE EXCEPTION, `looks::Answering`: its own jobs and messages go by what the
+/// channel may show alone.
+pub(crate) fn answers_as(state: &AppState, c: &MessagingChannel, agent: &str) -> KeyAccess {
+    let channel = access_for_answers(state, c);
+    let (store, nothing) = (&state.store, CompartmentFilter::default());
+    let held = match (store.resolve_clearance(agent), store.agent_sees(agent)) {
+        (Ok(resolved), Ok(sees)) if !store.agent_stopped(agent) => Some((resolved, sees)),
+        _ => None,
+    };
+    let (clearance, its, sees) = match held {
+        Some((resolved, sees)) => {
+            let its = match resolved.read_access() {
+                ReadAccess::Everything => KeyReads::Unlimited,
+                ReadAccess::Within(filter) => KeyReads::Within(filter),
+                ReadAccess::Nothing => KeyReads::Within(nothing),
+            };
+            (resolved.clearance, its, sees)
+        }
+        None => (
+            Clearance::nothing(),
+            KeyReads::Within(nothing),
+            Sees::nothing(),
+        ),
+    };
+    let both = |a: Option<CompartmentFilter>, b: Option<CompartmentFilter>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.and(b)),
+        (one, other) => one.or(other),
+    };
+    let filter_of = |reads: &KeyReads| match reads {
+        KeyReads::Unlimited => None,
+        KeyReads::Within(filter) => Some(filter.clone()),
+        KeyReads::Refused(_) => Some(CompartmentFilter::default()),
+    };
+    let areas = both(channel.live.areas.clone(), areas_of(&clearance, &its));
+    let reads = match both(filter_of(&channel.reads), filter_of(&its)) {
+        None => KeyReads::Unlimited,
+        Some(filter) => KeyReads::Within(filter),
+    };
+    let (less, more) = less_first(channel.live.clearance.clone(), clearance);
+    let others = KeyAccess {
+        agent: channel.agent.clone(),
+        reads,
+        live: Live {
+            sees: channel.live.sees.and(&sees),
+            clearance: less,
+            within: Some(more),
+            areas,
+            answering: None,
+        },
+    };
+    let mut access = others.clone();
+    // on wherever its own may show: whose each job is decides what of it does
+    access.live.sees = (access.live.sees).with_kind_of("agents", &channel.live.sees);
+    access.live.answering = Some(Box::new(Answering {
+        agent: agent.to_string(),
+        channel,
+        others,
+    }));
+    access
+}
+
+/// WHOSE SWITCHES HIDE SAVED COPIES from this reader, and whose own reports
+/// stay among them. An agent in its own channel keeps its own while the
+/// channel shows reports.
+fn saved_by(access: &KeyAccess) -> (&Sees, Option<&str>) {
+    let Some(a) = &access.live.answering else {
+        return (&access.live.sees, access.agent.as_deref());
+    };
+    let channel = &a.channel.live.sees;
+    let shown = !channel.decided("agents") || channel.reaches("agents", "reports");
+    (&a.others.live.sees, shown.then_some(a.agent.as_str()))
+}
+
+/// Two limits that both hold, the one with less memory first (`Live.within`).
+fn less_first(one: Clearance, other: Clearance) -> (Clearance, Clearance) {
+    let level = |c: &Clearance| match c.memory {
+        MemoryLevel::None => 0,
+        MemoryLevel::Compartments => 1,
+        MemoryLevel::All => 2,
+    };
+    if level(&one) <= level(&other) {
+        (one, other)
+    } else {
+        (other, one)
+    }
+}
+
 /// The scope such a read runs in: never the owner's, the vault shut, and
 /// without the saved copies of what is turned off.
 pub(crate) fn answer_scope(access: &KeyAccess) -> ReadScope {
@@ -188,9 +282,10 @@ pub(crate) fn answer_scope(access: &KeyAccess) -> ReadScope {
         KeyReads::Refused(_) => Some(CompartmentFilter::default()),
     };
     let name = access.agent.as_deref().unwrap_or("channel");
+    let (sees, its) = saved_by(access);
     ReadScope::with_compartments(name, filter)
         .not_the_owner()
-        .without_saved(&access.live.sees, access.agent.as_deref())
+        .without_saved(sees, its)
 }
 
 /// An agent's access: its stop, its clearance and what it sees beside it,
@@ -270,6 +365,7 @@ fn agent_access(
             sees,
             clearance,
             areas,
+            ..Default::default()
         },
     }
 }
@@ -381,9 +477,10 @@ pub(super) fn resolved_for_key(agent_id: &str, reads: &KeyReads) -> ResolvedClea
         agent_id: agent_id.to_string(),
         clearance: Clearance {
             memory,
+            // of two limits joined, only what both name
             compartments: filter
                 .as_ref()
-                .map(|f| f.labels().to_vec())
+                .map(CompartmentFilter::common_labels)
                 .unwrap_or_default(),
             ..Default::default()
         },
@@ -450,7 +547,8 @@ pub fn check_read(
     let unchecked = |_| "what this read returned couldn't be checked".to_string();
     let mut labels = state.store.episode_labels(&episodes).map_err(unchecked)?;
     labels.extend(state.store.entity_labels(&entities).map_err(unchecked)?);
-    if let Some(off) = access.live.sees.hides_saved(Some(agent_id)) {
+    let (sees, its) = saved_by(access);
+    if let Some(off) = sees.hides_saved(its) {
         if labels.iter().any(|l| off.hides(l)) {
             return Err("it holds a saved copy of something switched off for it".into());
         }
@@ -496,7 +594,8 @@ pub fn refused_reads(
     // who the flow check reads for: the agent, or a key that is no agent's
     let reader = access.agent.as_deref().unwrap_or("key");
     let resolved = resolved_for_key(reader, &access.reads);
-    let off = access.live.sees.hides_saved(access.agent.as_deref());
+    let (sees, its) = saved_by(access);
+    let off = sees.hides_saved(its);
     let mut labelled = std::collections::BTreeSet::new();
     for label in &labels {
         let Some(id) = &label.id else { continue };

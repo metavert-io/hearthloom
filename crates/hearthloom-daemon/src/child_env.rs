@@ -311,6 +311,12 @@ impl Descendants {
     }
 }
 
+/// How long a program that only looks at a file or a folder may take: past
+/// that, the disk isn't answering. Longer in the tests, which run many at a
+/// time, on slow machines too.
+pub const LOOK_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 10 } else { 2 });
+
 /// Why `run_within` gave no output.
 #[derive(Debug, PartialEq)]
 pub enum Unfinished {

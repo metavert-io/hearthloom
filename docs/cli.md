@@ -74,7 +74,11 @@ The tokens are read from the keyboard or from stdin, one a line, never from
 an argument. `--memory` is `all` (everything but the vault), `compartments`
 or `none`: what a message may show; anything else arrives as one line and a
 link. Agents are named by their ids (`hearthloom agents roster --json` lists
-them), and quiet hours come with their time zone. `pair` waits for the code to arrive (`--no-wait` doesn't), and
+them), and quiet hours come with their time zone. `--agent-place` gives an
+agent a private channel of its own (`ag_1a2b3c=` takes it back): its messages
+go there, and while answers are on it answers what you write there, keeps what
+you tell it, and puts work up for your OK in Hearthloom. The list says for each
+whether it answers there, or why not. `pair` waits for the code to arrive (`--no-wait` doesn't), and
 `disconnect` asks for `--yes`. Connecting, pairing, resuming and `set` need
 the vault unlocked; stopping doesn't. `connect --take-over` moves sending to
 this node when the one that had it is gone. On a connected channel, `connect`
@@ -707,7 +711,7 @@ hearthloom agents messages Scout --moment needs_you
 hearthloom agents messages --about at_abc123        # one run, or a to-do
 hearthloom agents communicates Scout                # how it does
 hearthloom agents communicates Scout --detail short --moments finished,needs_you
-hearthloom agents communicates Scout --note "Always say what it cost."
+hearthloom agents communicates Scout --note ""      # clears an earlier note on style
 ```
 
 The moments: `started` (off at first), `finished`, `didnt_finish`,
@@ -718,6 +722,24 @@ here yet; `communicates` needs it
 unlocked. A message cut short names the command that prints it whole. Kept 30 days.
 If you connected a channel, each says whether it was sent there. Messages between agents are `hearthloom inbox`. Both
 take `--json`.
+
+### `agents tell`, `agents memory` — what you want an agent to remember
+
+```
+hearthloom agents tell Scout "Count in metres, and round down."
+hearthloom agents tell Scout "Count in feet." --instead-of gd_abc123
+hearthloom agents memory Scout                      # what you told it, newest first
+hearthloom agents memory Scout --remove gd_abc123   # it no longer goes by this
+hearthloom agents memory Scout --restore gd_abc123  # put it back
+```
+
+Say how you like things done, or what it should know. The agent follows it
+from its next job on, on whichever of your computers it runs, and the newer
+of two that disagree counts. It never changes what the agent may read or do.
+Up to 600 characters at a time and 4,000 in all. `agents memory` prints each
+one's day, where you said it if that wasn't here, its id and the words, then
+the last 20 you removed, or replaced with `--instead-of`. Both need the vault
+unlocked and take `--json`.
 
 ### `query` — the deep-query engine (RLM)
 

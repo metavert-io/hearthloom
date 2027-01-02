@@ -12,7 +12,7 @@ use super::codex::{self, Install};
 use super::codex_app;
 use super::codex_profile;
 use super::envelope::{self, Envelope, Network, FILE_CHANGE};
-use super::order_tests::{owner, state};
+use super::order_tests::{owner, state, with_the_owner};
 use super::stdio;
 use super::*;
 
@@ -1693,7 +1693,7 @@ async fn test_an_edit_not_seen_or_changed_since_is_refused() {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
-    let (out, ()) = tokio::join!(b.run(&agent, &task), yes);
+    let out = with_the_owner(b.run(&agent, &task), yes).await;
     assert_eq!(words(&out), "ok");
     assert_eq!(decision(&b.answers()[0]), "decline");
 }
@@ -1739,7 +1739,7 @@ async fn test_an_edit_lands_where_its_card_said() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        let (out, ()) = tokio::join!(b.run(&agent, &task), yes);
+        let out = with_the_owner(b.run(&agent, &task), yes).await;
         assert_eq!(words(&out), "ok");
         let want = if moved { "decline" } else { "accept" };
         assert_eq!(decision(&b.answers()[0]), want, "moved: {moved}");
@@ -2055,7 +2055,7 @@ async fn test_nothing_codex_started_outlives_the_run() {
             .unwrap();
     };
     let began = std::time::Instant::now();
-    let (out, ()) = tokio::join!(b.run(&agent, &task), stop);
+    let out = with_the_owner(b.run(&agent, &task), stop).await;
     assert_eq!(words(&out), "stopped");
     assert!(began.elapsed() < Duration::from_secs(20));
     assert!(

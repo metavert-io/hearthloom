@@ -20,7 +20,7 @@
 //! open) is `sensitive`: its details and approvals stay behind the vault.
 
 use anyhow::{anyhow, Result};
-use rusqlite::OptionalExtension;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -259,6 +259,25 @@ pub struct AgentIn {
     pub enabled: Option<bool>,
 }
 
+/// A job to be made: whose it is, what was asked for, what it is told, and
+/// what is behind both.
+#[derive(Debug, Clone, Default)]
+pub struct NewAgentTask<'a> {
+    pub ask_id: Option<&'a str>,
+    pub agent_id: Option<&'a str>,
+    pub request: &'a str,
+    pub brief: &'a str,
+    pub classes: &'a [String],
+    pub tainted: Option<&'a str>,
+    pub sensitive: bool,
+    /// Of the outside text that tainted it.
+    pub taint_labels: &'a [ContentLabel],
+    /// Why its brief was cut back, if it was.
+    pub brief_limited: Option<&'a str>,
+    /// Of what the brief carries.
+    pub brief_labels: &'a [ContentLabel],
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentTaskRow {
     pub id: String,
@@ -323,6 +342,11 @@ pub struct AgentTaskRow {
     /// Which run of it: `<kind>@<RFC 3339 UTC>` (store `orders.rs`).
     #[serde(default)]
     pub order_slot: Option<String>,
+    /// How much of what the owner told its agent stood in front of this run
+    /// (v91, store `guidance.rs`): `{n, newest}`, and never the words. Null =
+    /// nothing did.
+    #[serde(default)]
+    pub told: Value,
 }
 
 /// The fetch envelope: a task that brings outside text in, kept apart
@@ -378,7 +402,7 @@ const AGENT_COLS: &str =
 pub(super) const TASK_COLS: &str =
     "id, ask_id, agent_id, request, brief, classes, tainted, sensitive, status,
      result, error, node, actions, created_at, updated_at, inputs, outputs, taint_labels,
-     brief_limited, brief_labels, preset, chain_from, output_labels, order_id, order_slot";
+     brief_limited, brief_labels, preset, chain_from, output_labels, order_id, order_slot, told";
 
 pub(super) fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow> {
     Ok(AgentTaskRow {
@@ -419,6 +443,9 @@ pub(super) fn row_to_task(row: &rusqlite::Row) -> rusqlite::Result<AgentTaskRow>
         }),
         order_id: row.get(23)?,
         order_slot: row.get(24)?,
+        told: (row.get::<_, Option<String>>(25)?)
+            .and_then(|told| serde_json::from_str(&told).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -756,6 +783,7 @@ impl Store {
         conn.execute("DELETE FROM agents WHERE id = ?1", [id])?;
         if with_governance {
             conn.execute("DELETE FROM governance WHERE id = ?1", [id])?;
+            super::guidance::forget_all(&conn, actor, id)?;
         }
         record_mutation(
             &conn,
@@ -896,7 +924,31 @@ impl Store {
         brief_limited: Option<&str>,
         brief_labels: &[ContentLabel],
     ) -> Result<AgentTaskRow> {
-        let classes: Vec<String> = classes
+        let new = NewAgentTask {
+            ask_id,
+            agent_id,
+            request,
+            brief,
+            classes,
+            tainted,
+            sensitive,
+            taint_labels,
+            brief_limited,
+            brief_labels,
+        };
+        let id = Self::insert_agent_task(&self.lock(), actor, &new)?;
+        self.agent_task(&id)?
+            .ok_or_else(|| anyhow!("task vanished after write"))
+    }
+
+    /// Its row, while the caller holds the store: what has to be true for the
+    /// job to be made is asked there too. Returns its id.
+    pub(super) fn insert_agent_task(
+        conn: &Connection,
+        actor: &Actor,
+        new: &NewAgentTask<'_>,
+    ) -> Result<String> {
+        let classes: Vec<String> = (new.classes)
             .iter()
             .map(|c| {
                 if ACTION_CLASSES.contains(&c.as_str()) {
@@ -910,7 +962,7 @@ impl Store {
             .collect();
         let id = new_id("at");
         let now = now_utc();
-        let conn = self.lock();
+        let brief: String = new.brief.chars().take(TASK_BRIEF_CHARS).collect();
         conn.execute(
             "INSERT INTO agent_tasks (id, ask_id, agent_id, request, brief, classes, tainted,
                  sensitive, status, created_at, updated_at, taint_labels, brief_limited,
@@ -918,23 +970,21 @@ impl Store {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'proposed', ?9, ?9, ?10, ?11, ?12)",
             rusqlite::params![
                 id,
-                ask_id,
-                agent_id,
-                request.chars().take(4000).collect::<String>(),
-                brief.chars().take(TASK_BRIEF_CHARS).collect::<String>(),
+                new.ask_id,
+                new.agent_id,
+                new.request.chars().take(4000).collect::<String>(),
+                brief,
                 json!(classes).to_string(),
-                tainted,
-                sensitive as i64,
+                new.tainted,
+                new.sensitive as i64,
                 now,
-                serde_json::to_string(&capped_labels(taint_labels))?,
-                brief_limited,
-                serde_json::to_string(&brief_labels_kept(brief_labels))?,
+                serde_json::to_string(&capped_labels(new.taint_labels))?,
+                new.brief_limited,
+                serde_json::to_string(&brief_labels_kept(new.brief_labels))?,
             ],
         )?;
-        super::journal_row(&conn, actor, "agent_task", "agent_tasks", &id, "create")?;
-        drop(conn);
-        self.agent_task(&id)?
-            .ok_or_else(|| anyhow!("task vanished after write"))
+        super::journal_row(conn, actor, "agent_task", "agent_tasks", &id, "create")?;
+        Ok(id)
     }
 
     /// Replace a task's brief before it is handed over (the dispatch check
@@ -1005,6 +1055,22 @@ impl Store {
                 task_stamp_sql(3)
             ),
             rusqlite::params![id, super::REPORT_KEPT_FROM_AGENTS, now_utc()],
+        )?;
+        Ok(())
+    }
+
+    /// How much of what the owner told its agent this run had in front of it
+    /// (daemon `agents/memory.rs`): kept with the start, and again when the
+    /// run starts again.
+    pub fn set_agent_task_told(&self, id: &str, told: &Value) -> Result<()> {
+        let told = (!told.is_null()).then(|| told.to_string());
+        self.lock().execute(
+            &format!(
+                "UPDATE agent_tasks SET told = ?2, updated_at = {}
+                 WHERE id = ?1 AND told IS NOT ?2",
+                task_stamp_sql(3)
+            ),
+            rusqlite::params![id, told, now_utc()],
         )?;
         Ok(())
     }
@@ -2250,6 +2316,7 @@ impl Store {
                     "checks",
                     "check_results",
                     "report_kept",
+                    "told",
                 ],
             ),
             (

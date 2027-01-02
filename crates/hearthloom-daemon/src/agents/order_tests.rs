@@ -37,6 +37,19 @@ pub(super) fn owner() -> Actor {
     Actor::new("human:dashboard")
 }
 
+/// A run beside what the owner does during it. One that ends first fails the
+/// test, which would otherwise wait for good for a card that never comes.
+pub(super) async fn with_the_owner<T: std::fmt::Debug>(
+    run: impl std::future::Future<Output = T>,
+    owner: impl std::future::Future<Output = ()>,
+) -> T {
+    tokio::pin!(run);
+    tokio::select! {
+        out = &mut run => panic!("it ended before the owner was done: {out:?}"),
+        () = owner => run.await,
+    }
+}
+
 /// A Claude Code agent living on this node, as the directory says.
 pub(super) fn new_agent(state: &AppState, name: &str, config: Value) -> AgentRow {
     let agent = state

@@ -633,7 +633,7 @@ pub fn folder_review(cwd: &Path) -> FolderReview {
 const SETTINGS_BYTES: u64 = 1 << 20;
 
 /// How long reading a folder's settings may take (`folder_settings`).
-const SETTINGS_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const SETTINGS_WAIT: std::time::Duration = crate::child_env::LOOK_WAIT;
 
 /// The read `folder_settings` runs in its own process (`$1` the working
 /// folder, `$2` the most bytes to print): `.claude` a real folder and its
@@ -1392,7 +1392,7 @@ fn clear_of_other_runs(real: Option<&Path>, runs: Option<&Path>, own: Option<&Pa
 }
 
 /// How long the walk of a write tool's path may take (`written_at`).
-const WALK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+const WALK_WAIT: std::time::Duration = crate::child_env::LOOK_WAIT;
 
 /// The walk `written_at` runs in its own process (`$1` an absolute path),
 /// part by part as the system walks it: a part that exists is resolved

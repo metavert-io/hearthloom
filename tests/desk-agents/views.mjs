@@ -9,14 +9,22 @@ const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
 const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
 const sees = new Function(`${source("sees.js")}\nreturn {anySees, changedSees, endsItsKey, seesSection, seesSwitches, setSees, wireSees};`)();
-const told = new Function(`${source("messages.js")}\nreturn {commsSection, logRow, logSection, newestLine, wireComms, wireLog};`)();
+// the vault's lock as the page sees it: `turn` is a change of it
+const vault = { epoch: 0, watchers: [], vaultEpoch: () => vault.epoch, watchVault: (_, change) => vault.watchers.push(change),
+  turn: (locked) => { vault.epoch++; vault.watchers.forEach((change) => change({ locked })); } };
+const told = new Function("loadError", "vaultEpoch", "watchVault", `${source("messages.js")}
+  return {commsSection, logRow, logSection, newestLine, placeRows, placeSection, wireComms, wireLog, wirePlaces};`)(summaries.loadError, vault.vaultEpoch, vault.watchVault);
+const memory = new Function("loadError", "vaultEpoch", "watchVault", `${source("agent-memory.js")}
+  return {leftOf, memoryBody, memoryRows, memorySection, toldLine, wireMemory};`)(summaries.loadError, vault.vaultEpoch, vault.watchVault);
 const channels = new Function("changedSees", "seesSwitches", `${source("channels.js")}\nreturn {channelCard, chosenIn, zoneOf};`)(sees.changedSees, sees.seesSwitches);
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
 const configuration = new Function("loadError", `${source("configuration.js")}\nreturn { disclosure, wireDirty, directoryRows, escape };`)(summaries.loadError);
 const access = new Function("esc", `${source("agent-access.js")}\nreturn { accessSummary, actionSummary, effectiveRules, retainGroups, restoreGroups };`)(configuration.escape);
 const context = { ...summaries, ...configuration, ...access, focusHeading() {}, seesSection: sees.seesSection, wireSees() {},
-  commsSection: told.commsSection, logSection: told.logSection, newestLine: told.newestLine, wireComms() {}, wireLog() {}, connectionsSection: () => "", wireConnections() {},
+  commsSection: told.commsSection, logSection: told.logSection, newestLine: told.newestLine, wireComms() {}, wireLog() {},
+  placeSection: told.placeSection, wirePlaces() {},
+  memorySection: memory.memorySection, toldLine: memory.toldLine, wireMemory() {}, connectionsSection: () => "", wireConnections() {},
   location: { hash: "#/agents" }, CSS: { escape: (s) => s } };
 // Give the renderer its DOM host without adding a production test export.
 const render = new Function(...Object.keys(context), "argumentsTarget", `${source("agents.js")}
@@ -53,7 +61,7 @@ const overviewHTML = target.innerHTML.replace(/<div id="agents-body">[\s\S]*$/, 
 assert.ok(words(overviewHTML) <= 350);
 assert.ok(count(overviewHTML) <= 24);
 console.log(`Demo-shaped Agents: ${words(overviewHTML)} words, ${count(overviewHTML)} controls.`);
-for (const route of ["decisions", "decisions/25/50", "schedules", "messages", "runs", "recipes", "connections", "rules", "add", "ag_0/work", "ag_0/results", "ag_0/messages"]) {
+for (const route of ["decisions", "decisions/25/50", "schedules", "messages", "runs", "recipes", "connections", "rules", "add", "ag_0/work", "ag_0/results", "ag_0/messages", "ag_0/memory"]) {
   render.state(data, route);
   assert.doesNotThrow(() => render.paint(), route);
 }
@@ -386,9 +394,11 @@ assert.deepEqual([saved.sent.length, saved.said], [0, "Nothing changed."]);
   assert.match(card({ ...waiting, pairing: { state: "failed", why: "<b>" } }), /didn&#39;t work: &lt;b&gt;/);
   const three = card(paired);
   assert.match(three, /3\. Choose what it may show/);
-  assert.match(three, /Scout &amp; co/);
+  assert.match(three, /Give an agent its own channel[^]*Scout &amp; co/);
   assert.match(three, /Nothing from your vault is ever sent/);
-  assert.doesNotMatch(card({ ...paired, last_sent: "2026-05-01T08:12:00Z" }), /3\. /);
+  const going = card({ ...paired, last_sent: "2026-05-01T08:12:00Z" });
+  assert.doesNotMatch(going, /3\. /);
+  assert.match(going, /<summary>What it shows, where and when [^]*Give an agent its own channel/, "behind a heading that says where");
   assert.match(card({ ...paired, problem: { why: "1 other person is in #x" } }), /Not sending: 1 other person/);
   const partly = card({ ...paired, problem: { why: "1 other person is in #x", only: "#x <i>" } });
   assert.match(partly, /Partly on<[^]*To your direct messages[^]*Not sending to #x &lt;i&gt;: 1 other person/, "one place, the rest going on");
@@ -406,6 +416,7 @@ assert.deepEqual([saved.sent.length, saved.said], [0, "Nothing changed."]);
   const all = { ...paired, memory: "all" };
   const off = card(all);
   assert.match(off, /role="switch" class="chan-answers"  >[^]*Answer me in Chat[^]*Only you are answered[^]*nothing from your vault[^]*7 days/);
+  assert.match(off, /an agent's own channel, that agent answers and keeps what you tell it\. Ask it for work, and that waits for your OK in Hearthloom\./);
   assert.doesNotMatch(off, /data-sees=/, "no switches before it is on");
   assert.match(card(paired), /class="chan-answers"  disabled[^]*Choose what it may show first/);
   const shut = { ...view, vault_open: false };
@@ -435,6 +446,113 @@ assert.deepEqual([saved.sent.length, saved.said], [0, "Nothing changed."]);
   const line = (delivery) => told.logRow({ id: "al_1", at: "", moment: "note", label: "Note", agent: { id: "a", name: "A" }, delivery });
   assert.doesNotMatch(line([{ channel: "hearthloom", state: "kept" }]), /log-went/);
   assert.match(line([{ channel: "chat", state: "failed", label: "Not sent to Chat", why: "<too long>" }]), /is-failed">Not sent to Chat: &lt;too long&gt;/);
+
+  // an agent's own channel, on its Messages tab: what is so in one line, with the server's reason when it
+  // isn't the one who answers there, and how to change it
+  const tell = (channel, v = view) => told.placeRows({ ...v, channels: [entry(channel)] }, "ag_1");
+  const plain = (html) => html.split(/<[^>]*>/).join("").replace(/\s+/g, " ").trim();
+  const on = { ...paired, answers };
+  const hearth = { id: "C2", name: "#hearth", dm: false };
+  const its = (more = {}, why = null) => ({ ...on, places: { ag_1: { id: "C1", name: "#scout <i>", dm: false, why } }, ...more });
+  const own = "Its Chat channel: #scout &lt;i&gt;.";
+  const none = "No Chat channel of its own";
+  for (const [channel, says] of [
+    [its(), `${own} Write there and it answers you. Change`],
+    [its({}, "Pilot <b> writes there too, so Ask answers there."), `${own} Pilot &lt;b&gt; writes there too, so Ask answers there. Change`],
+    [its({ answers: paired.answers }, "Pilot writes there too."), `${own} It doesn't answer there until you turn answers on. Change`],
+    [its({ answers: { ...answers, cant: "No <provider> here." } }), `${own} No &lt;provider&gt; here. Change`],
+    [its({ status: "paused" }), `${own} Chat is paused, so nothing is sent or answered there. Change`],
+    [its({ status: "no_tokens" }), `${own} Chat needs its tokens again, so nothing is sent or answered there. Change`],
+    [its({ senders: { only: ["ag_2"] } }), `${own} Write there and it answers you. Its own messages stay in Hearthloom: you left it out. Change`],
+    [its({ mine: false }), `${own} Write there and it answers you. Change it on Den.`],
+    [on, `${none}: its messages go to your direct messages. Choose one`],
+    [{ ...on, place: hearth }, `${none}: its messages go to #hearth. Choose one`],
+    [{ ...on, place: hearth, places: { ag_1: paired.place } }, `${none}: its messages go to your direct messages. Choose one`],
+    [{ ...on, senders: { only: [] } }, `${none}: its messages stay in Hearthloom. Choose one`],
+    [{ ...on, status: "paused" }, `${none}. Chat is paused, so nothing is sent. Choose one`],
+  ]) assert.equal(plain(tell(channel)), says);
+  assert.equal(plain(tell(its(), shut)), `${own} Write there and it answers you. Unlock your vault to change it.`);
+  assert.doesNotMatch(tell(its(), shut) + tell(its({ mine: false })), /data-do=/);
+  for (const channel of [null, { ...paired, status: "connected", place: { id: "", name: "", dm: false } }]) assert.equal(tell(channel), "");
+  for (const [state, shown] of [[{}, true], [{ locked: true }, true], [{ roster: { agents: [{ ...roster[0], connected_app: true }] } }, false]]) {
+    render.state({ ...data, ...state }, "ag_0/messages");
+    render.paint();
+    assert.equal(/data-places-of="ag_0"/.test(body.innerHTML), shown, "never for an app Hearthloom doesn't run");
+  }
+
+  // the form sends this agent's place and nothing else, and keeps what was chosen when that fails
+  const marks = { ".place-said": "place-said", select: "<select", "form .btn": "<form", ".load-retry": "load-retry",
+    '[data-do="look"]': 'data-do="look"', '[data-do="change"]': 'data-do="change"' };
+  let parts = {};
+  const el = { dataset: { placesOf: "ag_1" }, isConnected: true, html: "",
+    get innerHTML() { return this.html; },
+    set innerHTML(html) { Object.values(parts).forEach((p) => { p.isConnected = false; }); parts = {}; this.html = html; },
+    replaceChildren() { this.innerHTML = ""; },
+    querySelector(q) {
+      if (!this.html.includes(marks[q])) return null;
+      return parts[q] ||= { value: this.html.match(/value="([^"]*)" selected/)?.[1] || "", textContent: "", innerHTML: "", isConnected: true, focus() {} };
+    } };
+  const click = (what) => el.onclick({ target: { closest: () => ({ dataset: { do: what, channel: "chat" } }) } });
+  const save = (place) => { parts.select.value = place; return el.onsubmit({ preventDefault() {} }); };
+  const said = () => parts[".place-said"]?.textContent;
+  let held = on;
+  let open = true;
+  let fail = "";
+  const asked = [];
+  const posts = [];
+  const now = () => ({ ...view, vault_open: open, channels: [entry(held)] });
+  const api = async (url) => {
+    asked.push(url);
+    if (fail) throw new Error(fail);
+    return url.endsWith("/places") ? { places: [{ id: "C1", name: "#scout" }, { id: "C2", name: "#hearth" }] } : now();
+  };
+  const apiPost = async (url, b) => {
+    posts.push([url, b]);
+    if (fail) throw new Error(fail);
+    held = { ...held, places: b.places.ag_1 ? { ag_1: { id: b.places.ag_1, name: "#scout", dm: false, why: null } } : {} };
+    return now();
+  };
+  held = { ...on, place: hearth };
+  await Promise.all([told.wirePlaces({ querySelectorAll: () => [el] }, { api, apiPost }), new Promise((r) => setTimeout(r))]);
+  assert.equal(plain(el.innerHTML), `${none}: its messages go to #hearth. Choose one`);
+  await click("change");
+  assert.deepEqual(asked, ["/v1/channels", "/v1/channels/chat/places"], "looked for as it opens");
+  assert.match(el.innerHTML, /Chat channel <select><option value="">None of its own<\/option><\/select>[^]*Make one\.[^]*Look again[^]*Save[^]*Cancel/);
+  assert.match(parts.select.innerHTML, /value="C1" >#scout<[^]*value="C2" >#hearth \(others write there too\)</);
+  assert.equal(said(), "");
+  fail = "1 other person is in #scout";
+  await save("C1");
+  assert.deepEqual([said(), parts.select.value, parts["form .btn"].disabled], [fail, "C1", false]);
+  fail = "";
+  await save("C1");
+  assert.deepEqual(posts.at(-1), ["/v1/channels/chat/settings", { places: { ag_1: "C1" } }]);
+  assert.equal(plain(el.innerHTML), "Its Chat channel: #scout. Write there and it answers you. Change");
+  assert.equal(said(), "Saved.");
+  const before = posts.length;
+  await click("change");
+  await save("C1");
+  assert.equal(posts.length, before, "nothing changed, nothing sent");
+  assert.doesNotMatch(el.innerHTML, /<form/);
+  await click("change");
+  await save("");
+  assert.deepEqual(posts.at(-1)[1], { places: { ag_1: null } });
+  await click("change");
+  await click("cancel");
+  assert.equal(plain(el.innerHTML), `${none}: its messages go to #hearth. Choose one`);
+  // a lock closes the form, and what was on its way isn't painted over what shows then
+  await click("change");
+  const late = save("C1");
+  open = false;
+  vault.turn(true);
+  await late;
+  await new Promise((r) => setTimeout(r));
+  assert.match(plain(el.innerHTML), /Unlock your vault to change it\.$/);
+  assert.doesNotMatch(el.innerHTML, /<form|data-do=/);
+  fail = "no";
+  vault.turn(false);
+  await new Promise((r) => setTimeout(r));
+  assert.match(el.innerHTML, /Couldn't load its channel[^]*Retry/);
+  vault.watchers.length = 0;
 }
 console.log("Connection cards passed.");
 // Every polling result goes through the shared lock-change handler.
@@ -445,5 +563,167 @@ console.log("Connection cards passed.");
     async () => ({ locked: true }), (value) => { status = value; });
   await refresh();
   assert.deepEqual(status, { locked: true });
+}
+// Memory: what the owner told an agent. Words are escaped and what can't be seen in them is marked; nothing
+// of it with the vault locked; nothing typed is lost to a failed save, a repaint or another row's Edit.
+{
+  const at = "2026-05-01T12:00:00Z";
+  const thing = (id, words, via = "") => ({ id, words, via, at, live: true });
+  const rows = memory.memoryRows([thing("gd_2", "Use <b>metres</b>\nAlways\u{200B}", "slack"), thing("gd_1", "Be brief.", "<fax>")]);
+  assert.ok(rows.includes('Use &lt;b&gt;metres&lt;/b&gt;\nAlways<mark class="unseen">⟦U+200B⟧</mark>'), rows);
+  assert.match(rows, /1 May 2026<\/time> · said in Slack/);
+  assert.match(rows, /said in &lt;fax&gt;/);
+  assert.doesNotMatch(memory.memoryRows([thing("gd_1", "a\tb\r\nc")]), /unseen|said in/);
+  assert.match(memory.memoryRows([]), /Nothing yet\./);
+  assert.equal(memory.leftOf("x".repeat(400), 600), "");
+  assert.equal(memory.leftOf("x".repeat(599), 600), "1 character left");
+  assert.equal(memory.leftOf("😀".repeat(602), 600), "2 characters too many");
+
+  assert.equal(memory.toldLine(null), "");
+  assert.match(memory.toldLine({ n: 5, newest: at }), /Had what you told it: 5 things, the newest from 1 May 2026\./);
+  assert.match(memory.toldLine({ n: 1, newest: at }), /: 1 thing, from 1 May 2026\./);
+  const thisYear = `${new Date().getFullYear()}-01-01T12:00:00Z`;
+  assert.match(memory.toldLine({ n: 1, newest: thisYear }), /from 1 January\./);
+  const job = (told) => ({ id: "at_1", agent_id: "ag_0", request: "Count", status: "done", created_at: at, result: "Twelve", told });
+  for (const [told, said] of [[{ n: 2, newest: at }, true], [null, false]]) {
+    render.state({ ...data, tasks: [job(told)] }, "ag_0/results");
+    render.paint();
+    assert.equal(/Had what you told it: 2 things/.test(body.innerHTML), said);
+  }
+
+  // the tab: where it stands, locked, and for an app Hearthloom never runs
+  render.state(data, "ag_0/memory");
+  render.paint();
+  assert.match(body.innerHTML, /data-memory-of="ag_0"/);
+  assert.match(body.innerHTML, />Messages<\/a><a [^>]*aria-current="page">Memory<\/a><a [^>]*>Access/);
+  render.state({ ...data, locked: true }, "ag_0/memory");
+  render.paint();
+  assert.doesNotMatch(body.innerHTML, /data-memory-of/);
+  assert.match(body.innerHTML, /Unlock the vault/);
+  render.state({ ...data, roster: { agents: [{ ...roster[0], connected_app: true }] } }, "ag_0/memory");
+  render.paint();
+  assert.doesNotMatch(body.innerHTML, /data-memory-of|>Memory</);
+  assert.match(body.innerHTML, /Open Connected apps/);
+
+  // the earlier note: shown while it has words, one line to Memory without, gone once saved empty
+  const comms = { detail: "normal", moments: [], note: "", choices: { detail: ["normal"], moments: [], note_chars: 600 } };
+  const none = told.commsSection(comms, "ag_0");
+  assert.doesNotMatch(none, /<textarea/);
+  assert.match(none, /How should it write\? Tell it in <a href="#\/agents\/ag_0\/memory">Memory<\/a>/);
+  const note = told.commsSection({ ...comms, note: "Say <what> it cost." }, "ag_0");
+  assert.match(note, /An earlier note[^]*Say &lt;what&gt; it cost\.[^]*To tell it more, use <a href="#\/agents\/ag_0\/memory">/);
+  const bits = { ".comms-save": {}, ".comms-said": {}, ".comms-sum": {}, ".comms-detail": { value: "normal" }, ".comms-text": { value: "" }, ".comms-note": {} };
+  const sent = [];
+  const settings = { dataset: { commsOf: "ag_0" }, querySelector: (q) => bits[q], querySelectorAll: () => [] };
+  told.wireComms({ querySelectorAll: () => [settings] }, { apiPost: async (_, b) => { sent.push(b.comms); return { comms }; } });
+  await bits[".comms-save"].onclick();
+  assert.equal(sent[0].note, "");
+  assert.match(bits[".comms-note"].outerHTML, /How should it write/);
+  bits[".comms-text"] = null;
+  await bits[".comms-save"].onclick();
+  assert.ok(!("note" in sent[1]), "a note not shown is left as it is");
+
+  // the box and the rows, against a server that keeps what it is told
+  const part = () => ({ value: "", textContent: "", innerHTML: "", hidden: false, readOnly: false, focus() {}, scrollIntoView() {}, classList: { toggle() {} } });
+  const page = () => {
+    const parts = {};
+    const el = { dataset: { memoryOf: "ag_0" }, isConnected: true, innerHTML: "", replaceChildren() { this.innerHTML = ""; },
+      querySelector: (q) => q === '[data-do="undo"]' ? null : parts[q] ||= part() };
+    const row = { dataset: {}, hidden: false };
+    const click = async (what, id = "") => {
+      row.dataset.told = id;
+      await el.onclick({ target: { closest: () => ({ dataset: { do: what, id }, closest: () => row }) } });
+    };
+    const type = (value) => { parts[".memory-box"].value = value; el.oninput({ target: { matches: () => true, value } }); };
+    return { el, click, type, box: () => parts[".memory-box"].value, save: () => parts['[data-do="save"]'].textContent,
+      said: () => parts[".memory-said"].innerHTML, list: () => parts[".memory-list"].innerHTML };
+  };
+  let kept = [thing("gd_2", "Use metres."), thing("gd_1", "Be brief.")];
+  let fail = "";
+  let slow = null;
+  const posts = [];
+  const answer = (more = {}) => ({ agent: { id: "ag_0", name: "Scout <1>" }, most: { chars: 600 }, host_keeps_it: false, told: [...kept], removed: [], ...more });
+  const apiPost = async (url, b) => {
+    posts.push([url, b]);
+    await slow;
+    if (fail) throw new Error(fail);
+    if (url.endsWith("/remove")) kept = kept.filter((t) => t.id !== b.id);
+    else if (url.endsWith("/restore")) kept = [...kept, thing(b.id, "Be brief.")];
+    else kept = [thing("gd_3", b.words), ...kept.filter((t) => t.id !== b.replaces)];
+    return answer({ known: false });
+  };
+  const asked = [];
+  const open = async () => {
+    const p = page();
+    memory.wireMemory({ querySelectorAll: () => [p.el] }, { api: async (url) => { asked.push(url); return answer(); }, apiPost });
+    await new Promise((r) => setTimeout(r));
+    return p;
+  };
+  let p = await open();
+  assert.deepEqual(asked, ["/v1/agents/guidance?id=ag_0"]);
+  assert.match(p.el.innerHTML, /Tell Scout &lt;1&gt; something to remember/);
+  assert.match(p.el.innerHTML, /Scout &lt;1&gt;'s computer runs an older Hearthloom/);
+  p.type("Sign off as Kestrel <b>");
+  fail = "no <room>";
+  await p.click("save");
+  assert.equal(p.box(), "Sign off as Kestrel <b>", "a failed save keeps what was typed");
+  assert.match(p.said(), /No &lt;room&gt;/);
+  fail = "";
+  p = await open();
+  assert.equal(p.box(), "Sign off as Kestrel <b>", "so does a repaint");
+  await p.click("edit", "gd_2");
+  assert.equal(p.box(), "Use metres.");
+  assert.equal(p.save(), "Save change");
+  p.type("Use feet.");
+  await p.click("edit", "gd_1");
+  await p.click("edit", "gd_2");
+  assert.equal(p.box(), "Use feet.", "a change begun waits while another is looked at");
+  await p.click("save");
+  assert.deepEqual(posts.at(-1), ["/v1/agents/guidance", { id: "ag_0", words: "Use feet.", replaces: "gd_2" }]);
+  assert.equal(p.box(), "Sign off as Kestrel <b>", "and the new thing is back in the box");
+  assert.equal(p.save(), "Remember this");
+  await p.click("remove", "gd_1");
+  assert.doesNotMatch(p.list(), /Be brief/);
+  assert.match(p.said(), /Removed\. <button[^>]*data-do="undo" data-id="gd_1">Undo/);
+  await p.click("undo", "gd_1");
+  assert.deepEqual(posts.at(-1), ["/v1/agents/guidance/restore", { id: "gd_1" }]);
+  assert.match(p.list(), /Be brief/);
+  const before = posts.length;
+  await p.click("edit", "gd_1");
+  await p.click("save");
+  assert.equal(posts.length, before, "the same words aren't said again");
+
+  // left while a save is on its way: what is typed in the tab opened again outlives its answer
+  const late = async (act) => {
+    let go;
+    slow = new Promise((r) => { go = r; });
+    const saving = p.click("save");
+    p.el.isConnected = false;
+    p = await open();
+    await act?.();
+    go();
+    await saving;
+    slow = null;
+    p = await open();
+    return p.box();
+  };
+  p.type("Write in the morning.");
+  assert.equal(await late(), "", "what was sent is gone");
+  p.type("Write at noon.");
+  const more = "Write at noon. Never on Sundays.";
+  assert.equal(await late(() => p.type(more)), more, "what was typed since isn't");
+  p.type("");
+  await p.click("edit", "gd_1");
+  p.type("Be short.");
+  assert.equal(await late(() => p.type("Be kind.")), "Be kind.", "nor in a change begun");
+  assert.equal(p.save(), "Remember this", "a new thing now: what it changed is gone");
+  p.type("");
+
+  vault.turn(true);
+  assert.equal(p.el.innerHTML, "", "a lock takes the words away");
+  vault.turn(false);
+  p = await open();
+  assert.equal(p.box(), "", "and what was typed");
+  console.log("Memory: words, edit, undo, drafts and the lock passed.");
 }
 process.exit(0); // the Desk keeps looking while an agent has a task

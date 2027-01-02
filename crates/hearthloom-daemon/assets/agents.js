@@ -13,7 +13,8 @@ import { accessSummary, actionSummary, effectiveRules, retainGroups, restoreGrou
 import { decisions, decisionLine, ownerChecks, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { connectionsSection, wireConnections } from "/assets/connections.js";
 import { anySees, seesSection, wireSees } from "/assets/sees.js";
-import { commsSection, logSection, newestLine, wireComms, wireLog } from "/assets/messages.js";
+import { commsSection, logSection, newestLine, placeSection, wireComms, wireLog, wirePlaces } from "/assets/messages.js";
+import { memorySection, toldLine, wireMemory } from "/assets/agent-memory.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -440,16 +441,19 @@ function paint() {
     const a = (d.roster?.agents || []).find((a) => a.id === part);
     const entry = (d.agents || []).find((e) => e.agent.id === part);
     ui.openAgent = part;
-    const tabs = [["work", "Overview"], ["results", "Results"], ["messages", "Messages"], ["access", "Access & rules"], ["setup", "Setup"]];
+    const tabs = [["work", "Overview"], ["results", "Results"], ["messages", "Messages"],
+      // Hearthloom never runs a connected app: it is told things in its own app
+      ...(a?.connected_app ? [] : [["memory", "Memory"]]), ["access", "Access & rules"], ["setup", "Setup"]];
     content = `<nav class="view-links" aria-label="Agent detail">${tabs.map(([key, label]) =>
       `<a href="#/agents/${encodeURIComponent(part)}/${key}" ${key === tab ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</nav>`;
     if (!a) content += failed("roster") ? `<div data-load-error="roster"></div>` : `<p>This agent is no longer listed. <a href="#/agents">All agents</a></p>`;
     else if (tab === "work") content += `${rosterDetail(a)}<a class="section-link" href="#/agents/schedules">Schedules</a>
       <a class="section-link" href="#/agents/recipes">Assign work with a recipe or fetch, then act</a>`;
     else if (tab === "results") content += d.locked ? restricted : `${activity(part)}${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard(false, a.name)}`;
-    else if (tab === "messages") content += `<h2 class="section-title">${esc(a.name)}</h2>` + (d.locked ? "" : commsSection((entry || (d.elsewhere || []).find((e) => e.id === part))?.comms, part)) + logSection(part);
+    else if (tab === "messages") content += `<h2 class="section-title">${esc(a.name)}</h2>${a.connected_app ? "" : placeSection(part)}` + (d.locked ? "" : commsSection((entry || (d.elsewhere || []).find((e) => e.id === part))?.comms, part)) + logSection(part);
     else if (d.locked) content += restricted;
-    else if (entry && harnessOf(entry.agent.harness).connected_app) content += `<a href="#/agents/connections">Open Connected apps to change this connection</a>`;
+    else if ((entry && harnessOf(entry.agent.harness).connected_app) || (tab === "memory" && a.connected_app)) content += `<a href="#/agents/connections">Open Connected apps to change this connection</a>`;
+    else if (tab === "memory") content += `<h2 class="section-title">${esc(a.name)}</h2>${memorySection(part)}`;
     else if (entry && (failed("boards") || failed("messages"))) content += `<div data-load-error="agent access"></div>`;
     else if (entry) content += `${tab === "setup" ? `<p class="meta">This machine: <b id="agent-node-name">${esc(d.node?.name || "")}</b>
       <button class="linkish" id="agent-node-rename">Rename machine</button></p>` : ""}${agentCard(entry)}`;
@@ -472,6 +476,8 @@ function paint() {
   wireDirty(body);
   wireLog(body, { api, when: localTime });
   wireComms(body, { apiPost });
+  wirePlaces(body, { api, apiPost });
+  wireMemory(body, { api, apiPost });
   if (part === "connections" && !d.locked && !failed("connected apps")) wireConnections(body, { api, apiPost, confirmDanger,
     list: d.connections, reload: (fetch) => fetch ? load() : paint() });
   wireRecipes(body);
@@ -1578,7 +1584,7 @@ function activity(agentId = null) {
         t.order_id ? `<span class="task-tag plain-tag" title="a run of a standing order">${t.preset === "procedure" ? "procedure" : "order"}</span> ` : ""}${esc(t.request)}${t.brief_limited
         ? `<div class="meta agent-limited">🔒 ${esc(t.brief_limited)}</div>` : ""}</td><td>${esc(agent?.name || "—")}</td>
       <td><span class="agent-status-tag" data-status="${esc(t.status)}">${esc(t.status)}</span></td>
-      <td class="meta">${outcome(t)}</td>
+      <td class="meta">${outcome(t)}${toldLine(t.told)}</td>
       <td>${live ? `<button class="linkish agent-cancel" data-task="${esc(t.id)}">stop</button>` : ""}</td></tr>`;
   }).join("");
   return rows

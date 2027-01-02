@@ -41,8 +41,10 @@ pub enum Cmd {
     },
     /// Whether what you ask the bot is answered there (off until you turn it
     /// on), and what an answer may look up besides memories. Only you are
-    /// answered, it shows no more than the channel may, never anything from
-    /// the vault, and it changes nothing.
+    /// answered, and it shows no more than the channel may, never anything
+    /// from the vault. In an agent's own place (`set --agent-place`) that
+    /// agent answers: it keeps what you tell it, and a job you ask for waits
+    /// for your OK in Hearthloom. Nothing else is changed from there.
     Answer {
         channel: String,
         /// `on` or `off`; neither says how it stands.
@@ -87,7 +89,8 @@ pub struct Change {
     #[arg(long)]
     pub place: Option<String>,
     /// One agent's own place: <agent id>=<place's id>, or <agent id>= for
-    /// none. Can be given again.
+    /// none. Its messages go there, and while answers are on it is the one
+    /// who answers what you write there. Can be given again.
     #[arg(long = "agent-place")]
     pub agent_place: Vec<String>,
     /// Hours in which nothing is sent: 22:00-07:00, or `off`.
@@ -172,6 +175,23 @@ fn one<'a>(view: &'a Value, id: &str) -> Result<&'a Value> {
     })
 }
 
+/// Who answers in an agent's own place, or why it isn't that agent. Nothing
+/// for your direct messages, nor from a node too old to say.
+fn answers_there(c: &Value, place: &Value) -> String {
+    if place["dm"] == true || place.get("why").is_none() {
+        return String::new();
+    }
+    let a = &c["answers"];
+    let says = match s(place, "why") {
+        _ if c["status"] == "paused" => "doesn't answer while paused",
+        _ if a["on"] != true => "doesn't answer: answers are off",
+        "" if !s(a, "cant").is_empty() => "can't answer: see below",
+        "" => "answers you there",
+        why => why,
+    };
+    format!(" · {says}")
+}
+
 /// One channel as the terminal shows it.
 fn lines(entry: &Value, agents: &Value) -> String {
     let name = s(entry, "name");
@@ -226,9 +246,10 @@ fn lines(entry: &Value, agents: &Value) -> String {
     out.push_str(&format!("\n  place    {}", s(&c["place"], "name")));
     for (agent, place) in c["places"].as_object().into_iter().flatten() {
         out.push_str(&format!(
-            "\n           {} → {}",
+            "\n           {} → {}{}",
             called(agent),
-            s(place, "name")
+            s(place, "name"),
+            answers_there(c, place)
         ));
     }
     let q = &c["quiet"];
@@ -556,6 +577,49 @@ mod tests {
             "{on}"
         );
         assert!(on.contains("No provider here."));
+    }
+
+    #[test]
+    fn test_the_lines_say_who_answers_in_an_agents_place() {
+        let said = |status: &str, answers: Value, more: Value| {
+            let mut place = json!({"id": "C1", "name": "#scout", "dm": false});
+            for (k, v) in more.as_object().unwrap() {
+                place[k] = v.clone();
+            }
+            let entry = json!({"id": "chat", "name": "Chat", "channel": {"status": status,
+                "mine": true, "answers": answers, "places": {"ag_1": place}}});
+            let all = lines(&entry, &json!([{"id": "ag_1", "name": "Scout"}]));
+            let its = all.lines().find(|l| l.contains("Scout → "));
+            its.unwrap().trim().to_string()
+        };
+        let (on, off) = (json!({"on": true}), json!({"on": false}));
+        let cant = json!({"on": true, "cant": "No provider here."});
+        let itself = json!({"why": null});
+        let shared = json!({"why": "Pilot writes there too, so Ask answers there."});
+        for (status, answers, place, says) in [
+            ("paired", &on, &itself, " · answers you there"),
+            (
+                "paired",
+                &on,
+                &shared,
+                " · Pilot writes there too, so Ask answers there.",
+            ),
+            (
+                "paired",
+                &off,
+                &itself,
+                " · doesn't answer: answers are off",
+            ),
+            ("paused", &on, &itself, " · doesn't answer while paused"),
+            ("paired", &cant, &itself, " · can't answer: see below"),
+            // a node from before says nothing of it
+            ("paired", &on, &json!({}), ""),
+        ] {
+            let its = said(status, answers.clone(), place.clone());
+            assert_eq!(its, format!("Scout → #scout{says}"));
+        }
+        let dm = json!({"name": "direct messages", "dm": true, "why": "Ask answers there."});
+        assert_eq!(said("paired", on, dm), "Scout → direct messages");
     }
 
     #[test]

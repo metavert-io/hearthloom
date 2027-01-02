@@ -1450,6 +1450,23 @@ reader ──inbox / board──▶ labels read again ─▶ flow_check ─▶ s
                                                       reaches only the board's readers)
 ```
 
+- **What the owner told an agent** (`agent_guidance`, v91; daemon
+  `agents/memory.rs`): a row per thing said, in the owner's words, with when
+  and where. It is on the operational mirror (LWW by `updated_at`), so what is
+  said on two nodes at once is all kept; changing one is a new row that
+  replaces the old, and taking one back is a state, not a delete.
+
+```
+owner + vault open, or ─▶ agent_guidance ─▶ mirrored to every node
+in the agent's channel
+                                            │ read as each run starts
+stored brief + inbox ─▶ <from_the_owner> ─▶ <your_report> ─▶ the harness
+                         what it is for,  └─▶ agent_tasks.told = {n, newest}
+                         then what it was told
+```
+
+  The section is never stored with the job and carries no labels. Fetch runs
+  and procedures get none. Nothing that decides access reads the table.
 - **What agents tell the owner** (`agent_log`, v88): a line per moment of a
   run, written by the transaction that changes its status, plus an agent's
   own capped notes. It syncs on `/v1/sync/agent_log` (LWW by `updated_at`,
@@ -1472,6 +1489,26 @@ agent_log ─▶ channel_outbox row ─▶ still allowed? ─▶ only owner + bo
   Both tables sync on `/v1/sync/channels`, so every node shows what became of
   a line. The words are never in the outbox: they are read again as they are
   sent.
+
+  What the owner writes there is answered once they turn that on (v90;
+  `channel_asks`, the host's alone), by Ask under the channel's clearance. In a
+  place that is one agent's own it is answered as that agent (v91;
+  `channels/ask/persona.rs`), which doesn't run for it:
+
+```
+owner's message ─▶ taken once ─▶ only owner + bot there? ─▶ whose place is it?
+                                                              │
+      ┌── nobody's: the direct messages, a thread of the bot's┤
+      ▼                                                       ▼ one agent's own
+  restricted ask                              "remember …", keep, forget, undo ─▶ agent_guidance
+  reads what the channel may                  anything else: a restricted ask as that agent
+      │                                       reads what the channel AND the agent may
+      │                                       (its own jobs: what the channel may)
+      │                                          ├─ told it something ─▶ agent_guidance
+      │                                          └─ asked it for work ─▶ agent_tasks, held for the OK
+      ▼                                          ▼
+      everything read is asked about again ─▶ the answer, then what Hearthloom did of it
+```
 - **Messages** (`agent_messages`): a server-named sender (`agent:<id>`,
   `owner`, `system:<what>`), one recipient (an agent or `owner`), a thread,
   a bounded body, the labels it carries, sent/held/refused (with why), read
@@ -1766,7 +1803,7 @@ and `/brain`, with the `friend` scope.
   view pages action approvals and held messages through the existing owner-only
   list APIs (`offset`), links every waiting board, and includes every pending
   owner check. Approval privacy filtering precedes pagination and counting. Agent routes have
-  Work, Results, Access & rules and Setup, with separate routes for schedules,
+  Work, Results, Messages, Memory, Access & rules and Setup, with separate routes for schedules,
   messages, runs, recipes/tools, global rules and adding an
   agent. Connected apps now live at `#/integrations/apps` (the Agents link
   and former route still lead there). Access & rules uses five closed
