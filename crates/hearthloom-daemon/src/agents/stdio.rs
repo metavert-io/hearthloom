@@ -183,9 +183,16 @@ impl<'a> Watch<'a> {
         }
     }
 
+    /// The time limit alone: a program started to see that it works, for no
+    /// task.
+    pub fn of_no_task(state: &'a AppState, limit: Duration) -> Watch<'a> {
+        Watch::new(state, "", limit)
+    }
+
     /// Err when the run must end now.
     pub fn check(&self) -> Result<()> {
-        if !matches!(self.state.store.agent_task(self.task_id), Ok(Some(t)) if t.status == "running")
+        if !self.task_id.is_empty()
+            && !matches!(self.state.store.agent_task(self.task_id), Ok(Some(t)) if t.status == "running")
         {
             bail!("stopped");
         }
@@ -401,6 +408,55 @@ async fn end(mut process: Process, wire: Option<Wire>, goodbye: Option<Value>) {
     process.ended = true;
     let _ = process.child.kill().await;
     let _ = process.child.wait().await;
+}
+
+/* ————— what a run leaves in the record ————— */
+
+/// Keep a refusal Hearthloom made before any policy, as `decide_tool` keeps
+/// its own.
+pub fn keep_refusal(state: &AppState, task_id: &str, tool: &str, input: &Value, why: &str) {
+    let summary = format!(
+        "{tool}: {}",
+        hearthloom_core::unseen::reveal(&input.to_string().chars().take(300).collect::<String>())
+    );
+    let _ = state.store.bump_agent_task_actions(task_id);
+    let _ = state.store.add_approval(
+        task_id,
+        "tool",
+        Some(super::classify_tool(tool)),
+        &summary,
+        &json!({"tool": tool, "input": input, "reason": why}),
+        "denied",
+        Some("system:governance"),
+    );
+}
+
+/// The tokens a run used, into the ledger (`subscription:<model>`, at no
+/// cost: the owner's plan with `provider` pays), however it ended.
+pub fn keep_usage(
+    state: &AppState,
+    task_id: &str,
+    provider: &str,
+    model: &str,
+    usage: &hearthloom_core::provider::Usage,
+    took: Duration,
+    ok: bool,
+) {
+    let model = format!(
+        "{}{model}",
+        hearthloom_core::provider::SUBSCRIPTION_MODEL_PREFIX
+    );
+    let _ = state.store.record_llm_usage(
+        crate::monitor::node_kind(),
+        "agent",
+        Some(task_id),
+        provider,
+        &model,
+        "agent",
+        usage,
+        took.as_millis() as u64,
+        if ok { "ok" } else { "error" },
+    );
 }
 
 /* ————— the card of a call that changes files ————— */

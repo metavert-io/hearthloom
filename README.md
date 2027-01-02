@@ -414,14 +414,13 @@ sets them up and sets the rules: for each kind of action (look things up,
 send messages, calendar, spend money, change files, use websites…)
 "do it", "ask me first" or "never", starting on "ask me first". After a
 task has read things you didn't write, every action asks you first,
-whatever you set (a switch on the same page turns that off). Hermes,
-OpenClaw and Antigravity count as having read such things from the moment they start, since
-Hearthloom can't see all they read. Antigravity runs through the Agent Client
-Protocol: every action they ask permission for is decided by your rules, and
-a refusal is answered with its own "reject once". Codex runs only from the vetted
-install `scripts/install-codex-acp.sh` makes, and every command, file change and tool call
-it wants is decided by your rules; its own sandbox holds its commands to the agent's
-envelope (see `docs/agent-surface.md`). Each agent reads your record through its own
+whatever you set (a switch on the same page turns that off). Hermes and
+OpenClaw count as having read such things from the moment they start, since
+Hearthloom can't see all they read. Codex and Antigravity each run only from a vetted
+install (`scripts/install-codex-acp.sh`, `scripts/install-agy.sh`). Every command, file change
+and tool call they want is decided by your rules, and their own sandbox holds their commands
+to the agent's envelope; what each can't hold is on the agent's page and in
+`docs/agent-surface.md`. Each agent reads your record through its own
 read-only key, limited to what you choose (everything but the vault, some
 life areas, sources and Projects, or nothing); a new agent starts with
 nothing — no key, and its tasks carry only your own words — until you
@@ -468,8 +467,8 @@ has the details.
   alerts at 80% and 100% (holding its new tasks at 100% is optional), and
   whether Ask may hand it work. Ask picks only among the agents you've
   switched on.
-- **An envelope for Claude Code and Codex agents.** Its working folder, the other
-  folders it may write, its network (none, an allowlist of hosts, or open),
+- **An envelope for Claude Code, Codex and Antigravity agents.** Its working folder, the
+  other folders it may write, its network (none, an allowlist of hosts, or open),
   the secrets it may use by name, and a sandbox, all enforced by the run's
   own settings. A working folder's own hooks are turned off in every run,
   and a fetch task reads only its own scratch folder and what its envelope

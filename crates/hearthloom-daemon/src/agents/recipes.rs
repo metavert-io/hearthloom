@@ -260,7 +260,7 @@ fn choose(state: &AppState, recipe: &Recipe, wanted: Option<&str>) -> Result<(Ag
     };
     let pick = usable
         .iter()
-        .find(|a| suits(a) && super::harness_of(a).is_some_and(|h| h.sees_every_action()))
+        .find(|a| suits(a) && super::harness_of(a).is_some() && super::unseen_harness(a).is_none())
         .map(|a| {
             (
                 a,
@@ -414,7 +414,7 @@ pub fn draft(state: &AppState, recipe_id: &str, input: &RunIn) -> Result<Value> 
     if asks_for && !super::has_envelope(&agent) {
         missing.push(format!(
             "skills and tool servers, which only Claude Code agents (and tool servers, Codex \
-             agents) are given ({} isn't one)",
+             and Antigravity agents) are given ({} isn't one)",
             agent.name
         ));
     } else if !r.skills.is_empty() && !super::takes_skills(&agent) {

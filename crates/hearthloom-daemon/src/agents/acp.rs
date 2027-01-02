@@ -1,44 +1,28 @@
-//! THE ACP BRIDGE (0.5.102): a harness that speaks the Agent Client
-//! Protocol (JSON-RPC over stdio — `initialize`, `session/new`,
-//! `session/prompt`, the agent asking `session/request_permission`), run
-//! with Hearthloom as the client. One profile today: Antigravity's `agy
-//! acp` (Google's Gemini agent). Codex came through here until Hearthloom
-//! spoke to it directly (codex_app.rs); what a profile can ask for below
-//! was made for it, and holds for the next harness that needs it.
+//! THE ACP WIRE: one session and one turn with a harness that speaks the
+//! Agent Client Protocol (JSON-RPC over stdio: `initialize`, `session/new`,
+//! `session/prompt`, the agent asking `session/request_permission`), with
+//! Hearthloom as the client (`converse`). One profile today: Antigravity's
+//! `agy acp`, which has a runner and a guard of its own (agy_app.rs).
 //!
-//! What it holds, and what it doesn't — depth PARTIAL (the catalog):
-//! - every permission the agent asks for is decided by `tool_permission`
-//!   (the stop switch, limits, policy, taint rule, the owner's approval),
-//!   under the kind the agent gives the call (`acp:<kind>:<tool>`,
-//!   `classify_tool`); a refusal is answered with the agent's own "reject"
-//!   option, never "always";
-//! - what the agent does WITHOUT asking — reading files, its own hooks and
-//!   settings, whatever its own sandbox lets through — Hearthloom can't
-//!   see, so its task is tainted from the start (`taint_if_unseen`) and every
-//!   action it does ask about waits for the owner by default, and dispatch
-//!   judges everything it can do (`dispatch_classes`);
-//! - the client offers no file or terminal methods of its own, and the
-//!   session gets no MCP servers: nothing of the record or the tool bridge
-//!   reaches it yet;
-//! - the process starts with a clean environment (`child_env::inherited()`
-//!   plus only what its profile adds — never a run's secrets, never a name
-//!   the profile forbids), in the agent's working folder, a session of its
-//!   own, with the harness's own sandbox flag; it is killed with
-//!   everything it started at every end (a stop, the time limit, the end of
-//!   the turn) — THE END SEQUENCE (stdio.rs `end`): `session/cancel`, its input
-//!   closed, a few seconds' grace, then every descendant noted while it was
-//!   alive is killed with its own group (`child_env::Descendants`: a harness
-//!   can start commands in sessions of their own, which `kill_group`
-//!   misses), then its group, before it is waited on;
-//! - a profile can require a session MODE (`required_mode`: the run ends
-//!   before the prompt unless `session/new` reports it, and as soon as the
-//!   agent reports another), refuse a working folder holding certain
-//!   entries (`refused_entries`, looked for without following a link, in a
-//!   child process), decide kinds whose approval runs OUTSIDE the harness's
-//!   own sandbox as `other` with a note on the card (`unsandboxed_kinds`),
-//!   and refuse some calls before any policy (`refused_tools`, and
-//!   `refused_args`: an argument that takes a command out of the harness's
-//!   sandbox) — all in `judge`, which `envelope::judge` asks first.
+//! What `converse` holds for every harness:
+//! - each permission it asks for is its guard's to decide (`Guard`), and is
+//!   answered with the agent's own once-only option, never "always"
+//!   (`option_for`);
+//! - a profile's session MODE (`required_mode`): the run ends before the
+//!   prompt unless `session/new` reports it, and as soon as another is;
+//! - the client offers no file or terminal methods of its own;
+//! - only a turn the agent ended itself is a finished task, and its guard
+//!   can still say that it isn't (`finished`);
+//! - a stop and the time limit are seen at every step (stdio.rs `Watch`).
+//!
+//! THE PLAIN WAY (`run`, `Asks`, `Calls`, `judge`) is for a harness that has
+//! no more than the protocol: no envelope, no second key, its calls decided
+//! by what the request says alone, under the kind the agent gives them
+//! (`acp:<kind>:<tool>`), its tasks tainted from the start. Antigravity and
+//! Codex both began there. Nothing in the catalog runs that way now; it is
+//! kept, with its tests, for the next harness, and is the only part of this
+//! file the daemon itself doesn't reach.
+#![cfg_attr(not(test), allow(dead_code))]
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -57,7 +41,8 @@ use crate::AppState;
 pub struct Profile {
     /// What the Agents page and its errors call it.
     pub label: &'static str,
-    pub launch: Launch,
+    /// How the plain way (`run`) starts it. None: it has a runner of its own.
+    pub launch: Option<Launch>,
     /// The session mode the agent must report after `session/new` (and
     /// keep): the run ends before the prompt otherwise. None: any.
     pub required_mode: Option<&'static str>,
@@ -90,22 +75,20 @@ pub struct Launch {
     pub path_key: &'static str,
 }
 
-/// Antigravity's ACP server: no telemetry, its terminal sandbox on, never
-/// its "skip permissions" flag.
+/// Antigravity's ACP server. Its program and arguments are agy.rs's, and its
+/// calls are decided by agy_app.rs before they are judged here.
 pub const ANTIGRAVITY: Profile = Profile {
     label: "Antigravity",
-    launch: Launch {
-        program: "agy",
-        args: &["acp", "--disable-telemetry", "--sandbox"],
-        path_key: "agy_path",
-    },
-    required_mode: None,
+    launch: None,
+    // it asks before every action; `auto` and the rest don't
+    required_mode: Some("default"),
     refused_entries: &[],
     unsandboxed_kinds: &[],
     unsandboxed_note: "",
     refused_tools: &[],
-    // the model's own switch on a command (`run_command`)
-    refused_args: &["BypassSandbox"],
+    // the model's own switches on a command (`run_command`): out of the
+    // sandbox, and a command that outlives its turn
+    refused_args: &["BypassSandbox", "IsDaemon"],
     gives_every_diff: false,
     forbidden_env: &[],
 };
@@ -147,7 +130,10 @@ pub fn find_program(agent: &AgentRow, program: &str, path_key: &str) -> Result<P
 
 /// What starts this agent's run on `profile`.
 fn start_for(agent: &AgentRow, profile: &Profile) -> Result<Start> {
-    let launch = &profile.launch;
+    let launch = profile
+        .launch
+        .as_ref()
+        .ok_or_else(|| anyhow!("{} has a runner of its own", profile.label))?;
     Ok(Start {
         program: find_program(agent, launch.program, launch.path_key)?,
         args: launch.args.iter().map(|a| a.to_string()).collect(),
@@ -223,14 +209,11 @@ pub fn judge(
     // a call that changes files is held to the files it names as well, and
     // decided under every class that applies, whatever kind it gives
     let whole = kind == "delete" || kind == "move";
-    let mut edit = super::envelope::judge_edit(
-        state,
-        run_folder(&task.id).as_deref(),
-        &[],
-        &[],
-        files,
-        whole,
-    );
+    let bounds = super::envelope::Bounds {
+        folder: run_folder(&task.id),
+        ..Default::default()
+    };
+    let mut edit = super::envelope::judge_edit(state, &bounds, files, whole);
     if edit.refuse.is_some() {
         return Some(edit);
     }
@@ -267,15 +250,17 @@ pub(crate) fn judged_by_for_test(task_id: &str, profile: &'static Profile) {
         .insert(task_id.to_string(), profile);
 }
 
-/// The folder each ACP run was STARTED in, by its task: what its edits are
-/// held to while it runs, whatever the agent's setting says by then.
-fn run_folders() -> &'static std::sync::Mutex<std::collections::HashMap<String, PathBuf>> {
-    static RUNS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, PathBuf>>> =
-        std::sync::OnceLock::new();
+/// The folder each ACP run was STARTED in, as written and where it led then,
+/// by its task: what its edits are held to while it runs, whatever the
+/// agent's setting says by then and wherever a link leads.
+type Folders = std::collections::HashMap<String, (PathBuf, PathBuf)>;
+
+fn run_folders() -> &'static std::sync::Mutex<Folders> {
+    static RUNS: std::sync::OnceLock<std::sync::Mutex<Folders>> = std::sync::OnceLock::new();
     RUNS.get_or_init(Default::default)
 }
 
-fn run_folder(task_id: &str) -> Option<PathBuf> {
+fn run_folder(task_id: &str) -> Option<(PathBuf, PathBuf)> {
     let runs = run_folders().lock().unwrap_or_else(|p| p.into_inner());
     runs.get(task_id).cloned()
 }
@@ -290,11 +275,14 @@ impl Drop for RunFolder {
     }
 }
 
-/// Record the folder a run is started in (`run`, before it starts it).
-pub fn started_in(task_id: &str, folder: &std::path::Path) -> RunFolder {
+/// Record the folder a run is started in (`run`, before it starts it). None
+/// when Hearthloom can't tell where that is. Blocking: it is walked in a
+/// child process.
+pub fn started_in(task_id: &str, folder: &std::path::Path) -> Option<RunFolder> {
+    let at = super::envelope::root_at(folder)?;
     let mut runs = run_folders().lock().unwrap_or_else(|p| p.into_inner());
-    runs.insert(task_id.to_string(), folder.to_path_buf());
-    RunFolder(task_id.to_string())
+    runs.insert(task_id.to_string(), (folder.to_path_buf(), at));
+    Some(RunFolder(task_id.to_string()))
 }
 
 /// A name without its case and punctuation.
@@ -309,7 +297,7 @@ fn squash(s: &str) -> String {
 /// at any depth; one nested too deep to read counts as setting it. A card's
 /// field carries the argument's name after a word of ours (`files_card`), so
 /// a name is matched by its end.
-fn sets_one(input: &Value, names: &[&str], depth: usize) -> bool {
+pub fn sets_one(input: &Value, names: &[&str], depth: usize) -> bool {
     if names.is_empty() {
         return false;
     }
@@ -636,23 +624,44 @@ pub async fn run(
         bail!("{why}");
     }
     let start = start_for(agent, profile)?;
-    let _folder = started_in(&task.id, &workdir);
+    let (id, at) = (task.id.clone(), workdir.clone());
+    let _folder = tokio::task::spawn_blocking(move || started_in(&id, &at))
+        .await?
+        .ok_or_else(|| {
+            anyhow!(
+                "Hearthloom can't tell where {} leads, so the run isn't started",
+                workdir.display()
+            )
+        })?;
     let env = run_env(
         crate::child_env::inherited(),
         &start.env,
         profile.forbidden_env,
     );
     let mut running = Running::start(&start, &workdir, env, profile.label).await?;
+    let watch = Watch::new(state, &task.id, time_limit(agent));
     let mut session = None;
-    let result = converse(
-        state,
-        agent,
+    let opening = Opening {
+        cwd: workdir,
+        servers: json!([]),
+        prompt: format!("{}{}", super::preamble(agent), super::brief_for_model(task)),
+        model: model_of(agent),
+        needs_model: false,
+    };
+    let mut guard = Asks {
+        watch: &watch,
         task,
+        every_diff: profile.gives_every_diff,
+        calls: Calls::default(),
+    };
+    let result = converse(
+        &watch,
         profile,
         &mut running.wire,
         &mut running.lines,
         &mut session,
-        &workdir,
+        opening,
+        &mut guard,
     )
     .await;
     // whatever happened, it and everything it started end now
@@ -663,6 +672,87 @@ pub async fn run(
     result
 }
 
+/// The model an agent is set to, if any.
+pub fn model_of(agent: &AgentRow) -> Option<String> {
+    agent.config["model"]
+        .as_str()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(String::from)
+}
+
+/// How a session is opened, and what it is asked.
+pub struct Opening {
+    /// Where it starts.
+    pub cwd: PathBuf,
+    /// The MCP servers it is handed.
+    pub servers: Value,
+    pub prompt: String,
+    pub model: Option<String>,
+    /// A model the harness doesn't have ends the run; otherwise it keeps its
+    /// own.
+    pub needs_model: bool,
+}
+
+/// What a guard is waited on for.
+pub type Later<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// WHO DECIDES WHILE THE TURN GOES ON. The conversation (`converse`) is the
+/// same for every harness that speaks ACP; what a permission it asks for is
+/// held to is its guard's: `Asks` here, by what the request says alone, or
+/// Antigravity's own (agy_app.rs), which also needs its hook's word.
+pub trait Guard: Send {
+    /// The session is open and in the mode it must be; nothing was sent yet.
+    fn opened(&mut self, _opened: &Value) {}
+    /// It asks for a permission: yes or no. Err ends the run.
+    fn asked<'a>(&'a mut self, params: &'a Value) -> Later<'a, Result<bool>>;
+    /// Something it says of its turn. Err ends the run.
+    fn heard<'a>(&'a mut self, update: &'a Value) -> Later<'a, Result<()>>;
+    /// Nothing was heard for `QUIET` (true), or something was again (false).
+    fn quiet(&mut self, _quiet: bool) {}
+    /// It says it finished: does that count? (`reply`: what it said.)
+    fn finished(&mut self, _result: &Value, _reply: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// How long nothing may be heard before the guard is told.
+pub const QUIET: Duration = Duration::from_secs(30);
+
+/// Decides by the request alone, with what was said of the call before.
+struct Asks<'a> {
+    watch: &'a Watch<'a>,
+    task: &'a AgentTaskRow,
+    every_diff: bool,
+    calls: Calls,
+}
+
+impl Guard for Asks<'_> {
+    fn asked<'a>(&'a mut self, params: &'a Value) -> Later<'a, Result<bool>> {
+        Box::pin(async move {
+            let call = self.calls.with(&params["toolCall"]);
+            let (tool, input) = decided_as(&call, self.every_diff);
+            let decided = tokio::time::timeout_at(
+                self.watch.deadline,
+                super::tool_permission(self.watch.state, &self.task.id, &tool, &input),
+            )
+            .await;
+            match decided {
+                Ok((allowed, _why)) => Ok(allowed),
+                Err(_) => {
+                    self.watch.check()?;
+                    Ok(false)
+                }
+            }
+        })
+    }
+
+    fn heard<'a>(&'a mut self, update: &'a Value) -> Later<'a, Result<()>> {
+        self.calls.note(update);
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// Send the agent a request; its id.
 async fn ask(wire: &mut Wire, method: &str, params: Value) -> Result<u64> {
     let id = wire.id();
@@ -671,46 +761,56 @@ async fn ask(wire: &mut Wire, method: &str, params: Value) -> Result<u64> {
     Ok(id)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn converse(
-    state: &AppState,
-    agent: &AgentRow,
-    task: &AgentTaskRow,
+async fn hello(
+    watch: &Watch<'_>,
     profile: &Profile,
     wire: &mut Wire,
     lines: &mut tokio::sync::mpsc::Receiver<String>,
-    session_out: &mut Option<String>,
-    workdir: &std::path::Path,
-) -> Result<String> {
-    let watch = Watch::new(state, &task.id, time_limit(agent));
-
-    // hello, then a session in the working folder (no MCP servers)
-    let hello = ask(
+) -> Result<()> {
+    let id = ask(
         wire,
         "initialize",
         json!({"protocolVersion": 1, "clientCapabilities": {
                 "fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}),
     )
     .await?;
-    let said = answer_to(
-        &watch,
-        lines,
-        wire,
-        hello,
-        HELLO_WAIT,
-        profile.required_mode,
-    )
-    .await?;
+    let said = answer_to(watch, lines, wire, id, HELLO_WAIT, profile.required_mode).await?;
     if said["protocolVersion"].as_u64() != Some(1) {
         bail!("it speaks ACP version {}, not 1", said["protocolVersion"]);
     }
+    Ok(())
+}
+
+async fn open(
+    watch: &Watch<'_>,
+    profile: &Profile,
+    wire: &mut Wire,
+    lines: &mut tokio::sync::mpsc::Receiver<String>,
+    cwd: &std::path::Path,
+    servers: &Value,
+) -> Result<Value> {
     let new = ask(
         wire,
         "session/new",
-        json!({"cwd": workdir.display().to_string(), "mcpServers": []}),
+        json!({"cwd": cwd.display().to_string(), "mcpServers": servers}),
     )
     .await?;
-    let opened = answer_to(&watch, lines, wire, new, HELLO_WAIT, profile.required_mode).await?;
+    answer_to(watch, lines, wire, new, HELLO_WAIT, profile.required_mode).await
+}
+
+/// One session and one turn: hello, the session, its mode, its model, the
+/// prompt, and the turn to its end.
+pub async fn converse(
+    watch: &Watch<'_>,
+    profile: &Profile,
+    wire: &mut Wire,
+    lines: &mut tokio::sync::mpsc::Receiver<String>,
+    session_out: &mut Option<String>,
+    opening: Opening,
+    guard: &mut dyn Guard,
+) -> Result<String> {
+    hello(watch, profile, wire, lines).await?;
+    let opened = open(watch, profile, wire, lines, &opening.cwd, &opening.servers).await?;
     let session = opened["sessionId"]
         .as_str()
         .map(String::from)
@@ -725,10 +825,8 @@ async fn converse(
             "opened its session in",
         )?;
     }
-    if let Some(model) = agent.config["model"]
-        .as_str()
-        .filter(|m| !m.trim().is_empty())
-    {
+    guard.opened(&opened);
+    if let Some(model) = opening.model {
         let set = ask(
             wire,
             "session/set_model",
@@ -738,41 +836,46 @@ async fn converse(
         // a harness that can't choose keeps its own — but only its own
         // "no" is passed over: a stop, the time limit or a mode change ends
         // the run here
-        if let Err(e) = answer_to(&watch, lines, wire, set, HELLO_WAIT, profile.required_mode).await
+        if let Err(e) = answer_to(watch, lines, wire, set, HELLO_WAIT, profile.required_mode).await
         {
-            if e.downcast_ref::<Declined>().is_none() {
-                return Err(e);
+            match e.downcast_ref::<Declined>() {
+                Some(Declined(why)) if opening.needs_model => bail!(
+                    "{} doesn't take the model this agent is set to ({model}): {why}",
+                    profile.label
+                ),
+                Some(_) => {}
+                None => return Err(e),
             }
         }
     }
 
-    let prompt = format!("{}{}", super::preamble(agent), super::brief_for_model(task));
     let turn = ask(
         wire,
         "session/prompt",
-        json!({"sessionId": session, "prompt": [{"type": "text", "text": prompt}]}),
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": opening.prompt}]}),
     )
     .await?;
     let mut reply = String::new();
     // the last request Hearthloom refused: an agent may offer no "no, go on" for
     // a command or an edit, only an abort, so a refusal ends its turn
     let mut refused: Option<String> = None;
-    let mut calls = Calls::default();
     let ended = loop {
-        let line = match watch.next_line(lines).await {
-            Ok(line) => line,
-            Err(e) => break Err(e),
+        let line = match tokio::time::timeout(QUIET, watch.next_line(lines)).await {
+            Ok(Ok(line)) => line,
+            Ok(Err(e)) => break Err(e),
+            Err(_) => {
+                guard.quiet(true);
+                continue;
+            }
         };
+        guard.quiet(false);
         let Ok(message) = serde_json::from_str::<Value>(line.trim()) else {
             continue;
         };
         if let Some(method) = message.get("method").and_then(|m| m.as_str()) {
             match message.get("id").cloned() {
                 Some(id) => {
-                    let params = &message["params"];
-                    let call = calls.with(&params["toolCall"]);
-                    let asked = decided_as(&call, profile.gives_every_diff);
-                    match answer_request(&watch, task, wire, method, id, params, asked).await {
+                    match answer_request(watch, wire, method, id, &message["params"], guard).await {
                         Ok(Some(what)) => refused = Some(what),
                         Ok(None) => {}
                         Err(e) => break Err(e),
@@ -792,7 +895,9 @@ async fn converse(
                                 }
                             }
                         }
-                        calls.note(update);
+                        if let Err(e) = guard.heard(update).await {
+                            break Err(e);
+                        }
                         note_update(update, &mut reply);
                     }
                 }
@@ -801,14 +906,16 @@ async fn converse(
         }
         if message.get("id") == Some(&json!(turn)) {
             if let Some(err) = message.get("error") {
-                break Err(anyhow!(
-                    "{}",
-                    err["message"].as_str().unwrap_or("it refused the task")
-                ));
+                break Err(anyhow::Error::new(Declined(
+                    err["message"]
+                        .as_str()
+                        .unwrap_or("it refused the task")
+                        .to_string(),
+                )));
             }
             // only a turn it ended itself is a finished task
             break match message["result"]["stopReason"].as_str().unwrap_or("") {
-                "end_turn" => Ok(()),
+                "end_turn" => guard.finished(&message["result"], &reply),
                 "refusal" => Err(anyhow!("it refused the task")),
                 "cancelled" => Err(match refused.take() {
                     Some(what) => anyhow!("{}", stopped_on_refusal(&what, &reply)),
@@ -894,11 +1001,12 @@ async fn answer_to(
     }
 }
 
-/// The agent answered a request with an error of its own (it declined it):
-/// the only failure of an optional step (choosing a model) that the run
+/// The agent's program answered with an error of its own (it declined a
+/// request, or its turn failed), in ITS words, none of Hearthloom's nor its
+/// model's. Of an optional step (choosing a model), the only failure the run
 /// goes on after — a stop, the time limit or a mode change never is one.
 #[derive(Debug)]
-struct Declined(String);
+pub struct Declined(pub String);
 
 impl std::fmt::Display for Declined {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -914,12 +1022,11 @@ impl std::error::Error for Declined {}
 /// else is offered. Says which request it refused, if it refused one.
 async fn answer_request(
     watch: &Watch<'_>,
-    task: &AgentTaskRow,
     wire: &mut Wire,
     method: &str,
     id: Value,
     params: &Value,
-    (tool, input): (String, Value),
+    guard: &mut dyn Guard,
 ) -> Result<Option<String>> {
     if method != "session/request_permission" {
         wire.send(&json!({"jsonrpc": "2.0", "id": id,
@@ -927,18 +1034,7 @@ async fn answer_request(
             .await?;
         return Ok(None);
     }
-    let decided = tokio::time::timeout_at(
-        watch.deadline,
-        super::tool_permission(watch.state, &task.id, &tool, &input),
-    )
-    .await;
-    let allowed = match decided {
-        Ok((allowed, _why)) => allowed,
-        Err(_) => {
-            watch.check()?;
-            false
-        }
-    };
+    let allowed = guard.asked(params).await?;
     let outcome = match option_for(&params["options"], allowed) {
         Some(option) => json!({"outcome": "selected", "optionId": option}),
         None => json!({"outcome": "cancelled"}),
@@ -947,13 +1043,13 @@ async fn answer_request(
         .await?;
     // a stop seen while the owner was asked ends the run now
     watch.check()?;
-    Ok((!allowed).then(|| request_label(params, &tool)))
+    Ok((!allowed).then(|| request_label(&params["toolCall"])))
 }
 
 /// Why a run that ended its turn right after a refusal stopped, with what
 /// it had said by then (its words, cut short): the refusal ended the task,
 /// not a fault.
-fn stopped_on_refusal(what: &str, reply: &str) -> String {
+pub fn stopped_on_refusal(what: &str, reply: &str) -> String {
     let said = reply.trim();
     let mut out =
         format!("it stopped when its request ({what}) was refused: it ends its turn on a refusal");
@@ -972,10 +1068,17 @@ fn stopped_on_refusal(what: &str, reply: &str) -> String {
 /// How much of what it had said a refusal's stop keeps.
 const REFUSAL_REPLY_CHARS: usize = 1500;
 
-/// A request named for the owner in one short line: its title, else the
-/// tool it was decided as.
-fn request_label(params: &Value, tool: &str) -> String {
-    let title = params["toolCall"]["title"].as_str().unwrap_or(tool);
+/// A call it asked about, named for the owner in one short line: its title,
+/// else the tool it was decided as.
+pub fn request_label(call: &Value) -> String {
+    let tool;
+    let title = match call["title"].as_str() {
+        Some(title) => title,
+        None => {
+            tool = decided_as(call, false).0;
+            &tool
+        }
+    };
     let line: String = title
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -996,43 +1099,24 @@ fn note_update(update: &Value, reply: &mut String) {
     }
 }
 
-/// Is the harness here, as this agent is set up? (The Agents page's test.)
-pub async fn check(agent: &AgentRow, profile: &Profile) -> Value {
-    let workdir = super::workdir(&agent.config);
-    // looked at in child processes, as a run does (`folder_state`)
-    let folder = match workdir.clone() {
-        None => Err((false, "choose a working folder".to_string())),
-        Some(dir) => {
-            let (refused, label) = (profile.refused_entries, profile.label);
-            tokio::task::spawn_blocking(move || folder_state(&dir, refused, label))
-                .await
-                .unwrap_or_else(|_| Err((false, "the working folder couldn't be looked at".into())))
-        }
-    };
-    let workdir_ok = match &folder {
-        Ok(()) => true,
-        Err((there, _)) => *there,
-    };
-    let folder_error = folder.err().map(|(_, why)| why);
-    let version = match find_program(agent, profile.launch.program, profile.launch.path_key) {
-        Ok(path) => tokio::process::Command::new(path)
-            .arg("--version")
-            .env_clear()
-            .envs(crate::child_env::inherited())
-            .output()
-            .await
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()),
-        Err(_) => None,
-    };
-    let error = folder_error.or_else(|| {
-        version.is_none().then(|| {
-            format!(
-                "{} isn't installed where Hearthloom can find it",
-                profile.label
-            )
-        })
-    });
-    json!({"ok": error.is_none(), "version": version, "workdir_ok": workdir_ok, "error": error})
+/// Hello and a session in the mode it must be, then nothing more: what an
+/// agent's test asks to see that its sign-in works.
+pub async fn open_only(
+    state: &AppState,
+    profile: &Profile,
+    wire: &mut Wire,
+    lines: &mut tokio::sync::mpsc::Receiver<String>,
+    cwd: &std::path::Path,
+) -> Result<()> {
+    let watch = Watch::of_no_task(state, HELLO_WAIT * 2);
+    hello(&watch, profile, wire, lines).await?;
+    let opened = open(&watch, profile, wire, lines, cwd, &json!([])).await?;
+    if let Some(mode) = profile.required_mode {
+        mode_held(
+            &opened["modes"]["currentModeId"],
+            mode,
+            "opened its session in",
+        )?;
+    }
+    Ok(())
 }

@@ -6,6 +6,33 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+### Changed
+- **Antigravity agents run under the same controls as Claude Code and Codex
+  ones.** Every file they read or change, every command and every tool call is
+  decided by your rules before it happens, a refusal lets the work go on, and
+  Antigravity's own sandbox holds its commands to the agent's envelope. They can
+  read your record and use tool servers, as their access allows, and their
+  tokens are recorded. A used-up plan or a missing sign-in is said in plain
+  words.
+- An Antigravity agent runs only from a vetted copy: run
+  `scripts/install-agy.sh` once. Your own `agy` and its settings are left alone.
+  Until you save its envelope, an agent from before has no network and still
+  asks you about everything. Fetch tasks, approved procedures and adopted skills
+  aren't for Antigravity agents yet.
+
+### Security
+- An Antigravity agent no longer runs the hooks or reads the settings of the
+  folder it works in, and its commands can't change a repository's hooks.
+- An Antigravity agent moves only to a machine whose Hearthloom holds it to its
+  envelope.
+- An agent's job is held to its folders as they were when it started: changing
+  a link on the way to one of them opens nothing new to it.
+- A Codex agent can't change what a link named like `.claude`, or one among
+  git's own settings, leads to. Your own git settings and coding agents'
+  folders stay shut too where a link keeps them in the folder it works in.
+
 ## 0.5.116 — 2027-01-01
 
 ### Added

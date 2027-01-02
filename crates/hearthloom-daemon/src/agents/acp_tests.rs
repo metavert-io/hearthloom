@@ -68,11 +68,11 @@ fn fake(root: &Path) -> PathBuf {
 fn profile_running(program: &'static str, mode: &'static [&'static str]) -> acp::Profile {
     acp::Profile {
         label: "the stand-in",
-        launch: acp::Launch {
+        launch: Some(acp::Launch {
             program,
             args: mode,
             path_key: "agy_path",
-        },
+        }),
         required_mode: None,
         refused_entries: &[],
         unsandboxed_kinds: &[],
@@ -109,14 +109,20 @@ fn agent_on(state: &AppState, harness: &str, config: serde_json::Value) -> Agent
     agent
 }
 
+/// One whose envelope is saved: until then all it does asks the owner
+/// (`asks_until_set`), whatever its rules.
 fn agent_with(state: &AppState, root: &Path, script: &Path) -> AgentRow {
     let work = root.join("work");
     std::fs::create_dir_all(&work).unwrap();
-    agent_on(
+    let agent = agent_on(
         state,
         "antigravity",
         json!({"workdir": work.display().to_string(), "agy_path": script.display().to_string()}),
-    )
+    );
+    state
+        .store
+        .set_agent_envelope(&owner(), &agent.id, Some(&json!({"network": "none"})))
+        .unwrap()
 }
 
 fn running_task(state: &AppState, agent: &AgentRow) -> AgentTaskRow {
@@ -448,6 +454,46 @@ async fn test_an_edit_is_held_to_the_folder_its_run_started_in() {
     assert_eq!(j.classes, vec!["files"]);
 }
 
+/// An edit is held to where the run's folder led when it was started: a link
+/// to it changed since brings nothing else inside it. One whose way can't be
+/// told starts no run.
+#[test]
+fn test_a_changed_link_to_the_runs_folder_opens_nothing_to_an_edit() {
+    use std::os::unix::fs::symlink;
+    let (state, tmp) = state();
+    let script = fake(tmp.path());
+    let agent = agent_with(&state, tmp.path(), &script);
+    let task = running_task(&state, &agent);
+    let there = tempfile::tempdir().unwrap();
+    let at = |p: &str| there.path().join(p);
+    for dir in ["run", "away"] {
+        std::fs::create_dir_all(at(dir)).unwrap();
+    }
+    let here = at("here");
+    symlink("nowhere", &here).unwrap();
+    assert!(acp::started_in(&task.id, &here).is_none());
+    let point = |to: &Path| {
+        std::fs::remove_file(&here).unwrap();
+        symlink(to, &here).unwrap();
+    };
+    point(&at("run"));
+    let _run = acp::started_in(&task.id, &here).unwrap();
+    let judged = |file: PathBuf| {
+        let call = json!({"kind": "edit", "locations": [file]});
+        let (tool, input) = acp::decided_as(&call, false);
+        super::envelope::judge(&state, &task, &tool, &input)
+    };
+    assert_eq!(judged(here.join("x")).classes, ["files"]);
+    point(&at("away"));
+    assert_eq!(judged(here.join("x")).classes, ["other", "files"]);
+    for inside in [PathBuf::from("x"), at("run/x")] {
+        assert_eq!(judged(inside).classes, ["files"]);
+    }
+    point(state.home.root());
+    let why = judged(here.join("x")).refuse.unwrap();
+    assert!(why.contains("Hearthloom's own data"), "{why}");
+}
+
 /// A message that arrives in two writes, a tick apart, is read whole; a
 /// turn the agent didn't end itself isn't a finished task (and one it ended
 /// on a refusal says so).
@@ -521,16 +567,6 @@ async fn test_a_stop_ends_an_acp_run() {
         .unwrap_err();
     assert_eq!(format!("{err}"), "stopped");
     assert!(started.elapsed() < std::time::Duration::from_secs(20));
-}
-
-/// The harness is partial: its runs are tainted from the start, and
-/// dispatch judges everything it can do.
-#[test]
-fn test_an_acp_harness_is_partial() {
-    let h = harness("antigravity").unwrap();
-    assert_eq!(h.depth, "partial");
-    assert!(!h.sees_every_action());
-    assert!(!h.envelope);
 }
 
 /// A new state and its folder (a test can make several, one after another).
@@ -614,11 +650,11 @@ done
 /// A profile that holds its harness to more than Antigravity's.
 static HELD: acp::Profile = acp::Profile {
     label: "the held stand-in",
-    launch: acp::Launch {
+    launch: Some(acp::Launch {
         program: "fake-held.sh",
         args: &[],
         path_key: "agy_path",
-    },
+    }),
     required_mode: Some("read-only"),
     refused_entries: &[".codex"],
     unsandboxed_kinds: &["execute"],

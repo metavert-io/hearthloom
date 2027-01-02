@@ -2098,7 +2098,7 @@ async fn test_board_calls_are_judged_by_what_they_do() {
         json!({"board": "launch", "mode": "read"}),
         json!({"board": "launch"}),
     ] {
-        let (allowed, why) = crate::agents::decide_tool(&state, &task, board, &input).await;
+        let (allowed, why, _) = crate::agents::decide_tool(&state, &task, board, &input).await;
         assert!(allowed, "{input}: {why}");
     }
     // a send to a board is a record write, whatever communicate allows
