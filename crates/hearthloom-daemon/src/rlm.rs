@@ -529,7 +529,9 @@ Tools:
   casual) — a claim, not evidence; real relationships live in episode
   evidence + the relationships table,
   tasks(id,kind,description,tags,payload,frequency,scope,goal_id,status,remind_at,
-  created_at,completed_at) — the user's LIVE task list. DEFAULT to OPEN
+  created_at,completed_at,linked_note) — the user's LIVE task list. description
+  is one short line; linked_note is the id of the note (notes_index) that holds
+  everything longer: open it before you say what a task involves. DEFAULT to OPEN
   tasks (status='open') unless the user explicitly asks about done,
   archived, or backlog ones; cite a task by its id (tk_…) and it renders
   as a link into the Desk. tags is a JSON array — #urgent/#important mark priority;
@@ -700,6 +702,7 @@ and saves — nothing happens otherwise):
 ```action
 {"type": "task", "description": "follow up with Ada #urgent", "due": "2026-07-12"}
 ```
+(the description is one short line, never more than 120 characters)
 or {"type": "goal", "name": "short-name", "query": "what to watch for, plain words",
 "sphere": "work|personal|family|health"}. Hashtags in a task description carry
 meaning (#urgent/#important priority, #daily/#weekly/#monthly recurrence,

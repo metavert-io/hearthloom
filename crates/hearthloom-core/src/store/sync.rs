@@ -556,6 +556,8 @@ impl Store {
         let tx = conn.transaction()?;
         let mut applied = 0usize;
         let mut boards: std::collections::BTreeSet<String> = Default::default();
+        // the notes whose row was written: id, and its file
+        let mut notes: Vec<(String, String)> = Vec::new();
         for (table, rows) in state.as_object().into_iter().flatten() {
             // `llm` is the Phase-5 key-sync envelope (provider + sealed key +
             // clear tier models), handled by the daemon's /v1/sync/operational
@@ -815,6 +817,10 @@ impl Store {
                     }
                     _ => {}
                 }
+                if table == "notes_index" {
+                    let text = |c: &str| obj.get(c).and_then(|v| v.as_str()).map(String::from);
+                    notes.extend(text("id").zip(text("path")));
+                }
                 if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
                     for (c, v) in keep {
                         tx.execute(
@@ -970,20 +976,41 @@ impl Store {
                 )?;
             }
         }
-        tx.commit()?;
-        drop(conn);
+        // A note's words come with its row: the sender sends every file, those
+        // of notes that are newer here too, and a file taken anyway would put
+        // the old words back. One that is missing here is taken too, for a
+        // note this node has (one deleted for good here stays away). They are
+        // written before the rows are kept, so a sync that breaks off
+        // here leaves nothing that the next one takes for settled.
         if let Some(files) = state.get("note_files").and_then(|v| v.as_object()) {
             let dir = home.root().join("notes");
             std::fs::create_dir_all(&dir).ok();
+            let arrived: std::collections::HashSet<&str> =
+                notes.iter().map(|(_, path)| path.as_str()).collect();
             for (name, body) in files {
                 if name.contains('/') || name.contains("..") {
                     continue;
                 }
-                if let Some(body) = body.as_str() {
-                    let _ = std::fs::write(dir.join(name), body);
+                let file = dir.join(name);
+                let path = format!("notes/{name}");
+                let take = arrived.contains(path.as_str())
+                    || (!file.exists()
+                        && tx.query_row(
+                            "SELECT EXISTS (SELECT 1 FROM notes_index WHERE path = ?1)",
+                            [&path],
+                            |r| r.get::<_, bool>(0),
+                        )?);
+                if let Some(body) = body.as_str().filter(|_| take) {
+                    let _ = std::fs::write(file, body);
                 }
             }
         }
+        let ids: Vec<&str> = (notes.iter().map(|(id, _)| id.as_str()))
+            .filter(|id| !boards.contains(*id))
+            .collect();
+        super::notes::reindex_notes(&tx, home, &ids)?;
+        tx.commit()?;
+        drop(conn);
         // v79: a board's search index holds its live entries, each with its
         // writer (coordination.rs `board_index_body`) — written again for
         // every board the mirror changed
@@ -1676,6 +1703,84 @@ mod tests {
         };
         assert_eq!(kind, "friend");
         assert!(!created.is_empty());
+    }
+
+    /// Every note file of the sender comes with every sync, those of notes
+    /// that are older there too: they never take back what was written here.
+    #[test]
+    fn test_a_note_file_arrives_only_with_its_newer_row() {
+        let (a, a_home, _ta) = seeded();
+        let (b, b_home, _tb) = seeded();
+        let actor = Actor::new("human:t");
+        let send = |from: &Store, from_home: &Home, to: &Store, to_home: &Home| {
+            to.apply_operational(to_home, &from.export_operational(from_home).unwrap())
+                .unwrap()
+        };
+        let id = a
+            .create_note(&actor, &a_home, "Plan", "first", &[], "personal", None)
+            .unwrap();
+        send(&a, &a_home, &b, &b_home);
+        let text = |s: &Store, home: &Home| s.note_uncounted(home, &id).unwrap().unwrap().1;
+        assert_eq!(text(&b, &b_home), "first");
+
+        b.update_note(&actor, &b_home, &id, None, Some("second"), None, None, 1)
+            .unwrap();
+        b.lock()
+            .execute(
+                "UPDATE notes_index SET updated_at = '2099-01-01T00:00:00Z'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(send(&a, &a_home, &b, &b_home), 0);
+        assert_eq!(text(&b, &b_home), "second", "the older file stayed out");
+        send(&b, &b_home, &a, &a_home);
+        assert_eq!(text(&a, &a_home), "second");
+
+        // one that is missing here is taken, whatever its row says
+        std::fs::remove_file(b_home.root().join("notes/plan.md")).unwrap();
+        assert_eq!(send(&a, &a_home, &b, &b_home), 0);
+        assert_eq!(text(&b, &b_home), "second");
+    }
+
+    /// A note from the other node is found, and leads on, as one written here.
+    #[test]
+    fn test_a_note_that_arrives_is_in_the_index() {
+        let (a, a_home, _ta) = seeded();
+        let (b, b_home, _tb) = seeded();
+        let actor = Actor::new("human:t");
+        let note = |title: &str, body: &str| {
+            a.create_note(&actor, &a_home, title, body, &[], "personal", None)
+                .unwrap()
+        };
+        let from = note("Boats", "Ask @[Ada] about the harbour, see [[Ropes]].");
+        let to = note("Ropes", "Three of them.");
+        let send = || {
+            b.apply_operational(&b_home, &a.export_operational(&a_home).unwrap())
+                .unwrap()
+        };
+        send();
+        let found = |word: &str| -> Vec<String> {
+            let rows = b.list_notes(Some(word), 10).unwrap();
+            rows.into_iter().map(|n| n.id).collect()
+        };
+        assert_eq!(found("harbour"), [from.as_str()]);
+        assert_eq!(b.note_links(&from).unwrap()[0].0, to);
+        let mentions = b.note_mention_entities(&from).unwrap();
+        assert_eq!(mentions[0].1, "Ada");
+
+        // an edit there takes its old words out of the index here
+        a.update_note(&actor, &a_home, &from, None, Some("Sold."), None, None, 1)
+            .unwrap();
+        a.lock()
+            .execute(
+                "UPDATE notes_index SET updated_at = '2099-01-01T00:00:00Z' WHERE id = ?1",
+                [&from],
+            )
+            .unwrap();
+        send();
+        assert!(found("harbour").is_empty());
+        assert_eq!(found("sold"), [from.as_str()]);
+        assert!(b.note_links(&from).unwrap().is_empty());
     }
 
     #[test]

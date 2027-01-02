@@ -90,6 +90,12 @@ caller is only shown the modes it may use:
   and for the owner `other_work`, `agents_own`, `agents_own_tasks`, `finished_lately` and the
   `agents` that can take work. A key learns that an agent has a to-do and how
   it stands, never which agent.
+- A to-do is ONE SHORT LINE (`text`, about 120 characters); everything longer
+  is its `note`. Words too long for the line are never refused: the first line
+  or sentence stays and the rest goes in the note, and the answer says so
+  (`moved`). `get` gives the note as `details`, and `list` says `has_note`.
+  A caller that may not read notes is told of none. Words the owner didn't
+  write come as a quoted message, and `details_by` says so.
 - `give` (`id`, `to`, optional `request`, `done_when`, `decides`) always
   waits for the owner's OK in Hearthloom before anything runs, whatever the
   agent's rules. It can't leave the choice to Ask or go to a connected app.
@@ -150,8 +156,18 @@ them up through its Ask, with the words only where it would be shown the
 job's report now, its own jobs included. Messages are kept 30 days.
 
 The shell has the same list (`hearthloom task`, docs/cli.md), and so does
-HTTP: `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`,
-`/take-back`, `/dismiss` (a task an agent made), `/complete`, `/uncomplete`.
+HTTP: `GET /v1/tasks`, `GET /v1/tasks/{id}`, `GET /v1/tasks/handoffs`,
+`POST /v1/tasks/{id}/give`, `/take-back`, `/dismiss` (a task an agent made),
+`/complete`, `/uncomplete`.
+
+Over HTTP each to-do has its `line` and its `note`: `null`, or `{state}`, which
+is `here` (with its `id`), `vault` or `missing` (not on this computer yet). The
+last two are told to the owner only, and a key that may not read notes always
+gets `null`. `GET /v1/tasks/{id}` adds the note's `text`, its `version` and who
+wrote it. `POST /v1/tasks` takes a `note` beside the `description`.
+`POST /v1/tasks/{id}` takes `note: {text, version}`, and for the owner
+`note_id`, a note that exists. A note that was changed since that version, or
+can't be reached, is refused (409) and nothing is changed.
 
 ### What the owner told an agent
 

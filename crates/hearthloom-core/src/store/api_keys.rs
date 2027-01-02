@@ -810,6 +810,7 @@ mod tests {
         assert!(
             ok("GET", "/v1/tasks") && ok("POST", "/v1/tasks") && ok("DELETE", "/v1/tasks/tk_1")
         );
+        assert!(ok("GET", "/v1/tasks/tk_1") && ok("POST", "/v1/tasks/tk_1"));
         assert!(
             ok("GET", "/v1/notes/n1") && !ok("POST", "/v1/notes"),
             "notes are read-only here"

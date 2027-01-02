@@ -297,6 +297,10 @@ thread_local! {
     /// board reaches an agent only through the board (`board_check`).
     /// Set only through `ReadScope::enter`.
     static BOARDS_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The read on THIS thread is for a key that may not read notes: a task's
+    /// note is out of its reach, whatever it may see of the task. Set only
+    /// through `ReadScope::enter`.
+    static NOTES_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// SQL that leaves out the saved copies of the kinds the owner turned
     /// off for this reader (`sees.rs`), for `Store::episode_guard`. Set only
     /// through `ReadScope::enter`.
@@ -353,6 +357,11 @@ impl SavedHidden {
 /// Are boards left out of the note reads on this thread?
 pub(crate) fn boards_hidden() -> bool {
     BOARDS_HIDDEN.with(|b| b.get())
+}
+
+/// Are notes left out of the reads on this thread?
+pub(crate) fn notes_hidden() -> bool {
+    NOTES_HIDDEN.with(|n| n.get())
 }
 
 /// What `episode_guard` adds for `SAVED_HIDDEN` ("" when nothing is).
@@ -427,6 +436,8 @@ pub struct ReadScope {
     compartments: Option<std::sync::Arc<CompartmentFilter>>,
     /// A request by a key that isn't the owner's: no boards in note reads.
     boards_hidden: bool,
+    /// No notes at all (`without_notes`).
+    notes_hidden: bool,
     /// The saved copies of what the owner turned off for this reader.
     saved_hidden: Option<std::sync::Arc<SavedHidden>>,
 }
@@ -437,6 +448,7 @@ pub fn capture_read_scope() -> ReadScope {
         viewer: VIEWER.with(|v| v.borrow().clone()),
         compartments: compartments::current_compartments(),
         boards_hidden: boards_hidden(),
+        notes_hidden: notes_hidden(),
         saved_hidden: SAVED_HIDDEN.with(|h| h.borrow().clone()),
     }
 }
@@ -455,6 +467,7 @@ impl ReadScope {
             viewer: Some(viewer.to_string()),
             compartments: filter.map(std::sync::Arc::new),
             boards_hidden: false,
+            notes_hidden: false,
             saved_hidden: None,
         }
     }
@@ -481,16 +494,25 @@ impl ReadScope {
         self
     }
 
+    /// The same scope without any note: for a task's words, read or changed
+    /// for a key that may not do that with notes.
+    pub fn without_notes(mut self) -> Self {
+        self.notes_hidden = true;
+        self
+    }
+
     /// Make this the read scope of the current thread until the guard drops.
     pub fn enter(&self) -> ReadScopeGuard {
         let viewer = VIEWER.with(|v| std::mem::replace(&mut *v.borrow_mut(), self.viewer.clone()));
         let compartments = compartments::swap_compartments(self.compartments.clone());
         let boards_hidden = BOARDS_HIDDEN.with(|b| b.replace(self.boards_hidden));
+        let notes_hidden = NOTES_HIDDEN.with(|n| n.replace(self.notes_hidden));
         let saved_hidden = SAVED_HIDDEN.with(|h| h.replace(self.saved_hidden.clone()));
         ReadScopeGuard {
             viewer: Some(viewer),
             compartments: Some(compartments),
             boards_hidden: Some(boards_hidden),
+            notes_hidden: Some(notes_hidden),
             saved_hidden: Some(saved_hidden),
         }
     }
@@ -501,6 +523,7 @@ pub struct ReadScopeGuard {
     viewer: Option<Option<String>>,
     compartments: Option<Option<std::sync::Arc<CompartmentFilter>>>,
     boards_hidden: Option<bool>,
+    notes_hidden: Option<bool>,
     saved_hidden: Option<Option<std::sync::Arc<SavedHidden>>>,
 }
 
@@ -514,6 +537,9 @@ impl Drop for ReadScopeGuard {
         }
         if let Some(hidden) = self.boards_hidden.take() {
             BOARDS_HIDDEN.with(|b| b.set(hidden));
+        }
+        if let Some(hidden) = self.notes_hidden.take() {
+            NOTES_HIDDEN.with(|n| n.set(hidden));
         }
         if let Some(saved) = self.saved_hidden.take() {
             SAVED_HIDDEN.with(|h| *h.borrow_mut() = saved);
@@ -3601,6 +3627,9 @@ impl Store {
         let mut clause = self.scope_guard(&format!("{prefix}scope"));
         if boards_hidden() {
             clause.push_str(&format!(" AND {prefix}kind != 'board'"));
+        }
+        if notes_hidden() {
+            clause.push_str(" AND 0");
         }
         clause
     }

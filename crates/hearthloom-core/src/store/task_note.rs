@@ -418,6 +418,8 @@ pub struct NewTask<'a> {
     pub scope: &'a str,
     pub goal_id: Option<&'a str>,
     pub remind_at: Option<&'a str>,
+    /// Beside the #tags its line has.
+    pub tags: &'a [String],
     /// Who wrote the words, as a note's origin says it. An agent's actor is
     /// filed as an agent's whatever stands here.
     pub origin: &'a str,
@@ -435,6 +437,7 @@ impl Default for NewTask<'_> {
             scope: "personal",
             goal_id: None,
             remind_at: None,
+            tags: &[],
             origin: NATIVE_ORIGIN,
         }
     }
@@ -537,13 +540,23 @@ impl Store {
                     new.scope,
                     new.goal_id,
                     new.remind_at,
-                    &[],
+                    new.tags,
                     note,
                 )
                 .map(|()| true)
             },
         )?;
         let id = made.ok_or_else(|| anyhow!("the task wasn't made"))?;
+        if self.task(&id)?.is_none() {
+            // one made in the vault, by someone who can't see in there
+            return Ok(TaskText {
+                id,
+                line: note_title(&split.line),
+                rest: None,
+                note: text.map_or(TaskNote::None, |_| TaskNote::Hidden),
+                split: split.rest.is_some(),
+            });
+        }
         self.task_text_now(home, &id, split.rest.is_some())
     }
 
@@ -594,6 +607,17 @@ impl Store {
         let task = self
             .task(id)?
             .ok_or_else(|| anyhow!("no such task (or nothing to change): {id}"))?;
+        // what `update_task` would refuse, before the note is written
+        if let Some(status) = edit.status {
+            super::tasks::check_status(status)?;
+            let alone = edit.text.is_none()
+                && edit.payload.is_none()
+                && edit.remind_at.is_none()
+                && edit.goal_id.is_none();
+            if task.status == "done" && alone {
+                return Err(anyhow!("a finished task has to be reopened first: {id}"));
+            }
+        }
         let now = self.task_text(home, &task)?;
         let typed = edit
             .text
@@ -841,6 +865,21 @@ impl Store {
         })
     }
 
+    /// The title of a task's note, for the memory the task leaves: only of one
+    /// in the same area, so that the memory tells nobody more than the task
+    /// would, and never of one in the vault.
+    pub(super) fn note_to_name(&self, task: &TaskRow) -> Result<Option<String>> {
+        Ok(self
+            .lock()
+            .query_row(
+                "SELECT title FROM notes_index WHERE id = ?1 AND kind = 'note'
+                     AND status != 'deleted' AND scope = ?2 AND scope != 'private'",
+                rusqlite::params![task.linked_note, task.scope],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Make the note of a task. Its file is named after the task too: two
     /// nodes that make a note of one title must never make one file.
     #[allow(clippy::too_many_arguments)]
@@ -860,6 +899,7 @@ impl Store {
             .filter(|c| c.is_ascii_alphanumeric())
             .take(8)
             .collect();
+        let now = crate::time::now_utc();
         self.insert_note(
             actor,
             home,
@@ -869,7 +909,8 @@ impl Store {
             scope,
             Some(task_id),
             origin,
-            None,
+            // dated, as an import without a date isn't
+            Some((&now, &now)),
             "note",
             None,
             Some(&tail),
@@ -935,6 +976,16 @@ impl Store {
         Ok(())
     }
 
+    /// Make a note just written the task's, if the task has none that stands.
+    /// It may be out of its writer's sight by now: a privacy rule can have put
+    /// it in the vault.
+    pub fn first_task_note(&self, actor: &Actor, task: &TaskRow, note: &str) -> Result<bool> {
+        if self.note_stands(task)?.is_some() {
+            return Ok(false);
+        }
+        self.link_task_note(actor, &task.id, task.linked_note.as_deref(), Some(note))
+    }
+
     /// `set_task_note` without asking what the caller may see: for a note just
     /// made, or one that goes on with a task that repeats. `was`: the note the
     /// task named when it was read; false, and nothing done, when it names
@@ -994,7 +1045,8 @@ impl Store {
 
     /// Which of these tasks say more than their line, by the task's id.
     pub fn task_note_marks(&self, tasks: &[TaskRow]) -> Result<HashMap<String, NoteMark>> {
-        let hidden = self.scope_hider();
+        let hider = self.scope_hider();
+        let hidden = |scope: &str| super::notes_hidden() || hider(scope);
         let conn = self.lock();
         let mut read =
             conn.prepare_cached("SELECT scope, status, kind FROM notes_index WHERE id = ?1")?;
@@ -1598,6 +1650,79 @@ mod tests {
             .unwrap();
         assert_eq!(off.note, TaskNote::None);
         assert_eq!(row().status, "active");
+    }
+
+    /// The memory of a finished task is named by its line, and names its note
+    /// unless that is in the vault or another area.
+    #[test]
+    fn test_the_memory_of_a_finished_task_names_its_note() {
+        let (_dir, home, store, me) = store();
+        let new = NewTask {
+            text: "Call the clinic",
+            note: Some("About the results."),
+            ..Default::default()
+        };
+        let memory = |scope: Option<&str>| {
+            let made = store.add_task_text(&me, &home, &new).unwrap();
+            let note = here(&made);
+            let (id, version) = (note.id.as_deref().unwrap(), note.version);
+            if scope.is_some() {
+                store
+                    .update_note(&me, &home, id, None, None, None, scope, version)
+                    .unwrap();
+            }
+            let done = store.complete_task(&me, &home, &made.id, None).unwrap();
+            let episode = store.episode(&done.episode_id).unwrap().unwrap();
+            let path = home.root().join(episode.content_ref.as_deref().unwrap());
+            (episode.title, std::fs::read_to_string(path).unwrap())
+        };
+        let (title, body) = memory(None);
+        assert_eq!(title, "Call the clinic");
+        assert!(body.contains("note: Call the clinic"), "{body}");
+        assert!(!body.contains("results"));
+        for scope in ["private", "health"] {
+            let (_, body) = memory(Some(scope));
+            assert!(!body.contains("note:"), "{body}");
+        }
+        let old = store
+            .add_task(
+                &me,
+                "plain",
+                LONG,
+                None,
+                None,
+                "one-time",
+                "personal",
+                None,
+                None,
+                &[],
+            )
+            .unwrap();
+        let done = store.complete_task(&me, &home, &old, None).unwrap();
+        let episode = store.episode(&done.episode_id).unwrap().unwrap();
+        assert_eq!(episode.title, super::task_line(LONG));
+    }
+
+    /// For a key that may not read notes a task's note is out of reach.
+    #[test]
+    fn test_reads_without_notes() {
+        let (_dir, home, store, me) = store();
+        let new = NewTask {
+            text: "Call the clinic",
+            note: Some("About the results."),
+            ..Default::default()
+        };
+        let made = store.add_task_text(&me, &home, &new).unwrap();
+        let task = store.task(&made.id).unwrap().unwrap();
+        {
+            let _scope = super::super::capture_read_scope().without_notes().enter();
+            let now = store.task_text(&home, &task).unwrap();
+            assert_eq!(now.note, TaskNote::Hidden);
+            let marks = store.task_note_marks(std::slice::from_ref(&task)).unwrap();
+            assert_eq!(marks[&made.id], NoteMark::Hidden);
+            assert!(store.list_notes(None, 10).unwrap().is_empty());
+        }
+        assert_eq!(store.task_text(&home, &task).unwrap().note, made.note);
     }
 
     #[test]

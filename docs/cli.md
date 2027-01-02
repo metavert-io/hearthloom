@@ -964,9 +964,12 @@ The hybrid peer sync loop, on demand.
 ```
 hearthloom task add "call the accountant #today"
 hearthloom task add "weekly review #daily @[Jane Smith]"
+hearthloom task add "plan the offsite" --note "Two days, near the train."
+hearthloom task add "plan the offsite" --note-file plan.md   # or - for stdin
+hearthloom task edit ID --line "book the offsite"            # or its note: --note, --note-file, --no-note
 hearthloom task list                       # Mine, With agents, Agents' own
 hearthloom task list --with-agents         # one part: --mine, --with-agents, --agents-own
-hearthloom task show ID                    # who has it, how it stands, what was said
+hearthloom task show ID                    # its note, who has it, how it stands, what was said
 hearthloom task give ID --to Researcher --done-when "three sources, one page"
 hearthloom task give ID --ask              # let AI choose the agent
 hearthloom task give ID --to Coder --decides file --done-when report.md
@@ -977,6 +980,12 @@ hearthloom task list --agents-own          # tasks agents made, and what they ar
 hearthloom task take-back ao_ID            # one an agent made becomes yours
 hearthloom task dismiss ao_ID              # or goes away; a run under way is stopped
 ```
+
+A task is one short line; everything longer is its note. Words too long for
+the line aren't refused: the first line, or the first sentence, becomes the
+task and the rest goes in its note. `list` marks a task that has one. `add` and
+`edit` print the task's id, and `edit` never writes over a note that was changed
+meanwhile. A note in your vault is named but not shown until you unlock it.
 
 The same list as the Desk's Next actions and the MCP `tasks` tool
 ([agent-surface.md](agent-surface.md)). `give` without `--to` or `--ask`

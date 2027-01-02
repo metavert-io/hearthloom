@@ -10,9 +10,13 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use hearthloom_core::store::Actor;
+use hearthloom_core::store::{
+    split_task, Actor, NewTask, NoteEdit, Split, TaskEdit, TASK_LINE_CHARS,
+};
 use hearthloom_core::{brain_index, IngestBatch};
 
+use crate::agents::clearance::KeyAccess;
+use crate::task_words::TaskReach;
 use crate::{mcp, AppState};
 
 pub fn router(state: AppState) -> Router {
@@ -496,7 +500,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/lint", get(lint_list))
         .route("/v1/lint/{id}/resolve", post(lint_resolve))
         .route("/v1/tasks", get(tasks_list).post(task_add))
-        .route("/v1/tasks/{id}", post(task_update).delete(task_purge))
+        .route(
+            "/v1/tasks/{id}",
+            get(task_one).post(task_update).delete(task_purge),
+        )
         .route("/v1/tasks/deleted", get(tasks_deleted))
         .route("/v1/tasks/handoffs", get(task_handoffs))
         .route("/v1/tasks/{id}/take-back", post(task_take_back))
@@ -925,6 +932,7 @@ const KEY_ROUTES: &[(&str, &str, &[&str])] = &[
     ("GET", "/v1/selfmodel", &["read"]),
     ("GET", "/v1/opportunities", &["read"]),
     ("GET", "/v1/tasks", &["read"]),
+    ("GET", "/v1/tasks/{id}", &["read"]),
     ("GET", "/v1/templates", &["read"]),
     ("GET", "/v1/notes", &["read"]),
     ("GET", "/v1/notes/tags", &["read"]),
@@ -4315,6 +4323,7 @@ pub(crate) mod key_ceiling_tests {
             "/v1/lint",
             "/v1/onboarding",
             "/v1/notes/vaulted",
+            "/v1/tasks/deleted",
             "/v1/agents",
             "/v1/agents/connections",
             "/v1/agents/connections/ag_x",
@@ -4340,6 +4349,7 @@ pub(crate) mod key_ceiling_tests {
             "/v1/notes",
             "/v1/notes/n1",
             "/v1/tasks",
+            "/v1/tasks/tk_1",
             "/v1/timeline/notable",
         ] {
             assert!(plugin_route_allowed(record, "GET", &read), "{record}");
@@ -4400,6 +4410,9 @@ pub(crate) mod key_ceiling_tests {
         assert!(may(&["read"], "GET", "/brain/{*path}"));
         assert!(may(&["read"], "POST", "/mcp") && may(&["mcp"], "POST", "/mcp"));
         assert!(!may(&["read"], "POST", "/v1/tasks"));
+        assert!(may(&["read"], "GET", "/v1/tasks/{id}"));
+        assert!(!may(&["write"], "GET", "/v1/tasks/{id}"));
+        assert!(!may(&["read"], "POST", "/v1/tasks/{id}"));
         // The escalations that made "a read key can do anything" true.
         for (method, template) in [
             ("POST", "/v1/keys"),
@@ -4613,6 +4626,7 @@ mod friend_ceiling_tests {
         // that share the /v1/network prefix.
         for (method, path) in [
             ("GET", "/v1/tasks"),
+            ("GET", "/v1/tasks/tk_1"),
             ("POST", "/v1/tasks"),
             ("POST", "/v1/vault"),
             ("GET", "/v1/keys"),
@@ -7537,19 +7551,16 @@ async fn ingest_capture(
         _ => None,
     };
     let (kind, id) = if as_task {
-        let id = state.store.add_task(
+        let made = state.store.add_task_text(
             &actor,
-            "plain",
-            &text,
-            None,
-            None,
-            "one-time",
-            "personal",
-            None,
-            None,
-            &["capture".to_string()],
+            &state.home,
+            &NewTask {
+                text: &text,
+                tags: &["capture".to_string()],
+                ..Default::default()
+            },
         )?;
-        ("task", id)
+        ("task", made.id)
     } else {
         let title: String = text.lines().next().unwrap_or("").chars().take(60).collect();
         let mut note = text.clone();
@@ -7583,7 +7594,24 @@ async fn ingest_capture(
 
 #[cfg(test)]
 mod capture_tests {
-    use super::capture_reads_as_task;
+    use super::{capture_reads_as_task, forked_words};
+
+    #[test]
+    fn test_a_friends_long_task_keeps_every_word() {
+        let (line, note) = forked_words("Fix the fence #urgent", "Ada");
+        assert_eq!(line, "Fix the fence #urgent (from Ada's hearth)");
+        assert_eq!(note, None);
+        let (line, note) = forked_words("Fix the fence\n\nThe north side.", "Ada");
+        assert_eq!(line, "Fix the fence (from Ada's hearth)");
+        assert_eq!(note.as_deref(), Some("The north side."));
+        let most = "fence ".repeat(19);
+        let (line, note) = forked_words(&format!("{most}\nThe north side."), "Ada");
+        assert_eq!(line, most.trim());
+        assert_eq!(
+            note.as_deref(),
+            Some("The north side.\n\nFrom Ada's hearth.")
+        );
+    }
 
     #[test]
     fn test_capture_task_guess() {
@@ -13039,6 +13067,22 @@ struct ForkBody {
     id: String,
 }
 
+/// A friend's task as one of the owner's: its line says whose it was, or the
+/// end of its note when that is too much for a line.
+fn forked_words(description: &str, friend: &str) -> (String, Option<String>) {
+    let Split { line, rest } = split_task(description);
+    let from = format!("{line} (from {friend}'s hearth)");
+    if from.chars().count() <= TASK_LINE_CHARS {
+        return (from, rest);
+    }
+    let whose = format!("From {friend}'s hearth.");
+    let note = match rest {
+        Some(rest) => format!("{rest}\n\n{whose}"),
+        None => whose,
+    };
+    (line, Some(note))
+}
+
 /// The one materialize gesture: copy a friend-shared item into THIS
 /// record as my own (provenance recorded; it diverges freely after).
 async fn friends_fork(
@@ -13061,23 +13105,23 @@ async fn friends_fork(
                 .ok_or_else(|| bad_request("they don't share that task (anymore)"))?
                 .clone();
             let payload = task.get("payload").filter(|p| !p.is_null()).cloned();
-            let id = state.store.add_task(
-                &actor,
-                task.get("kind").and_then(|k| k.as_str()).unwrap_or("plain"),
-                &format!(
-                    "{} (from {name}'s hearth)",
-                    task.get("description")
-                        .and_then(|d| d.as_str())
-                        .unwrap_or("")
-                ),
-                payload.as_ref(),
-                None,
-                "one-time",
-                "personal",
-                None,
-                None,
-                &[],
-            )?;
+            let words = task.get("description").and_then(|d| d.as_str());
+            let (line, note) = forked_words(words.unwrap_or(""), &name);
+            let id = (state.store)
+                .add_task_text(
+                    &actor,
+                    &state.home,
+                    &NewTask {
+                        kind: task.get("kind").and_then(|k| k.as_str()).unwrap_or("plain"),
+                        text: &line,
+                        note: note.as_deref(),
+                        payload: payload.as_ref(),
+                        // a friend's words are never the owner's own
+                        origin: "network",
+                        ..Default::default()
+                    },
+                )?
+                .id;
             crate::bus::touch(&state, "operational.changed");
             Ok(Json(json!({"forked": id})))
         }
@@ -19663,20 +19707,48 @@ fn default_task_limit() -> usize {
 
 async fn tasks_list(
     State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
     Query(params): Query<TasksListParams>,
 ) -> Result<Json<Value>, ApiError> {
+    let reach = TaskReach::of(&auth, access.as_deref());
     if let Some(name) = params.mentions.as_deref().filter(|n| !n.trim().is_empty()) {
         let entity = resolve_entity_row(&state, name)?;
         let tasks = state
             .store
             .tasks_mentioning(&entity.id, params.limit.min(100))?;
+        let tasks = reach.rows(&state, &tasks)?;
         return Ok(Json(json!({"tasks": tasks, "mentions": entity.name})));
     }
     let tasks = state
         .store
         .list_tasks(params.status.as_deref(), params.limit.min(500))?;
+    let tasks = reach.rows(&state, &tasks)?;
     let completions = state.store.task_completions_by_day(14)?;
     Ok(Json(json!({"tasks": tasks, "completions": completions})))
+}
+
+/// One task: its line, and its note when this caller may read it
+/// (task_words.rs). It counts as no look at the note.
+async fn task_one(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let reach = TaskReach::of(&auth, access.as_deref());
+    let task = state.store.task(&id)?.ok_or_else(|| no_such_task(&id))?;
+    let words = reach.words(&state, &task)?;
+    Ok(Json(json!({
+        "task": reach.row(&task),
+        "line": words.line,
+        "rest": words.rest,
+        "note": reach.note(&words.note),
+    })))
+}
+
+fn no_such_task(id: &str) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, format!("no such task: {id}"))
 }
 
 #[derive(Deserialize)]
@@ -19684,7 +19756,11 @@ struct TaskAddBody {
     actor: String,
     #[serde(default = "default_task_kind")]
     kind: String,
+    /// The task, in one short line; what is longer goes in its note.
+    #[serde(default)]
     description: String,
+    /// Everything longer than a line.
+    note: Option<String>,
     payload: Option<Value>,
     template_id: Option<String>,
     #[serde(default = "default_frequency")]
@@ -19707,31 +19783,45 @@ fn default_task_scope() -> String {
 async fn task_add(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
     Json(body): Json<TaskAddBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
         return Err(bad_request("actor is required on every write"));
     }
-    let id = state.store.add_task(
+    if body.description.trim().is_empty() {
+        return Err(bad_request(
+            "a task needs a line: say what it is in description",
+        ));
+    }
+    let made = state.store.add_task_text(
         &write_actor(&auth, body.actor),
-        &body.kind,
-        &body.description,
-        body.payload.as_ref(),
-        body.template_id.as_deref(),
-        &body.frequency,
-        &body.scope,
-        body.goal_id.as_deref(),
-        body.remind_at.as_deref(),
-        &[],
+        &state.home,
+        &NewTask {
+            kind: &body.kind,
+            text: &body.description,
+            note: body.note.as_deref(),
+            payload: body.payload.as_ref(),
+            template_id: body.template_id.as_deref(),
+            frequency: &body.frequency,
+            scope: &body.scope,
+            goal_id: body.goal_id.as_deref(),
+            remind_at: body.remind_at.as_deref(),
+            ..Default::default()
+        },
     )?;
     crate::bus::touch(&state, "operational.changed");
-    Ok(Json(json!({"id": id})))
+    let reach = TaskReach::of(&auth, access.as_deref());
+    Ok(Json(reach.written(&state, made, true)?))
 }
 
 #[derive(Deserialize)]
 struct TaskUpdateBody {
     actor: String,
     description: Option<String>,
+    note: Option<TaskNoteBody>,
+    /// Attach a note that exists. Owner only.
+    note_id: Option<String>,
     payload: Option<Value>,
     /// open | backlog | deleted (completion has its own route)
     status: Option<String>,
@@ -19740,6 +19830,15 @@ struct TaskUpdateBody {
     remind_at: Option<Option<String>>,
     #[serde(default, with = "double_option")]
     goal_id: Option<Option<String>>,
+}
+
+/// What a task's note is to say: null or blank takes it off.
+#[derive(Deserialize)]
+struct TaskNoteBody {
+    text: Option<String>,
+    /// The version that was read: null when there was no note, 0 for the words
+    /// of a task from before.
+    version: Option<i64>,
 }
 
 /// Distinguish "absent" from "present but null" for clearable fields.
@@ -19755,23 +19854,40 @@ mod double_option {
 
 async fn task_update(
     State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
     Path(id): Path<String>,
     Json(body): Json<TaskUpdateBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
         return Err(bad_request("actor is required on every write"));
     }
-    state.store.update_task(
-        &Actor::new(body.actor),
-        &id,
-        body.description.as_deref(),
-        body.payload.as_ref(),
-        body.status.as_deref(),
-        body.remind_at.as_ref().map(|o| o.as_deref()),
-        body.goal_id.as_ref().map(|o| o.as_deref()),
-    )?;
+    let reach = TaskReach::of(&auth, access.as_deref());
+    let actor = write_actor(&auth, body.actor);
+    let edit = TaskEdit {
+        text: body.description.as_deref(),
+        note: body.note.as_ref().map(|n| NoteEdit {
+            text: n.text.as_deref(),
+            version: n.version,
+        }),
+        payload: body.payload.as_ref(),
+        status: body.status.as_deref(),
+        remind_at: body.remind_at.as_ref().map(|o| o.as_deref()),
+        goal_id: body.goal_id.as_ref().map(|o| o.as_deref()),
+    };
+    if state.store.task(&id)?.is_none() {
+        return Err(no_such_task(&id));
+    }
+    if let Some(note) = &body.note_id {
+        require_owner(&auth, "attach a note to a task")?;
+        if edit.note.is_some() {
+            return Err(bad_request("send note or note_id, not both"));
+        }
+        reach.attach(&state, &actor, &id, note)?;
+    }
+    let now = reach.edit(&state, &actor, &id, &edit)?;
     crate::bus::touch(&state, "operational.changed");
-    Ok(Json(json!({"id": id})))
+    Ok(Json(reach.written(&state, now, edit.text.is_some())?))
 }
 
 /// The agents a to-do can be given to, the owner's last choice, and where
@@ -20095,6 +20211,8 @@ struct NotesListParams {
     offset: usize,
     #[serde(default = "default_task_limit")]
     limit: usize,
+    /// "no" leaves out the notes of tasks that are still to be done.
+    tasks: Option<String>,
 }
 
 async fn notes_list(
@@ -20108,18 +20226,13 @@ async fn notes_list(
             .notes_mentioning(&entity.id, params.limit.min(500))?;
         return Ok(Json(json!({"notes": notes, "mentions": entity.name})));
     }
-    if params.tag.is_some() || params.offset > 0 {
-        let notes = state.store.list_notes_filtered(
-            params.q.as_deref(),
-            params.tag.as_deref(),
-            params.limit.min(500),
-            params.offset,
-        )?;
-        return Ok(Json(json!({"notes": notes})));
-    }
-    let notes = state
-        .store
-        .list_notes(params.q.as_deref(), params.limit.min(500))?;
+    let (q, tag) = (params.q.as_deref(), params.tag.as_deref());
+    let (limit, offset) = (params.limit.min(500), params.offset);
+    let notes = if params.tasks.as_deref() == Some("no") {
+        state.store.list_notes_beside_tasks(q, tag, limit, offset)?
+    } else {
+        state.store.list_notes_filtered(q, tag, limit, offset)?
+    };
     Ok(Json(json!({"notes": notes})))
 }
 
@@ -20495,29 +20608,58 @@ struct NotePrimaryBody {
     /// id/name, or a goal name); null clears the note's primary role.
     subject: Option<String>,
 }
+/// What a note is asked to describe: an id as it is, else a goal's name, else
+/// a project's. A name that is neither was once stored as it came, and no goal
+/// ever found its note.
+fn note_subject(state: &AppState, said: &str) -> Result<String, ApiError> {
+    if said.starts_with("en_") || said.starts_with("in_") {
+        return Ok(said.to_string());
+    }
+    if let Some(goal) = state.store.intent_id_by_name(said)? {
+        return Ok(goal);
+    }
+    match state.store.entity_by_name(said)? {
+        Some(entity) => Ok(entity.id),
+        None => Err(bad_request(
+            "no goal or project has that name, so the note can't be its note",
+        )),
+    }
+}
+
+/// Its note would be put aside unseen: refused.
+fn subject_is_free(state: &AppState, auth: &AuthInfo, subject: &str) -> Result<(), ApiError> {
+    if !state.store.primary_note_hidden(subject)? {
+        return Ok(());
+    }
+    let owner = (auth.0.as_ref()).is_none_or(|c| is_owner_claims(c, c.grants.is_some()));
+    Err(ApiError(
+        StatusCode::CONFLICT,
+        if owner {
+            "It already has a note, in your vault. Unlock the vault to change it."
+        } else {
+            "This key can't change what its note is."
+        }
+        .into(),
+    ))
+}
+
 async fn note_set_primary(
     State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
     Path(id): Path<String>,
     Json(body): Json<NotePrimaryBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
         return Err(bad_request("actor is required on every write"));
     }
-    // resolve a project NAME to its entity id; a goal name stays as-is
-    let subject = match body.subject.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(s) if s.starts_with("en_") || s.starts_with("in_") => Some(s.to_string()),
-        Some(s) => Some(
-            state
-                .store
-                .entity_by_name(s)?
-                .map(|e| e.id)
-                .unwrap_or_else(|| s.to_string()),
-        ),
-        None => None,
-    };
+    let subject = (body.subject.as_deref().map(str::trim)).filter(|s| !s.is_empty());
+    let subject = subject.map(|s| note_subject(&state, s)).transpose()?;
+    if let Some(subject) = &subject {
+        subject_is_free(&state, &auth, subject)?;
+    }
     state
         .store
-        .set_primary_note(&Actor::new(body.actor), &id, subject.as_deref())?;
+        .set_primary_note(&write_actor(&auth, body.actor), &id, subject.as_deref())?;
     crate::bus::touch(&state, "operational.changed");
     Ok(Json(json!({"note": id, "subject": subject})))
 }
@@ -20628,6 +20770,7 @@ struct NoteAddBody {
 async fn note_add(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
     Json(body): Json<NoteAddBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
@@ -20637,6 +20780,16 @@ async fn note_add(
         (Some(c), Some(u)) => Some((c.as_str(), u.as_str())),
         _ => None,
     };
+    let kind = body.kind.as_deref().unwrap_or("note");
+    // a task's note is the task's: a key that may not write tasks leaves it be
+    let reach = TaskReach::of(&auth, access.as_deref());
+    let linked_task = (body.linked_task.as_deref()).filter(|_| reach.writes_tasks);
+    // before the note is made: a refusal leaves nothing behind
+    let subject = (body.primary_for.as_deref().map(str::trim)).filter(|s| !s.is_empty());
+    let subject = subject.map(|s| note_subject(&state, s)).transpose()?;
+    if let Some(subject) = &subject {
+        subject_is_free(&state, &auth, subject)?;
+    }
     let id = state.store.create_note_kind(
         &write_actor(&auth, body.actor.clone()),
         &state.home,
@@ -20644,32 +20797,21 @@ async fn note_add(
         &body.body,
         &body.tags,
         &body.scope,
-        body.linked_task.as_deref(),
+        linked_task,
         body.origin.as_deref().unwrap_or("hearthloom"),
         timestamps,
-        body.kind.as_deref().unwrap_or("note"),
+        kind,
     )?;
     // it becomes the task's note only where there is none yet
-    if let Some(task) = body.linked_task.as_deref() {
-        let task = state.store.task(task)?;
-        if let Some(task) = task.filter(|t| t.linked_note.is_none()) {
+    if let Some(task) = linked_task.filter(|_| kind == "note") {
+        if let Some(task) = state.store.task(task)? {
             let actor = write_actor(&auth, body.actor.clone());
-            state.store.set_task_note(&actor, &task.id, Some(&id))?;
+            state.store.first_task_note(&actor, &task, &id)?;
         }
     }
-    if let Some(subject) = body.primary_for.as_deref().filter(|s| !s.trim().is_empty()) {
-        let subject = if subject.starts_with("en_") || subject.starts_with("in_") {
-            subject.to_string()
-        } else {
-            state
-                .store
-                .entity_by_name(subject)?
-                .map(|e| e.id)
-                .unwrap_or_else(|| subject.to_string())
-        };
-        state
-            .store
-            .set_primary_note(&Actor::new(body.actor.clone()), &id, Some(&subject))?;
+    if let Some(subject) = &subject {
+        let actor = write_actor(&auth, body.actor.clone());
+        state.store.set_primary_note(&actor, &id, Some(subject))?;
     }
     crate::bus::touch(&state, "operational.changed");
     Ok(Json(json!({"id": id})))

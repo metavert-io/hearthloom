@@ -129,6 +129,17 @@ pub(super) fn insert_plain_task(
     Ok(())
 }
 
+/// The status an edit may give a task. "deleted" is an old name for archived.
+pub(super) fn check_status(status: &str) -> Result<&str> {
+    match status {
+        "deleted" => Ok("archived"),
+        "open" | "backlog" | "archived" => Ok(status),
+        _ => Err(anyhow!(
+            "status must be open|backlog|archived (completion has its own path)"
+        )),
+    }
+}
+
 /// A to-do that was handed over, with what its row keeps of it
 /// (`tasks.handoff`, v85).
 #[derive(Debug, Clone)]
@@ -705,16 +716,8 @@ impl Store {
         remind_at: Option<Option<&str>>,
         goal_id: Option<Option<&str>>,
     ) -> Result<()> {
-        // "deleted" is accepted as a legacy alias for archived — a
-        // task leaves the desk softly; perma-delete is its own path.
-        let status = status.map(|s| if s == "deleted" { "archived" } else { s });
-        if let Some(status) = status {
-            if !matches!(status, "open" | "backlog" | "archived") {
-                return Err(anyhow!(
-                    "status must be open|backlog|archived (completion has its own path)"
-                ));
-            }
-        }
+        // a task leaves the desk softly; perma-delete is its own path
+        let status = status.map(check_status).transpose()?;
         let conn = self.lock();
         let now = now_utc();
         let mut changed = 0;
@@ -966,6 +969,9 @@ impl Store {
             "task_done"
         };
         let mut body = render_completion_body(&task, template.as_ref());
+        if let Some(note) = self.note_to_name(&task)? {
+            body.push_str(&format!("note: {note}\n"));
+        }
         if let Some(by) = &done_by {
             body.push_str(&format!("done by: {}\n", by.line));
         }
@@ -977,7 +983,7 @@ impl Store {
             source: "desk".into(),
             source_ref: format!("{episode_kind}:{id}:{now}"),
             kind: episode_kind.into(),
-            title: task.description.clone(),
+            title: super::task_line(&task.description),
             body,
             event_time: crate::time::EventTime {
                 utc: Some(now.clone()),
