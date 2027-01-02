@@ -49,7 +49,9 @@ use serde_json::{json, Value};
 use super::codex::{line, Install, Line, Pins};
 use super::codex_profile::{Plan, NAME};
 use super::envelope::{Envelope, FILE_CHANGE};
-use super::stdio::{files_card, run_env, time_limit, unique, Running, Watch, Wire};
+use super::stdio::{
+    files_card, keep_refusal, keep_usage, run_env, time_limit, unique, Running, Watch, Wire,
+};
 use crate::AppState;
 
 const LABEL: &str = "Codex";
@@ -74,16 +76,22 @@ const BRIDGE: &str = "hearthloom_tools";
 
 /// A server handed to the run. `decides`: its calls are decided where they
 /// arrive, so Codex doesn't ask about them.
-struct Server {
-    name: &'static str,
-    url: String,
-    token: String,
-    decides: bool,
+pub(super) struct Server {
+    pub name: &'static str,
+    pub url: String,
+    pub token: String,
+    pub decides: bool,
 }
 
 /// The servers this run is handed (claude_code.rs `write_mcp_config`'s
-/// rules). Codex needs no governance server: it asks over stdin.
-fn servers(state: &AppState, agent: &AgentRow, task: &AgentTaskRow, token: &str) -> Vec<Server> {
+/// rules). No governance server: a harness with this asks over stdin.
+/// Antigravity's are the same, with keys of the run's own (agy_app.rs).
+pub(super) fn servers(
+    state: &AppState,
+    agent: &AgentRow,
+    task: &AgentTaskRow,
+    token: &str,
+) -> Vec<Server> {
     let port = std::env::var("HEARTHLOOM_PORT").unwrap_or_else(|_| "43278".into());
     let base = format!("http://127.0.0.1:{port}");
     let mut out = Vec::new();
@@ -234,7 +242,7 @@ fn held(settings: &Value, sources: bool) -> Result<()> {
 
 /// One word of a POSIX shell command, read back (`'…'`, `"…"` without an
 /// expansion, and plain characters). None when it is anything else.
-fn one_word(text: &str) -> Option<String> {
+pub(super) fn one_word(text: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = text.chars();
     while let Some(c) = chars.next() {
@@ -812,23 +820,7 @@ impl Talk<'_> {
     /// Keep a refusal Hearthloom made before any policy, as `decide_tool`
     /// keeps its own.
     fn refuse(&self, tool: &str, input: &Value, why: &str) {
-        let summary = format!(
-            "{tool}: {}",
-            hearthloom_core::unseen::reveal(
-                &input.to_string().chars().take(300).collect::<String>()
-            )
-        );
-        let store = &self.watch.state.store;
-        let _ = store.bump_agent_task_actions(&self.task.id);
-        let _ = store.add_approval(
-            &self.task.id,
-            "tool",
-            Some(super::classify_tool(tool)),
-            &summary,
-            &json!({"tool": tool, "input": input, "reason": why}),
-            "denied",
-            Some("system:governance"),
-        );
+        keep_refusal(self.watch.state, &self.task.id, tool, input, why);
     }
 
     /// What an edit it asks about does, from when it began it.
@@ -928,21 +920,14 @@ impl Talk<'_> {
         if self.tokens.is_null() {
             return;
         }
-        let model = format!(
-            "{}{}",
-            hearthloom_core::provider::SUBSCRIPTION_MODEL_PREFIX,
-            self.model
-        );
-        let _ = self.watch.state.store.record_llm_usage(
-            crate::monitor::node_kind(),
-            "agent",
-            Some(&self.task.id),
+        keep_usage(
+            self.watch.state,
+            &self.task.id,
             "codex",
-            &model,
-            "agent",
+            &self.model,
             &usage,
-            took.as_millis() as u64,
-            if ok { "ok" } else { "error" },
+            took,
+            ok,
         );
     }
 
@@ -1104,7 +1089,20 @@ impl Drop for Temp {
 }
 
 /// Removes its tool servers' scratch folders when the run ends.
-struct ToolScratch(PathBuf);
+pub(super) struct ToolScratch(PathBuf);
+
+impl ToolScratch {
+    pub(super) fn of(state: &AppState, task: &AgentTaskRow) -> ToolScratch {
+        ToolScratch(
+            state
+                .home
+                .root()
+                .join("agents")
+                .join("tool-scratch")
+                .join(&task.id),
+        )
+    }
+}
 
 impl Drop for ToolScratch {
     fn drop(&mut self) {
@@ -1112,12 +1110,15 @@ impl Drop for ToolScratch {
     }
 }
 
-/// Why a kind of task doesn't run on Codex, if it doesn't.
-fn not_here(task: &AgentTaskRow) -> Option<&'static str> {
-    super::envelope::is_fetch(task).then_some(
-        "a Codex agent can't run a fetch task yet: only Claude Code agents fetch under the fetch \
-         envelope",
-    )
+/// Why a kind of task doesn't run on `harness`, if it doesn't (Codex,
+/// Antigravity).
+pub(super) fn not_here(task: &AgentTaskRow, harness: &str) -> Option<String> {
+    super::envelope::is_fetch(task).then(|| {
+        format!(
+            "{harness} agents can't run a fetch task yet: only Claude Code agents fetch under the \
+             fetch envelope"
+        )
+    })
 }
 
 /// Run one task and return its report. NEVER RUN A SECOND TIME: every
@@ -1131,7 +1132,7 @@ pub async fn run(
     token: &str,
     pins: &'static Pins,
 ) -> Result<String> {
-    if let Some(why) = not_here(task) {
+    if let Some(why) = not_here(task, LABEL) {
         bail!("{why}");
     }
     let workdir = super::workdir(&agent.config)
@@ -1149,24 +1150,25 @@ pub async fn run(
     let temp = Temp::new()?;
     let plan = planned(state, &envelope, &workdir, &install, &temp).await?;
     let servers = servers(state, agent, task, token);
-    let _scratch = ToolScratch(
-        state
-            .home
-            .root()
-            .join("agents")
-            .join("tool-scratch")
-            .join(&task.id),
-    );
+    let _scratch = ToolScratch::of(state, task);
     let secrets = super::envelope::run_env(&envelope);
     let thread = thread_params(&plan, &workdir, &temp.0, &secrets, &servers, agent);
     // what this process gets is what its calls are judged by while it runs
+    let enforcement = super::envelope::profile_enforcement(&envelope);
+    let own = super::envelope::OwnFiles {
+        never: vec![install.dir.clone(), install.home.clone()],
+        trusted: plan.trusted.clone(),
+        ..Default::default()
+    };
     let _launch = super::envelope::launch(
         &task.id,
-        super::envelope::Launched {
-            enforcement: super::envelope::profile_enforcement(&envelope),
+        super::envelope::Launched::planned(
+            workdir,
+            (&plan.folder, &plan.writes),
             envelope,
-            cwd: workdir,
-        },
+            enforcement,
+            own,
+        ),
     );
     let start = install.start();
     let env = run_env(

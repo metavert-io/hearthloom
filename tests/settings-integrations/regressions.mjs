@@ -85,7 +85,7 @@ for (const [name, first, second] of [["talk", ".agent-talk", ".agent-board"], ["
   const seal = new Function("apiPost", "body", "note", "CustomEvent", `${read("agents.js").slice(start,end)}\nreturn post;`)(async()=>({name:"TEST"}),{},noop,CustomEvent);
   await seal("/v1/agents/secrets",{name:"TEST",value:"synthetic input"},{closest:()=>runtime});
   assert.equal(secretValue.value,"");assert.equal(hosts.value,"example.test");assert.equal(runtime.marker.hidden,false);
-  // a Codex agent's envelope has no sandbox box: what was saved is shown as saved
+  // the envelope of an agent whose sandbox is always on has no sandbox box: what was saved is shown as saved
   for (const boxed of [true, false]) {
     const none = new Field(".env-network", "none"), open = new Field(".env-network", "open"), lists = new Field(".env-hosts");
     const writes = new Field(".env-writes", "/srv/build/"), sandbox = new Field(".env-sandbox"), row = { hidden: false };

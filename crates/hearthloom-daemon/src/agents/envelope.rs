@@ -855,22 +855,158 @@ pub fn profile_enforcement(env: &Envelope) -> Enforcement {
     }
 }
 
+/// What holds of an envelope kept by Antigravity's own sandbox
+/// (agy_profile.rs): always on, for its commands.
+pub fn agy_enforcement(env: &Envelope) -> Enforcement {
+    let mut notes = vec![
+        "Antigravity's own sandbox is always on for its commands. They read and write the working \
+         folder and the writable paths, and read the system's programs and your git settings — so \
+         tools kept in your home folder don't run."
+            .to_string(),
+        "Its own file tools aren't held by that sandbox: Hearthloom checks where each file really \
+         is before it asks you, again after you answer, and once more when it is written. A file \
+         that turns out to lead elsewhere ends the run, but by then it is written."
+            .to_string(),
+        "Antigravity goes on by itself if the check before an action fails, so nothing rests on it \
+         alone: Hearthloom answers no to any action that check didn't just pass."
+            .to_string(),
+        "Every command it runs can read this agent's secrets, and so can Antigravity itself: it \
+         can't be given them for commands alone."
+            .to_string(),
+        "Commands can't change a repository's hooks or settings, nor a .claude, .codex, .agents or \
+         .gemini folder, nor read a .env. That covers what is in the folder when a run starts, not \
+         a repository the run itself makes or moves in."
+            .to_string(),
+        "It has no web search and no page reader: it reaches hosts only with commands.".to_string(),
+        "Antigravity writes a small file for each command under ~/.gemini/sandbox and removes it. \
+         Hearthloom can't move that elsewhere."
+            .to_string(),
+    ];
+    match env.network {
+        Network::None => {}
+        Network::Allowlist => notes.push(
+            "A host you allow also opens every host under it (example.com opens api.example.com, \
+             and *.example.com opens example.com). That is wider than the list, so with hosts \
+             allowed each command is decided as web too."
+                .into(),
+        ),
+        Network::Open => notes.push(
+            "An open network means every public web address. A public name that leads into your \
+             local network may be reachable too; this machine isn't."
+                .into(),
+        ),
+    }
+    Enforcement {
+        sandbox: true,
+        writes: true,
+        // a host opens the ones under it: not held to the list
+        network: env.network == Network::None,
+        web_tools_denied: true,
+        notes,
+    }
+}
+
 /// `enforcement`, by what holds this agent's envelope.
 pub fn enforcement_for(agent: &AgentRow, env: &Envelope, cwd: Option<&Path>) -> Enforcement {
-    if super::own_sandbox(agent) {
-        profile_enforcement(env)
-    } else {
-        enforcement(env, cwd)
+    match super::harness_of(agent).and_then(|h| h.own_sandbox) {
+        Some(own) => (own.enforcement)(env),
+        None => enforcement(env, cwd),
     }
 }
 
 /// What a running task's process was started with: the envelope its
-/// settings file carried, what held then, and its folder.
+/// settings file carried, what held then, and its folders.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Launched {
     pub envelope: Envelope,
     pub enforcement: Enforcement,
     pub cwd: PathBuf,
+    /// WHERE ITS FOLDERS LED WHEN IT STARTED: the working folder, then each
+    /// write path, as written and as it landed (None: that couldn't be told,
+    /// so it allows nothing). The files a call names are held to these
+    /// (`held_at`), never to where a link leads by then: a run that can
+    /// change a link on the way to one of its own folders could bring any
+    /// other folder inside its bounds.
+    led: Vec<(PathBuf, Option<PathBuf>)>,
+    pub own: OwnFiles,
+}
+
+impl Launched {
+    /// A run about to start in `cwd`. Blocking: each folder is walked in a
+    /// child process.
+    pub fn new(cwd: PathBuf, envelope: Envelope, enforcement: Enforcement) -> Launched {
+        let led = own_roots(&cwd, &envelope)
+            .map(|folder| {
+                let at = root_at(&folder);
+                (folder, at)
+            })
+            .collect();
+        Launched {
+            envelope,
+            enforcement,
+            cwd,
+            led,
+            own: OwnFiles::default(),
+        }
+    }
+
+    /// The same for a run whose sandbox was planned first: its folders are
+    /// where the plan, and so the sandbox, has them (`writes`: each of the
+    /// envelope's write paths, in its order).
+    pub fn planned(
+        cwd: PathBuf,
+        (folder, writes): (&Path, &[PathBuf]),
+        envelope: Envelope,
+        enforcement: Enforcement,
+        own: OwnFiles,
+    ) -> Launched {
+        let at = std::iter::once(folder)
+            .chain(writes.iter().map(PathBuf::as_path))
+            .map(|at| Some(at.to_path_buf()))
+            .chain(std::iter::repeat(None));
+        let led = own_roots(&cwd, &envelope).zip(at).collect();
+        Launched {
+            envelope,
+            enforcement,
+            cwd,
+            led,
+            own,
+        }
+    }
+}
+
+/// The folders a run may write, as written.
+fn own_roots<'a>(cwd: &Path, env: &'a Envelope) -> impl Iterator<Item = PathBuf> + 'a {
+    std::iter::once(cwd.to_path_buf()).chain(env.write_paths.iter().map(|p| super::expand_home(p)))
+}
+
+/// Where a folder a run may write is, for what it names to be held to: where
+/// it led when the run started, or where it leads now when it was given the
+/// run since (or nothing is known of the run). Blocks.
+fn held_at(run: Option<&Launched>, folder: &Path) -> Option<PathBuf> {
+    match run.and_then(|r| r.led.iter().find(|(named, _)| named == folder)) {
+        Some((_, then)) => then.clone(),
+        None => root_at(folder),
+    }
+}
+
+/// What a run has of its own, beside its working folder and its envelope's
+/// write paths (Codex's, codex_app.rs; Antigravity's, agy_app.rs; nothing,
+/// for the others).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OwnFiles {
+    /// Folders no change of files may touch: what the run is held by.
+    pub never: Vec<PathBuf>,
+    /// Its temp folder, links resolved: it reads and writes there, in one of
+    /// `never` too.
+    pub temp: Option<PathBuf>,
+    /// What git or a coding agent trusts where its name doesn't say so: git's
+    /// settings in the home folder, and what a link of such a name leads to.
+    /// No change of files may touch it.
+    pub trusted: Vec<PathBuf>,
+    /// Some: NO SANDBOX HOLDS ITS FILE READER, so each file it asks for is
+    /// judged (`judge_read`), and these stay shut wherever they are.
+    pub unread: Option<Vec<PathBuf>>,
 }
 
 fn launched_runs() -> &'static std::sync::Mutex<std::collections::HashMap<String, Launched>> {
@@ -1466,6 +1602,14 @@ pub(crate) fn walk_for_test(script: Option<&'static str>) {
     WALK_FOR_TEST.with(|s| s.set(script));
 }
 
+/// Tests: the walk of this path alone never finishes, as on a mount that
+/// stopped answering.
+#[cfg(test)]
+pub(crate) fn walk_stalls_for_test(path: &Path) {
+    let stalls = format!("[ \"$1\" = '{}' ] && exec sleep 60\n", path.display());
+    walk_for_test(Some(Box::leak((stalls + WALK_PATH).into_boxed_str())));
+}
+
 fn walk_script() -> &'static str {
     #[cfg(test)]
     if let Some(script) = WALK_FOR_TEST.with(|s| s.get()) {
@@ -1507,15 +1651,32 @@ pub(super) fn root_at(root: &Path) -> Option<PathBuf> {
     walk(root.to_path_buf())
 }
 
+/// How a walk ended.
+pub(super) enum Walked {
+    At(PathBuf),
+    /// Where it lands can't be told, as of a link to nowhere.
+    Untold,
+    /// It didn't finish, now or in the last 30 seconds: the disk isn't
+    /// answering.
+    Stalled,
+}
+
+pub(super) fn walk(full: PathBuf) -> Option<PathBuf> {
+    match walked(full) {
+        Walked::At(at) => Some(at),
+        Walked::Untold | Walked::Stalled => None,
+    }
+}
+
 /// The walk of an absolute path (`WALK_PATH`) in a child process given
 /// `WALK_WAIT`; a path whose walk didn't finish is remembered for 30
 /// seconds and not walked again meanwhile.
-fn walk(full: PathBuf) -> Option<PathBuf> {
+pub(super) fn walked(full: PathBuf) -> Walked {
     static STALLED: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<PathBuf, std::time::Instant>>,
     > = std::sync::OnceLock::new();
     if !full.is_absolute() {
-        return None;
+        return Walked::Untold;
     }
     let stalled = STALLED.get_or_init(Default::default);
     if stalled
@@ -1524,7 +1685,7 @@ fn walk(full: PathBuf) -> Option<PathBuf> {
         .get(&full)
         .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(30))
     {
-        return None;
+        return Walked::Stalled;
     }
     let mut command = std::process::Command::new("/bin/sh");
     command
@@ -1537,17 +1698,20 @@ fn walk(full: PathBuf) -> Option<PathBuf> {
     match crate::child_env::run_within(command, None, WALK_WAIT) {
         Ok(out) if out.status.success() && !out.stdout.is_empty() => {
             use std::os::unix::ffi::OsStringExt;
-            Some(PathBuf::from(std::ffi::OsString::from_vec(out.stdout)))
-                .filter(|landed| landed.is_absolute())
+            let landed = PathBuf::from(std::ffi::OsString::from_vec(out.stdout));
+            match landed.is_absolute() {
+                true => Walked::At(landed),
+                false => Walked::Untold,
+            }
         }
         Err(crate::child_env::Unfinished::Stalled) => {
             stalled
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(full, std::time::Instant::now());
-            None
+            Walked::Stalled
         }
-        _ => None,
+        _ => Walked::Untold,
     }
 }
 
@@ -1728,38 +1892,44 @@ fn under(path: &Path, folder: &Path) -> bool {
     })
 }
 
+/// What a change of files is held to (`judge_edit`).
+#[derive(Debug, Default)]
+pub struct Bounds {
+    /// The run's working folder, as written and where it led when the run
+    /// started. None: not known, so it may change nothing.
+    pub folder: Option<(PathBuf, PathBuf)>,
+    /// Where the envelope's write paths are (`held_at`).
+    pub allowed: Vec<PathBuf>,
+    pub own: OwnFiles,
+    /// The home and install of each harness this agent isn't running on.
+    pub others: Vec<PathBuf>,
+}
+
 /// HOW A CHANGE OF FILES AN AGENT ASKS FOR IS JUDGED (an ACP agent's,
-/// `acp::decided_as`; Codex's, `FILE_CHANGE`), by the files it names and the
-/// folder its run was started in: an edit that is approved runs outside the
-/// harness's own sandbox, so nothing else holds it to that folder. Refused
-/// before any policy: one that names no file, or one Hearthloom can't place;
-/// one in Hearthloom's own data or in a folder of `never` (the harness's own
-/// home and install), or of a folder that holds one or the working folder;
-/// one in a folder of `NEVER_EDITED`, or of a folder holding one. `other`
-/// too, and its card says why: one outside the working folder and the
-/// folders `allowed` (the envelope's write paths), one of a whole folder,
-/// one of a file that has another name elsewhere. `whole`: a delete or a
-/// move, which takes a folder with all that is in it. Blocks: not for a
-/// runtime thread.
-pub fn judge_edit(
-    state: &AppState,
-    folder: Option<&Path>,
-    allowed: &[PathBuf],
-    never: &[PathBuf],
-    files: &Value,
-    whole: bool,
-) -> Judgement {
+/// `acp::decided_as`; Codex's and Antigravity's, `FILE_CHANGE`), by the files
+/// it names and the folder its run was started in: an edit that is approved
+/// runs outside the harness's own sandbox, so nothing else holds it to that
+/// folder. Refused before any policy: one that names no file, or one
+/// Hearthloom can't place; one in Hearthloom's own data, in what the run is
+/// held by or in a harness's home or install, or of a folder that holds one
+/// or the working folder; one of what git or a coding agent trusts, by name
+/// (`NEVER_EDITED`, as named or as it lands), because it holds one, or
+/// wherever a link leads it (`OwnFiles::trusted`). `other` too, and its card
+/// says why: one outside the working folder, the folders `allowed` and the
+/// run's own temp folder, one of a whole folder, one of a file that has
+/// another name elsewhere. `whole`: a delete or a move, which takes a folder
+/// with all that is in it. Blocks: not for a runtime thread.
+pub fn judge_edit(state: &AppState, bounds: &Bounds, files: &Value, whole: bool) -> Judgement {
     let refuse = |why: &str| Judgement {
-        classes: vec!["files"],
-        why: None,
         refuse: Some(why.to_string()),
-        lands: Vec::new(),
+        ..Judgement::one("files")
     };
     let untold = "it asked to change a file without saying which, or Hearthloom can't tell where \
                   that file is";
-    let (Some(root), Some(data)) = (folder.and_then(root_at), root_at(state.home.root())) else {
+    let (Some((written, root)), Some(data)) = (&bounds.folder, root_at(state.home.root())) else {
         return refuse(untold);
     };
+    let own = &bounds.own;
     let files = files.as_array().map(Vec::as_slice).unwrap_or_default();
     if files.len() > FILES_AT_ONCE {
         return refuse("it changes too many files at once to check");
@@ -1770,52 +1940,83 @@ pub fn judge_edit(
         .iter()
         .map(|f| {
             let named = named_file(f.as_str()?)?;
-            let at = written_at(named.to_str()?, folder)?;
+            // one that isn't a full path is in the folder the run is in
+            let at = written_at(named.to_str()?, Some(root))?;
             Some((named, at))
         })
         .collect();
     let Some(landed) = landed.filter(|l| !l.is_empty()) else {
         return refuse(untold);
     };
+    // is one of them at, in or around this?
+    let touches = |kept: &Path| {
+        landed
+            .iter()
+            .any(|(_, at)| under(kept, at) || under(at, kept))
+    };
     // a working folder kept inside Hearthloom's own data is the run's own
-    let own = under(&root, &data) && !under(&data, &root);
+    let ours = under(root, &data) && !under(&data, root);
     if landed
         .iter()
-        .any(|(_, at)| under(&data, at) || (under(at, &data) && !(own && at.starts_with(&root))))
+        .any(|(_, at)| under(&data, at) || (under(at, &data) && !(ours && at.starts_with(root))))
     {
         return refuse("it changes Hearthloom's own data");
     }
-    for kept in never {
+    let held_by = "it changes the files the agent itself runs from, or its sign-in";
+    let in_temp = |at: &Path| own.temp.as_ref().is_some_and(|temp| at.starts_with(temp));
+    for kept in &own.never {
         // one that can't be placed can't be kept clear of either
         let Some(kept) = root_at(kept) else {
             return refuse(untold);
         };
         if landed
             .iter()
-            .any(|(_, at)| under(&kept, at) || under(at, &kept))
+            .any(|(_, at)| under(&kept, at) || (under(at, &kept) && !in_temp(at)))
         {
-            return refuse("it changes the files the agent itself runs from, or its sign-in");
+            return refuse(held_by);
         }
     }
-    if landed.iter().any(|(_, at)| under(&root, at)) {
+    // of a broken install, a link to nothing, what it names. Where that can't
+    // be told (a disk that stopped answering), this file may be in it
+    for other in &bounds.others {
+        match super::folders::leads_to(other) {
+            Some(kept) if !touches(&kept) => {}
+            Some(_) => return refuse(held_by),
+            None => {
+                return refuse(&format!(
+                    "Hearthloom can't tell right now where {} is, and no run may change what is in \
+                     it",
+                    other.display()
+                ))
+            }
+        }
+    }
+    if landed.iter().any(|(_, at)| under(root, at)) {
         return refuse("it changes the working folder itself, with everything in it");
     }
-    // a folder that can't be placed allows nothing
-    let roots: Vec<PathBuf> = std::iter::once(root.clone())
-        .chain(allowed.iter().filter_map(|p| root_at(p)))
+    let roots: Vec<&PathBuf> = std::iter::once(root)
+        .chain(&bounds.allowed)
+        .chain(&own.temp)
         .collect();
     let trusted = "it changes what git or a coding agent trusts (.git, .codex, .claude and the \
                    like)";
-    let kept = |at: &Path| {
+    let kept = |path: &Path| {
         // a working folder that is itself under such a name is the owner's
         // choice
-        let rest = at.strip_prefix(&root).unwrap_or(at);
+        let rest = [root, written]
+            .into_iter()
+            .find_map(|folder| path.strip_prefix(folder).ok())
+            .unwrap_or(path);
         rest.components().any(|part| {
             let part = part.as_os_str().to_string_lossy().to_ascii_lowercase();
             NEVER_EDITED.contains(&part.as_str()) || part.starts_with(".codex")
         })
     };
-    if landed.iter().any(|(_, at)| kept(at)) {
+    // by the name it was asked for too: a link of such a name leads to what
+    // is trusted
+    if landed.iter().any(|(named, at)| kept(named) || kept(at))
+        || own.trusted.iter().any(|path| touches(path))
+    {
         return refuse(trusted);
     }
     let at: Vec<&Path> = landed.iter().map(|(_, at)| at.as_path()).collect();
@@ -1833,7 +2034,7 @@ pub fn judge_edit(
     if !outside.is_empty() {
         why.push(format!(
             "it changes files outside the working folder{}: {}",
-            if allowed.is_empty() {
+            if bounds.allowed.is_empty() {
                 ""
             } else {
                 " and the paths its envelope allows"
@@ -1856,6 +2057,56 @@ pub fn judge_edit(
         why: (!why.is_empty()).then(|| why.join("; ")),
         refuse: None,
         lands: landed.into_iter().map(|(_, at)| at).collect(),
+    }
+}
+
+/// HOW A FILE AN UNCONFINED READER ASKS FOR IS JUDGED (`OwnFiles::unread`):
+/// only one that really is in one of `roots` (where each is), never a `.env`
+/// by the name it was asked for or the one it has, nor anything of `unread`
+/// or of Hearthloom's. Refused before any policy otherwise. Blocks.
+fn judge_read(file: &Value, roots: &[PathBuf], unread: &[PathBuf], data_home: &Path) -> Judgement {
+    let refuse = |why: &str| Judgement {
+        refuse: Some(why.to_string()),
+        ..Judgement::one("read")
+    };
+    let found = file
+        .as_str()
+        .and_then(named_file)
+        .filter(|f| f.is_absolute())
+        .and_then(|named| {
+            let at = written_at(named.to_str()?, None)?;
+            Some((named, at))
+        });
+    let Some((named, at)) = found else {
+        return refuse(
+            "it asked to read a file without saying which, or one Hearthloom can't find",
+        );
+    };
+    let env = |path: &Path| {
+        path.file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".env"))
+    };
+    if env(&named) || env(&at) {
+        return refuse("it reads a .env file, where passwords and keys are kept");
+    }
+    if root_at(data_home).is_none_or(|data| under(&at, &data)) {
+        return refuse("it reads Hearthloom's own data");
+    }
+    if !roots.iter().any(|root| at.starts_with(root)) {
+        return refuse(
+            "it reads a file outside the working folder and the paths its envelope allows",
+        );
+    }
+    // a `.env` that is a link can lead elsewhere since the run began, and a
+    // file can have a second name: is it the same file as one of them now?
+    let now: Vec<PathBuf> = unread.iter().filter(|p| env(p)).cloned().collect();
+    if unread.iter().any(|shut| under(&at, shut)) || same_file(&at, &now) != Some(false) {
+        return refuse("it reads a file this run is kept from (a .env may lead to it)");
+    }
+    Judgement {
+        // a yes is for the file it leads to now (`decide_tool` looks again)
+        lands: vec![at],
+        ..Judgement::one("read")
     }
 }
 
@@ -1919,31 +2170,53 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
         .agent_id
         .as_deref()
         .and_then(|id| state.store.agent(id).ok().flatten());
-    // a change of files Codex asks for (codex_app.rs) runs outside its
-    // sandbox: held to the folder its run was STARTED in and the paths its
-    // agent's envelope allows now — whatever harness the agent is set to by
-    // then, or whether there still is one
-    if tool == FILE_CHANGE {
-        let allowed: Vec<PathBuf> = agent
-            .iter()
-            .filter(|a| super::has_envelope(a))
-            .flat_map(|a| {
-                let env = Envelope::of(a).without_paths_into(state.home.root());
-                env.write_paths.into_iter().map(|p| super::expand_home(&p))
-            })
-            .collect();
-        let never = match &agent {
-            Some(agent) => super::codex::own_folders(agent),
-            None => vec![PathBuf::from("/")],
+    let run = launched(&task.id);
+    // WHAT NO SANDBOX HOLDS: a change of files Codex or Antigravity asks for
+    // (codex_app.rs, agy_app.rs), and a file Antigravity's reader does. Held
+    // to the folder the run was STARTED in and the paths its agent's envelope
+    // allows now — whatever harness the agent is set to by then, or whether
+    // there still is one
+    let unread = run
+        .as_ref()
+        .and_then(|r| r.own.unread.as_ref())
+        .filter(|_| tool == "Read");
+    if tool == FILE_CHANGE || unread.is_some() {
+        let Some(agent) = &agent else {
+            return Judgement {
+                refuse: Some("its agent isn't in Hearthloom any more".into()),
+                ..Judgement::one(if unread.is_some() { "read" } else { "files" })
+            };
         };
-        return judge_edit(
-            state,
-            launched(&task.id).as_ref().map(|r| r.cwd.as_path()),
-            &allowed,
-            &never,
-            &input[super::stdio::FILES],
-            true,
-        );
+        let allowed: Vec<PathBuf> = if super::has_envelope(agent) {
+            let env = Envelope::of(agent).without_paths_into(state.home.root());
+            let paths = env.write_paths.iter().map(|p| super::expand_home(p));
+            paths.filter_map(|p| held_at(run.as_ref(), &p)).collect()
+        } else {
+            Vec::new()
+        };
+        let folder = run
+            .as_ref()
+            .and_then(|r| Some((r.cwd.clone(), held_at(run.as_ref(), &r.cwd)?)));
+        let own = run.as_ref().map(|r| r.own.clone()).unwrap_or_default();
+        if let Some(unread) = unread {
+            let roots: Vec<PathBuf> = folder
+                .into_iter()
+                .map(|(_, at)| at)
+                .chain(allowed)
+                .chain(own.temp)
+                .collect();
+            return judge_read(&input["file_path"], &roots, unread, state.home.root());
+        }
+        let bounds = Bounds {
+            folder,
+            allowed,
+            own,
+            others: super::codex::own_folders(agent)
+                .into_iter()
+                .chain(super::agy::own_folders(agent))
+                .collect(),
+        };
+        return judge_edit(state, &bounds, &input[super::stdio::FILES], true);
     }
     let base = super::classify_call(tool, input);
     let Some(agent) = agent.filter(super::has_envelope) else {
@@ -1955,7 +2228,6 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
         .for_task(task)
         .without_paths_into(state.home.root());
     let cwd = run_cwd(state, &agent, task);
-    let run = launched(&task.id);
     let fetch = is_fetch(task);
     // A write tool runs outside any sandbox: Hearthloom holds it to the
     // working folder and the paths allowed (a fetch: its scratch folder).
@@ -1974,8 +2246,12 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                 lands: Vec::new(),
             };
         }
-        // a relative path is the process's own folder's
-        let base_dir = run.as_ref().map(|r| r.cwd.clone()).or_else(|| cwd.clone());
+        // a relative path is the process's own folder's: the one it was
+        // started in, wherever a link of that name leads by now
+        let base_dir = match &run {
+            Some(r) => held_at(run.as_ref(), &r.cwd),
+            None => cwd.clone(),
+        };
         // where each lands, walked once, in a child process (`written_at`)
         let landed: Vec<Option<PathBuf>> = paths
             .iter()
@@ -2015,7 +2291,12 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
             // Code's deny rules match (they compare spellings): through a
             // link, a hard link or another case they would widen this run
             // (Claude Code reloads them) and the next (`on_own_settings`)
-            let mut folders: Vec<PathBuf> = base_dir.iter().chain(cwd.iter()).cloned().collect();
+            let mut folders: Vec<PathBuf> = base_dir
+                .iter()
+                .chain(run.iter().map(|r| &r.cwd))
+                .chain(cwd.iter())
+                .cloned()
+                .collect();
             folders.dedup();
             if landed
                 .iter()
@@ -2042,7 +2323,7 @@ pub fn judge(state: &AppState, task: &AgentTaskRow, tool: &str, input: &Value) -
                 .chain(env.write_paths.iter().map(|p| super::expand_home(p)))
                 .collect()
         };
-        let roots: Vec<Option<PathBuf>> = roots.iter().map(|r| root_at(r)).collect();
+        let roots: Vec<Option<PathBuf>> = roots.iter().map(|r| held_at(run.as_ref(), r)).collect();
         let held = |p: &Option<String>, at: &Option<PathBuf>| match p {
             Some(p) => roots
                 .iter()
@@ -2170,6 +2451,15 @@ pub fn view(state: &AppState, agent: &AgentRow) -> Value {
     let cwd = super::workdir(&agent.config);
     let enf = enforcement_for(agent, &env, cwd.as_deref());
     let own = super::own_sandbox(agent);
+    let mut enf = enf;
+    if super::asks_until_set(agent) {
+        enf.notes.insert(
+            0,
+            "You haven't saved an envelope for this agent yet, so every action of its tasks still \
+             asks you first, whatever its rules say. Saving one ends that."
+                .into(),
+        );
+    }
     json!({
         "envelope": env,
         "set": agent.config.get(ENVELOPE_KEY).is_some_and(|e| !e.is_null()),
@@ -2177,7 +2467,10 @@ pub fn view(state: &AppState, agent: &AgentRow) -> Value {
         "enforcement": enf,
         // whose sandbox holds it, and whether that one can be turned off
         "own_sandbox": own,
-        "support": if own { super::codex::support() } else { sandbox_support() },
+        "support": match super::harness_of(agent).and_then(|h| h.own_sandbox) {
+            Some(own) => (own.support)(),
+            None => sandbox_support(),
+        },
         "secrets_missing": env.secrets.iter()
             .filter(|n| std::env::var(run_secret_var(n)).ok().is_none_or(|v| v.trim().is_empty()))
             .collect::<Vec<_>>(),
@@ -2395,11 +2688,7 @@ mod tests {
             sandbox: false,
             ..closed.clone()
         };
-        let started = |env: &Envelope| Launched {
-            envelope: env.clone(),
-            enforcement: enforced(env),
-            cwd: cwd.clone(),
-        };
+        let started = |env: &Envelope| Launched::new(cwd.clone(), env.clone(), enforced(env));
         let j = |cmd: &str, now: &Envelope, run: Option<&Launched>| {
             let enf = for_run(run, now, &enforced(now), Some(&cwd));
             judge_bash(&bash(cmd), now, &enf, &reads()).classes
@@ -3048,15 +3337,7 @@ mod tests {
             None
         ));
         for root in [&work, &runs] {
-            // the walk of that root alone stalls, as it would on such a mount
-            let script: &'static str = Box::leak(
-                format!(
-                    "[ \"$1\" = '{}' ] && exec sleep 60\n{WALK_PATH}",
-                    root.display()
-                )
-                .into_boxed_str(),
-            );
-            walk_for_test(Some(script));
+            walk_stalls_for_test(root);
             let started = std::time::Instant::now();
             let landed = written_at(&written, None);
             assert!(landed.is_some(), "the path written answers");

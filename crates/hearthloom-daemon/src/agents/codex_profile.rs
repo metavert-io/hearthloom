@@ -20,9 +20,10 @@
 //!   path of the finished profile is checked once more (`clear_of`);
 //! - what git or a coding agent trusts is never written, at any depth, nor
 //!   made in the temp folder to be moved in: the names an edit is refused
-//!   for too (`NEVER_EDITED`, one list for both). What a commit needs inside
-//!   `.git` is listed one by one (`GIT_WRITES`), so a part nobody thought of
-//!   stays closed;
+//!   for too (`NEVER_EDITED`, one list for both), and what such a name right
+//!   in the folder or in the home folder is a link to (`Plan::trusted`). What
+//!   a commit needs inside `.git` is listed one by one (`GIT_WRITES`), so a
+//!   part nobody thought of stays closed;
 //! - the network is off, or goes through Codex's own proxy, which holds the
 //!   envelope's hosts and keeps this machine and the local network out of
 //!   reach (`features.network_proxy`, without which the hosts aren't held).
@@ -38,6 +39,10 @@ use serde_json::{json, Map, Value};
 
 use super::codex::Install;
 use super::envelope::{root_at, Envelope, Network, NEVER_EDITED};
+use super::folders::{
+    agents_kept_in, checked, holds_folder, home, link_leads_to, look, Closed, Git, GIT_KEPT,
+    LOOK_WAIT,
+};
 
 /// The profile's name: what a thread must report it runs under.
 pub const NAME: &str = "hearthloom";
@@ -113,6 +118,11 @@ const IGNORE: &str = ".config/git/ignore";
 pub struct Plan {
     /// The working folder, links resolved: where Codex is started.
     pub folder: PathBuf,
+    /// The envelope's write paths, in its order, links resolved.
+    pub writes: Vec<PathBuf>,
+    /// What git or a coding agent trusts where its name doesn't say so: git's
+    /// settings in the home folder, and what links of such names lead to.
+    pub trusted: Vec<PathBuf>,
     /// The permission profile (`permissions.<NAME>`).
     pub profile: Value,
     /// What its commands can't do here that the owner might expect, for the
@@ -120,172 +130,17 @@ pub struct Plan {
     pub notes: Vec<String>,
 }
 
-/// Folders a run may never read or write.
-struct Closed(Vec<(PathBuf, &'static str)>);
-
-impl Closed {
-    /// As written and where each lands.
-    fn of(data_home: &Path, install: &Install) -> Result<Closed> {
-        let mut all = Vec::new();
-        for (path, what) in [
+/// What no run of this install may touch.
+fn closed_to(data_home: &Path, install: &Install) -> Result<Closed> {
+    Closed::new(
+        "Codex",
+        &[
             (data_home, "Hearthloom's own data"),
             (&install.home, "Codex's own home, which holds its sign-in"),
-        ] {
-            let real = root_at(path)
-                .ok_or_else(|| anyhow!("Hearthloom can't tell where {} is", path.display()))?;
-            all.push((path.to_path_buf(), what));
-            all.push((real, what));
-        }
-        Ok(Closed(all))
-    }
-
-    /// What `path` holds or lies in, if anything.
-    fn touched(&self, path: &Path) -> Option<&'static str> {
-        self.0
-            .iter()
-            .find(|(closed, _)| path.starts_with(closed) || closed.starts_with(path))
-            .map(|(_, what)| *what)
-    }
+        ],
+        &install.dir,
+    )
 }
-
-fn home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|h| h.is_absolute())
-}
-
-/// Is `path` more than one folder's worth: the disk or one right under it, a
-/// whole volume, anyone's home folder, or one that holds the home folder?
-fn too_wide(path: &Path) -> bool {
-    let depth = path.components().count();
-    let homes: Vec<PathBuf> = home()
-        .into_iter()
-        .flat_map(|h| [root_at(&h), Some(h)])
-        .flatten()
-        .collect();
-    depth <= 2
-        || (depth <= 3
-            && ["/Volumes", "/Users", "/home"]
-                .iter()
-                .any(|d| path.starts_with(d)))
-        || homes.iter().any(|h| h.starts_with(path))
-}
-
-/// A folder the run works in, checked as written and where it lands.
-fn checked(path: &Path, what: &str, closed: &Closed, install: &Install) -> Result<PathBuf> {
-    let Some(real) = root_at(path) else {
-        bail!(
-            "{what} {} can't be checked: Hearthloom can't tell where it leads",
-            path.display()
-        );
-    };
-    for p in [path, real.as_path()] {
-        if too_wide(p) {
-            bail!(
-                "{what} {} is too wide: a run would read and change everything in it. Choose a \
-                 folder inside it",
-                path.display()
-            );
-        }
-        if let Some(holds) = closed.touched(p) {
-            bail!(
-                "{what} {} holds, or lies in, {holds}. Choose another folder",
-                path.display()
-            );
-        }
-        if p.starts_with(&install.dir) || install.dir.starts_with(p) {
-            bail!(
-                "{what} {} holds, or lies in, the files Codex itself runs from. Choose another \
-                 folder",
-                path.display()
-            );
-        }
-    }
-    // Codex would read these as patterns
-    if real
-        .to_str()
-        .is_none_or(|p| p.contains(['*', '?', '[', ']']))
-    {
-        bail!(
-            "{what} {} has *, ? or [ in its path, which Codex's sandbox reads as a pattern. Choose \
-             another folder",
-            path.display()
-        );
-    }
-    Ok(real)
-}
-
-/// Which of `names` under `root` are links (`$1` the folder, then the
-/// names), and what its `.git` is: one a line, `link <name>`, then
-/// `git own` (a folder), `git linked`, its own git folder and the
-/// repository's (a worktree `git worktree add` made, whose two pointers name
-/// each other), `git elsewhere` (any other file or link), or nothing — as for
-/// a folder that isn't there yet, which the run may make.
-const LOOK: &str = r#"[ -e "$1" ] || [ -L "$1" ] || exit 0
-cd -P -- "$1" || exit 3
-shift
-for n; do [ -L "$n" ] && printf 'link %s\n' "$n"; done
-if [ -d .git ] && [ ! -L .git ]; then echo 'git own'; exit 0; fi
-if [ ! -e .git ] && [ ! -L .git ]; then exit 0; fi
-at=$PWD/.git
-other() { echo 'git elsewhere'; exit 0; }
-[ -f .git ] && [ ! -L .git ] || other
-line=$(head -c 4096 .git) || other
-case $line in 'gitdir: '*) ;; *) other ;; esac
-cd -P -- "${line#gitdir: }" 2>/dev/null || other
-own=$(pwd -P)
-[ -f commondir ] && [ -f gitdir ] || other
-back=$(head -c 4096 gitdir) && common=$(head -c 4096 commondir) || other
-[ "$back" -ef "$at" ] || other
-cd -P -- "$common" 2>/dev/null || other
-printf 'git linked\n%s\n%s\n' "$own" "$(pwd -P)""#;
-
-/// A folder's repository, as its `.git` says (`LOOK`).
-#[derive(Debug, PartialEq)]
-enum Git {
-    None,
-    Own,
-    Linked { own: PathBuf, common: PathBuf },
-    Elsewhere,
-}
-
-/// `LOOK`'s answer for `root`, in a child process given a few seconds. None
-/// when it can't be told.
-fn look(root: &Path, names: &[String]) -> Option<(Vec<String>, Git)> {
-    let mut command = std::process::Command::new("/bin/sh");
-    command
-        .args(["-c", LOOK, "sh"])
-        .arg(root)
-        .args(names)
-        .env_clear()
-        .envs(crate::child_env::inherited());
-    let out = crate::child_env::run_within(command, None, LOOK_WAIT).ok()?;
-    let said = String::from_utf8(out.stdout)
-        .ok()
-        .filter(|_| out.status.success())?;
-    let mut links = Vec::new();
-    let mut lines = said.lines();
-    while let Some(line) = lines.next() {
-        match line {
-            "git own" => return Some((links, Git::Own)),
-            "git linked" => {
-                let rest: Vec<&str> = lines.collect();
-                // a name with a line break in it can't be read back
-                let [own, common] = rest[..] else {
-                    return Some((links, Git::Elsewhere));
-                };
-                let (own, common) = (PathBuf::from(own), PathBuf::from(common));
-                return Some((links, Git::Linked { own, common }));
-            }
-            "git elsewhere" => return Some((links, Git::Elsewhere)),
-            other => links.push(other.strip_prefix("link ")?.to_string()),
-        }
-    }
-    Some((links, Git::None))
-}
-
-/// How long one look at a folder may take.
-const LOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A name written so that Codex takes it as a pattern, which only that name
 /// matches. A rule by path is a rule for where the path LEADS: for a link,
@@ -302,6 +157,8 @@ struct Kept {
     own: Map<String, Value>,
     /// By full path: the repository of a linked worktree.
     beside: Map<String, Value>,
+    /// Where its links of names no run changes lead.
+    trusted: Vec<PathBuf>,
     /// What git can't do there, for the agent's test.
     note: Option<String>,
 }
@@ -314,11 +171,11 @@ struct Kept {
 /// THAT IS A LINK, which a repository can carry, is denied by pattern,
 /// unread: Codex takes a rule by path for what the link LEADS TO, so it
 /// would open that, or hold that and leave the link itself to be replaced.
-/// Deeper, each name is denied by pattern, there or not, so none can be
-/// made or changed — nor read, which leaves commands no use of a repository
-/// inside the folder. Listing those that exist instead would not do: in
-/// Codex a pattern wins over a path, so the pattern would have to go, and a
-/// new one could then be made anywhere.
+/// What it leads to is held for itself (`hold`). Deeper, each name is denied
+/// by pattern, there or not, so none can be made or changed — nor read, which
+/// leaves commands no use of a repository inside the folder. Listing those
+/// that exist instead would not do: in Codex a pattern wins over a path, so
+/// the pattern would have to go, and a new one could then be made anywhere.
 ///
 /// A LINKED WORKTREE's repository is elsewhere: it is read, and only what a
 /// commit writes in it, and in the worktree's own git folder there, is
@@ -326,12 +183,7 @@ struct Kept {
 /// pointers between the two. Only when git itself made the two point at each
 /// other (a folder can't claim someone else's repository), and the
 /// repository is held to what any folder of the run is (`checked`).
-fn keep(
-    root: &Path,
-    key: &dyn Fn(&str) -> String,
-    closed: &Closed,
-    install: &Install,
-) -> Result<Kept> {
+fn keep(root: &Path, key: &dyn Fn(&str) -> String, closed: &Closed) -> Result<Kept> {
     let parts = |git: &str| -> Vec<String> {
         GIT_WRITES
             .iter()
@@ -339,6 +191,8 @@ fn keep(
             .collect()
     };
     let mut names: Vec<String> = NEVER_EDITED.iter().map(|n| n.to_string()).collect();
+    names.extend(GIT_KEPT.iter().map(|n| format!(".git/{n}")));
+    let held = names.len();
     names.extend(parts(".git/"));
     let untold = || {
         anyhow!(
@@ -358,6 +212,9 @@ fn keep(
     };
     let (links, git) = look(root, &names).ok_or_else(untold)?;
     let mut kept = Kept::default();
+    for link in names[..held].iter().filter(|n| links.contains(n)) {
+        kept.trusted.push(link_leads_to(&root.join(link), root)?);
+    }
     for name in NEVER_EDITED {
         if links.iter().any(|l| l == name) {
             let pattern = as_pattern(name);
@@ -394,7 +251,7 @@ fn keep(
                 // git gives its own folder a plain name, but one renamed to
                 // what Codex reads as a pattern would open others
                 && [&common, &own].into_iter().all(|at| {
-                    checked(at, "the repository", closed, install).is_ok_and(|real| real == *at)
+                    checked(at, "the repository", closed).is_ok_and(|real| real == *at)
                 });
             if !usable {
                 kept.note = Some(no_git(root));
@@ -419,6 +276,37 @@ fn keep(
     Ok(kept)
 }
 
+/// What of `trusted` lies in `root`, which commands may write: read only, as
+/// what has its name is. `key` names a path under it, as in `keep`.
+fn hold(
+    trusted: &[PathBuf],
+    root: &Path,
+    key: &dyn Fn(&str) -> String,
+    rules: &mut Map<String, Value>,
+) -> Result<()> {
+    for at in trusted {
+        let Ok(inside) = at.strip_prefix(root) else {
+            continue;
+        };
+        let name = inside
+            .to_str()
+            .filter(|n| !n.contains(['*', '?', '[', ']']));
+        let Some(name) = name else {
+            bail!(
+                "{} is what git's or a coding agent's settings are a link to, and has *, ? or [ in \
+                 its path, which Codex's sandbox reads as a pattern. Rename it, or choose another \
+                 folder",
+                at.display()
+            );
+        };
+        let key = key(name);
+        if !name.is_empty() && rules.get(&key) != Some(&json!("deny")) {
+            rules.insert(key, json!("read"));
+        }
+    }
+    Ok(())
+}
+
 /// Patterns for what no command makes or changes in the folders of a folder,
 /// however deep.
 fn never_inside() -> Vec<String> {
@@ -439,12 +327,12 @@ fn no_git(root: &Path) -> String {
     )
 }
 
-/// What opening git's settings in the home folder adds to `files`, and what
-/// of them stays closed, for the agent's test. A LINKED ONE (kept with other
+/// git's settings in the home folder that a run may read, and what of them
+/// stays closed, for the agent's test. A LINKED ONE (kept with other
 /// settings files) is opened where it leads, unless that is closed to runs;
 /// never written, even where the file lies in a folder the run may write.
-fn git_settings(home: &Path, files: &mut Map<String, Value>, closed: &Closed) -> Vec<String> {
-    let mut notes = Vec::new();
+pub(super) fn git_settings(home: &Path, closed: &Closed) -> (Vec<PathBuf>, Vec<String>) {
+    let (mut files, mut notes) = (Vec::new(), Vec::new());
     for name in GIT_SETTINGS {
         let file = home.join(name);
         let at = match root_at(&file) {
@@ -457,17 +345,17 @@ fn git_settings(home: &Path, files: &mut Map<String, Value>, closed: &Closed) ->
                 continue;
             }
         };
-        for path in [&file, &at] {
-            files.insert(path.display().to_string(), json!("read"));
-        }
+        files.push(file);
+        files.push(at.clone());
         if *name != IGNORE && includes_others(&at) {
             notes.push(format!(
                 "Your git settings in ~/{name} include other files, which commands can't read \
-                 (they often hold tokens). Where one of them applies, git stops with an error."
+                 (they often hold tokens): where one of them applies, git stops with an error. One \
+                 kept in a folder this agent works in isn't shut, so the agent could change it."
             ));
         }
     }
-    notes
+    (files, notes)
 }
 
 /// Does this git settings file include another? Read in a child process.
@@ -481,25 +369,6 @@ fn includes_others(file: &Path) -> bool {
     crate::child_env::run_within(command, None, LOOK_WAIT).is_ok_and(|out| out.status.success())
 }
 
-/// Why this agent's envelope can't go with its working folder, if it
-/// can't, said when either is saved and when a run starts (`plan`): A
-/// WRITABLE PATH THAT HOLDS THE WORKING FOLDER. What closes the
-/// repositories inside a writable folder would close the working folder's
-/// own too. None where either can't be told. Blocking.
-pub fn holds_folder(env: &Envelope, folder: &Path) -> Option<String> {
-    let folder = root_at(folder)?;
-    env.write_paths.iter().find_map(|path| {
-        let real = root_at(&super::expand_home(path))?;
-        (real != folder && folder.starts_with(&real)).then(|| {
-            format!(
-                "the writable path {path} holds the working folder, which would shut its own git \
-                 repository. The working folder is writable already: take this path out, or name \
-                 a folder that doesn't hold it"
-            )
-        })
-    })
-}
-
 /// The profile for one run, or why it can't start. Blocking (folders are
 /// looked at in child processes): call it off the runtime.
 ///
@@ -511,8 +380,20 @@ pub fn plan(
     install: &Install,
     temp: &Path,
 ) -> Result<Plan> {
-    let closed = Closed::of(data_home, install)?;
-    let folder = checked(folder, "the working folder", &closed, install)?;
+    plan_for(home().as_deref(), env, folder, data_home, install, temp)
+}
+
+/// The same for an owner whose home folder this is.
+pub(super) fn plan_for(
+    home: Option<&Path>,
+    env: &Envelope,
+    folder: &Path,
+    data_home: &Path,
+    install: &Install,
+    temp: &Path,
+) -> Result<Plan> {
+    let closed = closed_to(data_home, install)?;
+    let folder = checked(folder, "the working folder", &closed)?;
     let mut files = Map::new();
     files.insert(":root".into(), json!("deny"));
     files.insert(":minimal".into(), json!("read"));
@@ -542,10 +423,14 @@ pub fn plan(
             files.insert(prefix.join(file).display().to_string(), json!("read"));
         }
     }
-    let mut notes = match home() {
-        Some(home) => git_settings(&home, &mut files, &closed),
-        None => Vec::new(),
+    let (settings, mut notes) = match home {
+        Some(home) => git_settings(home, &closed),
+        None => Default::default(),
     };
+    for path in &settings {
+        files.insert(path.display().to_string(), json!("read"));
+    }
+    let mut trusted = settings;
     files.insert(install.dir.display().to_string(), json!("read"));
     files.insert(temp.display().to_string(), json!("write"));
     // one made in the temp folder could be moved into the others, inside a
@@ -559,14 +444,15 @@ pub fn plan(
     if let Some(why) = holds_folder(env, &folder) {
         bail!("{why}");
     }
+    let mut writes = Vec::new();
     for path in &env.write_paths {
         let path = super::expand_home(path);
-        let real = checked(&path, "the writable path", &closed, install)?;
-        let trusted = real.components().any(|c| {
+        let real = checked(&path, "the writable path", &closed)?;
+        let by_name = real.components().any(|c| {
             let name = c.as_os_str().to_string_lossy().to_ascii_lowercase();
             NEVER_EDITED.contains(&name.as_str()) || name.starts_with(".codex")
         });
-        if trusted {
+        if by_name {
             bail!(
                 "the writable path {} is one git or a coding agent trusts (.git, .codex, .claude \
                  and the like), which no run changes",
@@ -575,18 +461,35 @@ pub fn plan(
         }
         files.insert(real.display().to_string(), json!("write"));
         let key = |p: &str| real.join(p).display().to_string();
-        let kept = keep(&real, &key, &closed, install)?;
+        let kept = keep(&real, &key, &closed)?;
         files.extend(kept.own);
         files.extend(kept.beside);
+        trusted.extend(kept.trusted);
         notes.extend(kept.note);
+        writes.push(real);
     }
-    let kept = keep(&folder, &|p| p.to_string(), &closed, install)?;
+    let mut kept = keep(&folder, &|p| p.to_string(), &closed)?;
     files.extend(kept.beside);
-    files.insert(":workspace_roots".into(), Value::Object(kept.own));
+    trusted.extend(kept.trusted);
     notes.extend(kept.note);
+    if let Some(home) = home {
+        let roots: Vec<&Path> = std::iter::once(&folder)
+            .chain(&writes)
+            .map(PathBuf::as_path)
+            .collect();
+        trusted.extend(agents_kept_in(home, &roots));
+    }
+    for root in &writes {
+        let key = |p: &str| root.join(p).display().to_string();
+        hold(&trusted, root, &key, &mut files)?;
+    }
+    hold(&trusted, &folder, &|p| p.to_string(), &mut kept.own)?;
+    files.insert(":workspace_roots".into(), Value::Object(kept.own));
     clear_of(&files, &closed)?;
     Ok(Plan {
         folder,
+        writes,
+        trusted,
         profile: json!({
             "extends": ":workspace",
             "filesystem": files,
@@ -637,7 +540,7 @@ pub(crate) fn clear_of_for_test(
     data_home: &Path,
     install: &Install,
 ) -> Result<()> {
-    clear_of(files, &Closed::of(data_home, install)?)
+    clear_of(files, &closed_to(data_home, install)?)
 }
 
 /// What a home folder's git settings open, and what is said of them.
@@ -647,7 +550,10 @@ pub(crate) fn git_settings_for_test(
     data_home: &Path,
     install: &Install,
 ) -> (Map<String, Value>, Vec<String>) {
-    let mut files = Map::new();
-    let notes = git_settings(home, &mut files, &Closed::of(data_home, install).unwrap());
+    let (opened, notes) = git_settings(home, &closed_to(data_home, install).unwrap());
+    let files = opened
+        .into_iter()
+        .map(|path| (path.display().to_string(), json!("read")))
+        .collect();
     (files, notes)
 }

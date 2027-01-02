@@ -4898,6 +4898,28 @@ async fn authenticate(
                     Err(err) => return ApiError::from(err).into_response(),
                 }
             }
+            // A run's own record key (agents/run_keys.rs) stands for its
+            // agent's key while the run goes on, and reaches only /mcp.
+            Ok(None) if crate::agents::run_keys::looks_like(&token) => {
+                if req.uri().path() != "/mcp" {
+                    return ApiError(
+                        StatusCode::FORBIDDEN,
+                        "a run's key reaches only /mcp".into(),
+                    )
+                    .into_response();
+                }
+                let claims = crate::agents::run_keys::record(&token)
+                    .map(|key| state.store.api_key_claims(&key))
+                    .transpose();
+                match claims.map(Option::flatten) {
+                    Ok(Some(claims)) => Some(claims),
+                    Ok(None) => {
+                        return ApiError(StatusCode::UNAUTHORIZED, "invalid token".into())
+                            .into_response()
+                    }
+                    Err(err) => return ApiError::from(err).into_response(),
+                }
+            }
             Ok(None) => {
                 return ApiError(StatusCode::UNAUTHORIZED, "invalid API key".into()).into_response()
             }
@@ -15514,7 +15536,7 @@ async fn agents_view(
             json!({"id": h.id, "label": h.label, "depth": h.depth, "runs": h.runs,
                         "good_for": h.good_for, "blurb": h.blurb,
                         "local_folder": h.local_folder, "envelope": h.envelope,
-                        "own_sandbox": h.own_sandbox, "presets": h.presets, "skills": h.skills,
+                        "own_sandbox": h.own_sandbox.is_some(), "presets": h.presets, "skills": h.skills,
                         "account_pool": h.account_pool, "connected_app": h.connected_app})
         })
         .collect();
@@ -16064,7 +16086,7 @@ async fn agents_charter_set(
     })))
 }
 
-/// The envelopes of the Claude Code and Codex agents configured on this node: as
+/// The envelopes of the agents on this node that run inside one: as
 /// set, and what holds of each here. Owner and an open vault.
 async fn agents_envelope_view(
     State(state): State<AppState>,
@@ -16094,13 +16116,13 @@ struct EnvelopeBody {
     /// the agent's id, or its exact name (configured on this node)
     id: String,
     /// the whole envelope; null puts back the default (open network,
-    /// sandbox off, no further writes, no secrets; for a Codex agent no
-    /// network, its sandbox always on)
+    /// sandbox off, no further writes, no secrets; for a Codex or
+    /// Antigravity agent no network, its sandbox always on)
     #[serde(default)]
     envelope: Option<Value>,
 }
 
-/// Set a Claude Code or Codex agent's envelope. ONLY THE OWNER WITH THE VAULT OPEN;
+/// Set an agent's envelope. ONLY THE OWNER WITH THE VAULT OPEN;
 /// node-local, so only for an agent configured on this node.
 async fn agents_envelope_set(
     State(state): State<AppState>,
@@ -16116,7 +16138,7 @@ async fn agents_envelope_set(
         .ok_or_else(|| bad_request("that agent lives on another node — set its envelope there"))?;
     if !crate::agents::has_envelope(&agent) {
         return Err(bad_request(
-            "only Claude Code and Codex agents run inside an envelope (Hearthloom can't see inside the others)",
+            "only Claude Code, Codex and Antigravity agents run inside an envelope (Hearthloom can't see inside the others)",
         ));
     }
     let checked = match &body.envelope {
@@ -16145,7 +16167,7 @@ async fn agents_envelope_set(
 }
 
 /// Refuse an envelope and a working folder that can't go together in a
-/// harness's own sandbox (`codex_profile::holds_folder`), whichever of the
+/// harness's own sandbox (`folders::holds_folder`), whichever of the
 /// two is being saved.
 async fn fits_folder(
     envelope: &crate::agents::envelope::Envelope,
@@ -16156,7 +16178,7 @@ async fn fits_folder(
     };
     let envelope = envelope.clone();
     let why = tokio::task::spawn_blocking(move || {
-        crate::agents::codex_profile::holds_folder(&envelope, &folder)
+        crate::agents::folders::holds_folder(&envelope, &folder)
     })
     .await
     .map_err(|e| bad_request(e.to_string()))?;
@@ -17837,7 +17859,7 @@ async fn agents_tools_mcp(
     headers: HeaderMap,
     Json(request): Json<Value>,
 ) -> Response {
-    let Some(task_id) = bearer(&headers).and_then(|t| crate::agents::task_for_token(&t)) else {
+    let Some(task_id) = bearer(&headers).and_then(|t| crate::agents::tools::task_of(&t)) else {
         return ApiError(StatusCode::UNAUTHORIZED, "invalid token".into()).into_response();
     };
     let Some(id) = request.get("id").cloned() else {

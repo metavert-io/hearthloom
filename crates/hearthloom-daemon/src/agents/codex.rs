@@ -31,7 +31,7 @@
 //!   run's secrets, and none of `FORBIDDEN_ENV`.
 //!
 //! On a hosted node an agent's own program paths are ignored
-//! (`acp::find_program`'s rule), so Codex isn't available there at all.
+//! (`find_claude`'s rule), so Codex isn't available there at all.
 //! Updating means vetting the new version again and changing `PINS` and
 //! the install script together — never letting either float.
 
@@ -145,24 +145,28 @@ pub fn sha256_file(path: &Path) -> std::io::Result<String> {
         .collect())
 }
 
-/// Codex can run here at all: on the owner's own machine (a hosted node
-/// ignores an agent's program paths), and on the platform the pinned
-/// binary is built for. Err says why not, in plain words.
-fn available(pins: &Pins) -> Result<()> {
+/// A vetted harness can run here at all: on the owner's own machine (a
+/// hosted node ignores an agent's program paths), and on the platform the
+/// pinned binary is built for. Err says why not, in plain words.
+pub(super) fn vetted_here(label: &str, apple_silicon_only: bool) -> Result<()> {
     if !crate::registry_client::unreviewed_install_allowed() {
         bail!(
-            "Codex isn't available on a hosted node: it runs only from a vetted install on your own \
+            "{label} isn't available on a hosted node: it runs only from a vetted install on your own \
              Mac (a hosted node ignores an agent's own program paths)"
         );
     }
-    if pins.apple_silicon_only && !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
-        bail!("the vetted Codex build runs only on Apple silicon Macs");
+    if apple_silicon_only && !(cfg!(target_os = "macos") && cfg!(target_arch = "aarch64")) {
+        bail!("the vetted {label} build runs only on Apple silicon Macs");
     }
     Ok(())
 }
 
+fn available(pins: &Pins) -> Result<()> {
+    vetted_here("Codex", pins.apple_silicon_only)
+}
+
 /// An absolute path the agent names in `key`, if any.
-fn named(agent: &AgentRow, key: &str) -> Result<Option<PathBuf>> {
+pub(super) fn named(agent: &AgentRow, key: &str) -> Result<Option<PathBuf>> {
     match agent.config[key]
         .as_str()
         .map(str::trim)
@@ -174,10 +178,10 @@ fn named(agent: &AgentRow, key: &str) -> Result<Option<PathBuf>> {
     }
 }
 
-fn home_dir() -> Result<PathBuf> {
+pub(super) fn home_dir() -> Result<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
-        .ok_or_else(|| anyhow!("HOME isn't set, so Hearthloom can't find Codex's install"))
+        .ok_or_else(|| anyhow!("HOME isn't set, so Hearthloom can't find the vetted install"))
 }
 
 /// The install folder and Codex's home as this agent names them (not yet
@@ -195,13 +199,11 @@ pub fn places(agent: &AgentRow) -> Result<(PathBuf, PathBuf)> {
 }
 
 /// The folders no run may change or read: the install and Codex's home
-/// (`envelope::judge_edit`). One that can't be named: everything (fail
-/// closed).
+/// (`envelope::judge_edit`). None where they can't be named: no Codex starts
+/// from there, and a run that did start is held by its own
+/// (`OwnFiles::never`).
 pub fn own_folders(agent: &AgentRow) -> Vec<PathBuf> {
-    match places(agent) {
-        Ok((dir, home)) => vec![dir, home],
-        Err(_) => vec![PathBuf::from("/")],
-    }
+    places(agent).map_or_else(|_| Vec::new(), |(dir, home)| vec![dir, home])
 }
 
 /// Whether Codex, and so its sandbox, can run on this machine.

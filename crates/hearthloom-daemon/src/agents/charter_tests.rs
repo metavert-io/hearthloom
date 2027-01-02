@@ -1,6 +1,8 @@
 //! Charters, envelopes, the fetch envelope and "Ask may use this agent"
 //! (v75), end to end through the daemon.
 
+use std::path::PathBuf;
+
 use axum::http::StatusCode;
 use hearthloom_core::store::{Access, AgentIn, KeyGrants};
 use serde_json::{json, Value};
@@ -436,11 +438,11 @@ async fn test_an_envelope_changed_mid_run_doesnt_loosen_the_running_process() {
     assert_eq!(plan.settings["sandbox"]["enabled"], false);
     let _run = envelope::launch(
         &task.id,
-        envelope::Launched {
-            envelope: plan.envelope.clone(),
-            enforcement: plan.enforcement.clone(),
-            cwd: plan.cwd.clone(),
-        },
+        envelope::Launched::new(
+            plan.cwd.clone(),
+            plan.envelope.clone(),
+            plan.enforcement.clone(),
+        ),
     );
     let bash = |cmd: &str| json!({"command": cmd});
     for cmd in ["curl https://x.example", "python3 fetch.py", "./upload"] {
@@ -459,11 +461,7 @@ async fn test_an_envelope_changed_mid_run_doesnt_loosen_the_running_process() {
     assert_eq!(plan.settings["sandbox"]["enabled"], true);
     let _run = envelope::launch(
         &task.id,
-        envelope::Launched {
-            envelope: plan.envelope,
-            enforcement: plan.enforcement,
-            cwd: plan.cwd,
-        },
+        envelope::Launched::new(plan.cwd, plan.envelope, plan.enforcement),
     );
     let (ok, why) = tool_permission(&state, &task.id, "Bash", &bash("python3 fetch.py")).await;
     assert!(
@@ -635,6 +633,60 @@ async fn test_a_write_lands_where_its_card_said() {
             was.display(),
             is.display()
         );
+    }
+}
+
+/// A write tool is held to where the run's folders led when it was started: a
+/// link to one of them changed since, which a run can do, brings no other
+/// folder inside its bounds.
+#[tokio::test]
+async fn test_a_changed_link_to_a_runs_folder_opens_nothing_to_a_write() {
+    use std::os::unix::fs::symlink;
+    let (state, tmp) = state();
+    let there = tempfile::tempdir().unwrap();
+    let root = there.path().canonicalize().unwrap();
+    for dir in ["work", "out", "away", "beyond"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let (here, also) = (tmp.path().join("here"), root.join("also"));
+    symlink(root.join("work"), &here).unwrap();
+    symlink(root.join("out"), &also).unwrap();
+    let hand = new_agent(&state, "Hand", "claude_code", json!({"workdir": here}));
+    let hand = set_envelope(
+        &state,
+        &hand,
+        json!({"write_paths": [also.display().to_string()]}),
+    );
+    let task = running_task(&state, &hand);
+    let env = envelope::Envelope::of(&hand);
+    let enforcement = envelope::enforcement_for(&hand, &env, Some(&here));
+    let _run = envelope::launch(
+        &task.id,
+        envelope::Launched::new(here.clone(), env, enforcement),
+    );
+    let judged = |file: PathBuf| {
+        let input = json!({"file_path": file.display().to_string()});
+        envelope::judge(&state, &task, "Write", &input).classes
+    };
+    let really = [
+        PathBuf::from("a.txt"),
+        root.join("work/a.txt"),
+        root.join("out/a.txt"),
+    ];
+    let by_link = [here.join("a.txt"), also.join("a.txt")];
+    for file in really.iter().chain(&by_link) {
+        assert_eq!(judged(file.clone()), ["files"], "{}", file.display());
+    }
+    for (link, to) in [(&here, "away"), (&also, "beyond")] {
+        std::fs::remove_file(link).unwrap();
+        symlink(root.join(to), link).unwrap();
+    }
+    for file in &really {
+        assert_eq!(judged(file.clone()), ["files"], "{}", file.display());
+    }
+    for file in &by_link {
+        let classes = judged(file.clone());
+        assert_eq!(classes, ["other", "files"], "{}", file.display());
     }
 }
 
@@ -960,11 +1012,11 @@ async fn test_a_fetch_feeds_an_acting_task_only_as_fenced_data() {
     {
         let _run = envelope::launch(
             &fetch_id,
-            envelope::Launched {
-                envelope: plan.envelope.clone(),
-                enforcement: plan.enforcement.clone(),
-                cwd: plan.cwd.clone(),
-            },
+            envelope::Launched::new(
+                plan.cwd.clone(),
+                plan.envelope.clone(),
+                plan.enforcement.clone(),
+            ),
         );
         let (ok, why) = tool_permission(&state, &fetch_id, "Bash", &escape).await;
         assert!(
@@ -2667,11 +2719,7 @@ async fn test_web_tools_are_held_to_the_envelope_as_it_is_now() {
         .contains(&json!("WebFetch")));
     let _run = envelope::launch(
         &task.id,
-        envelope::Launched {
-            envelope: plan.envelope,
-            enforcement: plan.enforcement,
-            cwd: plan.cwd,
-        },
+        envelope::Launched::new(plan.cwd, plan.envelope, plan.enforcement),
     );
     let fetch = |url: &str| json!({"url": url, "prompt": "summarise it"});
     let search = json!({"query": "anything"});
@@ -2743,11 +2791,7 @@ async fn test_a_folder_whose_settings_widen_the_sandbox_holds_nothing() {
         let held = plan.enforcement.writes;
         let run = envelope::launch(
             &task.id,
-            envelope::Launched {
-                envelope: plan.envelope,
-                enforcement: plan.enforcement,
-                cwd: plan.cwd,
-            },
+            envelope::Launched::new(plan.cwd, plan.envelope, plan.enforcement),
         );
         let classes = envelope::judge(
             &state,
@@ -2786,11 +2830,7 @@ async fn test_a_folder_whose_settings_widen_the_sandbox_holds_nothing() {
     let plan = claude_code::run_plan(&state, &hand, &task).unwrap();
     let _run = envelope::launch(
         &task.id,
-        envelope::Launched {
-            envelope: plan.envelope,
-            enforcement: plan.enforcement,
-            cwd: plan.cwd,
-        },
+        envelope::Launched::new(plan.cwd, plan.envelope, plan.enforcement),
     );
     let (ok, why) = tool_permission(
         &state,

@@ -2,11 +2,13 @@
 //!
 //! - charter: what an agent is for (role, strengths), its monthly budget
 //!   (alerts at 80% and 100%; "pause new tasks" off by default), the
-//!   commands that count as reading for a Claude Code or Codex agent, and whether
+//!   commands that count as reading for a coding agent (Claude Code, Codex,
+//!   Antigravity), and whether
 //!   Ask may use it. Synced to every node.
-//! - envelope: a Claude Code or Codex agent's environment on this node — network
+//! - envelope: a coding agent's environment on this node — network
 //!   (none | allowlist | open), the further paths it may write, the run
-//!   secrets that reach it, and whether Claude Code's sandbox is on (Codex's always is).
+//!   secrets that reach it, and whether Claude Code's sandbox is on (Codex's
+//!   and Antigravity's always are).
 //! - secret: the run secrets this node holds (names only ever shown; a
 //!   value is read from stdin, prompted without echo, never argv).
 //! - chain: one fetch task under the fetch envelope, then one acting task
@@ -319,7 +321,7 @@ pub async fn envelope(
             return Ok(());
         }
         if agents.is_empty() {
-            println!("no Claude Code or Codex agents on this node");
+            println!("no Claude Code, Codex or Antigravity agents on this node");
         }
         for a in &agents {
             println!("{}", envelope_lines(a));

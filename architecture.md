@@ -949,7 +949,7 @@ reported — no endpoint or credential is read), shown apart on the Agents
 page as "estimated (subscription)"; the Spend page and the node's own
 budget still count it as $0 — and,
 with `pause_at_budget` on, holds its queued tasks), the `read_commands`
-that count as reading for a Claude Code or Codex agent, and `ask_may_use`. Ask may
+that count as reading for a Claude Code, Codex or Antigravity agent, and `ask_may_use`. Ask may
 hand work only to agents whose switch is on: `agents::propose_with`
 refuses a delegate that names another with a task card and a denied
 dispatch approval, picks only among usable agents otherwise, and Ask's
@@ -1363,22 +1363,34 @@ not just the recent-results window, with the same viewer privacy filter.
 Answers merge across nodes; a failed check notifies and escalates an
 order like a failed run.
 
-### Agents: the ACP bridge
+### Agents: Antigravity, over the Agent Client Protocol
 
-A harness that speaks the Agent Client Protocol runs with Hearthloom as
-its client (daemon `agents/acp.rs`; its one profile is Antigravity's
-`agy acp`). The daemon starts it in the agent's working folder, opens a
-session, sends the brief as one prompt and keeps the agent's reply; every
-permission the agent asks for goes through `tool_permission`, answered
-with the agent's own once-only option. What it does without asking is
-invisible, so the catalog marks it partial: its tasks are tainted when they
-start, as Hermes's and OpenClaw's are. A profile can also require a session
-mode, refuse a working folder holding certain entries, decide kinds whose
-approval leaves the harness's own sandbox as `other`, and refuse calls
-outright (`acp::judge`, asked by `envelope::judge`). Every run ends with
-`session/cancel`, closed input, a short grace, then every descendant noted
-while the harness was alive — those it started in sessions of their own
-too (`child_env::Descendants`) — and its group are killed.
+An Antigravity agent runs as `agy acp`, started per run from a vetted,
+pinned install (daemon `agents/agy.rs`), with Hearthloom as its client. The
+conversation (`agents/acp.rs`) is the protocol's: hello, one session in the
+mode that asks, one prompt, the turn to its end. Who decides during the turn
+is a `Guard`; Antigravity's is in `agents/agy_app.rs`.
+
+Each run has a folder of its own, gone with it: the settings folder
+(`--gemini-dir`) made from the agent's envelope (`agents/agy_profile.rs`), an
+empty folder the session starts in, a temp folder, and the hook with its key
+and socket. The project is opened by rules, never as a workspace, so its
+hooks and settings aren't loaded.
+
+Two keys open every tool call. Antigravity runs Hearthloom's hook before
+it; the hook hands the call to the daemon, which decides it through
+`tool_permission`. Antigravity then asks over the protocol, and the yes goes
+only to the call the hook just passed, once. A hook that fails is therefore a
+no. Antigravity reads and changes files itself, outside the sandbox: where
+each one really is, is judged at the hook and again before the yes, and a
+change is looked at once it is written.
+
+The record and the tool bridge are handed over with keys of the run's own
+(`agents/run_keys.rs`), each good for one address and revoked at every end.
+
+`agents/acp.rs` also keeps a plain way, for a harness that has nothing
+beside the protocol: decided by what its requests say, tainted from the
+start. Nothing in the catalog uses it now.
 
 ### Agents: Codex, run directly
 
@@ -1393,17 +1405,19 @@ settings are checked before the task is sent and whenever they change. The
 record and the tool bridge are handed over in the thread's start, never in
 an argument, a variable or a file. The process side (starting, reading
 lines, the stop and the deadline, ending all it started, also when the run
-is dropped) is `agents/stdio.rs`, shared with the ACP bridge.
+is dropped) is `agents/stdio.rs`, shared with Antigravity's runner.
 
 An approved change of files is written outside that sandbox, so the yes is
 for where each file lands, links resolved: the landings are kept with the
 judgement the card shows, worked out again after the owner answers, and
-anything different is refused. The ACP bridge's edits go the same way.
+anything different is refused. Antigravity's edits go the same way. Every
+run, whatever its harness, is held to its folders where they led when it
+started (`envelope::Launched`).
 
 ### Agents: tool servers and skills in runs
 
-A Claude Code run can be handed tool servers and skills, a Codex run tool
-servers (daemon `agents/tools.rs`). A tool server is an MCP server the owner registers
+A Claude Code run can be handed tool servers and skills, a Codex or
+Antigravity run tool servers (daemon `agents/tools.rs`). A tool server is an MCP server the owner registers
 (a node-local setting) and grants to an agent; the grant keeps the tool
 list the owner saw and its digest (in the agent's config, `bridge`,
 beside the envelope). The daemon starts each server for a run as a
