@@ -95,7 +95,14 @@ assert.equal(report("see [[Another note]] **[[b]]**", own), "<p>see <i>note</i> 
 
 // — in a row —
 assert.equal(plain("# Done\n\n**Three** posts:\n- [one](https://example.com/1)\n- `two`\n\n| a | b |\n|---|---|"),
-  "Done Three posts: one two | a | b |");
+  "Done Three posts: one two");
+assert.equal(plain("| a | b |\n|---|---|\n| 1 | **2** |"), "a b 1 2", "a table alone");
+for (const [cut, said] of [["One **two thr…", "One two thr…"], ["**One** and **two…", "One and two…"], ["in `drafts/a…", "in drafts/a…"],
+  ["see [the page](https://exa…", "see the page…"], ["see [the pa…", "see the pa…"], ["Yes.\n\n| | 2026 |\n|---|--…", "Yes.…"]]) {
+  assert.equal(plain(cut), said, "a mark whose end was cut off");
+}
+assert.equal(report("at <https://example.com/a>."), `<p>at ${a("https://example.com/a")}.</p>`);
+assert.equal(plain("at <https://example.com/a> and <b>"), "at https://example.com/a and &lt;b&gt;");
 
 // — unseen characters —
 assert.equal(marked("a\u200Bb"), 'a<mark class="unseen">⟦U+200B⟧</mark>b');

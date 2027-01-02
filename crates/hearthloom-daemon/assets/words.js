@@ -200,6 +200,15 @@ function flow(text, how, depth = 0) {
         continue;
       }
     }
+    // <https://example.com>: the brackets are a mark too
+    if (how.marks && c === "<") {
+      const inside = addressAt(text, at + 1);
+      if (inside && text[at + 1 + inside.text.length] === ">") {
+        const html = marked(inside.text);
+        put(how.tags === false || how.links === false ? html : link(inside.url, html, inside.text), inside.text.length + 2);
+        continue;
+      }
+    }
     const address = how.links === false ? null : addressAt(text, at);
     if (address) {
       const html = marked(address.text);
@@ -339,9 +348,27 @@ const lined = (text) => String(text ?? "").replace(/\r\n?|[\u2028\u2029\u0085\u0
 /// `own`: see `flow`, for a note of the owner's.
 export const report = (text, own) => blocks(lined(text), { marks: true, own });
 
-/// A report's words in one line, without headings' and lists' marks and without links.
-export const plain = (text) => lined(text)
-  .filter((line) => !blank(line) && !FENCE.test(line) && !RULE.test(line) && !TABLE_RULE.test(line))
-  .map((line) => (HEADING.exec(line)?.[2] ?? ITEM.exec(line)?.[3] ?? line.replace(QUOTE, "")).trim())
-  .map((line) => flow(line, { marks: true, tags: false }))
-  .join(" ");
+/// The last line of a text that was cut, without the marks whose end went with the rest.
+function unfinished(line) {
+  let text = line.replace(/!?\[([^[\]]*)(?:\]\([^()\s]*)?$/, "$1");
+  for (const mark of ["`", "**", "__"]) {
+    if (many(text, mark) % 2) text = text.slice(0, text.lastIndexOf(mark)) + text.slice(text.lastIndexOf(mark) + mark.length);
+  }
+  return text;
+}
+
+/// A report's words in one line, without headings' and lists' marks and without links: the beginning of
+/// one, cut short with "…", as well. A table is left out of it where there is anything else.
+export const plain = (text) => {
+  const all = String(text ?? "").trimEnd();
+  const cut = all.endsWith("…");
+  const lines = lined(cut ? all.slice(0, -1) : all);
+  if (cut) lines.push(unfinished(lines.pop()));
+  const row = (line) => /^\s*\|/.test(line);
+  const words = lines.filter((line) => !blank(line) && !FENCE.test(line) && !RULE.test(line) && !TABLE_RULE.test(line));
+  const said = words.some((line) => !row(line)) ? words.filter((line) => !row(line))
+    : words.map((line) => cells(line).filter(Boolean).join(" "));
+  return said.map((line) => (HEADING.exec(line)?.[2] ?? ITEM.exec(line)?.[3] ?? line.replace(QUOTE, "")).trim())
+    .map((line) => flow(line, { marks: true, tags: false }))
+    .join(" ") + (cut ? "…" : "");
+};
