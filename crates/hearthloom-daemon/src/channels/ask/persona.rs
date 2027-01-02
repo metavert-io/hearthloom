@@ -339,7 +339,8 @@ fn asks(text: &str) -> bool {
         word.match_indices(['?', '？']).any(|(at, mark)| {
             let (before, after) = (&word[..at], &word[at + mark.len()..]);
             let address = before.contains("://") || before.contains('.') && before.contains('/');
-            !(address && after.starts_with(char::is_alphanumeric))
+            let query = |c: char| c.is_alphanumeric() || "_%$&=+/@~#".contains(c);
+            !(address && after.starts_with(query))
         })
     })
 }
@@ -690,6 +691,14 @@ mod tests {
             (
                 "remember (x.example/boats?of=ours&all=1)",
                 "(x.example/boats?of=ours&all=1)",
+            ),
+            (
+                "remember https://x.example/?_page=2",
+                "https://x.example/?_page=2",
+            ),
+            (
+                "remember x.example/boats?%6Furs=1 is the list",
+                "x.example/boats?%6Furs=1 is the list",
             ),
             ("remember :boat: means ready", ":boat: means ready"),
             ("remember that :boat: means ready", ":boat: means ready"),
