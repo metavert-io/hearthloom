@@ -668,6 +668,64 @@ mod tests {
         );
     }
 
+    /// A SIGNAL GOES ONLY TO WHAT THIS PROGRAM STARTED. Each place that sends
+    /// one is listed, with how many; a new one needs `kill_group`'s proof
+    /// first. Nothing looks for its target by what a process is allowed or
+    /// called: a check that failed once counted every process of the user as
+    /// a run's, and ended them all.
+    #[test]
+    fn test_only_known_places_signal_a_process() {
+        let known = [
+            ("agents/acp_tests.rs", 3),
+            ("agents/codex_tests.rs", 1),
+            ("agents/order_tests.rs", 1),
+            ("agents/procedure.rs", 1),
+            ("agents/supervision_tests.rs", 2),
+            ("child_env.rs", 6),
+            ("sidecar.rs", 1),
+        ];
+        // in pieces, so this file doesn't hold them itself
+        let sends = concat!("libc::", "kill");
+        let never = [
+            concat!("sandbox", "_check"),
+            concat!("proc_list", "pids"),
+            concat!("proc_list", "allpids"),
+            concat!("p", "kill"),
+            concat!("kill", "all\""),
+            concat!("Command::new(\"", "kill\")"),
+        ];
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let crates = crates.parent().unwrap();
+        let mut folders = vec![crates.to_path_buf()];
+        let mut found = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for word in never {
+                        assert!(!text.contains(word), "{}: {word}", path.display());
+                    }
+                    let real = |call: &&str| {
+                        let call = call.split(';').next().unwrap();
+                        call.contains("libc::SIG")
+                    };
+                    let count = text.split(sends).skip(1).filter(real).count();
+                    if count > 0 {
+                        found.push((path, count));
+                    }
+                }
+            }
+        }
+        for (path, count) in &found {
+            let listed = known.iter().find(|(file, _)| path.ends_with(file));
+            assert_eq!(listed.map(|(_, n)| n), Some(count), "{}", path.display());
+        }
+        assert_eq!(found.len(), known.len(), "one that sent none is listed");
+    }
+
     /// Every program started for an agent or an ember clears what it
     /// inherits; a new spawn in these files must too.
     #[test]
@@ -687,10 +745,16 @@ mod tests {
             ("agents/procedure.rs", include_str!("agents/procedure.rs")),
             // the read of a working folder's settings
             ("agents/envelope.rs", include_str!("agents/envelope.rs")),
-            // an ACP harness's version check; every harness spoken to over
-            // stdio (Codex too)
-            ("agents/acp.rs", include_str!("agents/acp.rs")),
+            // every harness spoken to over stdio (Codex, Antigravity)
             ("agents/stdio.rs", include_str!("agents/stdio.rs")),
+            // what is looked at before and during an Antigravity run
+            ("agents/agy.rs", include_str!("agents/agy.rs")),
+            ("agents/agy_app.rs", include_str!("agents/agy_app.rs")),
+            (
+                "agents/agy_profile.rs",
+                include_str!("agents/agy_profile.rs"),
+            ),
+            ("agents/folders.rs", include_str!("agents/folders.rs")),
         ] {
             let starts = src.matches("Command::new(").count();
             let clears = src.matches(".env_clear()").count();

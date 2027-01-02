@@ -509,14 +509,15 @@ pub async fn run(
     let stop_at_cap = super::claude_pool::load(state).stop_at_cap;
     // what this process gets is what its calls are judged by while it runs,
     // whatever the envelope says later (forgotten when the run ends)
-    let _launch = super::envelope::launch(
-        &task.id,
-        super::envelope::Launched {
-            envelope: plan.envelope.clone(),
-            enforcement: plan.enforcement.clone(),
-            cwd: plan.cwd.clone(),
-        },
+    let (cwd, envelope, enforcement) = (
+        plan.cwd.clone(),
+        plan.envelope.clone(),
+        plan.enforcement.clone(),
     );
+    let launched = tokio::task::spawn_blocking(move || {
+        super::envelope::Launched::new(cwd, envelope, enforcement)
+    });
+    let _launch = super::envelope::launch(&task.id, launched.await?);
     // never the daemon's secrets (an API key there would also be billed
     // instead of the owner's subscription): see child_env.rs. The seat
     // adds the account's Claude Code home, or the key for the fallback;

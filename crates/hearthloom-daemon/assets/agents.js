@@ -622,7 +622,7 @@ function skillHandTo(id) {
 }
 
 /* ————— tool servers (0.5.102, agents/tools.rs): programs Hearthloom starts
-   for a Claude Code or Codex agent's run, every call decided by Hearthloom under the
+   for a Claude Code, Codex or Antigravity agent's run, every call decided by Hearthloom under the
    kinds of action you declare, its result fenced and the task tainted ————— */
 function toolsCard() {
   const t = data.tools || {};
@@ -646,7 +646,7 @@ function toolsCard() {
           ? `inside the sandbox${s.network ? ", with the network" : ", no network"}${s.writes_workdir ? ", may write in the working folder" : ""}`
           : "<b>outside any sandbox</b>: it runs as your account does"}${s.one_at_a_time ? " · one task at a time" : ""}</p>
       ${agents.length ? `<div class="tend-actions" style="flex-wrap:wrap">${grants}</div>`
-        : `<p class="meta">Only Claude Code and Codex agents use tool servers through Hearthloom.</p>`}</div>`;
+        : `<p class="meta">Only Claude Code, Codex and Antigravity agents use tool servers through Hearthloom.</p>`}</div>`;
   }).join("");
   const classes = Object.keys(CLASS_LABEL).map((c) => `<label class="meta"><input type="checkbox" data-tool-class="${esc(c)}"> ${esc(CLASS_LABEL[c])}</label>`).join(" ");
   return `<div class="card"><p class="meta">A tool server is a program Hearthloom starts for an agent's run (an MCP
@@ -920,7 +920,7 @@ function wireRecipes(body) {
 /* ————— what an agent is for (its charter, v75) —————
    Role and strengths are what Ask reads to pick an agent; the budget
    alerts at 80% and 100% (and can hold its new tasks); read commands are
-   the commands a Claude Code or Codex agent may run as "reading". Ask uses
+   the commands such a coding agent may run as "reading". Ask uses
    an agent only when its switch is on. It follows the agent to any of
    your machines. */
 function charterSection(id, c = {}, harness) {
@@ -969,10 +969,10 @@ function charterSection(id, c = {}, harness) {
     </div>`;
 }
 
-/* ————— where a Claude Code or Codex agent runs (its envelope, v75) —————
+/* ————— where a coding agent runs (its envelope, v75) —————
    Node-local: the network it may reach, the folders it may write besides
    its working folder, the run secrets its runs get, and Claude Code's own
-   sandbox (Codex's is always on: no switch). What this machine can't hold is said plainly, and decisions
+   sandbox (Codex's and Antigravity's are always on: no switch). What this machine can't hold is said plainly, and decisions
    treat it as not held. */
 const NETWORK = {
   none: ["none", "no host at all; its web tools are refused"],
@@ -1020,7 +1020,7 @@ function envelopeSection(entry) {
         <button class="btn btn-quiet env-secret-add">Seal it</button>
         ${(data.run_secrets || []).length ? `<button class="btn btn-quiet env-secret-forget">Forget one…</button>` : ""}
       </div>
-      ${v.own_sandbox ? `<p class="meta">Codex's own sandbox holds every command to this envelope. It is always on.</p>` : `
+      ${v.own_sandbox ? `<p class="meta">${esc(harnessOf(entry.agent.harness).label || "Its harness")}'s own sandbox holds its commands to this envelope. It is always on.</p>` : `
       <label class="meta" style="display:block; margin-top:var(--s1)">
         <input type="checkbox" class="env-sandbox" ${e.sandbox ? "checked" : ""}> Claude Code's sandbox on —
         ${data.sandbox_support?.sandbox ? "it holds commands' writes and network to the envelope"
@@ -1611,7 +1611,7 @@ function wire(body) {
         element.querySelectorAll(".env-network").forEach((el) => { el.checked = el.value === saved.network; });
         element.querySelector(".env-hosts").value = (saved.hosts || []).join("\n");
         element.querySelector(".env-writes").value = (saved.write_paths || []).join("\n");
-        // a Codex agent's sandbox is always on: it has no box to tick
+        // a sandbox that is always on has no box to tick
         const sandbox = element.querySelector(".env-sandbox");
         if (sandbox) sandbox.checked = !!saved.sandbox;
         element.querySelectorAll(".env-secret").forEach((el) => { el.checked = (saved.secrets || []).includes(el.value); });
@@ -1895,7 +1895,7 @@ function wire(body) {
     };
   });
 
-  // envelopes — this machine's Claude Code and Codex agents
+  // envelopes — this machine's agents that run inside one
   body.querySelectorAll("[data-agent] .agent-envelope").forEach((box) => {
     const id = box.closest("[data-agent]").dataset.agent;
     const envNote = box.querySelector(".env-note");

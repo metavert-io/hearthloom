@@ -396,7 +396,7 @@ subscription counts at what the same tokens would cost through the API —
 the price table's figure for its model, from what the run reported,
 shown as "estimated (subscription)" — while the Spend page and the
 machine's own budget still count it as $0), the commands that
-count as reading for a Claude Code or Codex agent, and **whether Ask may use it**.
+count as reading for a Claude Code, Codex or Antigravity agent, and **whether Ask may use it**.
 Ask hands work only to agents with that switch on — a request that names
 another is refused with a task card saying so — and its prompt lists only
 those, with their roles and strengths, so it can pick one by what it is
@@ -411,8 +411,8 @@ back on), and moving the agent keeps whichever charter is newer. A
 charter can be set only once the machine the agent lives on runs a
 version that keeps charters — update it first.
 
-A Claude Code agent runs inside an **envelope** on its own machine (so does
-a Codex one, held by Codex's own sandbox: see "Codex (OpenAI)")
+A Claude Code agent runs inside an **envelope** on its own machine (so do
+Codex and Antigravity ones, each held by its own sandbox: see their sections)
 (`hearthloom agents envelope`): the network (`none`, an `allowlist` of
 hosts, or `open`), the folders it may write besides its working folder,
 which of the machine's run secrets its runs get (`hearthloom agents secret
@@ -441,7 +441,9 @@ included), that part counts as
 open — with the network limited, every command but a read command then
 counts as using websites — and the Agents page says so. A
 run is judged by the envelope it was started with: changing the envelope
-mid-run never makes a running task look more confined than it is. A folder
+mid-run never makes a running task look more confined than it is. Its
+folders are where they led when it started, so changing a link on the way to
+one opens nothing new to the files it names. A folder
 allowed never holds Hearthloom's own data, directly or through a link —
 checked when you save it and again each time a run starts, so a folder
 swapped for a link since is left out of what the run may write. The
@@ -853,7 +855,7 @@ its budget line then names no spend (`spent_usd` null); the budget line
 and the month count the same month, from one read. For an agent on another
 machine the envelope is what that machine last said, with when
 (`from_host`, `as_of`, `host_live`): each node reads the envelopes of the
-Claude Code and Codex agents it hosts and publishes a summary — network, set, held
+Claude Code, Codex and Antigravity agents it hosts and publishes a summary — network, set, held
 there, when; never hosts, paths or secrets — in its entry of the synced
 node list (`roles.agent_envelopes`, which the node list at `GET /v1/nodes`
 shows only with the vault open); until it has said, the card says so
@@ -911,38 +913,103 @@ All of these are the owner's (`require_owner`), off the ember read list,
 and in no key's table: no agent, ember, friend, peer or scoped key reaches
 them.
 
-## Agents through the Agent Client Protocol (Antigravity)
+## Coding agents with a sandbox of their own
+
+### Antigravity (Gemini)
 
 An agent of harness `antigravity` runs Google's Gemini coding agent on this
-machine through the Agent Client Protocol (`agy acp --disable-telemetry
---sandbox`), with Hearthloom as the client (daemon `agents/acp.rs`). Its
-config: `workdir` (required), `model` (optional, one of the models its
-session lists), `timeout_secs`, `agy_path` (the program, if it isn't on
-the PATH). A run:
+machine through the Agent Client Protocol, with Hearthloom as the client
+(daemon `agents/agy_app.rs`, over `agents/acp.rs`). Its depth is **full**:
+every file it reads or changes, every command and every tool call is
+decided by Hearthloom, inside the agent's envelope.
 
-- starts the agent in the working folder with a clean environment (none
-  of the run's secrets), in a session of its own;
-- opens one ACP session with no MCP servers, sends the preamble and the
-  brief as one prompt, and keeps the agent's message chunks as the task's
-  result (its thoughts and tool calls are not the result);
-- decides every `session/request_permission` with `tool_permission`
-  under `acp:<kind>:<tool>`: the kind the agent gives the call decides
-  its class (`read`/`search`/`think`/`edit`/`delete`/`move`/`execute` →
-  files, `fetch` → web, anything else → other), unless the harness's
-  profile says more, and the answer is the agent's own
-  "allow once" or "reject once" option, never an "always" one;
-- refuses a command that asks to leave the agent's sandbox
-  (`BypassSandbox`) before any policy;
-- offers no file or terminal methods of the client's own;
-- ends the same way every time — its turn finished, a stop, the time
-  limit, a failure: `session/cancel`, its input closed, a few seconds'
-  grace, then everything it started is killed — what it started in
-  sessions of its own too (noted while it was alive, each with its own
-  group), then its own group — before it is waited on.
+- **Install**: `scripts/install-agy.sh` downloads Antigravity CLI 1.6.7 for
+  Apple silicon from Google's own address for that version, checks its
+  sha512, the program's sha256 and its signature (Google's TeamIdentifier
+  `EQHXZ8M8AV`), and puts it in a read-only, versioned folder under
+  `~/.local/lib/hearthloom-agy/` (with `current` pointing at it). An `agy`
+  you installed yourself is never used or changed. The file, the signature
+  and that nothing can write there are checked before every start, and its
+  updater is off.
+- **Config**: `workdir` (required), `timeout_secs`, `model` (one Antigravity
+  has; another ends the run), and `agy_dir`, normally left unset (else
+  `~/.local/lib/hearthloom-agy/current`). `agy_path`, from before, is no
+  longer read.
+- **Sign-in**: Antigravity's own, in your login keychain. Hearthloom never
+  reads it, and never opens `~/.gemini`.
+- **A run's own folder** (mode 0700, in the system's temp folder, removed at
+  the end with the conversation in it) holds the settings Hearthloom writes
+  for it (`--gemini-dir`), the hook, an empty folder and a temp folder, open
+  to its commands and its file tools. The session starts in the empty one. The project is opened by rules, never
+  as a workspace, so its own hooks, settings and instructions aren't loaded;
+  its `AGENTS.md` and `GEMINI.md` are quoted in the prompt as the folder's
+  words, which can't pass for yours or Hearthloom's.
+- **Two keys for every call.** Antigravity runs Hearthloom's hook before a
+  call, and the daemon decides it there: a command as `Bash`, a change of
+  files as `FileChange`, a read as `Read`, a tool by its name. A refusal
+  reaches the model with its reason and the turn goes on. Then Antigravity
+  asks over the protocol, and gets a yes only for the call the hook just
+  passed, with the same arguments, once. Antigravity goes on by itself when
+  a hook fails, so a missing word from the hook is a no. An action that
+  finished without Hearthloom's yes ends the run. You are asked once.
+- **What it may use**: read, edit, write and run, and the tools of the
+  servers Hearthloom gave it. Anything else is refused, and so is a command
+  that asks to leave the sandbox or to outlive the task.
+- **The envelope** becomes its sandbox's rules (`agents/agy_profile.rs`).
+  Commands read and write the working folder and the writable paths, and
+  read the system's programs and your git settings. Shut to them: `.git`
+  hooks and settings, `.claude`, `.codex`, `.agents`, `.agent`, `.gemini`,
+  `_agents`, `_agent` and `.env`, in each folder and in every repository
+  found in it when the run starts, and what a link of such a name leads to;
+  your own git settings and coding agents' folders, where a link keeps them
+  in one of these folders; `~/.cache`, `~/Library/Caches`, the
+  shared temp folder; Hearthloom's data; the run's own settings and hook. A
+  folder that is, holds or lies in the disk's root, your home folder
+  itself, Hearthloom's data, `~/.gemini` or the install refuses the run, as
+  does one whose path has a character the rules can't name, or a link of
+  such a name that can't be followed or leads to a folder around it.
+- **Its own file tools** aren't held by that sandbox, so Hearthloom decides
+  by where each file really is. It may read one in the same folders, except
+  a `.env` or what one leads to. A change there follows your rules for
+  files; anywhere else it counts as "anything else" too, with the place on
+  the card. One of Hearthloom's data, of what the run is held by, or of what
+  git or a coding agent trusts is refused.
+- **Network**: none until you allow it. Named hosts become rules of the
+  sandbox's proxy; `open` is every public top-level domain. Web search and
+  page reading stay off.
+- **Your record and tool servers** are handed over at the session's start,
+  over stdin, with keys made for the run: one opens the record as the
+  agent's own key does, the other the tool servers, and nothing else. They
+  end with the run. One it never connected to is said in the result.
+- **Endings**: a turn counts as finished only with the tokens it used and no
+  error of Antigravity's own as its last words (its model may close with a
+  ⚠). A used-up plan, a missing sign-in and no way to reach Google are said
+  in plain words, beside what Antigravity said; 30 seconds without an answer
+  shows on the task. Tokens are recorded however it ends. What it started ends
+  with it: each process is noted while the run lasts, and only those noted
+  are ended.
 
-Depth is **partial**: the agent reads files and runs its own hooks and
-settings without asking, so its tasks are tainted from the start and
-dispatch judges every kind of action it can take. There is no envelope.
+What can't be had, also on the agent's page:
+
+| | |
+|---|---|
+| Its own file tools | Antigravity opens files outside its sandbox. Where each one is, is judged before you are asked and again after your answer, and a change is looked at once written; one that led elsewhere ends the run, but by then it is written |
+| Secrets | they are in Antigravity's whole environment, not its commands' alone |
+| A host you allow | opens the hosts under it too (and `*.example.com` opens `example.com`), so with hosts allowed each command is decided as web as well |
+| `open` network | a public name that leads into your local network may be reachable |
+| A repository made or moved in during a run | its hooks and settings aren't shut (an edit there is still refused) |
+| A command that lets go of its parent at once | it can outlive the run, still inside the run's sandbox: it may have left before it was noted, and Hearthloom never guesses which process is whose |
+| A linked worktree or a submodule | git doesn't work there: use the repository itself |
+| `~/.gemini/sandbox` | Antigravity writes a small file there for each command and removes it, whatever settings folder it is given |
+
+**An agent from before** whose envelope you never saved keeps asking about
+every action, whatever your rules let through, and has no network, until you
+save one. **Moving** it needs a
+Hearthloom there that holds it to its envelope
+(`roles.agent_antigravity_envelope`). **Not yet**: fetch tasks, approved
+procedures and adopted skills. **Not available** on a hosted node or
+anywhere but an Apple silicon Mac. Updating it means vetting the new version,
+then changing the pins in `agy.rs` and the install script together.
 
 ### Codex (OpenAI)
 
@@ -992,7 +1059,10 @@ tool call is decided by Hearthloom, inside the agent's envelope.
   `.agents`, `.agent`, `.gemini`, `_agents` and `_agent` are never
   writable, at any depth (an edit there is refused too); what a commit
   writes in the folder's own `.git` is. One of those names that is a link
-  out of the folder can't be read. Network `none`
+  can't be read, and what it leads to can't be changed where the run may
+  write; nor can your own git settings or coding agents' folders, where a
+  link keeps them there. A link of such a name that can't be followed, or
+  leads to a folder around it, refuses the run. Network `none`
   is off; named hosts and `open` go through Codex's own proxy, so only
   programs that use a proxy get through, and never to this machine or the
   local network. Run secrets reach commands, never Codex itself. An agent
@@ -1035,7 +1105,7 @@ tool call is decided by Hearthloom, inside the agent's envelope.
   shows it on the card when it is outside the folders allowed, and refuses
   the change if any leads somewhere else by the time you say yes. A link
   swapped in the moment after that isn't seen. (Antigravity's edits are
-  checked the same way.)
+  checked the same way, and once more when they are written.)
 
 The Agents page's **test** lists each finding on its own line: the pinned
 files, the wrapper, Codex's home, whether its sandbox can hold its envelope

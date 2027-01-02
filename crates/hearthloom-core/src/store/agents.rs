@@ -469,6 +469,8 @@ const CONFIG_KEYS: &[&str] = &[
     "notes",
     "claude_path",
     "agy_path",
+    // Antigravity (daemon agents/agy.rs): the vetted install
+    "agy_dir",
     // Codex (daemon agents/codex.rs): Node, the vetted install, its home
     "node_path",
     "adapter_dir",
@@ -517,6 +519,7 @@ pub const BRIDGE_KEY: &str = "bridge";
 const KEPT_UNLESS_NAMED: &[&str] = &[
     "claude_path",
     "agy_path",
+    "agy_dir",
     "node_path",
     "adapter_dir",
     "codex_home",
@@ -1137,6 +1140,25 @@ impl Store {
         Ok(claimed > 0)
     }
 
+    /// Put a note on a task while it runs, and change nothing else. Whether it
+    /// still runs is asked in the same statement: a stop made at that moment
+    /// stands. True when the note is on it.
+    pub fn note_running_agent_task(&self, actor: &Actor, id: &str, note: &str) -> Result<bool> {
+        let conn = self.lock();
+        let noted = conn.execute(
+            &format!(
+                "UPDATE agent_tasks SET error = ?2, updated_at = {}
+                 WHERE id = ?1 AND status = 'running'",
+                task_stamp_sql(3)
+            ),
+            rusqlite::params![id, note, now_utc()],
+        )?;
+        if noted > 0 {
+            super::journal_row(&conn, actor, "agent_task", "agent_tasks", id, "update")?;
+        }
+        Ok(noted > 0)
+    }
+
     /// Take a note off a task when it still carries that one (a chained
     /// task's claim, once it is decided): any other — a refusal's reason,
     /// the runner's — stays. Journaled; the stamp moves.
@@ -1276,20 +1298,23 @@ impl Store {
         if !TASK_STATUSES.contains(&status) {
             return Err(anyhow!("unknown task status {status:?}"));
         }
-        let task = self
-            .agent_task(id)?
-            .ok_or_else(|| anyhow!("no such task"))?;
-        if TASK_ENDED.contains(&task.status.as_str()) && task.status != status {
-            return Err(anyhow!("that task already ended ({})", task.status));
-        }
         let now = now_utc();
         let mut held = self.lock();
         let conn = held.transaction()?;
-        let before: String =
-            conn.query_row("SELECT status FROM agent_tasks WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })?;
-        let under = clearance_under(&conn, task.agent_id.as_deref())?;
+        // asked under the lock it is written under: an end made meanwhile
+        // stands
+        let (before, agent): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, agent_id FROM agent_tasks WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| anyhow!("no such task"))?;
+        if TASK_ENDED.contains(&before.as_str()) && before != status {
+            return Err(anyhow!("that task already ended ({before})"));
+        }
+        let under = clearance_under(&conn, agent.as_deref())?;
         conn.execute(
             &format!(
                 "UPDATE agent_tasks SET status = ?2, result = COALESCE(?3, result),
@@ -2987,6 +3012,41 @@ mod tests {
     }
     fn actor() -> Actor {
         Actor::new("human:test")
+    }
+
+    /// A NOTE ON A RUNNING TASK CHANGES NOTHING ELSE: the harness its run
+    /// started on stays with it, and one that ended, or waits, gets none and
+    /// stays as it is.
+    #[test]
+    fn test_a_note_on_a_running_task_changes_nothing_else() {
+        let s = store();
+        let t = s
+            .create_agent_task(&actor(), None, Some("ag_a"), "r", "b", &[], None, false)
+            .unwrap();
+        let now = || s.agent_task(&t.id).unwrap().unwrap();
+        let note = || s.note_running_agent_task(&actor(), &t.id, "no answer yet");
+        assert!(!note().unwrap(), "{}", now().status);
+        assert_eq!(now().error.unwrap_or_default(), "");
+
+        s.start_agent_task_run(&actor(), &t.id, "antigravity", None, None)
+            .unwrap();
+        assert!(note().unwrap());
+        assert_eq!(now().status, "running");
+        assert_eq!(now().error.as_deref(), Some("no answer yet"));
+        let on = s.agent_task_harness(&t.id).unwrap();
+        assert_eq!(on.as_deref(), Some("antigravity"));
+        s.clear_agent_task_note(&actor(), &t.id, "no answer yet")
+            .unwrap();
+        assert_eq!(now().error.as_deref(), Some(""));
+
+        s.set_agent_task_status(&actor(), &t.id, "cancelled", None, None, None)
+            .unwrap();
+        assert!(!note().unwrap());
+        assert_eq!(now().status, "cancelled");
+        assert_eq!(now().error.as_deref(), Some(""));
+        let again = s.set_agent_task_status(&actor(), &t.id, "running", None, None, None);
+        assert!(again.unwrap_err().to_string().contains("already ended"));
+        assert!(!s.note_running_agent_task(&actor(), "at_none", "x").unwrap());
     }
 
     /// A CHAINED TASK IS CLAIMED ONCE: a second claim while the first holds

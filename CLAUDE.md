@@ -1950,7 +1950,9 @@ the design log 2026-07-14.
   proposed/queued/running however new its stamp, and an open task takes
   a peer's end whatever its stamp, as a state change here — its result,
   error, end time and output labels, never blanking one held — keeping its
-  own counts — `agents_sync_apply`; between two ends the newer wins).
+  own counts — `agents_sync_apply`; between two ends the newer wins). A NOTE
+  on a running task goes through `note_running_agent_task`, never a status
+  write, which would undo a stop made at that moment.
   Harness
   callbacks (`/mcp/governance`, `/v1/agents/tasks/{id}/report`,
   `/v1/agents/hook/{agent}`) bypass API-key auth in the middleware and
@@ -2196,9 +2198,12 @@ the design log 2026-07-14.
   agent unconfined there, and its later migration grandfathering Ask).
   It must also publish `roles.agent_memory_opt_in` (v77): an older build
   reads a missing clearance as `all`, and its later migration would keep
-  that; `roles.agent_stop` (v80) and `roles.agent_sees` (v87); for a
+  that; `roles.agent_stop` (v80), `roles.agent_sees` (v87) and
+  `roles.agent_given_note` (v92: whether the note given with a waiting job may
+  still go is asked again before it starts); for a
   Codex agent also `roles.agent_codex_envelope` (`CODEX_ENVELOPE_ROLE`: an
-  older build runs Codex and looks at no envelope).
+  older build runs Codex and looks at no envelope), and for an Antigravity
+  one `roles.agent_antigravity_envelope` (`AGY_ENVELOPE_ROLE`).
   `unpack` opens the sealed secrets and settles the clearance and charter
   BEFORE it installs the agent, and undoes the install if a later step
   fails, so a failed move never leaves the agent on both nodes. Envelope
@@ -2810,52 +2815,81 @@ the design log 2026-07-14.
   which is in `RAISED_BY_RUNS_ORIGINS` (no trigger may name it — a run
   would start itself). Nodes publish `roles.agent_checks`
   (`CHECKS_ROLE`); a draft says when the agent's host doesn't.
-- **THE ACP BRIDGE: HEARTHLOOM IS THE CLIENT, EVERY PERMISSION IS DECIDED,
-  NEVER "ALWAYS" (0.5.102, daemon `agents/acp.rs`, catalog `antigravity`).**
-  A harness that speaks the Agent Client Protocol is started per run
-  (`acp::Profile`, named by its catalog entry's `acp`: `agy acp
-  --disable-telemetry --sandbox` — never its skip-permissions flag) with
-  `child_env::inherited()` plus only its profile's variables, in a session
-  of its own, and ended the same way at EVERY end (`stdio::Running::end`:
-  the turn's end, a stop seen on the 1.5 s tick, the time limit, a failure): `session/cancel`, stdin closed, `GRACE`, noting its
-  descendants meanwhile, then each descendant noted and its own group
-  killed (`child_env::Descendants` — a harness that starts commands with
-  `setsid` leaves them outside its group and, once it ends, orphaned; only
-  a walk noted while it was alive finds them, matched by start time so a
-  reused pid is never signalled), then `kill_group` — all before it is
-  waited on. The client offers NO file or terminal methods and
-  the session NO MCP servers (an agent's request for anything but a
-  permission is answered "not supported"). Its output is read by ONE
-  reader task that is never cancelled, into a bounded queue (`converse`:
-  `read_until` inside a `select!` drops a half-read line when the tick
-  wins); EVERY phase — hello, session, the turn, a permission's wait — is
-  watched for a stop and the deadline (`Watch`), and every write has its own
-  deadline (`WRITE_WAIT`). Only `end_turn` is a finished task; `cancelled`,
-  `max_tokens`, `max_turn_requests` and `refusal` fail it. Every
-  `session/request_permission` goes through `tool_permission` under
-  `acp:<kind>:<tool>` (`decided_as`), classed by the KIND the agent gives
-  the call (`classify_tool`'s `acp:` arm) — the agent's own word, so it
-  never lowers a call below `files` (`fetch` is `web`, anything else
-  `other`) — never by its tool's name; the answer is the agent's own `allow_once`
-  or `reject_once` option (`option_for` — never an `*_always`, which would
-  let later calls skip Hearthloom; a reject falls back to `reject_always`,
-  an allow to nothing: cancelled). The model can ask for a command OUTSIDE
-  `--sandbox` by an argument the request's title doesn't show
-  (`BypassSandbox`): `Profile::refused_args` refuses it before any policy
-  (0.5.114). Its depth is `partial` (it reads and
-  runs its own hooks unasked): tainted from the start (`taint_if_unseen`)
-  and judged at dispatch on everything it can do (`dispatch_classes`). It has
-  NO ENVELOPE, so it doesn't go through `run_plan` (the envelope's planner):
-  a harness that gains one must. On a hosted node an agent's own program
-  path (`agy_path`) is ignored (`find_program`, as `find_claude` does), and
-  its working folder is probed with `mount_alive` before anything touches
-  it. A harness that runs in a folder of this machine is `local_folder` in
-  the catalog — file and script checks, the missing-folder warning and the
-  dashboard key on that, never on `envelope` or the harness's id.
+- **ACP: HEARTHLOOM IS THE CLIENT, A GUARD DECIDES, NEVER "ALWAYS" (daemon
+  `agents/acp.rs`).** `converse` is the conversation for any harness that
+  speaks the protocol; what a permission is held to is its `Guard`'s. The
+  client offers NO file or terminal methods. Output is read by ONE reader
+  task that is never cancelled, into a bounded queue (`read_until` inside a
+  `select!` drops a half-read line); EVERY phase is watched for a stop and
+  the deadline (`Watch`), every write has its own (`WRITE_WAIT`). Only
+  `end_turn` can be a finished task. The answer is the agent's own
+  `allow_once` or `reject_once` option (`option_for`), never an `*_always`.
+  Every run ends the same way (`stdio::Running::end`): cancel, stdin closed,
+  `GRACE`, each descendant noted while it was alive, then its group. THE
+  PLAIN WAY (`run`, `Asks`, `judge`, tools named `acp:<kind>:<tool>`) is for a
+  harness with no hook and no envelope: depth partial, tainted from the
+  start. Nothing in the catalog uses it now. A harness that runs in a folder
+  of this machine is `local_folder` in the catalog: checks key on that, never
+  on `envelope` or the harness's id.
+- **ANTIGRAVITY: TWO KEYS FOR EVERY CALL, THE PROJECT OPENED BY RULES (daemon
+  `agents/agy_app.rs` the run, `agy_profile.rs` its settings and sandbox
+  rules, `agy.rs` the install, `run_keys.rs` its keys).** Depth full, its own
+  sandbox always on, neither `presets` nor `skills`.
+  THE HOOK IS THE FIRST KEY, THE PROTOCOL'S YES THE SECOND. Antigravity goes
+  on by itself when a hook fails, so never let the hook alone open anything,
+  and never give the second key to a call the hook didn't just pass (same
+  tool, same arguments, once). The hook answers `deny` or `force_ask`, never
+  an approval. An action that finished without the second key ends the run.
+  One card per call: the second key never asks the owner.
+  A TOOL IS ALLOWED BY NAME, NEVER BY ABSENCE FROM A LIST (`Held::act`):
+  read, edit, write, run and the servers it was given. Paths are full paths.
+  NEVER OPEN THE PROJECT AS THE START FOLDER OR A WORKSPACE: Antigravity then
+  runs its hooks and loads its settings without asking. It is opened by rules
+  alone, and its AGENTS.md / GEMINI.md go in the prompt inside
+  `<folder_notes>`, as the folder's words: `quoted` defuses the tags of the
+  sections Hearthloom writes, as for anything else put beside a task.
+  RULES NAME PATHS, NOT PATTERNS: a wildcard doesn't reach the sandbox. What
+  git or a coding agent trusts is shut by full path in every repository found
+  when the run starts (`inside`), a link where it leads too. What can't be
+  named or found in time refuses the run. They are read at the start only.
+  ITS OWN FILE TOOLS ARE HELD BY NOTHING BUT OUR JUDGEMENT, its reader too:
+  after a yes they ignore the sandbox AND these rules (measured). So `judge`
+  decides each file by where it leads (`judge_edit`, `judge_read`), at the
+  hook, again before the yes, and an edit once more when written
+  (`Turn::done`). What is shut here and can't be told by its name goes into
+  `Plan::trusted` or `Plan::unread` too (`Rules::keep`, `shut_link`), or a
+  file tool still reaches it.
+  `~/.gemini` IS NEVER READ OR WRITTEN by Hearthloom; HOME stays real (the
+  sign-in is in the keychain) and `--gemini-dir` is the run's own. What a
+  command can see (the environment, the arguments) must open nothing: the
+  hook's key is in a file the sandbox shuts, server keys go over stdin. A
+  RUN'S KEYS (`RunKeys`, prefix `hlr_`) each open one door (`/mcp` as the
+  agent's key, or `/mcp/tools`) and are revoked at every end, by `Drop` and
+  by `revoke_tokens`; never hand a run the agent's standing key.
+  `end_turn` is success only with usage and without Antigravity's own error
+  as its last words (`last_warning`: its model may close with a ⚠). Only what
+  Antigravity itself said (`acp::Declined`) is put in plain words; other last
+  words stand as they are.
+  A COMMAND CAN LET GO OF ITS PARENT before `Descendants` looks: it is left
+  alone, still in the run's sandbox, and the page says so. NEVER FIND A RUN'S
+  PROCESSES BY WHAT THEY ARE ALLOWED, CALLED OR NEAR TO: a look over every
+  process of the user that took the sandbox's error for a yes once ended all
+  of them. Signal only what this program started (`child_env`'s rule, kept by
+  `test_only_known_places_signal_a_process`).
+  AN AGENT WHOSE ENVELOPE WAS NEVER SAVED STAYS AS IT WAS
+  (`Harness::asks_until_set`): tainted from the start, dispatched on all it
+  can do, no network, and asked about everything, the `taint_guard` switch
+  off or not (`unless_unset`, after every `decide` of its actions).
+  A HOST OPENS THE HOSTS UNDER IT, so only `none` counts as a held network
+  (`agy_enforcement`). Say what isn't held on the page; never describe edits
+  as sandboxed.
+  A new version is vetted first, then `agy::PINS` and
+  `scripts/install-agy.sh` change together. Tests use the stand-in in
+  `agy_tests.rs`; none starts the real program unless run by hand.
 - **CODEX IS RUN DIRECTLY: ITS OWN SANDBOX HOLDS THE ENVELOPE, HEARTHLOOM
   DECIDES EVERY ACTION (daemon `agents/codex_app.rs` the conversation,
   `codex_profile.rs` the sandbox, `codex.rs` the install, `stdio.rs` the
-  process side it shares with acp.rs).** `codex app-server` over stdio; no
+  process side it shares with Antigravity's).** `codex app-server` over stdio; no
   adapter, no Node. Catalog: depth full, `envelope`, `own_sandbox` (always
   on; an envelope never set is `strictest`, network none), not `presets`
   (fetch, procedures) nor `skills`: gates ask `takes_presets` /
@@ -2871,7 +2905,9 @@ the design log 2026-07-14.
   (`keep`), and in the temp folder (from where one could be moved in).
   A RULE BY PATH IS A RULE FOR WHERE THE PATH LEADS: a repository can carry
   `.claude` as a link to anywhere, and `read` on it would open that — a
-  link (wherever it leads) is denied by pattern instead. Never list the ones that exist as readable:
+  link (wherever it leads) is denied by pattern instead, and what it leads to
+  is held for itself: read only where commands may write (`hold`), refused to
+  an edit (`Plan::trusted`). Never list the ones that exist as readable:
   a pattern beats a path in Codex, so the pattern would have to go and a
   new one could be made. The price: commands can't use a repository inside
   the folder, and a writable path that HOLDS the working folder is refused
@@ -2893,11 +2929,17 @@ the design log 2026-07-14.
   judged by `envelope::judge_edit` on the paths of its `item/started` (an
   approved one is applied by Codex OUTSIDE the profile, so this is all
   that holds it), in the folder the run started in, whatever harness its
-  agent is on by then. THE YES IS FOR WHERE EACH FILE LANDS
+  agent is on by then, or whether there still is one. A RUN'S FOLDERS ARE
+  WHERE THEY LED WHEN IT STARTED, for every harness (`held_at`; `Launched::
+  new`, or `planned` with the very folders its sandbox was given): a run that
+  can change a link on the way to one would bring any folder inside. THE YES IS FOR WHERE EACH FILE LANDS
   (`Judgement::lands`): the card names it when it is outside, and
   `decide_tool` judges again after the yes — anything but the very same
-  landings is refused (an ACP harness's edits too, and Claude Code's write
-  tools).
+  landings is refused (Antigravity's edits too, and Claude Code's write
+  tools). ANOTHER HARNESS'S INSTALL is kept clear of by where it leads
+  (`folders::leads_to`): a broken one by what its link names, and one whose
+  place can't be told (a disk that doesn't answer) refuses the edit. "Can't be
+  told" is never "isn't there".
   A YES IS FOR ONE NAMED ACTION, ONCE: no item id, no approval; an item is
   asked about once, and one that begins again, runs again or runs another
   command ends the run. What arrives before `turn/start` is answered waits

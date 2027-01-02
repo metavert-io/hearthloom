@@ -534,7 +534,7 @@ pub(super) fn decide_write(
             )
         }
     };
-    match decide(&policy, class, tainted) {
+    match super::unless_unset(agent, decide(&policy, class, tainted)) {
         Decision::Never(why) => ("refused", Some(why)),
         Decision::Ask(why) => ("held", Some(why)),
         Decision::Auto => match crate::budget::agent_paused(state, agent) {

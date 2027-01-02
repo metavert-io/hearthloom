@@ -1056,7 +1056,7 @@ async fn test_a_pull_pauses_the_orders_where_it_is_asked() {
             "b",
             "laptop",
             &json!({"agent_charters": true, "agent_memory_opt_in": true, "agent_stop": true,
-                    "agent_sees": true}),
+                    "agent_sees": true, "agent_given_note": true}),
             "0.5.101",
         )
         .unwrap();
@@ -2240,7 +2240,7 @@ async fn test_a_running_procedures_files_are_never_another_runs_to_write() {
         let input = json!({"file_path": path, "content": "WORD=replaced\n"});
         let judged = envelope::judge(&state, &writing, "Write", &input);
         assert!(judged.refuse.is_some(), "{path}: {judged:?}");
-        let (allowed, why) = decide_tool(&state, &writing.id, "Write", &input).await;
+        let (allowed, why, _) = decide_tool(&state, &writing.id, "Write", &input).await;
         assert!(!allowed, "{path}: {why}");
     }
     // A WRITE ALREADY DECIDED, its link swapped after the decision: it runs

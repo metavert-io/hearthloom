@@ -38,7 +38,7 @@ pub const GUIDANCE_ROLE: &str = "agent_guidance";
 const REMOVED_SHOWN: usize = 20;
 
 /// The words of the section's tag.
-const TAG: &[&str] = &["from", "the", "owner"];
+pub(super) const TAG: &[&str] = &["from", "the", "owner"];
 
 /// What it was told as a list, `numbered` or not, and how many of `rows` (the
 /// newest first) are in it. Said on two nodes at once it can be more than an

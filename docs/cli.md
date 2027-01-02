@@ -331,7 +331,7 @@ the agent's own priced runs — a run on a Claude subscription counts at
 what the same tokens would cost through the API, an estimate shown as
 "estimated (subscription)" (the Spend page and the node's own budget
 still count it as $0) — with an alert at 80% and 100%; `--pause-at-budget on` holds its new tasks
-once it's used. `--read-commands` (Claude Code and Codex agents) names commands whose
+once it's used. `--read-commands` (Claude Code, Codex and Antigravity agents) names commands whose
 `Bash` calls count as reading: plain words only, no programs that run
 other programs (`sh`, `python`, `env`, `xargs`…). A call counts only when
 it is an entry exactly, word for word — never one with more words after
@@ -343,10 +343,10 @@ write each command whole, options and arguments included
 their value; `""` empties a list. Synced to every node; `--json`; owner
 and the vault open.
 
-### `agents envelope` and `agents secret` — where a Claude Code or Codex agent runs
+### `agents envelope` and `agents secret` — where a Claude Code, Codex or Antigravity agent runs
 
 ```
-hearthloom agents envelope                             # every Claude Code and Codex agent here
+hearthloom agents envelope                             # every agent here that runs inside one
 hearthloom agents envelope Docs --network none --sandbox on
 hearthloom agents envelope Docs --hosts api.example.com,*.example.org
 hearthloom agents envelope Docs --write-paths /srv/build --secrets DEPLOY_TOKEN
@@ -356,8 +356,8 @@ hearthloom agents secret                               # names, and which agents
 hearthloom agents secret forget DEPLOY_TOKEN
 ```
 
-A Codex agent's sandbox is always on (`--sandbox off` changes nothing), and its
-default is no network; a write path that holds its working folder is refused. The envelope belongs to this node (it travels with the agent when it
+The sandbox of a Codex or Antigravity agent is always on (`--sandbox off` changes
+nothing), and its default is no network; a write path that holds its working folder is refused. The envelope belongs to this node (it travels with the agent when it
 moves). Naming `--hosts` implies `--network allowlist`. Run secrets are
 sealed on this node and reach only the runs of agents whose envelope
 names them — never a fetch task. The listing says plainly what this

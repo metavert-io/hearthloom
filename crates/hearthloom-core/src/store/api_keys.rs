@@ -301,6 +301,17 @@ pub struct ApiKeyClaims {
     pub grants: Option<KeyGrants>,
 }
 
+fn claims(id: String, name: String, scopes: &str, grants: Option<String>) -> ApiKeyClaims {
+    ApiKeyClaims {
+        id,
+        name,
+        scopes: serde_json::from_str(scopes).unwrap_or_default(),
+        // A grants column that fails to parse must NOT fall back to
+        // an unscoped key: deny-all is the safe reading.
+        grants: grants.map(|raw| serde_json::from_str(&raw).unwrap_or_default()),
+    }
+}
+
 impl ApiKeyClaims {
     /// The actor every write by this key is recorded under — fixed by
     /// the server, never taken from the request, so the activity list
@@ -504,14 +515,26 @@ impl Store {
             "UPDATE api_keys SET last_used_at = ?2 WHERE id = ?1",
             rusqlite::params![id, now],
         )?;
-        Ok(Some(ApiKeyClaims {
-            id,
-            name,
-            scopes: serde_json::from_str(&scopes).unwrap_or_default(),
-            // A grants column that fails to parse must NOT fall back to
-            // an unscoped key: deny-all is the safe reading.
-            grants: grants.map(|raw| serde_json::from_str(&raw).unwrap_or_default()),
-        }))
+        Ok(Some(claims(id, name, &scopes, grants)))
+    }
+
+    /// What a key may do, by its id: for a run's own key, which stands for
+    /// its agent's (daemon agents/run_keys.rs). Looked up at every request,
+    /// so a key revoked or run out while the run goes on stops counting at
+    /// once.
+    pub fn api_key_claims(&self, id: &str) -> Result<Option<ApiKeyClaims>> {
+        let conn = self.lock();
+        let found: Option<(String, String, String, Option<String>)> = conn
+            .query_row(
+                "SELECT id, name, scopes, grants FROM api_keys
+                 WHERE id = ?1
+                   AND revoked_at IS NULL
+                   AND (expires_at IS NULL OR expires_at > ?2)",
+                rusqlite::params![id, now_utc()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        Ok(found.map(|(id, name, scopes, grants)| claims(id, name, &scopes, grants)))
     }
 
     /* —— access requests: an agent asks, the human approves —— */

@@ -396,7 +396,7 @@ pub fn app_reported(
 }
 
 /// The words of that section's tag.
-const TAG: &[&str] = &["your", "report"];
+pub(super) const TAG: &[&str] = &["your", "report"];
 
 /// A task about to run is told how the owner wants its report written. Not
 /// stored, as the inbox references aren't, and never for a fetch or a

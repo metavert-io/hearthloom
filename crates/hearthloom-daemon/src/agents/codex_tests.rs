@@ -320,6 +320,18 @@ impl Bench {
         )
     }
 
+    /// The plan for an owner whose home folder this is.
+    fn plan_for(
+        &self,
+        owner: &Path,
+        env: &Envelope,
+        install: &Install,
+        temp: &Path,
+    ) -> Result<codex_profile::Plan> {
+        let (work, home) = (self.work(), self.state.home.root());
+        codex_profile::plan_for(Some(owner), env, &work, home, install, temp)
+    }
+
     /// The file rules of a run's profile.
     fn rules(&self, env: &Envelope) -> Value {
         self.plan(env, &self.work()).unwrap().profile["filesystem"].clone()
@@ -654,6 +666,63 @@ fn test_a_link_in_the_folder_opens_nothing_outside_it() {
     assert!(err.to_string().contains(".git/logs is a link"), "{err}");
 }
 
+/// (2) What a link of such a name leads to is read only as well, whether it is
+/// there yet or not, where it lies in a folder the run may write: a link in
+/// the folder, in a writable path, and in the home folder, where settings kept
+/// together under git are. Where that can't be held the run is refused.
+#[test]
+fn test_what_such_a_link_leads_to_is_read_only_too() {
+    use std::os::unix::fs::symlink;
+    let b = Bench::new();
+    let (work, out, owner) = (b.work(), b.root.join("out"), b.root.join("owner"));
+    for dir in ["work/.git", "work/dots/claude", "out/shared", "owner"] {
+        std::fs::create_dir_all(b.root.join(dir)).unwrap();
+    }
+    std::fs::write(work.join("dots/gitconfig"), "").unwrap();
+    for (to, link) in [
+        ("kept/claude", work.join(".claude")),
+        ("../kept/hooks", work.join(".git/hooks")),
+        ("../../out/shared", work.join(".git/info")),
+        ("../work/kept/codex", out.join(".codex")),
+        ("../work/dots/gitconfig", owner.join(".gitconfig")),
+        ("../work/dots/claude", owner.join(".claude")),
+        ("../elsewhere", owner.join(".gemini")),
+    ] {
+        symlink(to, link).unwrap();
+    }
+    let env = Envelope {
+        write_paths: vec![out.display().to_string()],
+        ..Envelope::strictest()
+    };
+    let plan = || b.plan_for(&owner, &env, &b.install, &b.root.join("temp"));
+    let made = plan().unwrap();
+    let rules = &made.profile["filesystem"];
+    let own = &rules[":workspace_roots"];
+    for at in [
+        "kept/claude",
+        "kept/hooks",
+        "kept/codex",
+        "dots/gitconfig",
+        "dots/claude",
+    ] {
+        assert_eq!(own[at], "read", "{at}");
+        assert!(made.trusted.contains(&work.join(at)), "{at}");
+    }
+    assert_eq!(rules[out.join("shared").display().to_string()], "read");
+    assert!(!made.profile.to_string().contains("elsewhere"));
+
+    for (to, want) in [
+        (".claude", "can't tell where the link"),
+        ("../work", "a folder that holds it"),
+        ("kept/[a]", "reads as a pattern"),
+    ] {
+        std::fs::remove_file(work.join(".claude")).unwrap();
+        symlink(to, work.join(".claude")).unwrap();
+        let why = plan().unwrap_err().to_string();
+        assert!(why.contains(want), "{to}: {why}");
+    }
+}
+
 /// (2) Of what Homebrew and other installers keep, only programs and what
 /// they stop without are read: never the services' data (`var`), nor their
 /// settings (`etc`).
@@ -976,7 +1045,7 @@ fn test_a_codex_agent_moves_only_where_its_envelope_is_held() {
     let agent = b.agent();
     let other = super::order_tests::new_agent(&b.state, "Hand", json!({}));
     let mut roles = json!({"agent_charters": true, "agent_memory_opt_in": true,
-                           "agent_stop": true, "agent_sees": true});
+                           "agent_stop": true, "agent_sees": true, "agent_given_note": true});
     let publish = |id: &str, roles: &Value| {
         let store = &b.state.store;
         store
@@ -1762,11 +1831,7 @@ fn test_an_edit_is_judged_by_its_run_not_the_agents_settings_now() {
     let env = Envelope::of(&agent);
     let _run = envelope::launch(
         &task.id,
-        envelope::Launched {
-            enforcement: envelope::profile_enforcement(&env),
-            envelope: env,
-            cwd: b.work(),
-        },
+        envelope::Launched::new(b.work(), env.clone(), envelope::profile_enforcement(&env)),
     );
     for harness in ["codex", "antigravity", "claude_code"] {
         let mut config = b.config();
@@ -1788,6 +1853,98 @@ fn test_an_edit_is_judged_by_its_run_not_the_agents_settings_now() {
         let outside = judged(b.root.join("elsewhere/a"));
         assert_eq!(outside.classes, ["other", "files"], "{harness}");
         assert!(judged(b.work().join(".git/config")).refuse.is_some());
+    }
+}
+
+/// (6) What a link of a name no run changes leads to is refused by that other
+/// name too: an approved edit runs outside the sandbox.
+#[tokio::test]
+async fn test_an_edit_never_reaches_what_is_trusted_by_another_name() {
+    use std::os::unix::fs::symlink;
+    let b = Bench::new();
+    let agent = b.agent();
+    let w = |p: &str| b.work().join(p);
+    std::fs::create_dir_all(w("kept/claude")).unwrap();
+    std::fs::create_dir_all(w(".git")).unwrap();
+    symlink("kept/claude", w(".claude")).unwrap();
+    symlink("../kept/hooks", w(".git/hooks")).unwrap();
+    for (path, allowed) in [
+        ("kept/claude/settings.json", false),
+        (".claude/settings.json", false),
+        ("kept/hooks/pre-commit", false),
+        ("kept/hooks", false),
+        ("kept/other", true),
+    ] {
+        let task = b.task(&agent);
+        let mut steps = edit("f1", json!([change(&w(path), json!({"type": "add"}))]));
+        steps.push(says("ok"));
+        b.turn(&agent, &task, steps).await.unwrap();
+        let want = if allowed { "accept" } else { "decline" };
+        assert_eq!(decision(&b.answers()[0]), want, "{path}");
+    }
+}
+
+/// (6) A harness this agent isn't on keeps nothing from it when its install is
+/// broken, or named in a way nothing could start from: there is nothing there
+/// to keep clear of, but what a link to nothing names. One that is there stays
+/// closed, and where that can't be told nothing is changed.
+#[tokio::test]
+async fn test_another_harnesss_broken_install_keeps_nothing_from_an_edit() {
+    use std::os::unix::fs::symlink;
+    let b = Bench::new();
+    let (at, there) = (|name: &str| b.root.join(name), b.work().join("agy"));
+    symlink("nowhere", at("broken")).unwrap();
+    symlink(b.work().join("later"), at("unmade")).unwrap();
+    symlink("ring", at("gnir")).unwrap();
+    symlink("gnir", at("ring")).unwrap();
+    std::fs::create_dir_all(&there).unwrap();
+    for (named, file, allowed) in [
+        (at("broken"), "agy/x", true),
+        (PathBuf::from("not/a/full/path"), "agy/x", true),
+        (there.clone(), "agy/x", false),
+        (at("unmade"), "agy/x", true),
+        (at("unmade"), "later/x", false),
+        (at("ring"), "agy/x", false),
+    ] {
+        let mut config = b.config();
+        config["agy_dir"] = json!(named.display().to_string());
+        let agent = b.agent_with(config);
+        let task = b.task(&agent);
+        let mut steps = edit("f1", json!([change(&b.work().join(file), update())]));
+        steps.push(says("ok"));
+        b.turn(&agent, &task, steps).await.unwrap();
+        let want = if allowed { "accept" } else { "decline" };
+        let named = named.display();
+        assert_eq!(decision(&b.answers()[0]), want, "{named}: {file}");
+    }
+}
+
+/// (6) An install whose disk doesn't answer isn't a missing one: it can be
+/// where the file changed is, under that file's own name. Nothing is changed
+/// then, nor in the half minute in which it isn't asked again.
+#[test]
+fn test_an_install_that_doesnt_answer_stays_closed() {
+    let b = Bench::new();
+    let (link, there) = (b.root.join("their-install"), b.work().join("agy"));
+    std::fs::create_dir_all(&there).unwrap();
+    std::os::unix::fs::symlink(&there, &link).unwrap();
+    let bounds = envelope::Bounds {
+        folder: Some((b.work(), b.work())),
+        others: vec![link.clone()],
+        ..Default::default()
+    };
+    let refused = |file: &str| {
+        let file = b.work().join(file).display().to_string();
+        envelope::judge_edit(&b.state, &bounds, &json!([file]), false).refuse
+    };
+    assert!(refused("agy/program").unwrap().contains("runs from"));
+    assert_eq!(refused("a"), None);
+    envelope::walk_stalls_for_test(&link);
+    let first = refused("agy/program");
+    envelope::walk_for_test(None);
+    for why in [first, refused("agy/program"), refused("a")] {
+        let why = why.unwrap();
+        assert!(why.contains("can't tell right now where"), "{why}");
     }
 }
 
@@ -2431,7 +2588,7 @@ async fn test_codex_is_governed_in_full() {
     let h = harness("codex").unwrap();
     assert_eq!(h.label, "Codex (OpenAI)");
     assert_eq!(h.depth, "full");
-    assert!(h.sees_every_action() && h.envelope && h.own_sandbox && h.local_folder);
+    assert!(h.sees_every_action() && h.envelope && h.own_sandbox.is_some() && h.local_folder);
     assert!(!h.presets && !h.skills && !h.account_pool && h.acp.is_none());
     assert!(hearthloom_core::store::HARNESSES.contains(&"codex"));
 
@@ -2734,6 +2891,73 @@ fn test_the_profile_holds_in_the_real_sandbox() {
         ("echo x > deep/.codes && echo x > .gem".to_string(), true),
     ];
     let wrong = real.wrong(&plan, &b.root.join("home"), scripts);
+    assert!(wrong.is_empty(), "not as it should be: {wrong:#?}");
+}
+
+/// What a link of a name no run changes leads to, in the folder, in a writable
+/// path and from the home folder: read, and not written, moved or replaced,
+/// nor made where it isn't yet.
+#[test]
+#[ignore]
+fn test_what_links_lead_to_holds_in_the_real_sandbox() {
+    let b = Bench::new();
+    let real = RealSandbox::new(&b);
+    let (work, owner) = (b.work(), b.root.join("owner"));
+    std::fs::create_dir_all(&owner).unwrap();
+    std::fs::create_dir_all(b.root.join("out")).unwrap();
+    let setup = "set -e; for at in . ../out; do (cd $at; git init -q .; mkdir -p kept/claude; \
+                 mv .git/hooks kept/hooks; ln -s ../kept/hooks .git/hooks; \
+                 echo '{}' > kept/claude/s; ln -s kept/claude .claude; \
+                 ln -s kept/later .gemini); done; \
+                 mkdir dots; printf '[user]\\n  name = a\\n' > dots/gitconfig; \
+                 ln -s ../work/dots/gitconfig ../owner/.gitconfig";
+    let sh = std::process::Command::new("/bin/sh")
+        .args(["-c", setup])
+        .current_dir(&work)
+        .status()
+        .unwrap();
+    assert!(sh.success());
+    let env = Envelope {
+        write_paths: vec![b.root.join("out").display().to_string()],
+        ..Envelope::strictest()
+    };
+    let plan = b.plan_for(&owner, &env, &real.install, &real.temp).unwrap();
+    let mut scripts = vec![
+        (
+            "git config user.name && echo x > dots/other".to_string(),
+            true,
+        ),
+        ("echo x >> dots/gitconfig".to_string(), false),
+        ("git config --global a.b c".to_string(), false),
+        ("mv dots/gitconfig dots/g".to_string(), false),
+        (
+            "echo x > dots/new && mv dots/new dots/gitconfig".to_string(),
+            false,
+        ),
+    ];
+    for at in [".", "../out"] {
+        let here = |script: &str| format!("cd {at} && {script}");
+        for (script, works) in [
+            ("cat kept/claude/s && echo x > kept/other", true),
+            ("echo x > kept/claude/s", false),
+            ("echo x > kept/claude/new", false),
+            ("echo x > .claude/s", false),
+            ("echo x > kept/hooks/pre-commit", false),
+            ("echo x > .git/hooks/pre-commit", false),
+            ("rm -r kept/claude", false),
+            ("mv kept/claude kept/c", false),
+            ("mkdir -p q && mv q kept/later", false),
+            ("echo x > kept/later", false),
+            ("mkdir kept/later", false),
+            ("rm .claude", false),
+            // with the folder that holds it
+            ("mv kept old && echo x > old/claude/s", false),
+            ("mv kept old; echo x > old/hooks/pre-commit", false),
+        ] {
+            scripts.push((here(script), works));
+        }
+    }
+    let wrong = real.wrong(&plan, &owner, scripts);
     assert!(wrong.is_empty(), "not as it should be: {wrong:#?}");
 }
 

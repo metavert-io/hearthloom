@@ -346,7 +346,7 @@ pub fn grant(
 ) -> Result<Value> {
     if !super::has_envelope(agent) {
         bail!(
-            "only Claude Code and Codex agents use tool servers through Hearthloom (it can't see inside the others)"
+            "only Claude Code, Codex and Antigravity agents use tool servers through Hearthloom (it can't see inside the others)"
         );
     }
     let mut bridge = bridge_of(agent);
@@ -847,6 +847,13 @@ fn task_ended(task_id: &str) -> bool {
         .unwrap_or_else(|p| p.into_inner())
         .iter()
         .any(|t| t == task_id)
+}
+
+/// Whose tools a caller at the bridge asks for: its task's callback token
+/// (Claude Code, Codex), or a run's own key for the bridge and nothing else
+/// (run_keys.rs).
+pub fn task_of(token: &str) -> Option<String> {
+    super::task_for_token(token).or_else(|| super::run_keys::tools(token))
 }
 
 /// Does the permission prompt let this call through unasked? Only a call
