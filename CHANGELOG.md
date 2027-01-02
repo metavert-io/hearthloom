@@ -6,6 +6,45 @@ a coarse retrospective, not a release ledger — the design log
 (newest last) is the fine-grained history. Tenant/cloud deploys should
 pin release tags, never a branch.
 
+## Unreleased
+
+### Added
+- **A task is one short line, with a note behind it.** Click a task to open it
+  in place, read or write its note, and change its date or items. Adding a task
+  has a box for the note, and a long text is split: the first sentence is the
+  task, the rest its note. A long task from before shows its first sentence. The
+  same over MCP and in the shell (`task add --note`, `task edit`, `task show`).
+- **A task's note goes to the agent with it.** You see the note as you give the
+  task, can change it there, or leave it out (`task give --no-note`). A note in
+  your vault is never sent, and you are told when one wasn't and why. A note you
+  didn't write waits for your OK unless you read it first. An agent can now be
+  given up to 16,000 characters.
+- **Work suggested for an agent waits on your Desk, not in your list.** Each is
+  one line, who would do what, with Start, Change and Dismiss, and its full
+  instructions a click away. It no longer waits among Tend's proposed memories.
+- **An agent's tasks, readable.** The Results tab is now Tasks: a list by day,
+  with filters. Open a task for the whole request, its report, what it told you,
+  its checks, what it read and wrote, and what it cost. In the shell:
+  `hearthloom agents tasks`, `agents task`.
+- Web addresses in tasks, requests, messages and reports are links. One in an
+  action that waits for your OK is not: opening it would do part of that before
+  you answer.
+
+### Fixed
+- "Last report", "Whole report", a settled thread's summary and the memories an
+  answer cites open the thing itself. They led to an empty search.
+- A quote in a task no longer changes when the task is edited, and a goal shows
+  the note made for it.
+- A sync could put back the older words of a note, and notes from another of your
+  computers weren't found by search.
+- A closed side panel no longer casts a shadow on the page's edge.
+- A connected app's page no longer points to a Memory tab it doesn't have.
+
+### Security
+- With the vault locked, a task's card could show what a run said although its
+  report was in the vault, and a goal the title of its note.
+- Another app's key could swap the note on a task.
+
 ## 0.5.116 — 2027-01-01
 
 ### Added

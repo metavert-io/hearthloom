@@ -110,7 +110,12 @@ workspace with `npm i playwright`) — screenshot + pageerror check.
 ## Layout
 
 - `crates/hearthloom-core` — schema (migrations via `PRAGMA user_version`,
-  **currently v91**: v91 what the owner told an agent (`agent_guidance`, on
+  **currently v92**: v92 the note of a task an agent made (`agent_todos.note`)
+  and work suggested for one of the owner's agents (`agent_todos.suggests`: the
+  name as written, '' = none named, NULL = no such thing; the migration moves
+  there, once, what waited in quarantine, `take_in_assignments`, and gives goals
+  the notes made for them, `repair_goal_notes`) — see WORK SUGGESTED FOR AN
+  AGENT, v91 what the owner told an agent (`agent_guidance`, on
   the operational mirror; `agent_tasks.told`, JSON `{n, newest}`, how much of
   it a run had; `channel_asks.agent`, whose own place a question was asked in,
   and `channel_asks.told`, what it did to what that agent was told) — see WHAT
@@ -858,7 +863,7 @@ or overdue (`#today` assigns a date); undated tasks follow due work.
 Agents opens with decisions and one roster. `#/agents/decisions` pages through
 action approvals and held messages; the existing owner-only list APIs accept
 an offset. Approval privacy filtering precedes the page limit and count. Its `#/agents/<id>` routes have
-Work, Results, Messages, Memory, Access & rules and Setup; separate named routes hold schedules,
+Work, Tasks, Messages, Memory, Access & rules and Setup; separate named routes hold schedules,
 messages, runs, recipes/tools, connected apps, global rules and adding agents.
 `supervision.js` renders bounded summaries without deciding or marking them
 seen. `dialogs.js` contains dialog focus and returns it on close.
@@ -971,8 +976,10 @@ docs/agent-surface.md; keep all of them true when a mode changes.
 |---|---|---|---|
 | MCP `tasks` modes | list, get, add, done, give, take_back | list, get; with write add, done | list, get, add, start, done, not_done |
 | sees | everything | whether an agent has a to-do, never which | what the owner gave it, and tasks agents made that it made or was given |
-| CLI | `task add/list/show/give/take-back/dismiss/done/reopen`, each with `--json` | | |
-| HTTP | `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `POST /v1/tasks/{id}/give`, `/take-back`, `/dismiss`, `/complete`, `/uncomplete` (hand-over routes, and any on an `ao_` id: owner only) | `/v1/tasks` | |
+| CLI | `task add/edit/list/show/propose/give/take-back/dismiss/done/reopen`, each with `--json` | | |
+| HTTP | `GET /v1/tasks`, `GET /v1/tasks/handoffs`, `GET /v1/tasks/proposals`, `GET …/proposals/{id}`, `POST …/proposals/{id}/start`, `POST /v1/tasks/{id}/give`, `/take-back`, `/dismiss`, `/complete`, `/uncomplete` (hand-over and proposal routes, and any on an `ao_` id: owner only) | `/v1/tasks`, `POST /v1/tasks/proposals` | |
+
+Whoever may add a task may suggest one for an agent: `add` with `for_agent`.
 
 Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`, bar core
 `uncomplete_task`, which marks a reopened one let go of;
@@ -998,14 +1005,54 @@ Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`, bar core
   or a connected app, and doesn't change the dialog's default.
 - A CONNECTED APP can be given a to-do though Hearthloom never runs it: it
   waits until the app calls `tasks`. Never a private one, never a file check.
-- WORK A CONNECTION PROPOSES (`propose_memory`, kind `assignment`) ALWAYS
-  WAITS in quarantine, whatever the policy of the agent it names, and the
-  answer never says whether there is such an agent. A yes can't save it as a
-  memory: resolution `todo` (`Store::proposal_to_todo`, its hashtags set
-  nothing) makes it one of the owner's to-dos, and the Desk's dialog gives it
-  out (`openGive` with a `make()`: the to-do is made only when the owner
-  presses Give). Accepting a memory says "Saves a memory. Nothing will run.";
-  `reads_like_work` only decides whether its card offers the dialog too.
+- A LINE AND A NOTE (core `store/task_note.rs`, `split_task` THE one splitter).
+  Make a task with `add_task_text`, never `add_task`, unless its words must stay
+  as they came (a phone's reminders). A longer row from before is never
+  rewritten by reading it. Answer a task over HTTP or MCP through `TaskReach`
+  (daemon `task_words.rs`): a key that may not read notes is told of none. A
+  goal's note is stored by the goal's id, never its name. A page draws a task's
+  line with `taskLine`, the owner's note with `report(text, ownWords)`, anyone
+  else's with `report(text)`, and keeps what is typed in a variable, never only
+  in the page: on `hashchange` the old page may already be gone.
+- A TASK'S NOTE GOES WITH IT (core and daemon `given_note.rs`), to an agent that
+  may read nothing of the record too: the owner chose to send it. Its words go in
+  the brief and nowhere else, never in `request`, `tasks.handoff`, a label or a
+  log line. NEVER ONE IN THE VAULT, however open. Read by the owner (`Seen`, whose
+  version must match) or written by the owner: no taint; else tainted and held.
+  Its label, `given_note`, passes `flow_check` in `Channel::Brief` alone;
+  `labels_read_again` makes it private once the note is put away or gone, and
+  `brief_at_dispatch` then takes out the note and lets the task go. A host must
+  publish `roles.agent_given_note` to get one. A brief too long with its note is
+  refused, never cut (`TASK_BRIEF_CHARS`). Once its note is put away a card read
+  with the vault shut closes (`brief_closed`), and nobody says yes to it until the
+  vault is open. Ask's question never holds the note.
+- WORK SUGGESTED FOR AN AGENT (v92, `agents/suggested.rs`) waits under "Needs
+  your decision", on nobody's list and never in quarantine. Every door makes it
+  with `suggest`, a row of `agent_todos` under its maker's caps:
+  `propose_memory` and `/v1/propose` (kind `assignment`), `for_agent`, the
+  route, `task propose`.
+  THE ANSWER NEVER TELLS whether there is such an agent or what it may do: the
+  name is kept as written and looked up only for the owner. NOTHING STARTS BY
+  ITSELF, whatever the agent's rules. THE OWNER'S WORDS ARE THE ONES THE OWNER
+  SAW: a card shows the line, so a line alone starts at once; for more, `start`
+  wants the digest of what was shown (`seen`) or the owner's own words in its
+  place. A REFUSAL CHANGES NOTHING: what could refuse is asked first
+  (`handoff::check`), then its end and the owner's task are one transaction,
+  then `handoff::give`. One that came of the vault shows, counts and is answered
+  only with it open, and its bell says nothing. Who suggests is the server's to
+  say; only the owner's own sign-in gives a name, and without one it is "a
+  program", never the owner.
+  ON THE PAGE (`jobCard`, `drawJobs`) it shows as it was written (`linked`),
+  never through `report()`, which leaves out what it has no place for. A
+  proposer's words stand in quotes or under "What X wrote", never beside ours.
+  After an answer the focus goes to the next card, never to its Start.
+  Approvals come first, since a run waits on each; the Desk keeps one of its
+  rows for suggested work.
+- A proposed MEMORY may read like work too: saving it says "Saves a memory.
+  Nothing will run.", and `reads_like_work` only decides whether its card also
+  offers the dialog (`openGive` with a `make()`, resolution `todo`,
+  `Store::proposal_to_todo`): the to-do is made when the owner presses Give, and
+  its hashtags set nothing.
 
 TASKS AGENTS MAKE (v86; `agents/own_tasks.rs` is the only writer; core
 `store/own_tasks.rs` the table `agent_todos` and the caps). MCP `tasks`
@@ -1015,7 +1062,8 @@ mode `add` with an agent's key; ids start `ao_`:
   Never put an agent's row in `tasks`; only `owner_takes` does, on the
   owner's click.
 - They show in Agents' own alone and raise no badge, notification or
-  question of their own (an approval still waits in "Needs your decision").
+  question of their own (an approval still waits in "Needs your decision", and
+  so does work suggested for an agent, above).
   What agents finished is ONE LINE PER AGENT in "Since you last looked"
   (`own_finished`); their runs are never in the digest (`RUNS_FINISHED`).
 - FOR ITSELF: a note; it never starts a run. FOR `owner`: a proposal, theirs
@@ -1131,6 +1179,28 @@ did with a line is joined in as it is shown (`channels::deliveries`).
   when it happened. Changing it needs the owner with the vault open.
 - Kept `LOG_KEEP_DAYS`, by every node alike; an older line is refused from a
   peer, so there are no tombstones.
+
+AN AGENT'S TASKS (core `store/agent_work.rs`, daemon `agents/work.rs`,
+`assets/agent-tasks.js`):
+- `run_end` is THE reading of how a run ended; list, counts and card go by it.
+- WITH THE VAULT SHUT a task born of it, one whose to-do is there now and one
+  whose request a rule matches are neither shown nor counted (`Hidden`, before
+  the limit), and its own route refuses.
+- WHAT A RUN SAID goes through `work::closed`, for the list and the card alike,
+  which asks `agent_log_standing` about the run's whole text; never add a check
+  beside it. A closed card leaves out all that could repeat it too: its brief,
+  what it read and wrote, its decided approvals.
+- A cost nobody recorded is unknown, never $0 (`budget::run_cost`, priced as the
+  agent's budget is). `says` is a sentence for a person (`Job::sentence`); the
+  runner's own notes never go on a page as they are.
+- THE PAGE: rows, never a table. Going between the list and a task draws nothing
+  again: app.js asks agents.js `stays()` first. A link to a run is
+  `#/agents/<id>/tasks/<at_…>`, or `#/agents/runs/<at_…>` where the agent isn't
+  known; never a search for an id. `tests/desk-agents/views.mjs` fails on a dead
+  link, an id or a Markdown mark in sight.
+- WHAT OTHERS WROTE GOES THROUGH `words.js`. An address in what was ASKED is a
+  link (`linked`); one in what an agent WANTS TO DO never is (`marked`): pressing
+  it would do part of the action before the answer.
 
 MESSAGING CHANNELS (v89; core `store/channels.rs`, daemon `channels/`,
 `assets/channels.js`, cli `channels.rs`; the owner's guide is

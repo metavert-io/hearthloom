@@ -298,7 +298,9 @@ and at which model tier.
 Tasks, notes, goals and the self-model are the user's present tense.
 They are edited in place and cannot be rebuilt from episodes.
 
-- `tasks`, `task_templates`, `task_mentions`
+- `tasks`, `task_templates`, `task_mentions`; `agent_todos` (v86), the
+  tasks agents make and the work suggested for one (see "Agents: the to-do
+  list")
 - `notes_index` with the bodies as markdown files under `notes/`
 - `intents`, `standing_queries`, `intent_matches` (goals and what they
   have caught)
@@ -1578,6 +1580,52 @@ owner's message ─▶ taken once ─▶ only owner + bot there? ─▶ whose pl
   `propose_post` is a marked entry the owner acts on; Hearthloom posts
   nothing.
 
+### Agents: the to-do list, a task's note and suggested work
+
+The Desk's list, `hearthloom task` and the MCP tool `tasks` are one list, and
+the place where agents are asked for work (daemon `agents/handoff.rs`).
+
+- **A line and a note** (core `store/task_note.rs`). A task's line is its
+  description, at most 120 characters. Anything longer is an ordinary note that
+  `tasks.linked_note` names. One splitter turns words into the two, for every
+  door a task comes through: the routes, MCP, the shell, capture, suggestions, a
+  friend's task. A longer row from before is not rewritten: its first sentence
+  is shown as its line and the rest as its note, until the first change. What a
+  caller may see and change of either is `task_words.rs`'s to say: a key that may
+  not read notes is told of none.
+- **The note goes along** (core and daemon `given_note.rs`). Given to an agent,
+  a task takes its note with it, even to one that may read nothing of the record:
+  the owner chose to send it. It gives that agent no other read of the note.
+
+```
+the owner gives it ─▶ the note read once ─▶ the job's brief: <the_task_note>
+(saw it, or wrote it:     not in the vault      + a label, given_note, by its id
+ no taint; else tainted                                     │ right before the run
+ and held)                                                  ▼
+                                  put away or deleted since? the note is taken out,
+                                  the task still goes
+```
+
+  Nothing else keeps a copy of its words. A connected app has no brief: its row
+  names the note, and the text is read from the record when the app asks.
+- **Suggested work** (v92; daemon `agents/suggested.rs`). An agent, an app or a
+  program can write down work one of the owner's agents could do. It is kept with
+  the tasks agents make (`agent_todos`, the agent's name in `suggests`), is on
+  nobody's list, and waits under "Needs your decision" as one line: who would do
+  what.
+
+```
+propose_memory (assignment) ─┐             ┌─ Start ───▶ the owner's task, given as any other
+tasks add, for_agent ────────┤             ├─ Change ──▶ the same, in the owner's words or to
+POST /v1/tasks/proposals ────┼─▶ it waits ─┤             another agent; or theirs to do
+task propose ────────────────┘             └─ Dismiss ─▶ nothing
+```
+
+  Whoever suggests it is never told whether there is such an agent. What the card
+  doesn't show has to be opened before it can start: the page sends back the
+  digest of what it showed. The agent's own rules then apply as to any task. What
+  waited among the proposed memories before v92 was moved here.
+
 ### Agents: supervision — the roster, the digest and the stop switch
 
 The owner's view over every agent, and the brake (v80; core
@@ -1636,6 +1684,15 @@ a move ─▶ the bundle carries the stop with its stamp ─▶ installed stoppe
   that host last said (and the node list itself, `GET /v1/nodes`, only
   with the viewer's vault open). A few reads serve every agent; per agent
   only index searches.
+- **An agent's tasks** (`GET /v1/agents/tasks`, its page's Tasks; core
+  `store/agent_work.rs`, daemon `agents/work.rs`): what it has now, then what it
+  did, newest first, a page at a time by the index of when runs ended. How a run
+  ended is read in one place (`run_end`: its status, what it said, its checks),
+  for the rows, the counts and the card. With the vault shut, a task of the
+  vault's is neither listed nor counted, and what a run said shows only where its
+  report may be read. `GET /v1/agents/tasks/{id}` is one task whole: its
+  sentence, times, to-do, report, and with the vault open its cost, which is
+  "not known" when nobody recorded it.
 - **The digest** (`GET /v1/agents/digest`, the Desk's "All updates"):
   counts of every item, then items — what moved since the viewer last
   looked (finished runs with their reports, settled threads — a thread
@@ -1803,9 +1860,15 @@ and `/brain`, with the `friend` scope.
   view pages action approvals and held messages through the existing owner-only
   list APIs (`offset`), links every waiting board, and includes every pending
   owner check. Approval privacy filtering precedes pagination and counting. Agent routes have
-  Work, Results, Messages, Memory, Access & rules and Setup, with separate routes for schedules,
+  Work, Tasks, Messages, Memory, Access & rules and Setup, with separate routes for schedules,
   messages, runs, recipes/tools, global rules and adding an
-  agent. Connected apps now live at `#/integrations/apps` (the Agents link
+  agent. `agent-tasks.js` draws an agent's tasks (every agent's in History) and
+  one task whole; it fetches for itself and keeps the list in place while a task
+  is open. The Desk's lists show a task's line and a mark when it has a note.
+  Opening one reads `GET /v1/tasks/{id}`; its note is saved with the version that
+  was read, and a 409 shows both texts. Words not saved yet live in `notes.js` by
+  task, not in the page, so a redraw, another page, a failed save or a locked vault
+  doesn't take them. Connected apps now live at `#/integrations/apps` (the Agents link
   and former route still lead there). Access & rules uses five closed
   subject groups with saved effective values and draft indicators.
   Settings is a searchable directory leading to focused subject routes;
