@@ -549,7 +549,7 @@ export async function openGive(task, { api, apiPost, to = "" }) {
           if (job || !made?.note_left) { close(end); return; }
           // it went, but not with all that was ticked
           given = end;
-          note.close();
+          note?.close(); // a proposal's has none of its own to close
           note = null;
           overlay.innerHTML = `<div class="confirm-card give-card"><h3>Handed over</h3><p>${esc(made.note_left)}</p>
             <div class="confirm-actions"><button type="button" class="btn">Close</button></div></div>`;
