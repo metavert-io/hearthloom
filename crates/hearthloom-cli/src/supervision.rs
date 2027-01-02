@@ -207,10 +207,10 @@ fn card(a: &Value) -> Vec<String> {
     }
     if let Some(r) = a.get("last_report").filter(|r| r.is_object()) {
         out.push(format!(
-            "  last report: {} ({}, {})",
-            s(r, "title"),
+            "  last report: {} ({}; hearthloom agents task {})",
+            s(r, "line"),
             when(s(r, "at")),
-            s(r, "episode_id")
+            s(r, "task")
         ));
     }
     for (label, key) in [("running", "running"), ("waiting", "queued")] {

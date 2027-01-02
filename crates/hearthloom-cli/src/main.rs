@@ -4,6 +4,7 @@
 
 mod accounts;
 mod agent_memory;
+mod agent_work;
 mod bench;
 mod calendar;
 mod channels;
@@ -1042,6 +1043,16 @@ enum AgentsCmd {
     /// With the vault unlocked, also its charter and spend, clearance,
     /// boards and envelope.
     Roster,
+    /// What an agent is doing now and what it did, newest first: each task in
+    /// a line, how it ended, how long it took and how its report begins.
+    /// Works without the vault, leaving out what is in it.
+    Tasks(agent_work::Which),
+    /// One of an agent's tasks, whole: what was asked and by whom, its
+    /// report, its times and its cost (with the vault unlocked).
+    Task {
+        /// The task's id (at_…), as `agents tasks` lists it.
+        id: String,
+    },
     /// Stop an agent: every task of it that hasn't ended ends (a running
     /// one's process is stopped), its standing orders pause, and nothing of
     /// it runs — Ask can't hand it work, its key reads nothing, messages
@@ -2979,6 +2990,18 @@ async fn main() -> Result<()> {
         } => {
             let client = Client::with_url(home, url.clone())?;
             supervision::roster(&client, as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Tasks(which),
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            agent_work::list(&client, &which, as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Task { id },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            agent_work::show(&client, &id, as_json).await?;
         }
         Cmd::Agents {
             command: AgentsCmd::Stop { agent, why },
