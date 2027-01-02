@@ -36,6 +36,10 @@ use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// The longest a filled-in objective is: what a standing order keeps of one
+/// too.
+const OBJECTIVE_CHARS: usize = 8000;
+
 /// The most a filled-in value may hold.
 pub const FIELD_VALUE_CHARS: usize = 2000;
 /// Fields, checks and lists a recipe may name.
@@ -363,10 +367,10 @@ impl Recipe {
             rest = &after[end + 2..];
         }
         text.push_str(rest);
-        if text.chars().count() > crate::store::TASK_BRIEF_CHARS {
+        if text.chars().count() > OBJECTIVE_CHARS {
             bail!(
                 "filled in, the objective is longer than a task's {} characters",
-                crate::store::TASK_BRIEF_CHARS
+                OBJECTIVE_CHARS
             );
         }
         Ok(text)
