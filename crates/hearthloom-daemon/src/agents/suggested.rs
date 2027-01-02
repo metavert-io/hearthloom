@@ -385,9 +385,25 @@ pub fn start(state: &AppState, id: &str, how: &Start) -> std::result::Result<Sta
         )?
         .ok_or(Refused::Answered)?;
     crate::bus::touch(state, "operational.changed");
-    let given = hand_over(state, &task, give, rest.as_deref())
-        .map_err(|why| Refused::Cannot(format!("{why:#} It is a task on your list now.")))?;
-    Ok(given)
+    let when = give.when;
+    hand_over(state, &task, give, rest.as_deref())
+        .map_err(|why| Refused::Cannot(yours_now(&format!("{why:#}"), when)))
+}
+
+/// Why nobody has the task just made. What "done" means goes with the
+/// hand-over, never into the task, so one that failed says it here.
+pub(super) fn yours_now(why: &str, when: &str) -> String {
+    let why = why.trim_end();
+    let stop = if why.ends_with(['.', '!', '?']) {
+        ""
+    } else {
+        "."
+    };
+    let when = match when.trim() {
+        "" => String::new(),
+        when => format!(" What was to count as done isn't in it: “{when}”"),
+    };
+    format!("{why}{stop} It is a task on your list now.{when}")
 }
 
 /// Give the task just made, its note as the owner read it. One that isn't what

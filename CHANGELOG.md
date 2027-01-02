@@ -36,6 +36,7 @@ pin release tags, never a branch.
   answer cites open the thing itself. They led to an empty search.
 - A quote in a task no longer changes when the task is edited, and a goal shows
   the note made for it.
+- Giving one of Tend's proposals to an agent no longer leaves out its note.
 - A sync could put back the older words of a note, and notes from another of your
   computers weren't found by search.
 - A closed side panel no longer casts a shadow on the page's edge.

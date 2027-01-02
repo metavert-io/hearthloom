@@ -187,7 +187,9 @@ pub use photo::{
 pub use plugins::{Contribution, ContributionIn, PluginRow};
 pub use privacy::{rules_match_text, PrivacyRule, PrivateMemory};
 pub use provenance::{others_words, trust_for, Hop, Origin, OTHERS_WORDS_SOURCES};
-pub use quarantine::{outside_proposal, reads_like_work, QuarantineEntry, PROPOSAL_KINDS};
+pub use quarantine::{
+    outside_proposal, proposed_work, reads_like_work, ProposedWork, QuarantineEntry, PROPOSAL_KINDS,
+};
 pub use raw_sql::{RawSqlClass, RAW_SQL_CLASSES, SQLITE_TABLES};
 pub use recall::DayView;
 pub use relationships::{DirectoryRow, RelationshipRow, RELATIONSHIP_KINDS};

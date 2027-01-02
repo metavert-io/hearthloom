@@ -763,6 +763,52 @@ async fn test_saving_a_proposed_memory_starts_nothing() {
     assert_eq!(counts(), before);
 }
 
+/// WHAT A PROPOSAL'S CARD GIVES AN AGENT IS WHAT IT SHOWED, its note apart from
+/// its words: sent as the one that was read, and kept nowhere but in the brief.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_proposal_is_given_on_as_it_was_shown() {
+    let w = world();
+    let (_, key) = w.connect("planner", "all", json!({})).await;
+    let entry = json!({"kind": "task", "text": "Mulch the fern beds",
+                       "note": "The compost is behind the periwinkle shed.",
+                       "done_when": "the beds are dark"});
+    w.tool(&key, "propose_memory", json!({"entries": [entry]}))
+        .await;
+    let (_, waiting) = w.owner("GET", "/v1/quarantine", json!({})).await;
+    let pending = &waiting["pending"][0];
+    let whole = "The compost is behind the periwinkle shed.\n\nDone when: the beds are dark";
+    let shown = json!({"line": "Mulch the fern beds", "done_when": "the beds are dark",
+                       "note": whole});
+    assert_eq!(pending["work"], shown);
+    let uri = format!("/v1/quarantine/{}", pending["id"].as_str().unwrap());
+    let todo = json!({"actor": "human:dashboard", "resolution": "todo"});
+    let (status, made) = w.owner("POST", &uri, todo).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let note = &made["note"];
+    assert_eq!(
+        (&note["state"], &note["text"]),
+        (&json!("here"), &json!(whole))
+    );
+
+    let agents = w.state.store.agents().unwrap();
+    let hand = &agents.iter().find(|a| a.name == "Gardener").unwrap().id;
+    let give = format!("/v1/tasks/{}/give", made["task_id"].as_str().unwrap());
+    let body = |text: &str| {
+        json!({"to": hand, "request": "Mulch the fern beds", "done_when": "the beds are dark",
+               "note": {"id": note["id"], "version": note["version"], "text": text}})
+    };
+    let (status, out) = w.owner("POST", &give, body("something else")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "not what was shown: {out}");
+    let (status, out) = w.owner("POST", &give, body(whole)).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["note_sent"], true);
+    let job = out["task"]["id"].as_str().unwrap();
+    let job = w.state.store.agent_task(job).unwrap().unwrap();
+    assert!(job.brief.contains("periwinkle"), "{}", job.brief);
+    assert!(!job.request.contains("periwinkle"), "{}", job.request);
+    assert_eq!(job.tainted, None, "the owner read it");
+}
+
 /// A TURN THAT LOOKED AT A KIND SINCE SWITCHED OFF is withheld from the
 /// conversation, as one that read a memory since taken away.
 #[tokio::test(flavor = "multi_thread")]

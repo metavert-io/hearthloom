@@ -10,7 +10,7 @@ use serde_json::{json, Value as JsonValue};
 
 use super::notes::AGENT_ORIGIN;
 use super::own_tasks::TODO_NOTE_CHARS;
-use super::task_note::{split_work, Split};
+use super::task_note::{split_task, split_work, Split};
 use super::{record_mutation, Actor, Store};
 use crate::ids;
 use crate::paths::Home;
@@ -137,6 +137,42 @@ pub fn reads_like_work(kind: &str, content: &JsonValue) -> bool {
             .any(|w| low.contains(w)))
 }
 
+/// WHAT A PROPOSAL ASKS FOR, as the to-do made of it holds it
+/// (`Store::proposal_to_todo`), so that what is shown before is what there is
+/// after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProposedWork {
+    /// What to do, in a line.
+    pub line: String,
+    /// What "done" means; empty when nobody said.
+    pub done_when: String,
+    /// The to-do's note, word for word. It ends with what "done" means, but
+    /// where the to-do's own line has room for that.
+    pub note: Option<String>,
+    /// The to-do's line: `line`, with what "done" means where it fits.
+    #[serde(skip)]
+    todo: String,
+}
+
+/// A proposal as work; None when it says nothing to do.
+pub fn proposed_work(content: &JsonValue) -> Option<ProposedWork> {
+    let clipped =
+        |text: &str, most: usize| -> String { text.trim().chars().take(most).collect::<String>() };
+    let field = |key: &str, most| clipped(content[key].as_str().unwrap_or(""), most);
+    let words = clipped(&words_of(content), 4000);
+    if words.is_empty() {
+        return None;
+    }
+    let (note, done_when) = (field("note", TODO_NOTE_CHARS), field("done_when", 300));
+    let Split { line: todo, rest } = split_work(&words, Some(&note), &done_when);
+    Some(ProposedWork {
+        line: split_task(&words).line,
+        done_when,
+        note: rest,
+        todo,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineEntry {
     pub id: String,
@@ -251,28 +287,20 @@ impl Store {
             .quarantine_entry(id)?
             .filter(|e| e.status == "pending")
             .ok_or_else(|| anyhow!("no pending quarantine entry {id}"))?;
-        let clipped = |text: &str, most: usize| -> String {
-            text.trim().chars().take(most).collect::<String>()
-        };
-        let words = clipped(&words_of(&entry.content), 4000);
-        if words.is_empty() {
-            return Err(anyhow!("this proposal says nothing to do"));
-        }
-        let field = |key: &str, most| clipped(entry.content[key].as_str().unwrap_or(""), most);
-        let note = field("note", TODO_NOTE_CHARS);
-        let Split { line, rest } = split_work(&words, Some(&note), &field("done_when", 300));
+        let ProposedWork { todo, note, .. } = proposed_work(&entry.content)
+            .ok_or_else(|| anyhow!("this proposal says nothing to do"))?;
         let made = self.note_then_task(
             actor,
             home,
-            &line,
-            rest.as_deref(),
+            &todo,
+            note.as_deref(),
             "personal",
             AGENT_ORIGIN,
             |task, note| {
                 let mut conn = self.lock();
                 let conn = conn.transaction()?;
                 decide_in(&conn, actor, id, "todo")?;
-                super::tasks::insert_plain_task(&conn, actor, task, &line, "personal", note)?;
+                super::tasks::insert_plain_task(&conn, actor, task, &todo, "personal", note)?;
                 conn.commit()?;
                 Ok(true)
             },
@@ -496,6 +524,8 @@ mod tests {
                 ],
             )
             .unwrap();
+        let said = proposed_work(&store.quarantine_entry(&ids[0]).unwrap().unwrap().content);
+        let said = said.unwrap();
         let task = store
             .proposal_to_todo(&Actor::new("human:dashboard"), &home, &ids[0])
             .unwrap();
@@ -510,9 +540,24 @@ mod tests {
             text,
             "#weekly #x tidy\n\nStart with the parser.\n\nDone when: the C# port builds #daily"
         );
+        assert_eq!(said.note.as_deref(), Some(text.as_str()), "as it was said");
+        assert_eq!(said.line, task.description);
+        assert_eq!(said.done_when, "the C# port builds #daily");
         assert_eq!(note.origin, AGENT_ORIGIN, "its words are an agent's");
         assert!(task.tags.is_empty(), "{:?}", task.tags);
         assert_eq!(task.frequency, "one-time");
+    }
+
+    /// A short one is a line and no note, with what "done" means said apart.
+    #[test]
+    fn test_a_short_proposal_is_said_without_what_done_means() {
+        let short =
+            json!({"kind": "task", "text": "Count the kits", "done_when": "a list is here"});
+        let work = proposed_work(&short).unwrap();
+        assert_eq!((work.line.as_str(), work.note), ("Count the kits", None));
+        assert_eq!(work.done_when, "a list is here");
+        assert_eq!(work.todo, "Count the kits (done when: a list is here)");
+        assert_eq!(proposed_work(&json!({"note": "only a note"})), None);
     }
 
     /// An `assignment` doesn't wait here any more, and one that does (a file an

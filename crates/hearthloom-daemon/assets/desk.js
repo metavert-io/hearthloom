@@ -202,28 +202,65 @@ function holdOpen(host) {
 }
 
 /* — adding one: the line, and the note behind it. What is typed here is kept until it is added, whatever
-   page is looked at meanwhile; while the vault is locked it isn't shown. — */
-let adding = { line: "", note: "" }, held = null;
+   page is looked at meanwhile: the last of these drafts is in the form. One before it waits while a
+   suggestion of Ask's has the form; while the vault is locked they all are away. — */
+let drafts = [], away = [], form = null;
 const TASK_LINE_CHARS = 120; // core task_note.rs
 const tooLong = (text) => [...text.trim().replace(/(?:\s+#[\w-]+)+$/, "")].length > TASK_LINE_CHARS;
 const ITEM = /^\s*(?:[-*+•]|\d{1,3}[.)])\s+/;
-function wireAdding(line, note, hint, showNote) {
-  watchVault(globalThis.document?.body, ({ locked }) => {
-    if (locked) { held = adding; adding = { line: "", note: "" }; }
-    else if (held) { if (!adding.line && !adding.note) adding = held; held = null; }
-  });
-  const keep = () => {
-    adding = { line: line.value, note: note.value };
-    hint.textContent = tooLong(line.value) ? "The first sentence becomes the task. The rest goes in its note." : "";
-  };
-  if (adding.line || adding.note) {
-    line.value = adding.line;
-    note.value = adding.note;
-    if (adding.note) showNote(false);
-    keep();
+const holds = (d) => !!(d?.line.trim() || d?.note.trim());
+const sayDraft = () => {
+  form.hint.textContent = [tooLong(form.line.value) && "The first sentence becomes the task. The rest goes in its note.",
+    drafts.slice(0, -1).some(holds) && "What you were writing comes back once this is added."].filter(Boolean).join(" ");
+};
+/// The form with the last draft that holds anything. `plain`: in the place of another, whose kind and date go.
+function drawDraft(plain = false) {
+  drafts = drafts.filter(holds);
+  const d = drafts.at(-1) ?? { line: "", note: "" };
+  form.line.value = d.line;
+  form.note.value = d.note;
+  if (d.note) form.showNote(false);
+  if (plain) form.plain();
+  sayDraft();
+}
+/// What is in the form is the last draft. Returns it.
+function keepDraft() {
+  const d = { line: form.line.value, note: form.note.value };
+  drafts.splice(Math.max(0, drafts.length - 1), 1, d);
+  sayDraft();
+  return d;
+}
+/// A suggestion of Ask's takes the form whole, its line and its note. An earlier one nobody changed goes.
+function suggestDraft(line, note) {
+  drafts = drafts.filter((d) => !d.suggested);
+  drafts.push({ line: String(line ?? ""), note: String(note ?? ""), suggested: true });
+  drawDraft();
+}
+/// It was added as it was `sent`. Its draft goes, on whatever page that is by now, unless more was typed in it.
+function draftAdded(sent) {
+  for (const list of [drafts, away]) {
+    const at = list.findIndex((d) => d.line === sent.line && d.note === sent.note);
+    if (at < 0) continue;
+    const last = at === list.length - 1;
+    list.splice(at, 1);
+    if (list === drafts && last) drawDraft(drafts.some(holds)); else sayDraft();
+    return;
   }
-  line.addEventListener("input", keep);
-  note.addEventListener("input", keep);
+}
+/// `at`: the form of the page being opened, {line, note, hint, showNote(focus), plain()}.
+function wireAdding(at) {
+  const { line, note, showNote } = form = at;
+  watchVault(globalThis.document?.body, ({ locked }) => {
+    if (locked) { away.push(...drafts); drafts = []; }
+    else { drafts = [...away, ...drafts]; away = []; }
+    drawDraft();
+  });
+  drawDraft();
+  for (const field of [line, note]) {
+    field.addEventListener("input", keepDraft);
+    // a suggestion that was cleared away gives the form back
+    field.addEventListener("change", () => { if (drafts.length > 1 && !holds(drafts.at(-1))) drawDraft(true); });
+  }
   line.addEventListener("keydown", (e) => {
     if (e.key !== "Enter" || !e.shiftKey) return;
     e.preventDefault();
@@ -240,9 +277,8 @@ function wireAdding(line, note, hint, showNote) {
     line.setRangeText(first.replace(ITEM, "").trim(), line.selectionStart, line.selectionEnd, "end");
     note.value = [note.value.trimEnd(), list ? text : more.join("\n").replace(/^\s*\n/, "")].filter((t) => t.trim()).join("\n\n");
     showNote(false);
-    keep();
+    keepDraft();
   });
-  return keep;
 }
 const addedSays = (made) => `Task added.${made.split ? " The rest is in its note." : ""}
   <a href="#/desk/tasks/${encodeURIComponent(made.id)}">Open task</a>`;
@@ -1265,12 +1301,14 @@ async function paintGoals(host) {
   host.querySelectorAll(".goal-note-new").forEach((btn) => {
     btn.onclick = async () => {
       const { goal, goalId } = btn.closest(".goal-card").dataset;
-      const r = await apiPost("/v1/notes", {
-        actor: ACTOR, title: `${goal} — goal notes`,
-        body: `# ${goal}\n\n`, scope: "work", primary_for: goalId,
-      });
-      window.__openNoteById?.(r.id);
-      setTimeout(() => paintGoals(host), 400);
+      try {
+        const r = await apiPost("/v1/notes", {
+          actor: ACTOR, title: `${goal} — goal notes`,
+          body: `# ${goal}\n\n`, scope: "work", primary_for: goalId,
+        });
+        window.__openNoteById?.(r.id);
+        setTimeout(() => paintGoals(host), 400);
+      } catch (err) { toast(`Couldn't make its note: ${err.message}`); } // it may have one in the vault
     };
   });
   host.querySelectorAll(".goal-link-project").forEach((btn) => {
@@ -1805,14 +1843,13 @@ async function mountTasks(container, helpers) {
     if (noteEl.value.trim()) body.note = noteEl.value;
     const button = container.querySelector("#task-new-add");
     button.disabled = true;
+    const sent = keepDraft();
     try {
       const created = await apiPost("/v1/tasks", body);
+      draftAdded(sent);
       if (!tasksHost.isConnected) return;
-      container.querySelector("#task-new-desc").value = "";
       container.querySelector("#task-new-due").value = "";
-      noteEl.value = "";
-      keep();
-      showNote(false, false);
+      showNote(false, !!noteEl.value);
       container.querySelector("#task-new-said").innerHTML = addedSays(created);
       paintTasks(tasksHost, templates, goals, openNoteEditor, { flashId: created?.id });
     } catch (err) { toast(`Couldn't add task: ${err.message}`); }
@@ -1823,7 +1860,8 @@ async function mountTasks(container, helpers) {
   // person ("Send report to @[Sam]") — they'll see it on their dossier.
   attachMentionTypeahead(container.querySelector("#task-new-desc"));
   attachMentionTypeahead(noteEl);
-  const keep = wireAdding(container.querySelector("#task-new-desc"), noteEl, container.querySelector("#task-new-hint"), showNote);
+  wireAdding({ line: container.querySelector("#task-new-desc"), note: noteEl, hint: container.querySelector("#task-new-hint"), showNote,
+    plain() { kindSel.value = "plain"; kindSel.onchange(); container.querySelector("#task-new-due").value = ""; } });
   container.querySelector("#task-new-desc").addEventListener("keydown", (e) => {
     if (e.key === "Enter") add();
   });
@@ -1838,13 +1876,11 @@ async function mountTasks(container, helpers) {
         sessionStorage.setItem("hl-desk-prefill", prefillRaw);
         location.hash = "#/desk/goals";
       } else {
-        const descEl = container.querySelector("#task-new-desc");
-        descEl.value = prefill.description || "";
+        suggestDraft(prefill.description, prefill.note);
+        showNote(false, !!noteEl.value);
         if (prefill.kind) kindSel.value = prefill.kind;
         if (prefill.due) container.querySelector("#task-new-due").value = prefill.due.slice(0, 10);
-        if (prefill.note) { noteEl.value = prefill.note; showNote(false); }
-        keep();
-        descEl.focus();
+        container.querySelector("#task-new-desc").focus();
         toast("review the task, then press add — nothing saved yet");
       }
     } catch { /* stale prefill */ }
@@ -2052,8 +2088,9 @@ async function mountHome(container) {
     if (show && !optionsLoaded) options();
   };
   get("capture-options").onclick = () => showOptions(get("capture-fields").hidden);
-  const keep = wireAdding(desc, note, get("capture-hint"), (focus) => { showOptions(true); if (focus) note.focus(); });
   kind.onchange = () => { get("capture-template-label").hidden = kind.value !== "form"; };
+  wireAdding({ line: desc, note, hint: get("capture-hint"), showNote(focus) { showOptions(true); if (focus) note.focus(); },
+    plain() { kind.value = "plain"; kind.onchange(); get("capture-date").value = ""; } });
   capture.onsubmit = async (e) => {
     e.preventDefault();
     if (!desc.value.trim()) return;
@@ -2066,17 +2103,16 @@ async function mountHome(container) {
     if (kind.value === "checklist") body.payload = { items: [] };
     if (kind.value === "workout") body.payload = { exercises: [] };
     if (note.value.trim()) body.note = note.value;
+    const sent = keepDraft();
     try {
       const made = await apiPost("/v1/tasks", body);
+      draftAdded(sent);
       if (!capture.isConnected) return;
-      desc.value = "";
-      note.value = "";
-      keep();
       get("capture-status").innerHTML = addedSays(made);
       get("capture-date").value = "";
       const to = get("capture-for").value;
       get("capture-for").value = "";
-      const gave = to && kind.value !== "workout" && await openGive({ ...body, ...made }, { api, apiPost, to });
+      const gave = to && body.kind !== "workout" && await openGive({ ...body, ...made }, { api, apiPost, to });
       workTab = gave ? "agents" : "mine";
       tasks();
     } catch (err) { if (capture.isConnected) get("capture-status").textContent = `Couldn't add task: ${err.message}`; }
@@ -2096,11 +2132,9 @@ async function mountHome(container) {
       const p = JSON.parse(prefillRaw);
       if (p.type === "goal") { location.hash = "#/desk/goals"; return; }
       sessionStorage.removeItem("hl-desk-prefill");
-      desc.value = p.description || "";
+      suggestDraft(p.description, p.note);
       if (p.kind) kind.value = p.kind;
       if (p.due) get("capture-date").value = p.due.slice(0, 10);
-      if (p.note) note.value = p.note;
-      keep();
       kind.onchange();
       showOptions(true);
       desc.focus();

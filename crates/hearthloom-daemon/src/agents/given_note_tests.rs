@@ -3,6 +3,7 @@
 
 use std::io::Write;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use hearthloom_core::store::{
     AgentIn, Clearance, ContentLabel, MemoryLevel, NewTask, NoteWriter, TaskNote, GIVEN_NOTE,
@@ -11,8 +12,9 @@ use hearthloom_core::store::{
 use serde_json::{json, Value};
 
 use super::clearance::brief_at_dispatch;
-use super::given_note::GiveNote;
+use super::given_note::{still_coming, GiveNote};
 use super::handoff::{choosing, give, given_to, view, Give, FINISH};
+use super::memory_tests::a_hand;
 use super::order_tests::{new_agent, owner, state, state_at, sync};
 use super::*;
 
@@ -579,6 +581,52 @@ async fn test_an_older_computer_gets_the_task_without_its_note() {
     let nodes = here.store.nodes().unwrap();
     let me = nodes.iter().find(|n| n["node_id"] == json!(node_id(&here)));
     assert_eq!(me.unwrap()["roles"][super::given_note::ROLE], true);
+}
+
+/// A JOB CAN BE HERE BEFORE ITS NOTE: it stays in the queue, says why and
+/// rings nobody, and goes with the note once that has come. One that never
+/// comes isn't waited for long.
+#[tokio::test]
+async fn test_a_job_waits_for_a_note_still_on_its_way() {
+    let (here, tmp) = state();
+    let there = state_at(&tmp.path().join("there"));
+    let (far, seen) = a_hand(&there, tmp.path());
+    publish_self(&here);
+    publish_self(&there);
+    sync(&there, &here);
+    let (id, _) = task(&here, NOTE);
+    let card = give(&here, &id, &to("Hand", GiveNote::Unseen)).unwrap();
+    assert_eq!(card["note_sent"], true, "{card}");
+    let given = job(&here, &card).id;
+    // the owner's OK, and the jobs come before the notes
+    here.store
+        .set_agent_task_status(&owner(), &given, "queued", None, None, None)
+        .unwrap();
+    there
+        .store
+        .agents_sync_apply(&here.store.agents_sync_export("").unwrap())
+        .unwrap();
+    let held = || there.store.agent_task(&given).unwrap().unwrap();
+    for _ in 0..2 {
+        run_one_for_test(there.clone(), far.clone(), held()).await;
+        assert_eq!(held().status, "queued");
+        let why = held().error.unwrap();
+        assert!(why.starts_with("waiting: for its note"), "{why}");
+        assert!(held().brief.contains(MARK), "nothing was taken out");
+        assert!(!seen.exists());
+    }
+    let rung = there.store.notifications(true, 50).unwrap();
+    assert!(rung.iter().all(|n| !n.title.contains("waiting")));
+    assert!(!still_coming(&there, &held(), Duration::ZERO));
+
+    sync(&here, &there);
+    assert!(!still_coming(&there, &held(), Duration::from_secs(60)));
+    run_one_for_test(there.clone(), far.clone(), held()).await;
+    let prompt = std::fs::read_to_string(&seen).unwrap();
+    assert!(prompt.contains(MARK), "{prompt}");
+    assert_eq!(held().status, "done");
+    assert_eq!(held().error.unwrap_or_default(), "", "it waits no more");
+    assert_eq!(held().brief_limited, None);
 }
 
 /// ASK CHOOSES: what it is asked, and the log keeps, has none of the note's

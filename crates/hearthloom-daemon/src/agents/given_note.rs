@@ -6,7 +6,9 @@
 //!   brief, which the approval card shows. An edit made later never reaches
 //!   the run. WHETHER IT MAY GO is asked again right before the run, by its
 //!   label (core `given_note.rs`): put away or deleted by then, it is taken
-//!   out of the brief (`without`) and the task itself still goes.
+//!   out of the brief (`without`) and the task itself still goes. One that
+//!   isn't on this computer yet is waited for (`on_its_way`): a job and its
+//!   note come from another computer one after the other.
 //! - NEVER ONE IN THE VAULT, however open the vault is.
 //! - THE OWNER'S HAND: a note the owner read in the dialog (`Seen`: the
 //!   version read must still be its version) goes as the task's own words do,
@@ -16,6 +18,10 @@
 //!   close. IT GRANTS NOTHING, and says so.
 //! - NOWHERE ELSE: never in the job's request, in `tasks.handoff`, in a
 //!   label or in a log line, all of which outlive the note.
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use hearthloom_core::store::{
@@ -382,6 +388,36 @@ fn without(brief: &str) -> Option<String> {
         .iter()
         .find_map(|says| before.strip_suffix(says))?;
     Some(format!("{}\n\n{}", before.trim_end(), after.trim_start()))
+}
+
+/// How long a job waits for its note. It comes with the same sync or the next
+/// one; if it never does, the task itself goes.
+const COMING: Duration = Duration::from_secs(600);
+
+/// The jobs whose note wasn't here, and when each was first looked for.
+static AWAITED: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
+
+/// IS THE NOTE OF THIS JOB STILL ON ITS WAY HERE? Asked as the job is to start;
+/// it then stays in the queue.
+pub(super) fn on_its_way(state: &AppState, task: &AgentTaskRow) -> bool {
+    still_coming(state, task, COMING)
+}
+
+pub(super) fn still_coming(state: &AppState, task: &AgentTaskRow, most: Duration) -> bool {
+    let missing = (task.brief_labels.iter())
+        .filter(|l| l.kind == GIVEN_NOTE)
+        .filter_map(|l| l.id.as_deref())
+        .any(|id| matches!(state.store.given_note_stands(id), Ok(GivenStands::Missing)));
+    let mut awaited = AWAITED.lock().unwrap_or_else(|e| e.into_inner());
+    let awaited = awaited.get_or_insert_with(HashMap::new);
+    if !missing {
+        awaited.remove(&task.id);
+        return false;
+    }
+    // jobs stopped while they waited
+    awaited.retain(|_, since| since.elapsed() < Duration::from_secs(86_400));
+    let since = awaited.entry(task.id.clone()).or_insert_with(Instant::now);
+    since.elapsed() < most
 }
 
 /// A job whose note may not go any more, and nothing else of it: the brief

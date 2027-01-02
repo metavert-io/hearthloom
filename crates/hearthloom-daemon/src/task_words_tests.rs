@@ -441,6 +441,13 @@ async fn test_what_each_key_gets_of_a_task() {
         .refused(&w.owner, &task, json!({"note_id": "nt_none"}))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // a change that is refused leaves the note it has
+    let new = json!({"title": "Oars", "body": "Nine."});
+    let third = w.post(&w.owner, "/v1/notes", new).await;
+    let with = json!({"note_id": third["id"], "status": "somewhere"});
+    w.refused(&w.owner, &task, with).await;
+    assert_eq!(w.get(&w.owner, &task).await["note"]["id"], other["id"]);
 }
 
 /// An area-limited key gets the note only inside its areas.

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use super::order_tests::{clear_for_all, new_agent, owner};
 use super::own_tasks::Said;
 use super::sees_tests::{call, world, World};
-use super::suggested::{start, suggest, waiting, By, Refused, Start, Suggestion};
+use super::suggested::{start, suggest, waiting, yours_now, By, Refused, Start, Suggestion};
 use super::*;
 
 const LINE: &str = "Mulch the fern beds #daily";
@@ -655,6 +655,20 @@ async fn test_a_refused_start_changes_nothing() {
             .agent_todo_close(&owner(), &id, "stopped", "owner", None)
             .unwrap();
     }
+}
+
+/// A hand-over that failed after all leaves the owner what "done" was to mean.
+#[test]
+fn test_a_failed_start_still_says_what_done_means() {
+    assert_eq!(
+        yours_now("Gardener: it is stopped", " it is mulched "),
+        "Gardener: it is stopped. It is a task on your list now. What was to count as done \
+         isn't in it: “it is mulched”"
+    );
+    assert_eq!(
+        yours_now("It couldn't be read back.", ""),
+        "It couldn't be read back. It is a task on your list now."
+    );
 }
 
 /// TWO STARTS AT ONCE make one task, one job and one note.

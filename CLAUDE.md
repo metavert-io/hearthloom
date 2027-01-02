@@ -1028,7 +1028,10 @@ Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`, bar core
   publish `roles.agent_given_note` to get one. A brief too long with its note is
   refused, never cut (`TASK_BRIEF_CHARS`). Once its note is put away a card read
   with the vault shut closes (`brief_closed`), and nobody says yes to it until the
-  vault is open. Ask's question never holds the note.
+  vault is open. Ask's question never holds the note. ONE THAT ISN'T ON THE HOST
+  YET, the task having come first, is waited for a while (`on_its_way`, `COMING`)
+  before the brief is checked: until then its absence doesn't mean that the owner
+  put it away.
 - WORK SUGGESTED FOR AN AGENT (v92, `agents/suggested.rs`) waits under "Needs
   your decision", on nobody's list and never in quarantine. Every door makes it
   with `suggest`, a row of `agent_todos` under its maker's caps:
@@ -1055,7 +1058,10 @@ Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`, bar core
   Nothing will run.", and `reads_like_work` only decides whether its card also
   offers the dialog (`openGive` with a `make()`, resolution `todo`,
   `Store::proposal_to_todo`): the to-do is made when the owner presses Give, and
-  its hashtags set nothing.
+  its hashtags set nothing. WHAT THE CARD AND THE DIALOG SHOW IS WHAT THE TO-DO
+  WILL HOLD: core `proposed_work` is THE one reading of a proposal as work, and
+  its answer travels as the card's `work`; never build those words in a page. The
+  note goes to the agent as a given note, held against the one that was shown.
 
 TASKS AGENTS MAKE (v86; `agents/own_tasks.rs` is the only writer; core
 `store/own_tasks.rs` the table `agent_todos` and the caps). MCP `tasks`

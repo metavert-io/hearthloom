@@ -49,19 +49,23 @@ const chipOf = (h) => {
 
 /// WHAT SAVING A PROPOSAL STORES, all of it, as its card shows it (http.rs `resolve_quarantine`): its
 /// title, `text` and `note`; without a `text`, the whole of what was sent, so every field is shown by its name.
+/// It shows as it was written: drawn as Markdown, some of it wouldn't be seen. Only the pages Hearthloom
+/// writes itself are drawn.
 export function proposalBody(p, md) {
   const c = p.content;
-  if (!c || typeof c !== "object") return `<div class="md">${md(String(c ?? ""))}</div>`;
+  const drawn = p.kind === "topic_page" && p.actor === "agent:consolidation";
+  const body = (text) => drawn ? `<div class="md">${md(text)}</div>` : `<div class="as-written">${linked(text)}</div>`;
+  if (!c || typeof c !== "object") return body(String(c ?? ""));
   const said = (v) => typeof v === "string" ? v : JSON.stringify(v);
   if (typeof c.text === "string") {
     const title = typeof c.title === "string" && !c.text.startsWith(c.title) ? c.title : "";
     const note = typeof c.note === "string" && c.note.trim() ? c.note : "";
-    return `${title ? `<p><b>${esc(title)}</b></p>` : ""}<div class="md">${md(c.text)}</div>
-      ${note ? `<div class="md">${md(note)}</div>` : ""}
-      ${p.reads_like_work && c.done_when ? `<p class="meta">Done when: ${esc(said(c.done_when))}</p>` : ""}`;
+    return `${title ? `<p><b>${marked(title)}</b></p>` : ""}${body(c.text)}
+      ${note ? `<p class="meta">Its note:</p>${body(note)}` : ""}
+      ${p.reads_like_work && c.done_when ? `<p class="meta">Done when: ${marked(said(c.done_when))}</p>` : ""}`;
   }
   return Object.entries(c).filter(([k, v]) => k !== "kind" || v !== p.kind)
-    .map(([k, v]) => `<p><span class="meta">${esc(k)}:</span> ${esc(said(v))}</p>`).join("");
+    .map(([k, v]) => `<p class="as-written"><span class="meta">${marked(k)}:</span> ${linked(said(v))}</p>`).join("");
 }
 
 /// The hand-over controls of one to-do's row: where it stands, the button that gives it, and, while
@@ -417,8 +421,20 @@ function jobNote(at, job) {
   return () => at.querySelector("textarea")?.value;
 }
 
+/// The note a proposed memory's task will have: somebody else's words, shown as they were written. Returns
+/// what the route is to be told of it, given the note the task got: it is held against what was shown here,
+/// and one that went in the vault is answered as not sent.
+function proposedNote(at, text, from) {
+  at.innerHTML = `<label class="give-with"><input type="checkbox" checked> Send its note too</label>
+    <p class="meta">Written by ${marked(from)}, not by you</p>
+    <div class="give-note" role="region" aria-label="Its note" tabindex="0"><div class="task-note-words as-written">${linked(text)}</div></div>`;
+  const tick = at.querySelector("input");
+  return (got) => tick.checked && (got?.id ? { id: got.id, version: got.version, text } : true);
+}
+
 /// The dialog. Resolves what the server answered once the to-do was handed over (with the `name` of who
-/// has it), else false. A task with no id yet is made by its `make` when the owner gives it, never before.
+/// has it), else false. A task with no id yet is made by its `make` when the owner gives it, never before:
+/// that answers its `id` and the `note` it got, of which `task.note_text` (by `task.from`) is shown first.
 /// `task.job`: one somebody suggests; then also {mine} when the owner keeps it, {gone} when it was
 /// answered meanwhile.
 export async function openGive(task, { api, apiPost, to = "" }) {
@@ -428,7 +444,7 @@ export async function openGive(task, { api, apiPost, to = "" }) {
   overlay.innerHTML = `<div class="confirm-card give-card"><h3>Give this to an agent</h3><p>Loading your agents…</p></div>`;
   document.body.append(overlay);
   return new Promise((resolve) => {
-    let release = () => {}, note = null, over = false, given = false;
+    let release = () => {}, note = null, over = false, given = false, fresh = null; // the task made here, once it is
     const close = (end) => {
       if (over) return;
       over = true;
@@ -480,6 +496,7 @@ export async function openGive(task, { api, apiPost, to = "" }) {
       const say = (text) => { error.hidden = false; error.textContent = text; };
       if (draft) note = giveNote(its, task.id, say);
       const edited = job ? jobNote(its, job) : null;
+      const sent = !job && !draft && task.note_text ? proposedNote(its, task.note_text, task.from) : null;
       const ok = form.querySelector(".give-ok");
       const picked = () => choices.find((c) => c.id === form.querySelector('[name="give-to"]:checked')?.value);
       const label = () => { const c = picked(); ok.textContent = !c || c.id === "ask" ? "Let AI Choose the Agent" : `Give to ${c.name}`; };
@@ -501,7 +518,7 @@ export async function openGive(task, { api, apiPost, to = "" }) {
         error.hidden = true;
         try { await does(); } catch (err) {
           if (job && await stillWaits(api, job.id).catch(() => true) === false) { close({ gone: true }); return; }
-          say(`${not}: ${err.message}`);
+          say(`${not}: ${err.message}${!fresh ? "" : `${/[.!?”]$/.test(err.message) ? "" : "."} The task is on your list now.`}`);
           if (err.status === 409) note?.again(); // its note as it is now
           button.focus();
         } finally { buttons.forEach((b) => b.removeAttribute("aria-disabled")); }
@@ -524,9 +541,9 @@ export async function openGive(task, { api, apiPost, to = "" }) {
               ...(when !== (job.done_when || "") && { done_when: when }), ...(decides !== "agent" && { decides }) });
           } else {
             const told = note ? await note.told() : false;
-            task.id ||= await task.make();
+            if (!task.id) { fresh = await task.make(); task.id = fresh.id; }
             made = await apiPost(`/v1/tasks/${encodeURIComponent(task.id)}/give`,
-              { to: who.id, request, done_when: when, decides, note: told });
+              { to: who.id, request, done_when: when, decides, note: sent ? sent(fresh?.note) : told });
           }
           const end = { ...made, name: who.name };
           if (job || !made?.note_left) { close(end); return; }

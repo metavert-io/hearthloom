@@ -608,6 +608,25 @@ impl Store {
         Ok(made?.then_some(id))
     }
 
+    /// What a change to a task is refused for, whatever its note says: the task
+    /// it is to change.
+    pub fn check_task_edit(&self, id: &str, edit: &TaskEdit) -> Result<TaskRow> {
+        let task = self
+            .task(id)?
+            .ok_or_else(|| anyhow!("no such task (or nothing to change): {id}"))?;
+        if let Some(status) = edit.status {
+            super::tasks::check_status(status)?;
+            let alone = edit.text.is_none()
+                && edit.payload.is_none()
+                && edit.remind_at.is_none()
+                && edit.goal_id.is_none();
+            if task.status == "done" && alone {
+                return Err(anyhow!("a finished task has to be reopened first: {id}"));
+            }
+        }
+        Ok(task)
+    }
+
     /// Change a task, its note with it. Nothing is lost on the way:
     /// - a text longer than a line puts its rest before what the note says;
     /// - what a row from before says beyond its line becomes its note;
@@ -623,20 +642,8 @@ impl Store {
         id: &str,
         edit: &TaskEdit,
     ) -> Result<TaskText> {
-        let task = self
-            .task(id)?
-            .ok_or_else(|| anyhow!("no such task (or nothing to change): {id}"))?;
-        // what `update_task` would refuse, before the note is written
-        if let Some(status) = edit.status {
-            super::tasks::check_status(status)?;
-            let alone = edit.text.is_none()
-                && edit.payload.is_none()
-                && edit.remind_at.is_none()
-                && edit.goal_id.is_none();
-            if task.status == "done" && alone {
-                return Err(anyhow!("a finished task has to be reopened first: {id}"));
-            }
-        }
+        // before the note is written
+        let task = self.check_task_edit(id, edit)?;
         let now = self.task_text(home, &task)?;
         let typed = edit
             .text
@@ -644,11 +651,13 @@ impl Store {
             .filter(|t| !t.is_empty() && *t != task.description)
             .map(split_task);
         let more = typed.as_ref().and_then(|t| t.rest.as_deref());
+        // a whole new text can say again what the row said: that is kept once
+        let again = |said: &str| more.is_some_and(|more| says_again(more, said));
         // the row's own words beside its note, when the row is written again
         let beside = now
             .rest
             .as_deref()
-            .filter(|_| typed.is_some() && !id.starts_with(REMINDER));
+            .filter(|said| typed.is_some() && !id.starts_with(REMINDER) && !again(said));
         let out_of_reach = matches!(now.note, TaskNote::Hidden | TaskNote::Missing);
         // the words a row from before shows as its note
         let own = match &now.note {
@@ -673,9 +682,7 @@ impl Store {
                 Some(joined(&[more, beside, new.text]))
             }
             (None, _) if out_of_reach => None,
-            // a whole new text can say again what the row said: that is kept once
             (None, _) if own.is_some() && typed.is_some() => {
-                let again = |own: &&str| more.is_some_and(|more| says_again(more, own));
                 Some(joined(&[more, own.filter(|own| !again(own))]))
             }
             (None, TaskNote::Here(note)) if more.is_some() || beside.is_some() => {
@@ -1650,6 +1657,17 @@ mod tests {
         assert!(!edited.split);
         assert_eq!(task().tags, ["urgent"]);
         assert_eq!(task().linked_note.as_deref(), Some(note_id));
+        // the whole text again, with another line: what it says twice stands once
+        for (line, text) in [
+            ("Call them again", "Call them again\nBefore noon."),
+            ("Call the clinic again", "Call the clinic again"),
+        ] {
+            let edited = store
+                .edit_task_text(&me, &home, &made.id, &words(text))
+                .unwrap();
+            assert_eq!(edited.line, line);
+            assert_eq!(edited.rest.as_deref(), Some("Before noon."), "{text}");
+        }
         // gone for good is no note; one that never arrived is said to be missing
         store
             .set_note_status(&me, &home, note_id, "deleted")

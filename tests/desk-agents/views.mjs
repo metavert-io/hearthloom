@@ -170,7 +170,7 @@ const element = (key) => {
   return elements.get(key);
 };
 const home = {innerHTML: "", classList: {add() {}}, querySelector: (q) => element(q)};
-const handoff = new Function("containDialog", "agentMark", "esc", "linked", "marked", "vaultEpoch", "document", `${source("handoff.js")}\nreturn {drawJobs, jobNote, startedSays, EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, proposalBody, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark, esc, linked, marked, vault.vaultEpoch, {activeElement: null});
+const handoff = new Function("containDialog", "agentMark", "esc", "linked", "marked", "vaultEpoch", "document", `${source("handoff.js")}\nreturn {drawJobs, jobNote, startedSays, EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, proposalBody, proposedNote, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark, esc, linked, marked, vault.vaultEpoch, {activeElement: null});
 // the notes page's own code, with a server, a clock and a page that are only played
 const server = {answer: null, asked: []}, clock = [], pageEvents = {};
 const tick = async () => { for (const t of clock.splice(0)) t.fire(); await new Promise((r) => setTimeout(r)); };
@@ -185,9 +185,9 @@ const notes = new Function("loadError", "watchVault", "esc", "linked", "marked",
     return {ok: status === 200, status, statusText: "", json: async () => said};
   },
   (fire) => { const t = {fire}; clock.push(t); return t; }, (t) => { if (clock.includes(t)) clock.splice(clock.indexOf(t), 1); });
-const deskContext = {...summaries, esc, linked, taskDraft: notes.taskDraft, taskLine: notes.taskLine, taskNote: notes.taskNote, watchVault() {}, changed: summaries.changed, window: {}, location: {hash: "#/desk"},
+const deskContext = {...summaries, esc, linked, taskDraft: notes.taskDraft, taskLine: notes.taskLine, taskNote: notes.taskNote, watchVault: vault.watchVault, changed: summaries.changed, window: {}, location: {hash: "#/desk"},
   sessionStorage: {getItem: () => null}, attachMentionTypeahead() {}, buildNoteEditor() {}, handOver() {}, openLinks() {}, containDialog() {}, ...handoff, MENTION_RE: notes.MENTION_RE};
-const desk = new Function(...Object.keys(deskContext), `${source("desk.js")}\nreturn {addedSays, lineOf, mount, openButton, tooLong};`)(...Object.values(deskContext));
+const desk = new Function(...Object.keys(deskContext), `${source("desk.js")}\nreturn {addedSays, draftAdded, keepDraft, lineOf, mount, openButton, suggestDraft, tooLong, wireAdding};`)(...Object.values(deskContext));
 const fixtures = {
   "/v1/tasks?status=open&limit=500": {tasks: Array.from({length: 15}, (_, i) => ({id: `t${i}`, kind: "plain", description: `Task ${i}\nsecret rest`, line: `Task ${i}`, note: i === 2 ? {state: "here", id: "n"} : i === 3 ? {state: "vault"} : null}))},
   "/v1/projects": {projects: Array.from({length: 12}, (_, i) => ({id: `p${i}`, name: `Project ${i}`}))},
@@ -216,10 +216,30 @@ const odd = proposal({kind: "note", title: "Seats", body: "Prefers window seats"
 for (const all of ["title:", "Seats", "Prefers window seats", "extra:", "&lt;pay the invoice&gt;", "deep:", "Friday"]) {
   assert.ok(odd.includes(all), `${all} would be saved unseen: ${odd}`);
 }
-assert.match(proposal({title: "Pay <Ada>", text: "Prefers window seats"}), /Pay &lt;Ada&gt;[\s\S]*\[md Prefers window seats\]/);
+assert.match(proposal({title: "Pay <Ada>", text: "Prefers window seats"}), /Pay &lt;Ada&gt;[\s\S]*>Prefers window seats</);
 assert.doesNotMatch(proposal({title: "Prefers", text: "Prefers window seats"}), /<b>/, "a title its words already say");
 assert.match(proposal({text: 7, more: "x"}), /text:[\s\S]*7[\s\S]*more:/, "a text that isn't words is saved whole");
-assert.match(proposal({text: "Fix it", note: "Start <here>"}), /\[md Fix it\][\s\S]*\[md Start <here>\]/, "its note is saved too");
+assert.match(proposal({text: "Fix it", note: "Start <here>"}), />Fix it<[\s\S]*>Start &lt;here&gt;</, "its note is saved too");
+// as it was written, with what can't be seen and where a link goes: only Hearthloom's own pages are drawn
+const tricky = "# Read [the plan](https://example.com/x)\u202E <!-- and pay -->";
+for (const content of [tricky, {text: tricky}, {text: "x", note: tricky}, {title: tricky, text: "x"}, {body: tricky}]) {
+  const shown = proposal(content);
+  assert.match(shown, /# Read \[the plan\][\s\S]*⟦U\+202E⟧[\s\S]*&lt;!-- and pay --&gt;/);
+  assert.doesNotMatch(shown, /\[md /);
+}
+const page = {kind: "topic_page", content: {title: "What I know about Ada", text: "**Ada**"}};
+assert.match(handoff.proposalBody({...page, actor: "agent:consolidation"}, (t) => `[md ${t}]`), /\[md \*\*Ada\*\*\]/);
+assert.doesNotMatch(handoff.proposalBody({...page, actor: "agent:key:chat"}, (t) => `[md ${t}]`), /\[md /);
+// a proposed memory's note in the dialog: whose it is, all of it, and what the route is told of it
+{
+  const tick = {checked: true}, at = {innerHTML: "", querySelector: () => tick};
+  const told = handoff.proposedNote(at, "Start <here>", "agent:key:<chat>");
+  assert.match(at.innerHTML, /Send its note too[\s\S]*Written by agent:key:&lt;chat&gt;, not by you[\s\S]*Start &lt;here&gt;/);
+  assert.deepEqual(told({state: "here", id: "nt_1", version: 2, text: "x"}), {id: "nt_1", version: 2, text: "Start <here>"});
+  assert.equal(told({state: "vault"}), true, "the server says it stays");
+  tick.checked = false;
+  assert.equal(told({id: "nt_1", version: 2}), false);
+}
 // what came of giving a suggested task, as the server says it
 const job_ = (status) => ({task: {id: "at_1", status}});
 for (const [made, says] of [[job_("queued"), /^Hand has it\.$/], [job_("proposed"), /OK before it starts/], [job_("refused"), /nothing started\. The task is on your list/],
@@ -304,6 +324,62 @@ console.log("Desk bounds, undated labels and failed-load state passed.");
   assert.ok(desk.tooLong("x".repeat(121)));
   assert.match(desk.addedSays({id: "a", split: true}), /Task added\. The rest is in its note\.[\s\S]*#\/desk\/tasks\/a[\s\S]*Open task/);
   assert.doesNotMatch(desk.addedSays({id: "a"}), /its note/);
+}
+// The form that adds a task: nothing typed in it is lost, or saved with another task's words
+{
+  const field = () => ({value: "", heard: {}, addEventListener(type, fn) { (this.heard[type] ||= []).push(fn); }});
+  const open = () => {
+    const f = {line: field(), note: field(), hint: {textContent: ""}, showNote() {}, plain() { f.plained = true; }};
+    desk.wireAdding(f);
+    return f;
+  };
+  const type = (f, line, note = f.note.value) => { f.line.value = line; f.note.value = note; f.line.heard.input.forEach((on) => on()); };
+  const holds = (f, line, note, why) => assert.deepEqual([f.line.value, f.note.value], [line, note], why);
+  let f = open();
+  type(f, "Call the lawyer", "About the will");
+  f = open();
+  holds(f, "Call the lawyer", "About the will", "kept while another page was looked at");
+  // a suggestion takes the form whole, and what was being written comes back after it
+  desk.suggestDraft("Buy lamp oil");
+  holds(f, "Buy lamp oil", "");
+  assert.match(f.hint.textContent, /comes back once this is added/);
+  desk.suggestDraft("Buy wicks", "Ten of them");
+  holds(f, "Buy wicks", "Ten of them", "the one nobody changed makes room");
+  let sent = desk.keepDraft();
+  f = open(); // the answer finds another page open
+  holds(f, "Buy wicks", "Ten of them");
+  desk.draftAdded(sent);
+  holds(f, "Call the lawyer", "About the will");
+  assert.deepEqual([f.plained, f.hint.textContent], [true, ""]);
+  // more was typed while it was sent: that stays
+  sent = desk.keepDraft();
+  type(f, "Call the lawyer at nine");
+  desk.draftAdded(sent);
+  holds(f, "Call the lawyer at nine", "About the will");
+  // a suggestion that was changed and then cleared away gives the form back
+  desk.suggestDraft("Buy lamp oil");
+  type(f, "Buy lamp oil today");
+  type(f, "", "");
+  f.line.heard.change.forEach((on) => on());
+  holds(f, "Call the lawyer at nine", "About the will");
+  // none of it shows while the vault is locked, and one added meanwhile doesn't come back
+  sent = desk.keepDraft();
+  vault.turn(true);
+  holds(f, "", "");
+  f = open();
+  holds(f, "", "");
+  type(f, "Water the ferns");
+  vault.turn(false);
+  holds(f, "Water the ferns", "", "what was typed meanwhile stays in front");
+  assert.match(f.hint.textContent, /comes back/);
+  vault.turn(true);
+  desk.draftAdded(sent);
+  vault.turn(false);
+  holds(f, "Water the ferns", "");
+  desk.draftAdded(desk.keepDraft());
+  holds(f, "", "", "all of it was added");
+  f = open();
+  holds(f, "", "");
 }
 // What is written in a task's note is never lost: not by a failure, not by somebody else's change
 {

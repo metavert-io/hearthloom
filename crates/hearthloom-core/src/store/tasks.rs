@@ -432,13 +432,22 @@ impl Store {
         carry_tags: &[String],
         linked_note: Option<&str>,
     ) -> Result<()> {
-        let (clean, mut tags) = extract_hashtags(description.trim());
+        // as `update_task` reads them: what stands below the line is only words
+        let (line, below) = match description.trim().split_once('\n') {
+            Some((line, below)) => (line, Some(below)),
+            None => (description.trim(), None),
+        };
+        let (clean, mut tags) = extract_hashtags(line);
         for tag in carry_tags {
             if !tags.contains(tag) {
                 tags.push(tag.clone());
             }
         }
-        let description = clean.trim();
+        let description = match below {
+            Some(below) => format!("{}\n{below}", clean.trim()),
+            None => clean,
+        };
+        let description = description.trim();
         if description.is_empty() {
             return Err(anyhow!("task description is required"));
         }
@@ -1611,6 +1620,44 @@ mod tests {
         );
         // Double-complete fails; the original is done.
         assert!(store.complete_task(&actor(), &home, &id, None).is_err());
+    }
+
+    /// What stands below a task's line is only words: the next one has them as
+    /// they were, and no tag is read from them.
+    #[test]
+    fn test_the_words_below_a_line_go_on_as_they_are() {
+        let (_tmp, home, store) = setup();
+        let add = |text: &str| {
+            let frequency = "weekly";
+            (store.add_task(
+                &actor(),
+                "plain",
+                text,
+                None,
+                None,
+                frequency,
+                "personal",
+                None,
+                None,
+                &[],
+            ))
+            .unwrap()
+        };
+        let below = "Two cups,  #today or not.\n\n- the big one first";
+        let id = add(&format!("water the ferns #garden\n{below}"));
+        let first = store.task(&id).unwrap().unwrap();
+        assert!(first.remind_at.is_none());
+        let done = store.complete_task(&actor(), &home, &id, None).unwrap();
+        let next = store.task(&done.next_task_id.unwrap()).unwrap().unwrap();
+        for task in [first, next] {
+            assert_eq!(task.description, format!("water the ferns\n{below}"));
+            assert_eq!(task.tags, ["garden"]);
+        }
+        // a line of tags alone: the words begin below it
+        let id = add("#garden\nwater the moss");
+        let task = store.task(&id).unwrap().unwrap();
+        assert_eq!(task.description, "water the moss");
+        assert_eq!(task.tags, ["garden"]);
     }
 
     #[test]

@@ -3180,6 +3180,13 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
             return;
         }
     }
+    // given on another computer, it can be here before its note is: a matter
+    // of seconds, so nobody is rung
+    if given_note::on_its_way(&state, &task) {
+        let why = format!("waiting: for its note, which isn't on {node} yet");
+        say_waiting(&state, &actor, &task, &why);
+        return;
+    }
     // a standing order's procedure: the daemon runs the approved script,
     // no model, no harness (procedure.rs)
     let procedure_run = task.preset.as_deref() == Some(hearthloom_core::store::PRESET_PROCEDURE);
@@ -3406,15 +3413,24 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
 }
 
 /// A task that can't start yet says why (in its `error`, while queued) —
-/// written only when the reason changes: every write syncs. The owner
-/// hears once per wait, not once per task.
-fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str, title: &str) {
+/// written only when the reason changes: every write syncs. True when it did.
+fn say_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str) -> bool {
     if task.error.as_deref() == Some(why) {
-        return;
+        return false;
     }
     let _ = state
         .store
         .set_agent_task_status(actor, &task.id, &task.status, None, Some(why), None);
+    crate::bus::touch(state, "operational.changed");
+    true
+}
+
+/// The same for a wait the owner should know of: they hear once per wait, not
+/// once per task.
+fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str, title: &str) {
+    if !say_waiting(state, actor, task, why) {
+        return;
+    }
     let _ = state.store.notify(
         &Actor::new("system:governance"),
         "system:governance",
@@ -3425,7 +3441,6 @@ fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str,
         Some(&format!("claude-wait:{why}")),
     );
     crate::bus::touch(state, "notification.created");
-    crate::bus::touch(state, "operational.changed");
 }
 
 /// An OpenClaw (or other) agent reporting its result for a task.

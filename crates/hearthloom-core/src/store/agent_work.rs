@@ -371,11 +371,18 @@ impl Store {
     }
 
     /// The life area of the owner's to-do each run was given for, by run,
-    /// whoever asks: to decide with, never to show.
+    /// whoever asks: to decide with, never to show. What a hand-over names
+    /// goes before what a line says; a run only its lines name (an older
+    /// computer took the to-do back) is in here too.
     pub fn agent_run_areas(&self) -> Result<BTreeMap<String, String>> {
         self.lock()
             .prepare(&format!(
-                "SELECT run, scope FROM ({TODO_RUNS}) JOIN tasks ON id = todo"
+                "SELECT l.task, t.scope, 0 AS named
+                 FROM agent_log l JOIN tasks t ON t.id = l.todo
+                 WHERE l.task IS NOT NULL
+                 UNION
+                 SELECT run, scope, 1 FROM ({TODO_RUNS}) JOIN tasks ON id = todo
+                 ORDER BY named"
             ))?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<std::result::Result<_, _>>()
@@ -525,6 +532,15 @@ mod tests {
         let given =
             json!({"to": scout, "via": "a program", "job": last, "earlier": [first, second]});
         s.set_task_handoff(&me, &boats, &given).unwrap();
+        // one its hand-over doesn't name (an older computer took the to-do
+        // back); what a line says of one that is named counts for nothing
+        let dropped = "at_a_00008".to_string();
+        let line = "INSERT INTO agent_log (id, at, agent, task, todo, moment, updated_at)
+                    VALUES ('al_' || ?1 || '_end', '2026-01-01T00:00:00Z', ?2, ?1, ?3,
+                            'finished', '2026-01-01T00:00:00Z')";
+        for (run, todo) in [(&dropped, &boats), (&last, &odd)] {
+            s.lock().execute(line, [run, &scout, todo]).unwrap();
+        }
         for bad in [
             json!({"job": 5, "earlier": [{"a": none}, 6, null]}).to_string(),
             json!({"earlier": none}).to_string(),
@@ -532,15 +548,15 @@ mod tests {
         ] {
             let sql = "UPDATE tasks SET handoff = ?1 WHERE id = ?2";
             s.lock().execute(sql, [&bad, &odd]).unwrap();
-            assert_eq!(s.agent_run_areas().unwrap().len(), 3, "{bad}");
+            assert_eq!(s.agent_run_areas().unwrap().len(), 4, "{bad}");
         }
         assert_eq!(
             s.runs_of_todo(&boats).unwrap(),
-            [&first, &second, &last].map(String::clone)
+            [&first, &second, &last, &dropped].map(String::clone)
         );
-        let runs = [&first, &second, &last, &none].map(String::as_str);
+        let runs = [&first, &second, &last, &dropped, &none].map(String::as_str);
         let named = s.agent_run_todos(&runs).unwrap();
-        for run in [&first, &second, &last] {
+        for run in [&first, &second, &last, &dropped] {
             let of = &named[run];
             assert_eq!((&of.id, of.private), (&boats, false));
             assert_eq!(
@@ -563,15 +579,15 @@ mod tests {
             )
         };
         let before = finished();
-        assert!([&first, &second, &last]
+        assert!([&first, &second, &last, &dropped]
             .iter()
             .all(|r| before.1.contains(*r)));
         let away = "UPDATE tasks SET scope = 'private' WHERE id = ?1";
         s.lock().execute(away, [&boats]).unwrap();
         let after = finished();
-        assert_eq!(after.0, before.0 - 3);
+        assert_eq!(after.0, before.0 - 4);
         assert!(after.1.contains(&none));
-        assert!(![&first, &second, &last]
+        assert!(![&first, &second, &last, &dropped]
             .iter()
             .any(|r| after.1.contains(*r)));
         assert!(s

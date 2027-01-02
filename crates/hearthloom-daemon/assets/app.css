@@ -2435,6 +2435,7 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .give-card .meta { font-size: 14px; }
 .give-card .task-note-words a { color: var(--accent); }
 .as-written { white-space: pre-wrap; overflow-wrap: anywhere; }
+.tend-card .as-written + .meta { margin-top: var(--s2); }
 .give-card [aria-disabled="true"], .job-card[aria-busy="true"] .btn { opacity: 0.6; }
 .give-card .confirm-actions { flex-wrap: wrap; }
 .give-card .give-mine { margin-right: auto; }

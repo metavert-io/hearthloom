@@ -5732,11 +5732,13 @@ async fn quarantine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         .quarantine_pending(100)?
         .into_iter()
         .map(|entry| {
-            let work = hearthloom_core::store::reads_like_work(&entry.kind, &entry.content);
+            use hearthloom_core::store::{proposed_work, reads_like_work};
+            let work = reads_like_work(&entry.kind, &entry.content);
             let mut out = json!(entry);
             // what a yes does is said by the card; one that reads like work
-            // is offered to an agent too
+            // is offered to an agent too, as the to-do it would become
             out["reads_like_work"] = json!(work);
+            out["work"] = json!(work.then(|| proposed_work(&entry.content)).flatten());
             out
         })
         .collect();
@@ -5756,6 +5758,8 @@ struct QuarantineResolveBody {
 
 async fn resolve_quarantine(
     State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
     Path(id): Path<String>,
     Json(body): Json<QuarantineResolveBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -5765,7 +5769,10 @@ async fn resolve_quarantine(
     let accept = match body.resolution.as_str() {
         "accept" => true,
         "reject" => false,
-        "todo" => return proposal_to_todo(&state, &Actor::new(body.actor), &id),
+        "todo" => {
+            let reach = TaskReach::of(&auth, access.as_deref());
+            return proposal_to_todo(&state, &reach, &Actor::new(body.actor), &id);
+        }
         other => {
             return Err(bad_request(format!(
                 "resolution must be accept|reject|todo, got {other:?}"
@@ -5914,18 +5921,30 @@ async fn resolve_quarantine(
 }
 
 /// A proposal's words as a to-do on the owner's Desk, for them to do or to
-/// give to an agent there (agents/handoff.rs) — nothing starts by itself.
-fn proposal_to_todo(state: &AppState, actor: &Actor, id: &str) -> Result<Json<Value>, ApiError> {
+/// give to an agent there (agents/handoff.rs) — nothing starts by itself. The
+/// answer names the note it was given, which whoever gives it on sends as the
+/// one they read.
+fn proposal_to_todo(
+    state: &AppState,
+    reach: &TaskReach,
+    actor: &Actor,
+    id: &str,
+) -> Result<Json<Value>, ApiError> {
     let task = state
         .store
         .proposal_to_todo(actor, &state.home, id)
         .map_err(|e| bad_request(format!("{e:#}")))?;
     crate::bus::touch(state, "operational.changed");
+    let note = match state.store.task(&task)?.filter(|_| reach.reads_tasks) {
+        Some(made) => reach.note(&reach.words(state, &made)?.note),
+        None => Value::Null,
+    };
     Ok(Json(json!({
         "id": id,
         "resolution": "todo",
         "landed": "todo",
         "task_id": task,
+        "note": note,
     })))
 }
 
@@ -20037,6 +20056,8 @@ async fn task_update(
         if edit.note.is_some() {
             return Err(bad_request("send note or note_id, not both"));
         }
+        // refused, a change changes nothing: not the note either
+        state.store.check_task_edit(&id, &edit)?;
         reach.attach(&state, &actor, &id, note)?;
     }
     let now = reach.edit(&state, &actor, &id, &edit)?;

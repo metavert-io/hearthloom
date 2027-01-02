@@ -2546,12 +2546,14 @@ async function openPersonModal(name) {
     overlay.querySelector("#pm-primary-open")?.addEventListener("click", (e) =>
       { close(); window.__openNoteById?.(e.target.dataset.note); });
     overlay.querySelector("#pm-primary-new")?.addEventListener("click", async () => {
-      const r = await apiPost("/v1/notes", {
-        ...relActor, title: `${entity.name} — project notes`,
-        body: `# ${entity.name}\n\n`, scope: "work", primary_for: entity.id,
-      });
-      close();
-      window.__openNoteById?.(r.id);
+      try {
+        const r = await apiPost("/v1/notes", {
+          ...relActor, title: `${entity.name} — project notes`,
+          body: `# ${entity.name}\n\n`, scope: "work", primary_for: entity.id,
+        });
+        close();
+        window.__openNoteById?.(r.id);
+      } catch (err) { toast(`Couldn't make its note: ${err.message}`); } // it may have one in the vault
     });
     // goals it advances
     overlay.querySelectorAll(".pm-goal-rm").forEach((rm) => rm.onclick = async () => {
@@ -3031,10 +3033,6 @@ async function renderTend() {
   // never as the owner's own words, and never as work.
   const acceptSays = (p) => p.kind === "topic_page" && p.actor === "agent:consolidation" ? "Saves a page in Notes. Nothing will run."
       : "Saves a memory. Nothing will run.";
-  const proposalWords = (p) => {
-    const c = p.content;
-    return c && typeof c === "object" ? (c.text || c.description || c.request || c.content || c.body || "") : String(c ?? "");
-  };
   const decidedText = (p) => {
     const c = p.content;
     const t = (c && typeof c === "object") ? (c.title || c.text || "") : String(c ?? "");
@@ -3050,7 +3048,7 @@ async function renderTend() {
         <p class="meta">${esc(acceptSays(p))}</p>
         <div class="tend-actions">
           <button class="btn" data-act="accept">Save</button>
-          ${p.reads_like_work && proposalWords(p) ? `<button class="btn btn-quiet" data-give-proposal="${esc(p.id)}">Give this to an agent…</button>
+          ${p.work ? `<button class="btn btn-quiet" data-give-proposal="${esc(p.id)}">Give this to an agent…</button>
           <button class="btn btn-quiet" data-act="todo">Add to my to-dos</button>` : ""}
           <button class="btn btn-quiet" data-act="reject">Reject</button>
         </div>
@@ -3087,9 +3085,8 @@ async function renderTend() {
     if (give) give.onclick = async () => {
       const p = proposals.find((x) => x.id === give.dataset.giveProposal);
       // the to-do is made only when the owner gives it: closing the dialog leaves the proposal waiting
-      const note = typeof p.content?.note === "string" ? p.content.note.trim() : "";
-      const task = { kind: "plain", description: proposalWords(p) + (note ? `\n\n${note}` : ""), done_when: p.content?.done_when || "",
-        make: async () => (await decide("todo")).task_id };
+      const task = { kind: "plain", line: p.work.line, done_when: p.work.done_when, note_text: p.work.note, from: p.actor,
+        make: async () => { const made = await decide("todo"); return { id: made.task_id, note: made.note }; } };
       await openGive(task, { api, apiPost });
       if (task.id) { answered(card); refreshChips(); }
     };
