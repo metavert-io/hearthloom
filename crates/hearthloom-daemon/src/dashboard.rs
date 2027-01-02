@@ -205,6 +205,10 @@ pub async fn asset(Path(name): Path<String>) -> Response {
             include_bytes!("../assets/agent-memory.js"),
             "text/javascript",
         ),
+        "agent-tasks.js" => (
+            include_bytes!("../assets/agent-tasks.js"),
+            "text/javascript",
+        ),
         "messages.js" => (include_bytes!("../assets/messages.js"), "text/javascript"),
         "words.js" => (include_bytes!("../assets/words.js"), "text/javascript"),
         "supervision.js" => (

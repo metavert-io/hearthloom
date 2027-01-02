@@ -3,37 +3,43 @@
 // store/agent_log.rs). A line sent on to a messaging channel says what became of it (channels.js).
 import { loadError } from "/assets/supervision.js";
 import { vaultEpoch, watchVault } from "/assets/configuration.js";
-
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
-  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-const marked = (s) => esc(s).replace(/⟦U\+[0-9A-F]+⟧/g, (m) => `<mark class="unseen">${m}</mark>`);
+import { esc, linked, marked, plain, report } from "/assets/words.js";
 
 const MOMENTS = [["finished", "Finished"], ["didnt_finish", "Didn't finish"], ["needs_you", "Needs you"],
   ["started", "Started"], ["note", "Note"]];
 const TAG = { finished: "tag-ok", didnt_finish: "tag-bad", needs_you: "tag-now" };
 const SHOWN = 240;
+const oneLine = (s) => String(s || "").replace(/\s+/g, " ").trim();
 
 /// What became of it in each channel; being kept here goes without saying.
 const went = (m) => (m.delivery || []).filter((d) => d.label).map((d) =>
   `<p class="meta log-went${d.state === "failed" ? " is-failed" : ""}">${esc(d.label)}${d.why ? `: ${marked(d.why)}` : ""}</p>`).join("");
 
-/// One message. `agent` false on that agent's own page.
-export function logRow(m, when = (t) => t, agent = true) {
-  const text = m.text || "";
+/// One message. `agent` false on that agent's own page; `asked` is what its task was asked, on that
+/// task's page: there it stands above this with its report and its actions that wait for an OK.
+export function logRow(m, when = (t) => t, agent = true, asked = null) {
+  const inTask = asked != null;
+  const about = inTask && oneLine(asked).startsWith(oneLine(m.about).replace(/…$/, "")) ? "" : m.about;
+  const ended = m.moment === "finished" || m.moment === "didnt_finish";
+  const text = inTask && ended ? "" : m.text || "";
   const long = [...text].length > SHOWN + 60 || text.split("\n").length > 4;
-  const start = [...text.replace(/\s+/g, " ")].slice(0, SHOWN).join("");
+  const first = (words) => [...words].slice(0, SHOWN).join("") + "…";
+  const start = ended ? plain(first(text)) : marked(first(oneLine(text)));
+  const whole = ended ? `<div class="md">${report(text)}</div>` : `<div>${linked(text)}</div>`;
   const open = m.moment === "needs_you" && m.waiting;
+  const task = m.task && !inTask && `#/agents/${encodeURIComponent(m.agent.id)}/tasks/${encodeURIComponent(m.task)}`;
   return `<article class="log-line" data-log="${esc(m.id)}">
     <p class="log-head"><span class="zone-tag ${m.moment === "needs_you" && !open ? "" : TAG[m.moment] || ""}">${esc(m.label)}</span>
       ${agent ? `<a href="#/agents/${encodeURIComponent(m.agent.id)}/messages">${esc(m.agent.name)}</a>` : ""}
       <time class="meta" datetime="${esc(m.at)}">${esc(when(m.at))}</time></p>
-    ${m.about ? `<p class="log-about">${marked(m.about)}</p>` : ""}
-    ${!text ? "" : long ? `<details class="log-text"><summary>${marked(start)}… <span class="log-more">Show all</span></summary><div>${marked(text)}</div></details>`
-      : `<p class="log-text">${marked(text)}</p>`}
+    ${about ? `<p class="log-about">${linked(about)}</p>` : ""}
+    ${!text ? "" : long ? `<details class="log-text"><summary>${start} <span class="log-more">Show all</span></summary>${whole}</details>`
+      : `<div class="log-text">${whole}</div>`}
     ${m.hidden ? `<p class="agent-hidden">⚠ ${m.hidden} hidden character${m.hidden === 1 ? "" : "s"}, shown as ⟦U+…⟧</p>` : ""}
-    ${m.report ? `<a class="section-link" href="#/search/${encodeURIComponent(m.report)}">Whole report</a>` : ""}
+    ${task ? `<a class="section-link" href="${task}">${m.report ? "Whole report" : "Open the task"}</a>` : ""}
     ${m.message ? `<button class="linkish log-whole" data-message="${esc(m.message)}">Whole message</button>` : ""}
-    ${m.moment !== "needs_you" ? "" : open ? `<a class="section-link" href="#/agents/decisions">Decide</a>` : `<span class="meta">No longer waiting</span>`}
+    ${m.moment !== "needs_you" ? "" : !open ? `<span class="meta">No longer waiting</span>`
+      : inTask && !about ? "" : `<a class="section-link" href="#/agents/decisions">Decide</a>`}
     ${m.only_open ? `<p class="meta">${esc(m.only_open)}</p>` : ""}
     ${went(m)}
   </article>`;
@@ -60,7 +66,7 @@ async function whole(button, api) {
   button.disabled = true;
   try {
     const { message } = await api(`/v1/agents/messages/${encodeURIComponent(button.dataset.message)}`);
-    line.querySelector(".log-text").outerHTML = `<p class="log-text">${marked(message.body)}</p>`;
+    line.querySelector(".log-text").outerHTML = `<div class="log-text"><div>${linked(message.body)}</div></div>`;
     button.remove();
   } catch (err) {
     button.disabled = false;

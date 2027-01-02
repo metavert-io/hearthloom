@@ -1582,10 +1582,13 @@ async function renderMonitor() {
   await mount(view, { api });
 }
 
+let staysInAgents = () => false; // agents.js, once it has been here
 async function renderAgents() {
   setNav("agents");
+  if (staysInAgents()) return;
   view.innerHTML = `<div class="loading"><span class="spinner"></span> finding your agents…</div>`;
-  const { mount } = await import("/assets/agents.js");
+  const { mount, stays } = await import("/assets/agents.js");
+  staysInAgents = stays;
   await mount(view, { api, apiPost, apiDelete, confirmDanger });
 }
 
