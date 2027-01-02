@@ -80,10 +80,17 @@ export function jobCard(j) {
       ${j.has_note ? `<button type="button" class="linkish" data-act="read" aria-expanded="false">Full instructions</button>` : ""}</div></li>`;
 }
 
+/// The first few, as they came (approvals first: a run waits on each), but one row is kept for a suggested
+/// task, or a few approvals would hide it.
+function firstFew(items, limit) {
+  const few = items.slice(0, limit), job = items.find((i) => i.kind === "job");
+  return !job || few.includes(job) ? few : [...few.slice(0, -1), job];
+}
+
 export function decisions(digest, checks, limit = 3) {
   const items = decisionItems(digest, checks);
   const total = Number(digest.counts?.needs_you || 0) + ownerChecks(checks).length;
-  const shown = items.slice(0, limit);
+  const shown = firstFew(items, limit);
   if (!total) return `<p class="zone-clear">Nothing is waiting for you.</p>`;
   return `${zoneHead("decide", "Needs your decision", { count: total, href: "#/agents/decisions", link: "All decisions" })}
     <ul class="summary-list">${shown.map((i) => {

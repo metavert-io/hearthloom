@@ -128,6 +128,9 @@ for (const [odd, says] of [[{agent: "Gard<en>er", agent_id: null}, /No agent yet
 const withJobs = {...digest, counts: {needs_you: 114, moved: 300}, needs_you: [job, {...job, id: "ao_2"}, ...digest.needs_you]};
 assert.match(summaries.decisions(withJobs, checks), /zone-count">115<[\s\S]*data-job="ao_1"[\s\S]*data-job="ao_2"[\s\S]*decision-row/);
 assert.equal((summaries.decisions(withJobs, checks).match(/<li[ >]/g) || []).length, 3);
+// approvals come first, and don't hide it
+const after = summaries.decisions({...withJobs, needs_you: [...digest.needs_you, job, {...job, id: "ao_2"}]}, checks);
+assert.deepEqual([...after.matchAll(/<li><a class="(decision-row)|data-job="(\w+)"/g)].map((m) => m[1] || m[2]), ["decision-row", "decision-row", "ao_1"]);
 assert.equal(summaries.decisionLine(job), `Chat <app> suggests work for Marketing lead: ${job.what}`);
 render.state({...data, jobs: [job]}, "decisions");
 render.paint();
