@@ -139,7 +139,7 @@ async fn test_what_ask_chose_is_kept_on_the_to_do() {
     let ask = || {
         choosing(&state, &id, &plain("ask", "Compare them"))
             .unwrap()
-            .1
+            .turn
     };
     let turn = ask();
     assert_eq!(stands(&state, &id), ("choosing".into(), "agent".into()));

@@ -26,6 +26,7 @@ use hearthloom_core::store::is_agent_todo;
 use serde_json::{json, Value};
 
 use crate::agents::clearance::{KeyAccess, KeyReads};
+use crate::agents::given_note::GiveNote;
 use crate::agents::{agent_log, handoff, own_tasks};
 use crate::http::AuthInfo;
 use crate::AppState;
@@ -141,7 +142,7 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                 "string",
                 "add: who it is for. Yourself when left out; another agent on your talk list (name or id); or \"owner\", to propose it to them",
             );
-            "What the owner gave you to do, and the tasks agents make. \"list\" (default) shows your open to-dos (`to_do`: the owner's words, what done means and who decides it) and the tasks you made or another agent gave you (`own`: read one with \"get\"). \"add\" makes a task: for yourself, a note of what is left for a later run, which starts nothing; for another agent, work that usually waits for the owner's OK; for the owner, a proposal they may take or dismiss. Add few: there is a limit on how many are open and made in a day. Mark yours \"done\" as soon as what done means is so, or \"not_done\" if you can't or it no longer matters. \"tell\" keeps a short message for the owner while you work, when something can't wait for your final answer (which they get anyway, with when you started and finished): use it rarely, there is a limit for each run and each day. It is kept in Hearthloom, and the owner decides whether it also reaches them elsewhere. If the owner connected you as an app: \"start\" says you are on it, \"done\" says you finished (it closes the to-do, or asks the owner to check, as they chose), \"not_done\" hands it back. If Hearthloom runs you, your to-do is finished when your run ends: begin your final answer with DONE or NOT DONE."
+            "What the owner gave you to do, and the tasks agents make. \"list\" (default) shows your open to-dos (`to_do`: the owner's words, what done means and who decides it, and `details`, the note the owner sent with one; `details_gone` means ask the owner to give it again) and the tasks you made or another agent gave you (`own`: read one with \"get\"). \"add\" makes a task: for yourself, a note of what is left for a later run, which starts nothing; for another agent, work that usually waits for the owner's OK; for the owner, a proposal they may take or dismiss. Add few: there is a limit on how many are open and made in a day. Mark yours \"done\" as soon as what done means is so, or \"not_done\" if you can't or it no longer matters. \"tell\" keeps a short message for the owner while you work, when something can't wait for your final answer (which they get anyway, with when you started and finished): use it rarely, there is a limit for each run and each day. It is kept in Hearthloom, and the owner decides whether it also reaches them elsewhere. If the owner connected you as an app: \"start\" says you are on it, \"done\" says you finished (it closes the to-do, or asks the owner to check, as they chose), \"not_done\" hands it back. If Hearthloom runs you, your to-do is finished when your run ends: begin your final answer with DONE or NOT DONE."
         }
         _ => {
             if caller.modes().contains(&"add") {
@@ -160,7 +161,7 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                 field(
                     "request",
                     "string",
-                    "give: what the agent should do; the to-do's own text when left out",
+                    "give: what the agent should do; the to-do's own line when left out. Its note goes too, so don't repeat it",
                 );
                 field(
                     "done_when",
@@ -169,7 +170,9 @@ pub fn definitions(caller: &Caller) -> Vec<Value> {
                 );
                 fields["decides"] = json!({"type": "string", "enum": ["agent", "me", "file"],
                     "description": "give: who says it is done: the agent (default), the owner (\"me\"), or a file being there"});
-                "The owner's to-do list, and the work handed to agents. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do), `with_agents` (handed over, with who has it and how it stands), `agents_own` (what agents are settling with each other) and `agents_own_tasks` (tasks agents made for themselves, for each other, or to propose to the owner; \"done\" ends one, \"take_back\" makes it the owner's). \"get\" shows one; \"add\" adds one for the owner; \"done\" ticks one off; \"give\" hands one to an agent, which waits for the owner's OK in Hearthloom before anything runs; \"take_back\" stops the agent and returns it. A to-do is asked for here and stays until it is done."
+                fields["with_note"] = json!({"type": "boolean",
+                    "description": "give: send the to-do's note too, whole (default true). One in the owner's vault never goes; the answer says so (`note_left`)"});
+                "The owner's to-do list, and the work handed to agents. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do), `with_agents` (handed over, with who has it and how it stands), `agents_own` (what agents are settling with each other) and `agents_own_tasks` (tasks agents made for themselves, for each other, or to propose to the owner; \"done\" ends one, \"take_back\" makes it the owner's). \"get\" shows one; \"add\" adds one for the owner; \"done\" ticks one off; \"give\" hands one to an agent, its note with it, which waits for the owner's OK in Hearthloom before anything runs; \"take_back\" stops the agent and returns it. A to-do is asked for here and stays until it is done."
             } else {
                 "The owner's to-do list. \"list\" (default) shows it by whose turn it is: `mine` (the owner's to do) and `with_agents` (someone else is on it, and how it stands). \"get\" shows one. With write access, \"add\" adds one for the owner and \"done\" ticks one off."
             }
@@ -277,11 +280,7 @@ pub fn call(
             if to.eq_ignore_ascii_case(handoff::ASK) {
                 bail!("name the agent: letting Ask choose is for the Desk (or `hearthloom task give --ask`)");
             }
-            let own_words = state
-                .store
-                .task(id)?
-                .map(|t| t.description)
-                .unwrap_or_default();
+            let own_words = handoff::own_words(state, id)?;
             let request = Some(optional(args, "request"))
                 .filter(|r| !r.is_empty())
                 .unwrap_or(&own_words);
@@ -294,17 +293,24 @@ pub fn call(
                     when: optional(args, "done_when"),
                     decides: optional(args, "decides"),
                     via: Some("a program"),
+                    note: match args["with_note"] {
+                        Value::Null | Value::Bool(true) => GiveNote::Unseen,
+                        _ => GiveNote::LeaveOut,
+                    },
                 },
             )?;
             let status = &card["task"]["status"];
-            Ok(
-                json!({"id": id, "to": card["agent"]["name"], "status": status,
-                "note": if status == "refused" {
-                    "the owner's rules don't let this agent take it, so nothing runs"
-                } else {
-                    "nothing runs until the owner approves it in Hearthloom"
-                }}),
-            )
+            let mut out = json!({"id": id, "to": card["agent"]["name"], "status": status,
+            "note_sent": card["note_sent"],
+            "note": if status == "refused" {
+                "the owner's rules don't let this agent take it, so nothing runs"
+            } else {
+                "nothing runs until the owner approves it in Hearthloom"
+            }});
+            if let Some(why) = card["note_left"].as_str() {
+                out["note_left"] = json!(why);
+            }
+            Ok(out)
         }
     }
 }

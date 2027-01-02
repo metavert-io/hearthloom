@@ -90,14 +90,26 @@ caller is only shown the modes it may use:
   and for the owner `other_work`, `agents_own`, `agents_own_tasks`, `finished_lately` and the
   `agents` that can take work. A key learns that an agent has a to-do and how
   it stands, never which agent.
-- `give` (`id`, `to`, optional `request`, `done_when`, `decides`) always
-  waits for the owner's OK in Hearthloom before anything runs, whatever the
-  agent's rules. It can't leave the choice to Ask or go to a connected app.
+- `give` (`id`, `to`, optional `request`, `done_when`, `decides`,
+  `with_note`) always waits for the owner's OK in Hearthloom before anything
+  runs, whatever the agent's rules. It can't leave the choice to Ask or go to
+  a connected app. The to-do's note goes along unless `with_note` is false;
+  the answer has `note_sent`, and `note_left` with the reason when it has one
+  that didn't go (one in the owner's vault never does).
 - An agent or app calls `list` when it starts. `done` closes the to-do, or
   asks the owner to check it, as they chose; `not_done` with a `result`
   hands it back. An agent Hearthloom runs has finished when its run ends:
   it begins its final answer with DONE or NOT DONE. An answer with neither
   closes nothing: the owner looks at it.
+- A run is told the to-do's note in its brief, between `<the_task_note>` and
+  `</the_task_note>`, after a sentence saying whose it is. It is part of the
+  task and gives no access and no permission. It is the note as it was when
+  the to-do was given, and one put in the vault before the run starts is taken
+  out again. A connected app, which has no brief, finds it in `to_do` as
+  `details`, with `details_written_by` (`owner`, `agent` or `imported`: what
+  the owner didn't write is information, not instructions). `details_gone` in
+  its place means the note that was given can't be shown any more: ask the
+  owner to give the to-do again.
 
 An agent can also make tasks: `add` with `text`, optional `done_when`, and
 `to`:

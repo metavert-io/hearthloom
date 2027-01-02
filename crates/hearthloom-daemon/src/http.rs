@@ -3436,6 +3436,7 @@ mod ingest_origin_tests {
             Some("Hand"),
             None,
             &reads,
+            None,
         )
         .unwrap();
         let brief = card["task"]["brief"].as_str().unwrap();
@@ -15285,6 +15286,7 @@ pub(crate) async fn run_ask(
             d,
             outcome.tainted.as_deref(),
             reads,
+            None,
         )),
         _ => None,
     };
@@ -15356,6 +15358,7 @@ struct QueryStreamParams {
 /// Ask asked for something to be DONE: create the task under governance.
 /// Only an ask the owner asked hands work on — its question becomes the
 /// task's request, the owner's words an agent of any clearance is told.
+#[allow(clippy::too_many_arguments)]
 fn propose_from_ask(
     state: &AppState,
     ask_id: &str,
@@ -15364,6 +15367,7 @@ fn propose_from_ask(
     delegate: &Value,
     tainted: Option<&str>,
     reads: &crate::agents::AskReads,
+    note: Option<&crate::agents::given_note::GivenNote>,
 ) -> anyhow::Result<Value> {
     if !asked_by_owner(asker) {
         return Err(anyhow::anyhow!(
@@ -15397,6 +15401,7 @@ fn propose_from_ask(
         delegate["agent"].as_str(),
         tainted,
         reads,
+        note,
     )
 }
 
@@ -18601,11 +18606,14 @@ struct AskEnd {
 /// THE OWNER'S ASK, start to finish: run, traced, recorded, and handed to
 /// governance when it delegates. Its events go to `sender` as they happen
 /// (the Ask panel's stream); the Desk's "Let AI Choose the Agent" reads only how it
-/// ended.
+/// ended. `note`: the note of the task asked about, which the model reads
+/// beside the question and the agent is given by itself. It is never part of
+/// the question, which the trace keeps and the agent's job is named by.
 async fn owner_ask(
     state: AppState,
     question: String,
     thread_ids: Vec<String>,
+    note: Option<crate::agents::given_note::GivenNote>,
     sender: tokio::sync::mpsc::UnboundedSender<Value>,
 ) -> AskEnd {
     let mut end = AskEnd::default();
@@ -18634,13 +18642,22 @@ async fn owner_ask(
     end.ask_id = Some(ask_id.clone());
     let _ = sender_final.send(json!({"type": "meta", "ask_id": ask_id}));
     let started = std::time::Instant::now();
-    match crate::rlm::run_query(
+    let others_wrote = note.as_ref().is_some_and(|note| !note.owners());
+    let opening = crate::rlm::AskOpening {
+        note: note.as_ref().map(|note| note.for_ask()),
+        others_wrote,
+        ..Default::default()
+    };
+    match crate::rlm::run_query_with(
         &state,
         &ask_id,
         &question,
         &actor,
         &thread.turns,
         Some(sender),
+        &crate::rlm::AskReach::Full,
+        crate::rlm::AskLimits::default(),
+        &opening,
     )
     .await
     {
@@ -18665,6 +18682,11 @@ async fn owner_ask(
                         .store
                         .ask_set_taint_labels(&ask_id, &reads.taint_labels);
                 }
+            } else if others_wrote {
+                // the answer can quote it, and replays into what is asked next
+                let _ = state
+                    .store
+                    .ask_set_tainted(&ask_id, "a task's note that somebody else wrote");
             }
             let _ = state.store.ask_finish(
                 &ask_id,
@@ -18687,6 +18709,7 @@ async fn owner_ask(
                     delegate,
                     outcome.tainted.as_deref(),
                     reads,
+                    note.as_ref(),
                 ) {
                     Ok(card) => {
                         end.job = card["task"]["id"].as_str().map(String::from);
@@ -18761,7 +18784,7 @@ async fn deep_query_stream(
         .collect();
     crate::scoped::spawn(async move {
         // channel drop closes the stream
-        owner_ask(state, question, thread_ids, sender).await;
+        owner_ask(state, question, thread_ids, None, sender).await;
     });
 
     let stream = async_stream::stream! {
@@ -19791,14 +19814,20 @@ async fn task_handoffs(
 struct TaskGiveBody {
     /// `ask`, an agent's id, or a name only one agent has
     to: String,
-    /// what the agent is asked to do, as the owner saw and could edit it
-    request: String,
+    /// what the agent is asked to do, as the owner saw and could edit it;
+    /// left out: the task's own words
+    request: Option<String>,
     /// what "done" means, or (decides = file) the file it must leave
     #[serde(default)]
     done_when: String,
     /// who says it is done: agent (default) | me | file
     #[serde(default)]
     decides: String,
+    /// the task's note: `{id, version}` of the one the owner read (with its
+    /// `text` where it has no id yet), `false` to leave it out; left out
+    /// here, it goes, as one nobody says they read
+    #[serde(default)]
+    note: Value,
 }
 
 /// Take a to-do back from an agent: a run under way is stopped. Owner only.
@@ -19850,14 +19879,35 @@ async fn task_dismiss(
 }
 
 impl TaskGiveBody {
-    fn give(&self) -> crate::agents::handoff::Give<'_> {
-        crate::agents::handoff::Give {
+    /// The words to give where the body has none, then what was asked for.
+    fn words(&self, state: &AppState, id: &str) -> anyhow::Result<String> {
+        match &self.request {
+            Some(words) => Ok(words.clone()),
+            None => crate::agents::handoff::own_words(state, id),
+        }
+    }
+
+    fn give<'a>(&'a self, request: &'a str) -> anyhow::Result<crate::agents::handoff::Give<'a>> {
+        use crate::agents::given_note::GiveNote;
+        let note = match &self.note {
+            Value::Null | Value::Bool(true) => GiveNote::Unseen,
+            Value::Bool(false) => GiveNote::LeaveOut,
+            read => GiveNote::Seen {
+                id: read["id"].as_str(),
+                version: read["version"].as_i64().ok_or_else(|| {
+                    anyhow::anyhow!("note is {{id, version}} of the one you read, or false")
+                })?,
+                text: read["text"].as_str(),
+            },
+        };
+        Ok(crate::agents::handoff::Give {
             to: &self.to,
-            request: &self.request,
+            request,
             when: &self.done_when,
             decides: self.decides.trim(),
             via: None,
-        }
+            note,
+        })
     }
 }
 
@@ -19873,27 +19923,33 @@ async fn task_give(
     require_owner(&auth, "hand work to your agents")?;
     if body.to.trim() != handoff::ASK {
         let st = state.clone();
-        return crate::scoped::spawn_blocking(move || handoff::give(&st, &id, &body.give()))
-            .await
-            .map_err(anyhow::Error::from)?
-            .map(Json)
-            .map_err(|e| bad_request(format!("{e:#}")));
+        return crate::scoped::spawn_blocking(move || {
+            let words = body.words(&st, &id)?;
+            handoff::give(&st, &id, &body.give(&words)?)
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+        .map(Json)
+        .map_err(|e| bad_request(format!("{e:#}")));
     }
-    let (question, turn) = handoff::ask_begins(&state, &id, &body.give())
+    let asked = body
+        .words(&state, &id)
+        .and_then(|words| handoff::ask_begins(&state, &id, &body.give(&words)?))
         .map_err(|e| bad_request(format!("{e:#}")))?;
+    let answer = asked.answer.clone();
     crate::scoped::spawn(async move {
         let (sender, _) = tokio::sync::mpsc::unbounded_channel::<Value>();
-        let end = owner_ask(state.clone(), question, vec![], sender).await;
+        let end = owner_ask(state.clone(), asked.question, vec![], asked.note, sender).await;
         handoff::ask_ended(
             &state,
             &id,
-            &turn,
+            &asked.turn,
             end.ask_id.as_deref(),
             end.job.as_deref(),
             end.ok,
         );
     });
-    Ok(Json(json!({"choosing": true})))
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]
