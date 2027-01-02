@@ -432,7 +432,8 @@ enum TaskCmd {
     Dismiss { id: String },
     /// Give a task to one of your agents, or let AI choose the agent. With neither
     /// --to nor --ask it goes where the last one went. The agent's own rules
-    /// apply, so it may wait for your OK.
+    /// apply, so it may wait for your OK. The task's note goes along, unless
+    /// it is in your vault; one you didn't write waits for your OK.
     Give {
         /// The task's id (`hearthloom task list`).
         id: String,
@@ -445,6 +446,9 @@ enum TaskCmd {
         /// What to do, in your words (default: the task's text).
         #[arg(long)]
         say: Option<String>,
+        /// Leave the task's note out.
+        #[arg(long)]
+        no_note: bool,
         /// What done means; with --decides file, the file it must leave.
         #[arg(long, default_value = "")]
         done_when: String,
@@ -2639,12 +2643,14 @@ async fn main() -> Result<()> {
                 to,
                 ask,
                 say,
+                no_note,
                 done_when,
                 decides,
             } => {
                 let client = Client::with_url(home, url.clone())?;
                 let to = if ask { Some("ask".to_string()) } else { to };
-                ops::task_give(&client, &id, to, say, (&done_when, &decides), as_json).await?;
+                let done = (done_when.as_str(), decides.as_str());
+                ops::task_give(&client, &id, to, say, !no_note, done, as_json).await?;
             }
         },
         Cmd::Note { command } => {

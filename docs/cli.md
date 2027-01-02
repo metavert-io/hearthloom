@@ -970,6 +970,7 @@ hearthloom task show ID                    # who has it, how it stands, what was
 hearthloom task give ID --to Researcher --done-when "three sources, one page"
 hearthloom task give ID --ask              # let AI choose the agent
 hearthloom task give ID --to Coder --decides file --done-when report.md
+hearthloom task give ID --to Coder --no-note   # leave the task's note out
 hearthloom task take-back ID               # stops a run under way
 hearthloom task done ID
 hearthloom task reopen ID
@@ -984,6 +985,12 @@ goes where the last one went, and the agent's own rules still apply, so it
 may wait for your OK. `--decides` says whose word closes the task: `agent`
 (the default), `me` (you're asked to check it) or `file` (the file named in
 `--done-when` is there). Every command takes `--json`.
+
+The task's note goes along with `give`, whole, as it is at that moment; what
+you change in it afterwards doesn't reach the agent. The command says whether
+it went, and why if it didn't (`note_sent` and `note_left` in `--json`). One
+in your vault is never sent, and one you didn't write makes the job wait for
+your OK.
 
 Tasks agents make for themselves, for each other or to propose to you have
 ids that start `ao_`. They are only in Agents' own; `show`, `done`,
