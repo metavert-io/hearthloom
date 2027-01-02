@@ -871,6 +871,28 @@ impl Store {
         }))
     }
 
+    /// Has this subject a note that this read may not see? To give it another
+    /// would take that one's place without a word.
+    pub fn primary_note_hidden(&self, subject: &str) -> Result<bool> {
+        let any: bool = self.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM notes_index
+             WHERE primary_for = ?1 AND status != 'deleted')",
+            [subject],
+            |row| row.get(0),
+        )?;
+        Ok(any && self.primary_note_id(subject)?.is_none())
+    }
+
+    fn primary_note_id(&self, subject: &str) -> Result<Option<String>> {
+        let guard = self.note_guard("");
+        let sql = format!(
+            "SELECT id FROM notes_index
+             WHERE primary_for = ?1 AND status != 'deleted'{guard} LIMIT 1"
+        );
+        let id = self.lock().query_row(&sql, [subject], |row| row.get(0));
+        Ok(id.optional()?)
+    }
+
     /// Tag census for the quick tabs + # typeahead: (tag, note count),
     /// most common first. Vault-guarded.
     pub fn note_tags(&self, limit: usize) -> Result<Vec<(String, i64)>> {
@@ -1757,6 +1779,39 @@ pub(super) fn reindex_notes(
         index_wiki_links(conn, &id, &body)?;
     }
     Ok(())
+}
+
+/// Give a goal the note that was made for it. Until this version the page
+/// asked for a goal's note by the goal's NAME and the name was stored, where
+/// a goal looks for its id: the note was there and the goal never showed it.
+/// The newest of them becomes the goal's, unless it has one; the others stay
+/// as plain notes. Returns how many notes were changed: a second run, none.
+///
+/// Each row's stamp moves by one second, so that it wins over a copy on a
+/// node that hasn't done this yet, and the note doesn't look edited today.
+#[allow(dead_code)] // the schema's next version calls it
+pub(super) fn repair_goal_notes(conn: &rusqlite::Connection, actor: &Actor) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT n.id, i.id, n.updated_at FROM notes_index n JOIN intents i ON i.name = n.primary_for
+         ORDER BY n.status = 'deleted', n.updated_at DESC, n.id",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows: Vec<(String, String, String)> = rows.collect::<std::result::Result<_, _>>()?;
+    for (note, goal, updated_at) in &rows {
+        let stamp = chrono::DateTime::parse_from_rfc3339(updated_at)
+            .map(|t| t.with_timezone(&chrono::Utc) + chrono::Duration::seconds(1))
+            .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+            .unwrap_or_else(|_| now_utc());
+        conn.execute(
+            "UPDATE notes_index SET updated_at = ?3, primary_for = CASE WHEN EXISTS (
+                 SELECT 1 FROM notes_index o WHERE o.primary_for = ?2 AND o.status != 'deleted')
+                 THEN NULL ELSE ?2 END
+             WHERE id = ?1",
+            [note, goal, &stamp],
+        )?;
+        super::journal_row(conn, actor, "note", "notes_index", note, "update")?;
+    }
+    Ok(rows.len())
 }
 
 /// Rebuild a note's wiki-links from its current body (derived, like
@@ -2940,5 +2995,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(filed(&page).0, "notion");
+    }
+
+    /// The notes that were filed under a goal's name become the goal's: the
+    /// newest one, once.
+    #[test]
+    fn test_goal_notes_filed_by_name_are_repaired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::at(tmp.path());
+        home.init().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let me = Actor::new("human:t");
+        let goal = store.add_intent(&me, "garden", "garden retreat").unwrap();
+        let boat = store.add_intent(&me, "boat", "a boat").unwrap();
+        let note = |title: &str, subject: &str, day: &str| {
+            let id = store
+                .create_note(&me, &home, title, "", &[], "personal", None)
+                .unwrap();
+            store
+                .lock()
+                .execute(
+                    "UPDATE notes_index SET primary_for = ?2, updated_at = ?3 WHERE id = ?1",
+                    [id.as_str(), subject, &format!("{day}T10:00:00Z")],
+                )
+                .unwrap();
+            id
+        };
+        let older = note("Beds", "garden", "2026-10-01");
+        let newer = note("Beds and paths", "garden", "2026-10-02");
+        let right = note("The hull", &boat, "2026-10-01");
+        let extra = note("The sail", "boat", "2026-10-05");
+        let other = note("Kitchen", "en_kitchen", "2026-10-01");
+
+        let repair = || repair_goal_notes(&store.lock(), &Actor::new("system:repair")).unwrap();
+        assert_eq!(repair(), 3);
+        let row = |id: &str| {
+            let conn = store.lock();
+            let sql = "SELECT primary_for, updated_at FROM notes_index WHERE id = ?1";
+            conn.query_row(sql, [id], |r| {
+                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+            })
+            .unwrap()
+        };
+        assert_eq!(row(&newer).0.as_deref(), Some(goal.as_str()));
+        assert_eq!(row(&newer).1, "2026-10-02T10:00:01Z");
+        assert_eq!(row(&older).0, None);
+        assert_eq!(row(&right).0.as_deref(), Some(boat.as_str()));
+        assert_eq!(row(&extra).0, None);
+        assert_eq!(row(&other).0.as_deref(), Some("en_kitchen"));
+        assert_eq!(repair(), 0);
+        let goals = store.list_intents().unwrap();
+        let named = goals.iter().find(|g| g.id == goal).unwrap();
+        assert_eq!(named.primary_note.as_ref().unwrap().0, newer);
     }
 }

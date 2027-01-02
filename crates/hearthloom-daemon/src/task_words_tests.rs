@@ -609,3 +609,43 @@ async fn test_a_new_note_for_a_task() {
     let beside = titles(w.get(&w.owner, "/v1/notes?tasks=no&limit=3").await);
     assert!(beside.contains(&first["id"]));
 }
+
+/// A goal's note is asked for by the goal's name: it is the goal's, and the
+/// goal says so.
+#[tokio::test]
+async fn test_a_goals_note_is_the_goals() {
+    let w = world();
+    let goal = json!({"name": "garden", "query": "garden retreat"});
+    w.post(&w.owner, "/v1/intents", goal).await;
+    let named = |list: Value| list["intents"][0]["primary_note"].clone();
+    let note = json!({"title": "garden, goal notes", "primary_for": "garden"});
+    let note = w.post(&w.owner, "/v1/notes", note).await;
+    let said = named(w.get(&w.owner, "/v1/intents").await);
+    assert_eq!(said[0], note["id"]);
+
+    // the other way to say so, and one that names nothing
+    let other = w
+        .post(&w.owner, "/v1/notes", json!({"title": "Beds"}))
+        .await;
+    let primary = format!("/v1/notes/{}/primary", other["id"].as_str().unwrap());
+    w.post(&w.owner, &primary, json!({"subject": "garden"}))
+        .await;
+    let said = named(w.get(&w.owner, "/v1/intents").await);
+    assert_eq!(said[0], other["id"]);
+    let (status, _) = w
+        .refused(&w.owner, &primary, json!({"subject": "no such thing"}))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // one in the vault isn't named, and isn't put aside by another
+    let hide = json!({"scope": "private", "version": 1});
+    let uri = format!("/v1/notes/{}", other["id"].as_str().unwrap());
+    w.post(&w.owner, &uri, hide).await;
+    assert_eq!(named(w.get(&w.owner, "/v1/intents").await), Value::Null);
+    let more = json!({"title": "garden again", "primary_for": "garden"});
+    let (status, why) = w.refused(&w.owner, "/v1/notes", more).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(why.contains("in your vault"), "{why}");
+    let said = named(w.get(&w.open, "/v1/intents").await);
+    assert_eq!(said[0], other["id"]);
+}

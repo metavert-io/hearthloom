@@ -20608,29 +20608,58 @@ struct NotePrimaryBody {
     /// id/name, or a goal name); null clears the note's primary role.
     subject: Option<String>,
 }
+/// What a note is asked to describe: an id as it is, else a goal's name, else
+/// a project's. A name that is neither was once stored as it came, and no goal
+/// ever found its note.
+fn note_subject(state: &AppState, said: &str) -> Result<String, ApiError> {
+    if said.starts_with("en_") || said.starts_with("in_") {
+        return Ok(said.to_string());
+    }
+    if let Some(goal) = state.store.intent_id_by_name(said)? {
+        return Ok(goal);
+    }
+    match state.store.entity_by_name(said)? {
+        Some(entity) => Ok(entity.id),
+        None => Err(bad_request(
+            "no goal or project has that name, so the note can't be its note",
+        )),
+    }
+}
+
+/// Its note would be put aside unseen: refused.
+fn subject_is_free(state: &AppState, auth: &AuthInfo, subject: &str) -> Result<(), ApiError> {
+    if !state.store.primary_note_hidden(subject)? {
+        return Ok(());
+    }
+    let owner = (auth.0.as_ref()).is_none_or(|c| is_owner_claims(c, c.grants.is_some()));
+    Err(ApiError(
+        StatusCode::CONFLICT,
+        if owner {
+            "It already has a note, in your vault. Unlock the vault to change it."
+        } else {
+            "This key can't change what its note is."
+        }
+        .into(),
+    ))
+}
+
 async fn note_set_primary(
     State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
     Path(id): Path<String>,
     Json(body): Json<NotePrimaryBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
         return Err(bad_request("actor is required on every write"));
     }
-    // resolve a project NAME to its entity id; a goal name stays as-is
-    let subject = match body.subject.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(s) if s.starts_with("en_") || s.starts_with("in_") => Some(s.to_string()),
-        Some(s) => Some(
-            state
-                .store
-                .entity_by_name(s)?
-                .map(|e| e.id)
-                .unwrap_or_else(|| s.to_string()),
-        ),
-        None => None,
-    };
+    let subject = (body.subject.as_deref().map(str::trim)).filter(|s| !s.is_empty());
+    let subject = subject.map(|s| note_subject(&state, s)).transpose()?;
+    if let Some(subject) = &subject {
+        subject_is_free(&state, &auth, subject)?;
+    }
     state
         .store
-        .set_primary_note(&Actor::new(body.actor), &id, subject.as_deref())?;
+        .set_primary_note(&write_actor(&auth, body.actor), &id, subject.as_deref())?;
     crate::bus::touch(&state, "operational.changed");
     Ok(Json(json!({"note": id, "subject": subject})))
 }
@@ -20755,6 +20784,12 @@ async fn note_add(
     // a task's note is the task's: a key that may not write tasks leaves it be
     let reach = TaskReach::of(&auth, access.as_deref());
     let linked_task = (body.linked_task.as_deref()).filter(|_| reach.writes_tasks);
+    // before the note is made: a refusal leaves nothing behind
+    let subject = (body.primary_for.as_deref().map(str::trim)).filter(|s| !s.is_empty());
+    let subject = subject.map(|s| note_subject(&state, s)).transpose()?;
+    if let Some(subject) = &subject {
+        subject_is_free(&state, &auth, subject)?;
+    }
     let id = state.store.create_note_kind(
         &write_actor(&auth, body.actor.clone()),
         &state.home,
@@ -20774,19 +20809,9 @@ async fn note_add(
             state.store.first_task_note(&actor, &task, &id)?;
         }
     }
-    if let Some(subject) = body.primary_for.as_deref().filter(|s| !s.trim().is_empty()) {
-        let subject = if subject.starts_with("en_") || subject.starts_with("in_") {
-            subject.to_string()
-        } else {
-            state
-                .store
-                .entity_by_name(subject)?
-                .map(|e| e.id)
-                .unwrap_or_else(|| subject.to_string())
-        };
-        state
-            .store
-            .set_primary_note(&Actor::new(body.actor.clone()), &id, Some(&subject))?;
+    if let Some(subject) = &subject {
+        let actor = write_actor(&auth, body.actor.clone());
+        state.store.set_primary_note(&actor, &id, Some(subject))?;
     }
     crate::bus::touch(&state, "operational.changed");
     Ok(Json(json!({"id": id})))
