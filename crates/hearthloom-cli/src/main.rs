@@ -29,7 +29,7 @@ mod tools;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
@@ -402,8 +402,14 @@ enum AuthCmd {
 
 #[derive(Subcommand)]
 enum TaskCmd {
-    /// Add a task — #tags and @[mentions] work like the Desk.
-    Add { description: Vec<String> },
+    /// Add a task: one short line (#tags and @[mentions] work like the Desk),
+    /// and a note for everything longer.
+    Add {
+        #[arg(required = true)]
+        description: Vec<String>,
+        #[command(flatten)]
+        note: NoteWords,
+    },
     /// The to-do list by whose turn it is: yours, with your agents, and
     /// agents' own (tasks they made, and what they are settling between
     /// themselves). A flag shows one part.
@@ -419,8 +425,20 @@ enum TaskCmd {
         #[arg(long)]
         agents_own: bool,
     },
-    /// One task: who has it, how it stands and what the agent said.
+    /// One task: its note, who has it, how it stands and what the agent said.
     Show { id: String },
+    /// Change a task's line or its note.
+    Edit {
+        id: String,
+        /// The task, in one short line.
+        #[arg(long)]
+        line: Option<String>,
+        #[command(flatten)]
+        note: NoteWords,
+        /// Take its note off.
+        #[arg(long, conflicts_with_all = ["note", "note_file"])]
+        no_note: bool,
+    },
     /// Tick a task off.
     Done { id: String },
     /// Put a finished task back on your list.
@@ -452,6 +470,37 @@ enum TaskCmd {
         #[arg(long, value_parser = ["agent", "me", "file"], default_value = "agent")]
         decides: String,
     },
+}
+
+/// The note of a task, as it is given to a command.
+#[derive(clap::Args)]
+struct NoteWords {
+    /// Its note: everything longer than a line ("-" reads it from stdin).
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    note: Option<String>,
+    /// Its note, from a file ("-" reads it from stdin).
+    #[arg(long, value_name = "PATH", conflicts_with = "note")]
+    note_file: Option<PathBuf>,
+}
+
+impl NoteWords {
+    fn read(self) -> Result<Option<String>> {
+        let from_stdin = || -> Result<String> {
+            use std::io::Read;
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text)?;
+            Ok(text)
+        };
+        Ok(match (self.note, self.note_file) {
+            (Some(text), _) if text != "-" => Some(text),
+            (None, None) => None,
+            (None, Some(path)) if path.as_os_str() != "-" => Some(
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?,
+            ),
+            _ => Some(from_stdin()?),
+        })
+    }
 }
 
 #[derive(Subcommand)]
@@ -2596,9 +2645,23 @@ async fn main() -> Result<()> {
             ops::doctor(&client).await?;
         }
         Cmd::Task { command } => match command {
-            TaskCmd::Add { description } => {
+            TaskCmd::Add { description, note } => {
+                let note = note.read()?;
                 let client = Client::with_url(home, url.clone())?;
-                ops::task_add(&client, &description.join(" ")).await?;
+                ops::task_add(&client, &description.join(" "), note, as_json).await?;
+            }
+            TaskCmd::Edit {
+                id,
+                line,
+                note,
+                no_note,
+            } => {
+                let note = match no_note {
+                    true => Some(None),
+                    false => note.read()?.map(Some),
+                };
+                let client = Client::with_url(home, url.clone())?;
+                ops::task_edit(&client, &id, line, note, as_json).await?;
             }
             TaskCmd::List {
                 mine,
