@@ -69,6 +69,9 @@ function bounded(address) {
   return text;
 }
 
+/// The text was cut in this address: what is left of it would lead somewhere else.
+const isCut = (text, end) => text[end] === "…" && end === text.length - 1;
+
 /// The address that begins right here, as {text, url}, or null.
 function addressAt(text, at) {
   const before = at > 0 ? text[at - 1] : "";
@@ -77,8 +80,8 @@ function addressAt(text, at) {
   let found = FULL.exec(text);
   if (found) {
     const address = bounded(found[0]);
-    const url = web(address);
-    return url && { text: address, url };
+    const url = !isCut(text, at + address.length) && web(address);
+    return url ? { text: address, url } : null;
   }
   if (/[@./\\:_-]/.test(before)) return null; // the end of a mail address or a path
   BARE.lastIndex = at;
@@ -88,7 +91,8 @@ function addressAt(text, at) {
   const path = address.includes("/") && !address.endsWith("/") || found[2] === "/";
   const ending = found[1].toLowerCase();
   const after = text[at + found[0].length] ?? "";
-  if (!path && !ENDINGS.has(ending) || after === "@" || !address.includes(".")) return null;
+  if (!path && !ENDINGS.has(ending) || after === "@" || !address.includes(".")
+      || isCut(text, at + address.length)) return null;
   const url = web(`https://${address}`);
   return url && { text: address, url };
 }
@@ -368,7 +372,11 @@ export const plain = (text) => {
   const words = lines.filter((line) => !blank(line) && !FENCE.test(line) && !RULE.test(line) && !TABLE_RULE.test(line));
   const said = words.some((line) => !row(line)) ? words.filter((line) => !row(line))
     : words.map((line) => cells(line).filter(Boolean).join(" "));
-  return said.map((line) => (HEADING.exec(line)?.[2] ?? ITEM.exec(line)?.[3] ?? line.replace(QUOTE, "")).trim())
-    .map((line) => flow(line, { marks: true, tags: false }))
-    .join(" ") + (cut ? "…" : "");
+  // a heading and a list's items stand apart from what follows, where no full stop does it
+  const apart = (line) => HEADING.test(line) || ITEM.test(line);
+  return said.map((line, i) => {
+    const text = (HEADING.exec(line)?.[2] ?? ITEM.exec(line)?.[3] ?? line.replace(QUOTE, "")).trim();
+    const after = i + 1 === said.length ? "" : (apart(line) || apart(said[i + 1])) && /[^.!?:;,…]$/.test(text) ? " · " : " ";
+    return flow(text, { marks: true, tags: false }) + after;
+  }).join("") + (cut ? "…" : "");
 };

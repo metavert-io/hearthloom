@@ -28,7 +28,7 @@ ends("Use the repository (github.com/example-org/tidewater), the list (github.co
 ends("See https://example.com/a?b=c&d=e#f.", "https://example.com/a?b=c&d=e#f".replace(/&/g, "&amp;"));
 ends("Read https://en.example.org/wiki/Harbour_(Town), then (https://example.com/x).",
   "https://en.example.org/wiki/Harbour_(Town)", "https://example.com/x");
-ends("“https://example.com/x”, 'https://example.com/y'; https://example.com/z…",
+ends("“https://example.com/x”, 'https://example.com/y'; https://example.com/z… then",
   "https://example.com/x", "https://example.com/y", "https://example.com/z");
 ends("Example.com and www.example.org/, example.co.uk/shop: all three",
   "https://example.com/", "https://www.example.org/", "https://example.co.uk/shop");
@@ -93,9 +93,13 @@ assert.equal(report("[[Another note]] @[Priya] [ep:abcdef12]"), "<p>[[Another no
 const own = (text, at) => (text.startsWith("[[", at) ? { html: "<i>note</i>", length: text.indexOf("]]", at) + 2 - at } : null);
 assert.equal(report("see [[Another note]] **[[b]]**", own), "<p>see <i>note</i> <strong><i>note</i></strong></p>");
 
+// — cut by whoever sent it —
+for (const text of ["see https://example.com/li…", "see example.com/li…"]) assert.equal(linked(text), text, "half an address leads nowhere");
+assert.equal(linked("see https://example.com/a and…"), `see ${a("https://example.com/a")} and…`);
+
 // — in a row —
 assert.equal(plain("# Done\n\n**Three** posts:\n- [one](https://example.com/1)\n- `two`\n\n| a | b |\n|---|---|"),
-  "Done Three posts: one two");
+  "Done · Three posts: one · two");
 assert.equal(plain("| a | b |\n|---|---|\n| 1 | **2** |"), "a b 1 2", "a table alone");
 for (const [cut, said] of [["One **two thr…", "One two thr…"], ["**One** and **two…", "One and two…"], ["in `drafts/a…", "in drafts/a…"],
   ["see [the page](https://exa…", "see the page…"], ["see [the pa…", "see the pa…"], ["Yes.\n\n| | 2026 |\n|---|--…", "Yes.…"]]) {
