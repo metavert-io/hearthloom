@@ -153,6 +153,30 @@ impl NoteWriter {
     }
 }
 
+/// A note changed since the writer read it: nothing was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteConflict {
+    /// The version it has now; None when it is another note by now, or none.
+    pub held: Option<i64>,
+    /// The version that was changed; None when the writer named none.
+    pub sent: Option<i64>,
+}
+
+impl std::fmt::Display for NoteConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.held {
+            Some(held) => write!(f, "version conflict: note is at v{held}, ")?,
+            None => write!(f, "version conflict: the note is no longer there, ")?,
+        }
+        match self.sent {
+            Some(sent) => write!(f, "you edited v{sent}"),
+            None => write!(f, "and the change didn't say which version it is of"),
+        }
+    }
+}
+
+impl std::error::Error for NoteConflict {}
+
 /// An actor the server files as an agent (`agent:…`; a scoped key's is
 /// fixed to `agent:key:<name>`). What it writes is never the owner's.
 fn is_agent(actor: &Actor) -> bool {
@@ -361,11 +385,13 @@ impl Store {
             timestamps,
             kind,
             None,
+            None,
         )
     }
 
     /// Write a new note's file and index row. `board` = a board's (name,
-    /// compartment), for kind `board` only.
+    /// compartment), for kind `board` only. `tail`: what its file's name ends
+    /// in, for a title that others may have too.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_note(
         &self,
@@ -380,6 +406,7 @@ impl Store {
         timestamps: Option<(&str, &str)>,
         kind: &str,
         board: Option<(&str, &str)>,
+        tail: Option<&str>,
     ) -> Result<String> {
         if (kind == super::coordination::BOARD_KIND) != board.is_some() {
             return Err(anyhow!("a board needs a name and a compartment"));
@@ -401,7 +428,10 @@ impl Store {
         }
         let conn = self.lock();
         // Unique slug: base, base-2, base-3…
-        let base = slugify(title);
+        let base = match tail {
+            Some(tail) => format!("{}-{tail}", slugify(title)),
+            None => slugify(title),
+        };
         let mut slug = base.clone();
         let mut n = 1;
         loop {
@@ -1040,10 +1070,11 @@ impl Store {
             ));
         }
         if row.version != expected_version {
-            return Err(anyhow!(
-                "version conflict: note is at v{}, you edited v{expected_version}",
-                row.version
-            ));
+            return Err(NoteConflict {
+                held: Some(row.version),
+                sent: Some(expected_version),
+            }
+            .into());
         }
         // An agent's edit makes the text partly the agent's: an owner note
         // it touches is filed as `agent` from here on (its snapshots stop

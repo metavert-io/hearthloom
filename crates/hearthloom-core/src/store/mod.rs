@@ -69,6 +69,7 @@ mod self_model;
 mod sharing;
 mod supervision;
 mod sync;
+mod task_note;
 mod tasks;
 mod telemetry;
 #[cfg(test)]
@@ -145,6 +146,7 @@ pub use movements::{
     SCOPES as MOVEMENT_SCOPES,
 };
 pub use network::{GrantRow, NetworkHit, GRANTABLE_SPHERES};
+pub use notes::NoteConflict;
 pub use notes::{note_prefill_for_task, parse_template, render_template, NoteRow, TemplateDef};
 pub use notes::{
     owner_words_kind, NoteImport, NoteWriter, AGENT_ORIGIN, AGENT_RECIPE_KIND, NATIVE_ORIGIN,
@@ -202,6 +204,10 @@ pub use supervision::{
     SettledThread, StopOutcome, WaitingEntries, GOVERNANCE_DECIDER, STOPPED_WHY, STOP_WHY_CHARS,
 };
 pub use sync::{SyncPage, PEER_CURSOR_KEYS};
+pub use task_note::{
+    split_task, task_line, NewTask, NoteEdit, NoteMark, NoteOutOfReach, NoteText, Split, TaskEdit,
+    TaskNote, TaskText, TASK_LINE_CHARS,
+};
 pub use tasks::{
     CompletionOutcome, DoneBy, HandedOver, TaskRow, TaskTemplate, TASK_FREQUENCIES, TASK_KINDS,
 };

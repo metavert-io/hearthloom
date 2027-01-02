@@ -3,17 +3,7 @@
 // server sends it only with the vault open, and its limits with it.
 import { loadError } from "/assets/supervision.js";
 import { vaultEpoch, watchVault } from "/assets/configuration.js";
-
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
-  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-// The words come as they were typed, or Edit would change them, so what can't be seen is marked here:
-// the set of core unseen.rs.
-const UNSEEN = new RegExp("[\\u{0}-\\u{8}\\u{E}-\\u{1F}\\u{7F}-\\u{84}\\u{86}-\\u{9F}\\u{AD}\\u{34F}\\u{61C}\\u{115F}\\u{1160}"
-  + "\\u{17B4}\\u{17B5}\\u{180B}-\\u{180F}\\u{200B}-\\u{200F}\\u{202A}-\\u{202E}\\u{2060}-\\u{206F}\\u{2800}\\u{3164}"
-  + "\\u{E000}-\\u{F8FF}\\u{FE00}-\\u{FE0F}\\u{FEFF}\\u{FFA0}\\u{FFF9}-\\u{FFFB}\\u{13430}-\\u{1343F}\\u{1BCA0}-\\u{1BCA3}"
-  + "\\u{1D173}-\\u{1D17A}\\u{E0000}-\\u{E007F}\\u{E0100}-\\u{E01EF}\\u{F0000}-\\u{FFFFD}\\u{100000}-\\u{10FFFD}]", "gu");
-const marked = (s) => esc(s).replace(UNSEEN, (c) =>
-  `<mark class="unseen">⟦U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}⟧</mark>`);
+import { esc, marked } from "/assets/words.js";
 
 /// Where something was said; here goes without saying, and a channel not named yet is shown by its id.
 const SAID_IN = { slack: "Slack", telegram: "Telegram" };

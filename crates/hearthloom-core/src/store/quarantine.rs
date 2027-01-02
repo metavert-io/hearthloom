@@ -8,8 +8,11 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 
+use super::notes::AGENT_ORIGIN;
+use super::task_note::{split_work, Split};
 use super::{record_mutation, Actor, Store};
 use crate::ids;
+use crate::paths::Home;
 use crate::time::now_utc;
 
 /// Kinds an outside proposer (an agent over MCP, a key on /v1/propose)
@@ -234,10 +237,10 @@ impl Store {
     /// MAKE A PROPOSAL'S WORDS A TO-DO of the owner's (status `todo`): the
     /// way work an agent proposed becomes work — on the Desk, theirs, until
     /// they give it out. Returns the to-do's id. The words are the
-    /// proposer's, exactly, with what "done" means after them (as when the
-    /// owner takes a task an agent made); no #tag of theirs sets anything.
-    /// The decision and the to-do are one transaction.
-    pub fn proposal_to_todo(&self, actor: &Actor, id: &str) -> Result<String> {
+    /// proposer's, with what "done" means after them (as when the owner takes
+    /// a task an agent made), more than a line of them in its note; no #tag of
+    /// theirs sets anything. The decision and the to-do are one transaction.
+    pub fn proposal_to_todo(&self, actor: &Actor, home: &Home, id: &str) -> Result<String> {
         let entry = self
             .quarantine_entry(id)?
             .filter(|e| e.status == "pending")
@@ -245,20 +248,29 @@ impl Store {
         let clipped = |text: &str, most: usize| -> String {
             text.trim().chars().take(most).collect::<String>()
         };
-        let mut words = clipped(&words_of(&entry.content), 4000);
+        let words = clipped(&words_of(&entry.content), 4000);
         if words.is_empty() {
             return Err(anyhow!("this proposal says nothing to do"));
         }
         let when = clipped(entry.content["done_when"].as_str().unwrap_or(""), 300);
-        if !when.is_empty() {
-            words.push_str(&format!(" (done when: {when})"));
-        }
-        let mut conn = self.lock();
-        let conn = conn.transaction()?;
-        decide_in(&conn, actor, id, "todo")?;
-        let task = super::tasks::insert_plain_task(&conn, actor, &words, "personal")?;
-        conn.commit()?;
-        Ok(task)
+        let Split { line, rest } = split_work(&words, None, &when);
+        let made = self.note_then_task(
+            actor,
+            home,
+            &line,
+            rest.as_deref(),
+            "personal",
+            AGENT_ORIGIN,
+            |task, note| {
+                let mut conn = self.lock();
+                let conn = conn.transaction()?;
+                decide_in(&conn, actor, id, "todo")?;
+                super::tasks::insert_plain_task(&conn, actor, task, &line, "personal", note)?;
+                conn.commit()?;
+                Ok(true)
+            },
+        )?;
+        made.ok_or_else(|| anyhow!("no pending quarantine entry {id}"))
     }
 
     /// One entry by its id, whatever was decided.
@@ -328,6 +340,13 @@ fn decide_in(conn: &rusqlite::Connection, actor: &Actor, id: &str, status: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_home() -> (tempfile::TempDir, Home, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        home.init().unwrap();
+        (dir, home, Store::open_in_memory().unwrap())
+    }
 
     #[test]
     fn test_outside_proposals_cannot_choose_how_they_land() {
@@ -404,7 +423,7 @@ mod tests {
 
     #[test]
     fn test_a_proposal_becomes_one_plain_to_do() {
-        let store = Store::open_in_memory().unwrap();
+        let (_dir, home, store) = with_home();
         let ids = store
             .propose_memories(
                 &Actor::new("agent:key:Planner"),
@@ -416,21 +435,22 @@ mod tests {
             )
             .unwrap();
         let owner = Actor::new("human:dashboard");
-        let task = store.proposal_to_todo(&owner, &ids[0]).unwrap();
+        let task = store.proposal_to_todo(&owner, &home, &ids[0]).unwrap();
         let task = store.task(&task).unwrap().unwrap();
         assert!(task
             .description
             .starts_with("Compare three greenhouse kits"));
+        assert!(task.linked_note.is_none());
         assert_eq!(task.frequency, "one-time", "its hashtags set nothing");
         assert!(task.remind_at.is_none());
         assert!(
-            store.proposal_to_todo(&owner, &ids[0]).is_err(),
+            store.proposal_to_todo(&owner, &home, &ids[0]).is_err(),
             "once only"
         );
         assert_eq!(store.list_tasks(Some("open"), 10).unwrap().len(), 1);
         assert_eq!(store.resolved_memories(5).unwrap()[0].status, "todo");
         // one with no words stays pending
-        assert!(store.proposal_to_todo(&owner, &ids[1]).is_err());
+        assert!(store.proposal_to_todo(&owner, &home, &ids[1]).is_err());
         assert_eq!(store.quarantine_pending(5).unwrap().len(), 1);
     }
 
@@ -438,7 +458,7 @@ mod tests {
     /// no `#` of theirs is lost, and none is read as a tag.
     #[test]
     fn test_a_to_do_keeps_the_proposals_done_when_and_its_words() {
-        let store = Store::open_in_memory().unwrap();
+        let (_dir, home, store) = with_home();
         let ids = store
             .propose_memories(
                 &Actor::new("agent:key:Planner"),
@@ -449,14 +469,20 @@ mod tests {
             )
             .unwrap();
         let task = store
-            .proposal_to_todo(&Actor::new("human:dashboard"), &ids[0])
+            .proposal_to_todo(&Actor::new("human:dashboard"), &home, &ids[0])
             .unwrap();
         let task = store.task(&task).unwrap().unwrap();
         assert_eq!(
             task.description,
-            "Fix issue #7 (https://example.com/a#part)\n#weekly #x tidy \
-             (done when: the C# port builds #daily)"
+            "Fix issue #7 (https://example.com/a#part)"
         );
+        let note = task.linked_note.as_deref().unwrap();
+        let (note, text) = store.note_uncounted(&home, note).unwrap().unwrap();
+        assert_eq!(
+            text,
+            "#weekly #x tidy\n\nDone when: the C# port builds #daily"
+        );
+        assert_eq!(note.origin, AGENT_ORIGIN, "its words are an agent's");
         assert!(task.tags.is_empty(), "{:?}", task.tags);
         assert_eq!(task.frequency, "one-time");
     }

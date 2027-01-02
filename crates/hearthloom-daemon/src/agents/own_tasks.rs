@@ -641,14 +641,18 @@ pub fn owner_takes(state: &AppState, id: &str) -> Result<String> {
     let t = owners_look(state, id)?;
     // shown only with the vault open: it stays in the vault
     let locked = super::supervision::shown_while_locked_one(state, &t.labels) && !t.sensitive;
-    let words = match t.done_when.as_str() {
-        "" => t.words.clone(),
-        when => format!("{} (done when: {when})", t.words),
-    };
     let scope = if locked { "personal" } else { "private" };
     let task = state
         .store
-        .agent_todo_take(&Actor::new("human:dashboard"), id, &words, scope)?
+        .agent_todo_take(
+            &Actor::new("human:dashboard"),
+            &state.home,
+            id,
+            &t.words,
+            None,
+            &t.done_when,
+            scope,
+        )?
         .ok_or_else(|| anyhow!("it has already ended"))?;
     stop_ended(state, t.job.as_deref());
     crate::bus::touch(state, "operational.changed");

@@ -2,20 +2,21 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../crates/hearthloom-daemon/assets");
+const { esc, linked, marked, report } = await import(pathToFileURL(path.join(assets, "words.js")).href);
 const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
-const summaries = new Function(`${source("supervision.js")}\nreturn {decisions, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark};`)();
+const summaries = new Function("esc", "linked", "marked", `${source("supervision.js")}\nreturn {decisions, jobCard, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark, noteMark};`)(esc, linked, marked);
 const sees = new Function(`${source("sees.js")}\nreturn {anySees, changedSees, endsItsKey, seesSection, seesSwitches, setSees, wireSees};`)();
 // the vault's lock as the page sees it: `turn` is a change of it
 const vault = { epoch: 0, watchers: [], vaultEpoch: () => vault.epoch, watchVault: (_, change) => vault.watchers.push(change),
   turn: (locked) => { vault.epoch++; vault.watchers.forEach((change) => change({ locked })); } };
 const told = new Function("loadError", "vaultEpoch", "watchVault", `${source("messages.js")}
   return {commsSection, logRow, logSection, newestLine, placeRows, placeSection, wireComms, wireLog, wirePlaces};`)(summaries.loadError, vault.vaultEpoch, vault.watchVault);
-const memory = new Function("loadError", "vaultEpoch", "watchVault", `${source("agent-memory.js")}
-  return {leftOf, memoryBody, memoryRows, memorySection, toldLine, wireMemory};`)(summaries.loadError, vault.vaultEpoch, vault.watchVault);
+const memory = new Function("esc", "marked", "loadError", "vaultEpoch", "watchVault", `${source("agent-memory.js")}
+  return {leftOf, memoryBody, memoryRows, memorySection, toldLine, wireMemory};`)(esc, marked, summaries.loadError, vault.vaultEpoch, vault.watchVault);
 const channels = new Function("changedSees", "seesSwitches", `${source("channels.js")}\nreturn {channelCard, chosenIn, zoneOf};`)(sees.changedSees, sees.seesSwitches);
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
@@ -25,7 +26,7 @@ const context = { ...summaries, ...configuration, ...access, focusHeading() {}, 
   commsSection: told.commsSection, logSection: told.logSection, newestLine: told.newestLine, wireComms() {}, wireLog() {},
   placeSection: told.placeSection, wirePlaces() {},
   memorySection: memory.memorySection, toldLine: memory.toldLine, wireMemory() {}, connectionsSection: () => "", wireConnections() {},
-  location: { hash: "#/agents" }, CSS: { escape: (s) => s } };
+  drawJobs: (_, draw) => draw(), location: { hash: "#/agents" }, CSS: { escape: (s) => s } };
 // Give the renderer its DOM host without adding a production test export.
 const render = new Function(...Object.keys(context), "argumentsTarget", `${source("agents.js")}
   return {approvalRows, rosterCard, agentCard, paint, mount,
@@ -95,6 +96,30 @@ assert.equal((decisions.match(/<li>/g) || []).length, 3);
 assert.match(decisions, /zone-count">111</);
 assert.doesNotMatch(decisions, /data-yes/);
 assert.match(decisions, /&lt;unsafe&gt;/);
+// a task somebody suggests for an agent: who, what in quotes, who says so, that nothing runs, and the answers
+const job = {kind: "job", id: "ao_1", agent: "Marketing lead", agent_id: "ag_0", cannot: null, from: "Chat <app>",
+  what: "Write <b>three</b> posts\u202e, see https://example.com/a", has_note: true, link: "#/agents/decisions"};
+const jobCard = summaries.jobCard(job);
+assert.match(jobCard, /<b>Marketing lead<\/b> <q>Write &lt;b&gt;three&lt;\/b&gt; posts<mark class="unseen">⟦U\+202E⟧<\/mark>, see <a class="web-link" href="https:\/\/example\.com\/a"/);
+assert.match(jobCard, /Suggested by Chat &lt;app&gt;\. Nothing has started\.<\/p>/);
+assert.deepEqual([...jobCard.matchAll(/data-act="(\w+)"/g)].map((m) => m[1]), ["start", "change", "dismiss", "read"]);
+assert.match(jobCard, />Start…</, "its instructions are read first");
+assert.match(summaries.jobCard({...job, has_note: false}), />Start</);
+assert.doesNotMatch(summaries.jobCard({...job, has_note: false}), /data-act="read"/);
+for (const [odd, says] of [[{agent: "Gard<en>er", agent_id: null}, /No agent yet<[\s\S]*You have no agent called “Gard&lt;en&gt;er”/],
+  [{agent: "", agent_id: null}, /It names no agent/], [{cannot: "Stopped. Start it again."}, /<b>Marketing lead<[\s\S]*Stopped\. Start it again\./]]) {
+  const html = summaries.jobCard({...job, ...odd});
+  assert.match(html, says);
+  assert.match(html, /data-act="change"[\s\S]*>Choose an agent</);
+  assert.doesNotMatch(html, /data-act="start"/);
+}
+const withJobs = {...digest, counts: {needs_you: 114, moved: 300}, needs_you: [job, {...job, id: "ao_2"}, ...digest.needs_you]};
+assert.match(summaries.decisions(withJobs, checks), /zone-count">115<[\s\S]*data-job="ao_1"[\s\S]*data-job="ao_2"[\s\S]*decision-row/);
+assert.equal((summaries.decisions(withJobs, checks).match(/<li[ >]/g) || []).length, 3);
+assert.equal(summaries.decisionLine(job), `Chat <app> suggests work for Marketing lead: ${job.what}`);
+render.state({...data, jobs: [job]}, "decisions");
+render.paint();
+assert.match(body.innerHTML, /<h3>Suggested tasks<\/h3>[\s\S]*data-job="ao_1"[\s\S]*Action approvals/);
 const updates = summaries.changed(digest);
 assert.equal((updates.match(/<li>/g) || []).length, 3);
 const closed = summaries.changed({...digest, since: "2026-01-01", moved: [{task: "at_1", request: "same work"}], counts: {moved: 1}},
@@ -125,18 +150,32 @@ const elements = new Map();
 const element = (key) => {
   if (!elements.has(key)) elements.set(key, {innerHTML: "", value: "", hidden: false, isConnected: true,
     querySelector: (q) => element(`${key} ${q}`), querySelectorAll: () => [],
-    addEventListener() {}, setAttribute() {}, focus() {}, classList: {add() {}} });
+    contains: () => false, addEventListener() {}, setAttribute() {}, focus() {}, classList: {add() {}} });
   return elements.get(key);
 };
 const home = {innerHTML: "", classList: {add() {}}, querySelector: (q) => element(q)};
-const handoff = new Function("containDialog", "agentMark", `${source("handoff.js")}\nreturn {EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, proposalBody, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark);
-const deskContext = {...summaries, changed: summaries.changed, window: {}, location: {hash: "#/desk"},
-  sessionStorage: {getItem: () => null}, attachMentionTypeahead() {}, buildNoteEditor() {}, handOver() {}, openLinks() {}, containDialog() {}, ...handoff, MENTION_RE: /never/g};
-const desk = new Function(...Object.keys(deskContext), `${source("desk.js")}\nreturn {mount};`)(...Object.values(deskContext));
+const handoff = new Function("containDialog", "agentMark", "esc", "linked", "marked", "vaultEpoch", "document", `${source("handoff.js")}\nreturn {drawJobs, startedSays, EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, proposalBody, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark, esc, linked, marked, vault.vaultEpoch, {activeElement: null});
+// the notes page's own code, with a server, a clock and a page that are only played
+const server = {answer: null, asked: []}, clock = [], pageEvents = {};
+const tick = async () => { for (const t of clock.splice(0)) t.fire(); await new Promise((r) => setTimeout(r)); };
+const notes = new Function("loadError", "watchVault", "esc", "linked", "marked", "report", "window", "document", "fetch", "setTimeout", "clearTimeout",
+  `${source("notes.js")}\nreturn {MENTION_RE, ownWords, taskDraft, taskLine, taskNote};`)(
+  summaries.loadError, vault.watchVault, esc, linked, marked, report,
+  {addEventListener: (type, fn) => { pageEvents[type] = fn; }}, {addEventListener() {}},
+  async (url, init) => {
+    const body = init && JSON.parse(init.body);
+    server.asked.push(body ? body.note : "read");
+    const [status, said] = await server.answer(body, init);
+    return {ok: status === 200, status, statusText: "", json: async () => said};
+  },
+  (fire) => { const t = {fire}; clock.push(t); return t; }, (t) => { if (clock.includes(t)) clock.splice(clock.indexOf(t), 1); });
+const deskContext = {...summaries, esc, linked, taskDraft: notes.taskDraft, taskLine: notes.taskLine, taskNote: notes.taskNote, watchVault() {}, changed: summaries.changed, window: {}, location: {hash: "#/desk"},
+  sessionStorage: {getItem: () => null}, attachMentionTypeahead() {}, buildNoteEditor() {}, handOver() {}, openLinks() {}, containDialog() {}, ...handoff, MENTION_RE: notes.MENTION_RE};
+const desk = new Function(...Object.keys(deskContext), `${source("desk.js")}\nreturn {addedSays, lineOf, mount, openButton, tooLong};`)(...Object.values(deskContext));
 const fixtures = {
-  "/v1/tasks?status=open&limit=500": {tasks: Array.from({length: 15}, (_, i) => ({id: `t${i}`, kind: "plain", description: `Task ${i}`}))},
+  "/v1/tasks?status=open&limit=500": {tasks: Array.from({length: 15}, (_, i) => ({id: `t${i}`, kind: "plain", description: `Task ${i}\nsecret rest`, line: `Task ${i}`, note: i === 2 ? {state: "here", id: "n"} : i === 3 ? {state: "vault"} : null}))},
   "/v1/projects": {projects: Array.from({length: 12}, (_, i) => ({id: `p${i}`, name: `Project ${i}`}))},
-  "/v1/notes?limit=3": {notes: Array.from({length: 12}, (_, i) => ({id: `n${i}`, title: `Note ${i}`}))},
+  "/v1/notes?limit=3&tasks=no": {notes: Array.from({length: 12}, (_, i) => ({id: `n${i}`, title: `Note ${i}`}))},
   "/v1/agents/digest": digest,
   "/v1/agents/checks": {tasks: checks},
   "/v1/tasks/handoffs": {agents: [], ask: {}, last: null, tasks: {t0: {side: "agent", state: "waiting", agent: "App", pull: true}},
@@ -164,8 +203,11 @@ for (const all of ["title:", "Seats", "Prefers window seats", "extra:", "&lt;pay
 assert.match(proposal({title: "Pay <Ada>", text: "Prefers window seats"}), /Pay &lt;Ada&gt;[\s\S]*\[md Prefers window seats\]/);
 assert.doesNotMatch(proposal({title: "Prefers", text: "Prefers window seats"}), /<b>/, "a title its words already say");
 assert.match(proposal({text: 7, more: "x"}), /text:[\s\S]*7[\s\S]*more:/, "a text that isn't words is saved whole");
-assert.match(proposal({request: "Sort seeds", done_when: "dated", agent: "Gardener"}, {kind: "assignment"}),
-  /\[md Sort seeds\][\s\S]*Done when: dated[\s\S]*It suggests Gardener/);
+// what came of giving a suggested task, as the server says it
+for (const [made, says] of [[{status: "queued"}, /^Hand has it\.$/], [{status: "proposed"}, /OK before it starts/], [{status: "refused"}, /nothing started\. The task is on your list/],
+  [{waiting: true}, /next time it looks/], [{choosing: true}, /AI is choosing/], [{status: "queued", note_left: "Its note wasn't sent."}, /^Hand has it\. Its note wasn't sent\.$/]]) {
+  assert.match(handoff.startedSays("Hand", made), says);
+}
 const parts = handoff.groups([{id: "a"}, {id: "b"}], {tasks: {b: {side: "agent"}}, other: [{}], own: []});
 assert.deepEqual([parts.mine.length, parts.agents.length], [1, 1]);
 assert.match(handoff.workTabs(parts, "mine"), /data-tab="mine" aria-pressed="true"[\s\S]*With agents <span class="zone-count">2</);
@@ -191,6 +233,10 @@ assert.doesNotMatch(element("#home-tasks").innerHTML, /due |today/i);
 assert.match(element("#home-tasks").innerHTML, /Mine <span class="zone-count">14<[\s\S]*With agents <span class="zone-count">2<[\s\S]*own <span class="zone-count">1</);
 assert.doesNotMatch(element("#home-tasks").innerHTML, /Task 0</, "what an agent has isn't under Mine");
 assert.equal((element("#home-tasks").innerHTML.match(/data-done=/g) || []).length, 5, "tasks can be ticked off on the Desk");
+// a list shows the line, and a mark on the ones with a note
+assert.doesNotMatch(element("#home-tasks").innerHTML, /secret rest/);
+assert.match(element("#home-tasks").innerHTML, /Task 2<[\s\S]*?, has a note<[\s\S]*Task 3<[\s\S]*?, has a note in your vault</);
+assert.equal((element("#home-tasks").innerHTML.match(/has a note/g) || []).length, 2);
 function snapshotHome() {
   let homeHTML = home.innerHTML.replace(/<div id="capture-fields"[\s\S]*?<p id="capture-status"/, '<p id="capture-status"');
 for (const id of ["tasks", "projects", "notes", "decisions", "updates"]) {
@@ -201,6 +247,10 @@ for (const id of ["tasks", "projects", "notes", "decisions", "updates"]) {
 const homeHTML = snapshotHome();
 assert.ok(count(homeHTML) <= 46, count(homeHTML)); // five tick a task off, five give one to an agent, three part the list
 console.log(`Desk with every summary filled: ${count(homeHTML)} controls.`);
+// three suggested tasks at once: four controls each, and the link in its line
+const filled = {...fixtures, "/v1/agents/digest": {...digest, needs_you: [1, 2, 3].map((i) => ({...job, id: `ao_${i}`}))}};
+await desk.mount(home, {api: async (url) => filled[url]});
+assert.ok(count(snapshotHome()) <= 57, count(snapshotHome()));
 const demoFixtures = {...fixtures, "/v1/agents/digest": {counts: {needs_you: 0, moved: 0}, needs_you: [], moved: []},
   "/v1/agents/checks": {tasks: []}};
 await desk.mount(home, {api: async (url) => demoFixtures[url]});
@@ -211,6 +261,114 @@ assert.match(element("#home-tasks").innerHTML, /Couldn't load tasks/);
 assert.match(element("#home-tasks").innerHTML, /Retry/);
 assert.doesNotMatch(element("#home-tasks").innerHTML, /No open tasks/);
 console.log("Desk bounds, undated labels and failed-load state passed.");
+
+// A task's line and its own note: escaped, with their links
+{
+  assert.equal(notes.taskLine('say "hi" <b> @[person:Ada & co]'), 'say &quot;hi&quot; &lt;b&gt; <a class="mention" href="#/entity/Ada%20%26%20co">@Ada &amp; co</a>');
+  assert.match(notes.taskLine("see https://example.com/?a=1&b=2"), /href="https:\/\/example\.com\/\?a=1&amp;b=2"/);
+  const own = report("See [[Spring <plan>]] and @[Ada], ![a\"b](/notes-media/a.png) ![x](https://example.com/x.png)", notes.ownWords);
+  assert.match(own, /class="wikilink" href="#" data-title="Spring &lt;plan&gt;"/);
+  assert.match(own, /#\/entity\/Ada/);
+  assert.match(own, /src="\/notes-media\/a\.png" alt="a&quot;b"/);
+  assert.equal((own.match(/<img/g) || []).length, 1, "a picture from elsewhere isn't fetched");
+  assert.doesNotMatch(report("[[Spring plan]] ![a](/notes-media/a.png)"), /wikilink|<img/, "somebody else's words open nothing here");
+  assert.match(desk.openButton({line: 'Order "two" @[Ada]', note: null}), /note-mark none"[\s\S]*aria-label="Open: Order &quot;two&quot; @Ada"/);
+  assert.equal(desk.lineOf({description: "old words", line: "New"}), "New");
+  assert.ok(!desk.tooLong("x".repeat(120) + " #home #today"));
+  assert.ok(desk.tooLong("x".repeat(121)));
+  assert.match(desk.addedSays({id: "a", split: true}), /Task added\. The rest is in its note\.[\s\S]*#\/desk\/tasks\/a[\s\S]*Open task/);
+  assert.doesNotMatch(desk.addedSays({id: "a"}), /its note/);
+}
+// What is written in a task's note is never lost: not by a failure, not by somebody else's change
+{
+  let held = {state: "here", id: "n", text: "Old", version: 3, writer: "owner"};
+  const says = [], works = async (body) => {
+    if (!body) return [200, {note: held}];
+    if ((body.note.version ?? null) !== (held?.version ?? null)) return [409, {error: "changed"}];
+    held = body.note.text === null ? null : {...held, text: body.note.text, version: (held?.version ?? 0) + 1};
+    return [200, {note: held}];
+  };
+  server.answer = works;
+  const d = notes.taskDraft("t");
+  d.say = (text) => says.push(text);
+  await d.look();
+  d.type("Old and new");
+  assert.equal(server.asked.length, 1, "nothing is sent while the typing goes on");
+  await tick();
+  assert.deepEqual([held.text, held.version, d.state, d.typed], ["Old and new", 4, "saved", null]);
+
+  server.answer = async () => [500, {error: "busy"}];
+  d.type("Kept");
+  await tick();
+  assert.deepEqual([d.state, d.typed, held.text], ["failed", "Kept", "Old and new"]);
+  assert.match(says.pop(), /kept on this page/, "said, when its box isn't there to say it");
+  server.answer = works;
+  await tick();
+  assert.deepEqual([d.state, held.text], ["saved", "Kept"], "it tries again by itself");
+  assert.match(says.pop(), /is saved/);
+
+  // the answer was lost, not the words
+  server.answer = async (body) => { if (body) await works(body); server.answer = works; return [503, {error: "gone"}]; };
+  d.type("Arrived");
+  await tick();
+  assert.equal(d.state, "failed");
+  await tick();
+  assert.deepEqual([d.state, d.typed, held.text], ["saved", null, "Arrived"]);
+
+  // only its number moved: sent once more
+  held = {...held, version: 20};
+  d.type("After a new name");
+  await tick();
+  assert.deepEqual([d.state, held.text, held.version], ["saved", "After a new name", 21]);
+
+  // somebody else wrote
+  held = {...held, text: "Theirs", version: 30};
+  d.type("Mine");
+  await tick();
+  assert.deepEqual([d.state, d.typed, d.other.text, held.text], ["changed", "Mine", "Theirs", "Theirs"]);
+  d.type("Mine, more");
+  await tick();
+  pageEvents.hashchange();
+  await tick();
+  assert.equal(held.text, "Theirs", "never written over without being told to");
+  await d.keepMine();
+  assert.deepEqual([d.state, held.text], ["saved", "Mine, more"]);
+  held = {...held, text: "Theirs again", version: 40};
+  d.type("Mine again");
+  await tick();
+  d.takeTheirs();
+  assert.deepEqual([d.typed, d.note.text, held.text], [null, "Theirs again", "Theirs again"]);
+
+  // an empty box may be on its way to another text; left empty, the note goes
+  d.type("");
+  await tick();
+  assert.ok(held);
+  await d.save(true);
+  assert.equal(held, null);
+  d.type("Back");
+  pageEvents.hashchange();
+  await tick();
+  assert.equal(held.text, "Back", "leaving the page saves without the pause");
+
+  // the vault: what was typed is kept, out of sight, and saved when it opens
+  let locked = true;
+  server.answer = async (body) => !locked ? works(body) : body ? [409, {error: "locked"}] : [200, {note: {state: "vault"}}];
+  d.type("Private");
+  vault.turn(true);
+  await tick();
+  assert.deepEqual([d.state, d.typed, d.shut, held.text], ["vault", "Private", true, "Back"]);
+  let asks = 0;
+  pageEvents.beforeunload({preventDefault: () => asks++});
+  assert.equal(asks, 0, "on its way out");
+  await tick();
+  locked = false;
+  vault.turn(false);
+  await tick();
+  assert.deepEqual([d.state, d.typed, held.text], ["saved", null, "Private"]);
+  vault.turn(true);
+  assert.notEqual(notes.taskDraft("t"), d, "a text of the vault isn't kept once it locks");
+}
+console.log("A task's line and note: escaping, saving, failures, changes elsewhere and the vault passed.");
 
 const listeners = new Map();
 const documentMock = {body: {}, activeElement: null,

@@ -3,7 +3,7 @@
 
 import { unsavedConfiguration, leaveConfiguration, configurationVaultChanged, watchVault, vaultEpoch } from "/assets/configuration.js";
 import { containDialog } from "/assets/dialogs.js";
-import { loadError, zoneHead } from "/assets/supervision.js";
+import { loadError, noteMark, preview, zoneHead } from "/assets/supervision.js";
 import { openGive, proposalBody } from "/assets/handoff.js";
 import { handOver, openLinks, openExternal } from "/assets/ember-shell.js";
 import {
@@ -79,6 +79,10 @@ const MENTION_RE =
   /@\[(?:(?:person|org|group|project|place|artifact|event|topic|device):\s*)?([^\]]{1,80})\]/gi;
 // note titles may carry @[Name] mention tokens → show plain @Name
 const noteTitle = (t) => esc(t).replace(MENTION_RE, "@$1");
+// a task on a person's or a project's page: its line, which opens it on the Desk
+const taskRowLine = (t) => `<a class="pm-task-line" href="#/desk/tasks/${encodeURIComponent(t.id)}">${
+  esc(t.line ?? preview(t.description, 120)).replace(MENTION_RE, "<b>@$1</b>")}</a>${
+  t.note ? `<span class="note-mark" title="Has a note">${noteMark}<span class="sr-only">, has a note</span></span>` : ""}`;
 
 function localToday() {
   const now = new Date();
@@ -668,8 +672,9 @@ async function refreshVersion() {
 }
 
 /* generic POST helper for curation actions */
-async function apiPost(path, body) {
+async function apiPost(path, body, more) {
   const response = await fetch(apiPath(path), {
+    ...more,
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -2093,7 +2098,7 @@ async function renderEntity(name) {
         ${(tasks?.tasks || []).map((t) => `
           <div class="pm-task${t.status === "done" ? " pm-task-done" : ""}">
             <span class="kind">${esc(t.status)}</span>
-            ${esc(t.description).replace(MENTION_RE, "<b>@$1</b>")}
+            ${taskRowLine(t)}
             ${t.remind_at ? `<span class="meta"> · due ${esc(t.remind_at.slice(0, 10))}</span>` : ""}
           </div>`).join("") || `<p class="meta" style="color:var(--ink-faint)">none open.</p>`}
       </div>
@@ -2234,7 +2239,7 @@ async function openPersonModal(name) {
   document.body.appendChild(overlay);
   const close = () => overlay.remove();
   containDialog(overlay, close, "Project or person details");
-  overlay.addEventListener("click", (e) => { if (e.target === overlay) close(); });
+  overlay.addEventListener("click", (e) => { if (e.target === overlay || e.target.closest(".pm-task-line")) close(); });
 
   const [dossier, rel, notes, tasks, conns, friendsData] = await Promise.allSettled([
     api(`/v1/entity/${encodeURIComponent(name)}`),
@@ -2292,7 +2297,7 @@ async function openPersonModal(name) {
   const taskRows = (tasks?.tasks || []).map((t) => `
     <div class="pm-task${t.status === "done" ? " pm-task-done" : ""}">
       <span class="kind">${esc(t.status)}</span>
-      ${esc(t.description).replace(MENTION_RE, "<b>@$1</b>")}
+      ${taskRowLine(t)}
       ${t.remind_at ? `<span class="meta"> · due ${esc(t.remind_at.slice(0, 10))}</span>` : ""}
     </div>`).join("");
 
@@ -3011,17 +3016,17 @@ async function renderTend() {
   paintReviews();
 
   const quarantineEl = document.getElementById("tend-quarantine");
-  const proposals = quarantine.pending || [];
+  // work suggested for an agent waits on the Desk, not among memories
+  const proposals = (quarantine.pending || []).filter((p) => p.kind !== "assignment");
   const decided = quarantine.resolved || [];
   // Where an accepted memory landed, so a past decision is traceable.
   const landedIn = (p) => p.status === "rejected" ? "rejected"
     : p.status === "todo" ? "→ made a to-do"
+    : p.status === "moved" ? "→ moved to your Desk"
     : p.kind === "topic_page" ? "→ saved to Notes" : "→ saved to Memories";
   // What accepting does, as the server decides it (http.rs resolve_quarantine):
   // never as the owner's own words, and never as work.
-  const acceptSays = (p) => p.kind === "assignment"
-    ? "Asks for work. Nothing runs unless you give it to an agent."
-    : p.kind === "topic_page" && p.actor === "agent:consolidation" ? "Saves a page in Notes. Nothing will run."
+  const acceptSays = (p) => p.kind === "topic_page" && p.actor === "agent:consolidation" ? "Saves a page in Notes. Nothing will run."
       : "Saves a memory. Nothing will run.";
   const proposalWords = (p) => {
     const c = p.content;
@@ -3037,12 +3042,12 @@ async function renderTend() {
     ${proposals.length ? "" : `<p class="meta">Agents have proposed nothing.</p>`}
     ${proposals.map((p) => `
       <div class="card tend-card" data-proposal="${esc(p.id)}">
-        <span class="kind">${esc(p.kind === "assignment" ? "work for an agent" : p.kind)} · from ${esc(p.actor)}</span>
+        <span class="kind">${esc(p.kind)} · from ${esc(p.actor)}</span>
         ${proposalBody(p, md)}
         <p class="meta">${esc(acceptSays(p))}</p>
         <div class="tend-actions">
-          ${p.kind === "assignment" ? "" : `<button class="btn" data-act="accept">Save</button>`}
-          ${p.reads_like_work && proposalWords(p) ? `<button class="btn${p.kind === "assignment" ? "" : " btn-quiet"}" data-give-proposal="${esc(p.id)}">Give this to an agent…</button>
+          <button class="btn" data-act="accept">Save</button>
+          ${p.reads_like_work && proposalWords(p) ? `<button class="btn btn-quiet" data-give-proposal="${esc(p.id)}">Give this to an agent…</button>
           <button class="btn btn-quiet" data-act="todo">Add to my to-dos</button>` : ""}
           <button class="btn btn-quiet" data-act="reject">Reject</button>
         </div>
@@ -3078,13 +3083,10 @@ async function renderTend() {
     const give = card.querySelector("[data-give-proposal]");
     if (give) give.onclick = async () => {
       const p = proposals.find((x) => x.id === give.dataset.giveProposal);
-      const named = String(p.content?.agent || "").toLowerCase();
-      const to = named && ((await api("/v1/tasks/handoffs").catch(() => null))?.agents || [])
-        .find((a) => a.name.toLowerCase() === named)?.id;
       // the to-do is made only when the owner gives it: closing the dialog leaves the proposal waiting
       const task = { kind: "plain", description: proposalWords(p), done_when: p.content?.done_when || "",
         make: async () => (await decide("todo")).task_id };
-      await openGive(task, { api, apiPost, to: to || "" });
+      await openGive(task, { api, apiPost });
       if (task.id) { answered(card); refreshChips(); }
     };
   });
@@ -3712,8 +3714,12 @@ const vaultButton = document.getElementById("vault-toggle");
 let vaultLocked = true;
 // Something was typed on this page since it was opened.
 let typedHere = false;
-view.addEventListener("input", () => { typedHere = true; }, true);
-window.addEventListener("hashchange", () => { typedHere = false; });
+let typedLoose = false; // and in a field that doesn't keep it: what is typed in a task's note is saved (notes.js)
+view.addEventListener("input", (e) => {
+  typedHere = true;
+  if (!e.target.closest?.(".task-note-text")) typedLoose = true;
+}, true);
+window.addEventListener("hashchange", () => { typedHere = typedLoose = false; });
 // `noticed`: the 30s poll saw the change; nobody asked for it on this page.
 function paintVault(status, noticed = false) {
   const flipped = vaultLocked !== status.locked;
@@ -3731,10 +3737,11 @@ function paintVault(status, noticed = false) {
       // must clear the page, and says so
       const typed = noticed && typedHere;
       if (status.locked || !typed) {
-        typedHere = false;
+        const lost = typed && typedLoose;
+        typedHere = typedLoose = false;
         view.replaceChildren();
         route();
-        if (typed) toast("The vault locked, so this page was loaded again without what you typed.");
+        if (lost) toast("The vault locked, so this page was loaded again without what you typed.");
       }
     }
   }
@@ -4527,12 +4534,12 @@ async function resolveCitations(citations, host) {
     }
     const icon = CITE_ICONS[r.kind] || "•";
     const label = r.kind === "note" ? `Note: ${r.label}`
-      : r.kind === "task" ? `Task: ${r.label}`
+      : r.kind === "task" ? `Task: ${preview(r.label, 120)}`
       : r.kind === "goal" ? `Goal: ${r.label}`
       : r.label;
     const sub = r.sub ? ` <span class="cite-sub">${esc(r.sub)}</span>` : "";
     return `<button class="citechip" data-route="${esc(r.route)}" data-arg="${esc(r.arg)}"
-      title="${esc(r.label)}"><span class="cite-ic">${icon}</span> ${esc(label)}${sub}</button>`;
+      title="${esc(preview(r.label, 200))}"><span class="cite-ic">${icon}</span> ${esc(label)}${sub}</button>`;
   }).join("");
   host.querySelectorAll(".citechip[data-route]").forEach((chip) => {
     chip.onclick = () => openCitation(chip.dataset.route, chip.dataset.arg);
@@ -4543,7 +4550,7 @@ function openCitation(route, arg) {
   if (route === "note") return window.__openNoteById?.(arg);
   if (route === "person") return window.__openPersonModal?.(arg);
   if (route === "day") { location.hash = `#/day/${arg}`; return; }
-  if (route === "task") { location.hash = "#/desk"; return; }
+  if (route === "task") { location.hash = `#/desk/tasks/${encodeURIComponent(arg)}`; return; }
   if (route === "goal") { location.hash = "#/desk"; return; }
   // search fallback → Memories
   window.__browsePrefill?.({ q: arg, from: "", to: "", place: "" });

@@ -10,7 +10,8 @@ import { accessSummary, actionSummary, effectiveRules, retainGroups, restoreGrou
 //   the vault open, even just to look.
 // Everything here talks to /v1/agents*; the server enforces both layers.
 
-import { decisions, decisionLine, ownerChecks, preview, loadError, zoneHead } from "/assets/supervision.js";
+import { drawJobs } from "/assets/handoff.js";
+import { decisionLine, jobCard, ownerChecks, preview, loadError, zoneHead } from "/assets/supervision.js";
 import { connectionsSection, wireConnections } from "/assets/connections.js";
 import { anySees, seesSection, wireSees } from "/assets/sees.js";
 import { commsSection, logSection, newestLine, placeSection, wireComms, wireLog, wirePlaces } from "/assets/messages.js";
@@ -168,6 +169,7 @@ async function load() {
     read("decisions", "/v1/agents/digest", (r) => { next.digest = r; }),
     read("checks", "/v1/agents/checks", (r) => { next.checks = r.tasks; }),
     ...(part === "decisions" ? [
+      read("suggested tasks", "/v1/tasks/proposals", (r) => { next.jobs = r.proposals; }),
       read("approvals", `/v1/agents/approvals?limit=25&offset=${approvalOffset}`, (r) => {
         next.approvals = r.approvals; next.approvals_next = r.next_offset;
       }),
@@ -302,7 +304,7 @@ function rosterCard(a) {
   const next = orders.filter((o) => o.next_run).map((o) => o.next_run).sort()[0];
   const blockedOrder = orders.find((o) => o.state === "waiting" || o.state === "failing");
   const waitsForOwner = ownerChecks(data.checks).some((i) => i.agent === a.name)
-    || (data.digest?.needs_you || []).some((i) => i.agent === a.name || i.from === a.name || i.writer === a.name);
+    || (data.digest?.needs_you || []).some((i) => i.agent === a.name || (i.from === a.name && i.kind !== "job") || i.writer === a.name);
   const blocker = a.approvals_total ? `Waiting on you: ${a.approvals_total} approval${a.approvals_total === 1 ? "" : "s"}`
     : waitsForOwner ? "Waiting on your decision" : blocked.length ? preview(blocked[0].waiting) : blockedOrder ? preview(blockedOrder.why || blockedOrder.state) : data.errors.includes("decisions") || data.errors.includes("checks") ? "Couldn't load owner decisions" : "";
   const needsOwner = a.approvals_total || waitsForOwner;
@@ -401,6 +403,9 @@ function paint() {
   } else if (part === "decisions") {
     const boardItems = (d.digest?.needs_you || []).filter((i) => ["held_entry", "proposal"].includes(i.kind));
     content = `<h2 class="section-title">Needs your decision</h2>
+      <h3>Suggested tasks</h3>
+      ${failed("suggested tasks") ? `<div data-load-error="suggested tasks"></div>` : (d.jobs || []).length
+        ? `<ul class="summary-list">${d.jobs.map(jobCard).join("")}</ul>` : `<p class="meta">No suggested tasks waiting.</p>`}
       <h3>Action approvals</h3>
       ${failed("approvals") ? `<div data-load-error="approvals"></div>` : approvalRows(d.approvals || [])}
       ${decisionPages(0, d.approvals_next)}
@@ -468,7 +473,9 @@ function paint() {
   }
   const heading = agentViews.find(([key]) => key === part)?.[1];
   const keptGroups = retainGroups(body);
-  body.innerHTML = (heading ? `<h2 class="section-title">${esc(heading)}</h2>` : "") + content;
+  const draw = () => { body.innerHTML = (heading ? `<h2 class="section-title">${esc(heading)}</h2>` : "") + content; };
+  if (part === "decisions") drawJobs(body, draw, { api, apiPost, answered: load });
+  else draw();
   body.querySelectorAll("[data-load-error]").forEach((el) => loadError(el, el.dataset.loadError, load));
   body.querySelectorAll("[data-agent-tab]").forEach((el) => { el.hidden = el.dataset.agentTab !== tab; });
   restoreGroups(body, keptGroups);

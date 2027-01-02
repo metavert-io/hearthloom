@@ -1081,7 +1081,7 @@ front of every run.
   saves, and drops it with the lock; a save's answer clears only what was sent.
   The server sends the words as they were typed (Edit needs them so), and who
   shows them marks what can't be seen: the shell with `unseen::reveal`, the page
-  with its `UNSEEN`, the set of core `unseen.rs`; change both.
+  with the `UNSEEN` of `words.js`, the set of core `unseen.rs`; change both.
 - `governance.comms.note` is the older box for the same wish: shown only while
   it has words. Don't give it new uses.
 

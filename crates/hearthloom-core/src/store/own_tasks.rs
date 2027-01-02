@@ -18,7 +18,10 @@ use rusqlite::OptionalExtension;
 use serde_json::{json, Map, Value};
 
 use super::agents::task_stamp_sql;
+use super::notes::AGENT_ORIGIN;
+use super::task_note::{split_work, Split};
 use super::{record_mutation, Actor, ContentLabel, Store};
+use crate::paths::Home;
 use crate::time::now_utc;
 
 /// The assignee of a task proposed to the owner.
@@ -393,25 +396,41 @@ impl Store {
             .map_err(Into::into)
     }
 
-    /// THE OWNER TAKES ONE: a plain task of theirs in these words, and the end
-    /// of this one, or neither. None when it had already ended.
+    /// THE OWNER TAKES ONE: a plain task of theirs in these words (an agent's,
+    /// so its note is an agent's too), and the end of this one, or neither.
+    /// None when it had already ended.
+    #[allow(clippy::too_many_arguments)]
     pub fn agent_todo_take(
         &self,
         actor: &Actor,
+        home: &Home,
         id: &str,
         words: &str,
+        note: Option<&str>,
+        done_when: &str,
         scope: &str,
     ) -> Result<Option<String>> {
+        let Split { line, rest } = split_work(words, note, done_when);
         let now = now_utc();
-        let mut conn = self.lock();
-        let conn = conn.transaction()?;
-        let set = "status = 'taken', closed_by = 'owner', closed_at = ?2";
-        if !change_in(&conn, actor, id, set, "taken", &[&id, &now])? {
-            return Ok(None);
-        }
-        let task = super::tasks::insert_plain_task(&conn, actor, words, scope)?;
-        conn.commit()?;
-        Ok(Some(task))
+        self.note_then_task(
+            actor,
+            home,
+            &line,
+            rest.as_deref(),
+            scope,
+            AGENT_ORIGIN,
+            |task, note| {
+                let mut conn = self.lock();
+                let conn = conn.transaction()?;
+                let set = "status = 'taken', closed_by = 'owner', closed_at = ?2";
+                if !change_in(&conn, actor, id, set, "taken", &[&id, &now])? {
+                    return Ok(false);
+                }
+                super::tasks::insert_plain_task(&conn, actor, task, &line, scope, note)?;
+                conn.commit()?;
+                Ok(true)
+            },
+        )
     }
 
     /// The agent task it became.
@@ -496,7 +515,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::paths::Home;
 
     fn actor() -> Actor {
         Actor::new("agent:Scout")
@@ -761,9 +779,24 @@ mod tests {
     fn test_taking_one_is_all_or_nothing_and_its_tags_are_words() {
         let s = Store::open_in_memory().unwrap();
         let owner = Actor::new("human:dashboard");
-        let take = |id: &str| s.agent_todo_take(&owner, id, "Call #daily #today", "personal");
-        let t = s.agent_todo_add(&actor(), &note("x")).unwrap();
-        // the task can't be written: the row stays open
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        home.init().unwrap();
+        let note = Some("Ask for Priya.");
+        let take = |id: &str| {
+            s.agent_todo_take(
+                &owner,
+                &home,
+                id,
+                "Call #daily #today",
+                note,
+                "",
+                "personal",
+            )
+        };
+        let notes = || s.list_notes(None, 10).unwrap();
+        let t = s.agent_todo_add(&actor(), &self::note("x")).unwrap();
+        // the task can't be written: the row stays open, and no note is left
         s.lock()
             .execute_batch(
                 "CREATE TRIGGER full BEFORE INSERT ON tasks
@@ -772,14 +805,19 @@ mod tests {
             .unwrap();
         assert!(take(&t.id).is_err());
         assert_eq!(s.agent_todo(&t.id).unwrap().unwrap().status, "open");
+        assert!(notes().is_empty());
         s.lock().execute_batch("DROP TRIGGER full;").unwrap();
         let task = take(&t.id).unwrap().unwrap();
         let task = s.task(&task).unwrap().unwrap();
         assert_eq!(task.description, "Call #daily #today");
         assert!(task.tags.is_empty(), "{:?}", task.tags);
         assert_eq!(task.frequency, "one-time");
-        // ended already: no second task
+        assert_eq!(notes().len(), 1);
+        assert_eq!(task.linked_note.as_deref(), Some(notes()[0].id.as_str()));
+        assert_eq!(notes()[0].origin, AGENT_ORIGIN, "its words are an agent's");
+        // ended already: no second task, and no second note
         assert!(take(&t.id).unwrap().is_none());
         assert_eq!(s.list_tasks(None, 10).unwrap().len(), 1);
+        assert_eq!(notes().len(), 1);
     }
 }
