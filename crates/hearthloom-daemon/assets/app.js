@@ -1587,10 +1587,13 @@ async function renderMonitor() {
   await mount(view, { api });
 }
 
+let staysInAgents = () => false; // agents.js, once it has been here
 async function renderAgents() {
   setNav("agents");
+  if (staysInAgents()) return;
   view.innerHTML = `<div class="loading"><span class="spinner"></span> finding your agents…</div>`;
-  const { mount } = await import("/assets/agents.js");
+  const { mount, stays } = await import("/assets/agents.js");
+  staysInAgents = stays;
   await mount(view, { api, apiPost, apiDelete, confirmDanger });
 }
 
@@ -4499,8 +4502,7 @@ function askAppend(html) {
 }
 /* Citation chips — icon + human label, resolved server-side and routed
    to the RIGHT context (note→slider, person→card, task/goal→Desk,
-   event→its day, else Memories). Falls back to the raw id chip if the
-   resolver is unreachable. */
+   a memory→itself). What can't be named says so, never by its id. */
 const CITE_ICONS = {
   note: "✎", person: "◍", org: "◍", place: "⚑",
   task: "☐", goal: "⭑", episode: "•", entity: "•",
@@ -4524,14 +4526,18 @@ async function resolveCitations(citations, host) {
   try {
     const data = await api(`/v1/resolve?ids=${encodeURIComponent(ids.join(","))}`);
     refs = data.refs || [];
-  } catch { /* fall back to raw chips below */ }
+  } catch { /* each chip says what it can without its name */ }
   const byId = new Map(refs.map((r) => [r.id, r]));
   host.innerHTML = ids.map((id) => {
     const r = byId.get(id);
-    if (!r) {
-      // unresolvable (vault-hidden or gone) — a plain Memories lookup
-      return `<a class="citechip" href="#/search/${encodeURIComponent(id)}">${esc(id)}</a>`;
+    // a memory opens as itself, and says so there when it can't be shown now
+    if (id.startsWith("ep_")) {
+      const name = (r?.label || "A memory").replace(/^[\w-]+\/[\w-]+: /, ""); // without where it came from, as the record writes it
+      return `<a class="citechip" href="#/episode/${encodeURIComponent(id)}" title="${esc(name)}"><span
+        class="cite-ic">${CITE_ICONS.episode}</span> <span>${esc(name)}</span>${r?.sub ? ` <span class="cite-sub">${esc(r.sub)}</span>` : ""}</a>`;
     }
+    // hidden by the vault, or gone
+    if (!r) return `<span class="citechip">Can't be shown now</span>`;
     const icon = CITE_ICONS[r.kind] || "•";
     const label = r.kind === "note" ? `Note: ${r.label}`
       : r.kind === "task" ? `Task: ${preview(r.label, 120)}`
@@ -4779,7 +4785,8 @@ async function askShowTask(card) {
       <div class="agent-card-head"><span class="eyebrow">${c.agent ? `task for ${esc(c.agent.name)}` : "a task to hand off"}</span>
         ${c.depth && ag.DEPTH[c.depth] ? `<span class="agent-depth" data-depth="${esc(c.depth)}" title="${esc(ag.DEPTH[c.depth][1])}">${esc(ag.DEPTH[c.depth][0])}</span>` : ""}
         <span class="agent-status-tag" data-status="${esc(t.status)}">${esc(statusText)}</span></div>
-      <details><summary class="meta">what it was asked to do</summary><div class="md">${md(t.brief)}</div></details>
+      <details><summary class="meta">what it was asked to do</summary>${t.brief == null
+        ? `<p class="meta">Unlock the vault to read it.</p>` : `<div class="md">${md(t.brief)}</div>`}</details>
       ${t.brief_limited ? `<p class="meta agent-limited">🔒 ${esc(t.brief_limited)}</p>` : ""}
       <div>${(t.classes || []).map((cl) => `<span class="task-tag plain-tag">${esc(ag.CLASS_LABEL[cl] || cl)}</span>`).join(" ")}</div>
       ${t.status === "refused" && t.error ? `<p class="meta">${esc(t.error)}</p>` : ""}

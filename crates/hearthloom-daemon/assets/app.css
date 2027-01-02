@@ -522,7 +522,7 @@ a.card { display: block; text-decoration: none; }
 /* words others wrote, as words.js draws them */
 .web-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; }
 .web-link:hover { text-decoration-thickness: 2px; }
-.words-table { overflow-x: auto; }
+.words-table { overflow-x: auto; margin-bottom: var(--s2); }
 .words-table table { border-collapse: collapse; }
 .words-table th, .words-table td { border: 1px solid var(--line); padding: 4px 8px; text-align: left; vertical-align: top; }
 /* a character that can't be seen, as ⟦U+202E⟧ */
@@ -779,13 +779,13 @@ mark.unseen { background: var(--chart-3, #d9a441); color: #000; border-radius: 2
   position: fixed; top: 0; left: 0; bottom: 0; z-index: 55;
   width: min(400px, 92vw);
   background: var(--bg-card); border-right: 1px solid var(--line);
-  box-shadow: 12px 0 40px rgba(0, 0, 0, 0.35);
   transform: translateX(-102%);
   transition: transform 0.25s ease;
   display: flex; flex-direction: column; gap: var(--s3);
   padding-top: var(--s4);
 }
-.notes-panel.open { transform: translateX(0); }
+/* the shadow only while open: a closed panel's fell on the page's edge */
+.notes-panel.open { transform: translateX(0); box-shadow: 12px 0 40px rgba(0, 0, 0, 0.35); }
 .notes-panel-head {
   display: flex; justify-content: space-between; align-items: center;
   padding: 0 var(--s4);
@@ -1166,9 +1166,8 @@ a.mention {
   transition: transform .28s cubic-bezier(.2,.8,.2,1);
   z-index: 50;
   display: flex; flex-direction: row;
-  box-shadow: -18px 0 50px rgba(0,0,0,0.35);
 }
-.ask-panel.open { transform: translateX(0); }
+.ask-panel.open { transform: translateX(0); box-shadow: -18px 0 50px rgba(0,0,0,0.35); }
 
 /* history sidebar */
 .ask-history {
@@ -1300,7 +1299,8 @@ a.mention {
   padding: 3px 11px; font-size: var(--step--1); cursor: pointer;
   text-decoration: none;
 }
-.citechip:hover { border-color: var(--accent); color: var(--accent); }
+span.citechip { cursor: default; color: var(--ink-mute); }
+.citechip:not(span):hover { border-color: var(--accent); color: var(--accent); }
 .citechip .cite-ic { color: var(--accent); font-size: 0.95em; }
 .citechip > :not(.cite-ic) {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -2152,7 +2152,6 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .agent-guide ol { margin: var(--s2) 0 var(--s3) var(--s4); }
 .agent-result { margin-top: var(--s2); padding-top: var(--s2); border-top: 1px solid var(--line); }
 .agent-mode { white-space: nowrap; }
-.agent-activity td, .agent-activity th { text-align: left; vertical-align: top; }
 
 /* ————— retirement (D.12): the preview, badges, the undo toast ————— */
 .btn.tiny { font-size: 11px; padding: 2px 9px; border-radius: 999px; }
@@ -2251,8 +2250,6 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
 .agents-view .agent-catalog { grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); }
 .agents-view .agent-mrow { flex-wrap: wrap; }
 .agents-view .spend-scroll { overflow: visible; }
-.agents-view .agent-activity { table-layout: fixed; }
-.agents-view .agent-activity td { white-space: pre-wrap; overflow-wrap: anywhere; }
 .procedure-review { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); gap: 16px; }
 .procedure-files { max-height: 60vh; overflow-y: auto; }
 .procedure-file { display: block; width: 100%; white-space: normal; text-align: left; margin-bottom: 4px; overflow-wrap: anywhere; }
@@ -2277,11 +2274,6 @@ table.browse { width: 100%; border-collapse: collapse; font-size: var(--step--1)
   .desk-view .task-row { flex-wrap: wrap; }
   .quick-capture .searchbar input { flex: 1 1 100%; }
   .agents-view .agent-field { width: 100%; }
-  .agents-view .agent-activity, .agents-view .agent-activity tbody,
-  .agents-view .agent-activity tr, .agents-view .agent-activity td { display: block; width: 100%; }
-  .agents-view .agent-activity thead { display: none; }
-  .agents-view .agent-activity tr { padding: 12px 0; border-bottom: 1px solid var(--line); }
-  .agents-view .agent-activity td { border: 0; text-align: left; }
   .procedure-review { grid-template-columns: minmax(0, 1fr); }
   .procedure-files { max-height: 30vh; }
   .note-overlay :is(.note-editor, .person-card) { width: calc(100% - 16px); min-width: 0; padding: 16px; }
@@ -2575,7 +2567,8 @@ button.note-mark.none { opacity: 0; position: absolute; }
 .log-head a { color: var(--ink); font-weight: 600; }
 .log-line .log-about { margin-top: 6px; color: var(--ink); }
 .log-line .log-text { margin-top: 6px; color: var(--ink-mute); line-height: 1.5; }
-.log-line p.log-text, .log-line .log-text > div { white-space: pre-wrap; }
+.log-line .log-text > div:not(.md) { white-space: pre-wrap; }
+.log-line .md p { margin: 0 0 6px; }
 .log-text > summary { cursor: pointer; }
 .log-text[open] > summary { font-size: 0; }
 .log-text[open] > summary::after { content: "Show less"; font-size: 14px; }
@@ -2622,6 +2615,52 @@ button.note-mark.none { opacity: 0; position: absolute; }
 .memory-tab .memory-words { color: var(--ink); line-height: 1.5; white-space: pre-wrap; }
 .memory-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; min-height: 44px; }
 .told-line { margin: 6px 0 0; }
+
+/* an agent's tasks: the list, and one of them (agent-tasks.js) */
+.agent-runs { overflow-wrap: anywhere; scroll-margin-top: 80px; }
+.agent-runs [hidden] { display: none; }
+.run-list > .work-tabs { margin: 0 0 var(--s3) -12px; }
+@media (max-width: 640px) { .run-list > .work-tabs { margin-left: -7px; } }
+.run-day { margin: var(--s5) 0 0; font: 600 14px/1.4 var(--font-body); color: var(--ink-mute); }
+.run-rows > .run-day:first-child { margin-top: var(--s2); }
+/* the whole row opens the task: its link lies over it, and an address in its words over that */
+.run-row { position: relative; padding: 14px 0 16px; border-bottom: 1px solid var(--line); }
+.run-open { position: absolute; inset: 0 calc(-1 * var(--s3)); border-radius: 8px; }
+.run-open:hover { background: color-mix(in srgb, var(--ink) 5%, transparent); }
+.run-row p { margin: 0; max-width: 100ch; }
+.run-row .web-link { position: relative; z-index: 1; }
+.run-row .run-who { margin-bottom: 2px; font-size: 14px; color: var(--ink-mute); }
+.run-line { font-size: 17px; font-weight: 600; line-height: 1.4; color: var(--ink); }
+.run-facts { font-size: 14px; line-height: 1.5; color: var(--ink-mute); }
+.run-row .run-facts { margin-top: 4px; }
+.run-row .run-said { margin-top: 6px; line-height: 1.5; color: var(--ink-mute); display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.run-earlier { margin-top: var(--s4); min-height: 44px; }
+.run-one { max-width: 76ch; }
+.run-one > .view-links { margin-bottom: var(--s2); }
+.run-one p { margin: 0 0 var(--s2); line-height: 1.55; }
+.run-one .run-title { margin: 0 0 var(--s2); font-size: 22px; line-height: 1.35; }
+.run-one .run-title:focus { outline: none; }
+.run-one .run-facts { margin-bottom: 4px; }
+.run-one .run-says { margin-top: var(--s3); color: var(--ink); }
+.run-one h3 { margin: var(--s5) 0 var(--s2); }
+.run-one .meta { color: var(--ink-mute); }
+.run-one .run-report :is(h3, h4, h5, h6) { margin: var(--s4) 0 6px; font: 600 16px/1.4 var(--font-body); }
+/* what was asked and its report are what matters: the rest is quieter */
+.run-one section:is([data-part="next"], [data-part="messages"], [data-part="answers"], [data-part="things"]) > h3 { font-size: 15px; color: var(--ink-mute); }
+.run-one .agent-approval { margin-top: var(--s4); }
+.run-asked, .run-told { white-space: pre-wrap; line-height: 1.55; color: var(--ink); }
+.run-asked.is-folded { max-height: 11em; overflow: hidden; -webkit-mask-image: linear-gradient(#000 70%, transparent); mask-image: linear-gradient(#000 70%, transparent); }
+.run-report { line-height: 1.6; color: var(--ink); }
+.run-things, .run-checks { margin: 0; padding: 0; list-style: none; }
+.run-things li, .run-checks li { padding: 6px 0; line-height: 1.5; color: var(--ink); }
+.run-acts { display: inline-flex; gap: var(--s2); margin-left: var(--s2); }
+.run-one details { margin-top: var(--s2); }
+.run-one summary { min-height: 44px; display: list-item; align-content: center; cursor: pointer; color: var(--ink-mute); }
+.run-one .linkish { min-height: 44px; padding: 0; color: var(--accent); }
+.run-not { color: var(--bad); }
+.run-one .log-line:first-of-type { border-top: 0; padding-top: 0; }
+.run-one :is(.run-row, .log-line):last-child { border-bottom: 0; padding-bottom: 0; }
+.run-one [data-act="stop"] { min-height: 44px; margin-top: var(--s3); }
 
 /* messaging channels (channels.js) */
 #int-channels { scroll-margin-top: 96px; }

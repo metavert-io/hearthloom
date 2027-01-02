@@ -826,8 +826,8 @@ them.
 **The roster** (`GET /v1/agents/roster`, `hearthloom agents roster
 [--json]`, the Agents page's "at a glance"): one card per agent wherever it
 lives — harness, host and whether it is live, the stop and why, its
-standing orders with state and next run, its last report (title and time,
-linking to the memory), every running task and the newest waiting ones
+standing orders with state and next run, its last report (the task it was
+for, `task` and `line`, and when; its link opens that task), every running task and the newest waiting ones
 (`queued`) with how many wait in all (`queued_total`), the newest of its
 pending approvals with how many wait in all (`approvals_total`), its
 unread messages; with the vault open also its charter, **this month**
@@ -859,6 +859,26 @@ node list (`roles.agent_envelopes`, which the node list at `GET /v1/nodes`
 shows only with the vault open); until it has said, the card says so
 (`unknown`, `why`). Private reports and the tasks and approvals of a
 vault-open ask show only with the vault open.
+
+**An agent's tasks** (`GET /v1/agents/tasks?agent=&state=&before=&limit=`,
+`hearthloom agents tasks`; owner only). What hasn't ended (`open`, on the
+first page), then what ended, newest first (`tasks`), 25 at a time: `next` is
+the `before` of the page after. `state` is `now`, `finished`, `unfinished` or
+`all`; `counts` has the first three, and `unfinished` is everything that ended
+another way than well: failed, stopped, declined, a failed check, or a report
+that begins NOT DONE. Without `agent`, every agent's. A row has the task's
+`line`, who asked (`from`: `you`, `ask`, `schedule`, `agent` or `app`), its
+`state`, `says` (the same in a sentence), `excerpt` (how its report begins,
+line breaks kept), its times, its checks, and whether it waits for an OK.
+
+**One task** (`GET /v1/agents/tasks/{id}`, `hearthloom agents task`) adds to
+the task itself those words, its `times`, its `report`, the `todo` it was for,
+the tasks made from its result (`next`), whether the to-do's note went along
+(`note_sent`), and with the vault open its `cost` (`usd` is null when it isn't
+known). With the vault locked a task that came of the vault is on neither: one
+born of a vault-open ask, one whose to-do is in the vault now, or one whose
+request a privacy rule matches. What a run said is left out (`report_closed`)
+unless its report may be read then, by the rule of the messages above.
 
 **The digest** (`GET /v1/agents/digest`, the Desk's "your agents" card):
 counts first — every item, listed or not — then items: what moved since

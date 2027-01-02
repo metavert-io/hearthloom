@@ -5,7 +5,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const assets = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../crates/hearthloom-daemon/assets");
-const { esc, linked, marked, report } = await import(pathToFileURL(path.join(assets, "words.js")).href);
+const { esc, linked, marked, plain, report } = await import(pathToFileURL(path.join(assets, "words.js")).href);
 const source = (name) => fs.readFileSync(path.join(assets, name), "utf8")
   .replace(/^import .*?;\n/gms, "").replace(/^export /gm, "");
 const summaries = new Function("esc", "linked", "marked", `${source("supervision.js")}\nreturn {decisions, jobCard, changed, stuckLine, ownerChecks, decisionLine, preview, loadError, zoneHead, agentMark, noteMark};`)(esc, linked, marked);
@@ -13,26 +13,30 @@ const sees = new Function(`${source("sees.js")}\nreturn {anySees, changedSees, e
 // the vault's lock as the page sees it: `turn` is a change of it
 const vault = { epoch: 0, watchers: [], vaultEpoch: () => vault.epoch, watchVault: (_, change) => vault.watchers.push(change),
   turn: (locked) => { vault.epoch++; vault.watchers.forEach((change) => change({ locked })); } };
-const told = new Function("loadError", "vaultEpoch", "watchVault", `${source("messages.js")}
-  return {commsSection, logRow, logSection, newestLine, placeRows, placeSection, wireComms, wireLog, wirePlaces};`)(summaries.loadError, vault.vaultEpoch, vault.watchVault);
+const told = new Function("esc", "linked", "marked", "plain", "report", "loadError", "vaultEpoch", "watchVault", `${source("messages.js")}
+  return {commsSection, logRow, logSection, newestLine, placeRows, placeSection, wireComms, wireLog, wirePlaces};`)(esc, linked, marked, plain, report, summaries.loadError, vault.vaultEpoch, vault.watchVault);
 const memory = new Function("esc", "marked", "loadError", "vaultEpoch", "watchVault", `${source("agent-memory.js")}
   return {leftOf, memoryBody, memoryRows, memorySection, toldLine, wireMemory};`)(esc, marked, summaries.loadError, vault.vaultEpoch, vault.watchVault);
+const work = new Function("esc", "linked", "marked", "plain", "report", "toldLine", "logRow", `${source("agent-tasks.js")}
+  return {dayOf, lasted, readFrom, reportBody, taskParts, taskRow, taskRows, tasksSection, turnTo};`)(esc, linked, marked, plain, report, memory.toldLine, told.logRow);
 const channels = new Function("changedSees", "seesSwitches", `${source("channels.js")}\nreturn {channelCard, chosenIn, zoneOf};`)(sees.changedSees, sees.seesSwitches);
 const body = { isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [] };
 const target = { innerHTML: "", classList: { add() {} }, querySelector: () => body };
 const configuration = new Function("loadError", `${source("configuration.js")}\nreturn { disclosure, wireDirty, directoryRows, escape };`)(summaries.loadError);
 const access = new Function("esc", `${source("agent-access.js")}\nreturn { accessSummary, actionSummary, effectiveRules, retainGroups, restoreGroups };`)(configuration.escape);
-const context = { ...summaries, ...configuration, ...access, focusHeading() {}, seesSection: sees.seesSection, wireSees() {},
+const shownTasks = []; // what the page asked the tasks' own part to show
+const context = { ...summaries, ...configuration, ...access, esc, linked, marked, focusHeading() {},
+  tasksSection: work.tasksSection, turnTo: () => false, wireTasks: (_, task) => shownTasks.push(task), seesSection: sees.seesSection, wireSees() {},
   commsSection: told.commsSection, logSection: told.logSection, newestLine: told.newestLine, wireComms() {}, wireLog() {},
   placeSection: told.placeSection, wirePlaces() {},
-  memorySection: memory.memorySection, toldLine: memory.toldLine, wireMemory() {}, connectionsSection: () => "", wireConnections() {},
+  memorySection: memory.memorySection, wireMemory() {}, connectionsSection: () => "", wireConnections() {},
   drawJobs: (_, draw) => draw(), location: { hash: "#/agents" }, CSS: { escape: (s) => s } };
 // Give the renderer its DOM host without adding a production test export.
 const render = new Function(...Object.keys(context), "argumentsTarget", `${source("agents.js")}
   return {approvalRows, rosterCard, agentCard, paint, mount,
     state: (d, p = "") => { data = d; routePath = p; view = argumentsTarget; ui.openAgent = p.split("/")[0]; }};`)(...Object.values(context), target);
 const count = (html) => (html.match(/<(?:button|input|select|textarea|a|summary)\b/g) || []).length;
-const words = (html) => html.replace(/<[^>]*>/g, " ").trim().split(/\s+/).length;
+const words = (html) => html.split(/<[^>]*>/).join(" ").trim().split(/\s+/).length;
 const roster = ["Marketing lead", "Research assistant", "Code helper"].map((name, i) => ({
   id: `ag_${i}`, name, harness: "claude_code", harness_label: "Claude Code", enabled: true,
   host: { live: true, node: "Demo", knows_stop: true }, charter: {}, running: [], queued: [],
@@ -62,7 +66,7 @@ const overviewHTML = target.innerHTML.replace(/<div id="agents-body">[\s\S]*$/, 
 assert.ok(words(overviewHTML) <= 350);
 assert.ok(count(overviewHTML) <= 24);
 console.log(`Demo-shaped Agents: ${words(overviewHTML)} words, ${count(overviewHTML)} controls.`);
-for (const route of ["decisions", "decisions/25/50", "schedules", "messages", "runs", "recipes", "connections", "rules", "add", "ag_0/work", "ag_0/results", "ag_0/messages", "ag_0/memory"]) {
+for (const route of ["decisions", "decisions/25/50", "schedules", "messages", "runs", "recipes", "connections", "rules", "add", "ag_0/work", "ag_0/tasks", "ag_0/tasks/at_1", "ag_0/results", "ag_0/messages", "ag_0/memory"]) {
   render.state(data, route);
   assert.doesNotThrow(() => render.paint(), route);
 }
@@ -81,6 +85,14 @@ assert.match(whole, /data-yes="1"/);
 assert.match(whole, /<mark class="unseen">/);
 assert.match(render.approvalRows([{ id: "a", agent_id: "ag_0", input_shown: [] }]), /Marketing lead: Allow this action/);
 assert.match(render.approvalRows([{ id: "a", input_shown: [{field: "c", text: "l\n".repeat(40)}] }]), /41 lines/);
+// an address in what was asked is a link, one in what an agent wants to do never is
+assert.doesNotMatch(render.approvalRows([{ id: "a", kind: "tool", summary: "curl example.com/x", input_shown: [{field: "command", text: "curl https://example.com/x"}] }]), /href/);
+assert.equal(render.approvalRows([{ id: "a", kind: "dispatch", summary: "Hand: read example.com/x", request: "read example.com/x", brief: "read https://example.com/x" }])
+  .match(/href="https:\/\/example\.com\/x"/g).length, 3);
+// and there is no yes to what the vault hides
+const hides = render.approvalRows([{ id: "a", kind: "dispatch", summary: "Hand", request: "x", brief: null, brief_closed: true }]);
+assert.match(hides, /Unlock the vault to read all[^]*data-yes="0"/);
+assert.doesNotMatch(hides, /data-yes="1"/);
 const checks = [{ id: "t", agent: "Tester", status: "done", checks: { checks: [
   {index: 0, check: {kind: "owner", question: "Ready?"}, answered: false},
   {index: 1, check: {kind: "owner", question: "Already answered"}, answered: true},
@@ -441,21 +453,25 @@ assert.doesNotMatch(connections.connectionsSection({connections: [{...app, sees:
   assert.match(row, /#\/agents\/ag_0\/messages/);
   assert.doesNotMatch(row, /Whole report|Show all|Decide/);
   assert.doesNotMatch(told.logRow(line, (t) => t, false), /Marketing lead/);
-  const longRow = told.logRow({...line, text: "word ".repeat(200), report: "ep_1"});
+  const longRow = told.logRow({...line, text: "word ".repeat(200), report: "ep_1", task: "at_1"});
   assert.match(longRow, /Show all/);
-  assert.match(longRow, /#\/search\/ep_1/);
+  assert.match(longRow, /href="#\/agents\/ag_0\/tasks\/at_1">Whole report</);
+  assert.match(told.logRow({...line, about: "read example.com/a", text: "**Yes**", task: "at_1"}), /href="https:\/\/example\.com\/a"[^]*<strong>Yes<\/strong>[^]*>Open the task</);
   assert.doesNotMatch(longRow, /Whole message/);
   assert.match(told.logRow({...line, only_open: "Not <here>"}), /class="meta">Not &lt;here&gt;</);
   assert.match(told.logRow({...line, moment: "note", message: "am_1"}), /data-message="am_1">Whole message/);
   const asks = {...line, moment: "needs_you", label: "Needs you", waiting: true};
   assert.match(told.logRow(asks), /href="#\/agents\/decisions">Decide/);
   assert.doesNotMatch(told.logRow({...asks, waiting: false}), /decisions|tag-now/);
+  assert.doesNotMatch(told.logRow({...asks, text: "curl https://example.com/x"}), /href="https/, "what it wants to do is no link");
   const comms = {detail: "normal", moments: ["finished", "didnt_finish", "needs_you"], note: "", choices: {detail: ["short", "normal", "full"],
     moments: [["started", "Started"], ["finished", "Finished"], ["didnt_finish", "Didn't finish"], ["needs_you", "Needs you"]].map(([id, label]) => ({id, label})), note_chars: 600}};
   const settings = told.commsSection(comms, "ag_0");
   assert.equal((settings.match(/checked/g) || []).length, 3);
   assert.match(settings, /value="started" >/);
   assert.match(settings, /never what the agent may do/);
+  assert.match(settings, /ag_0\/memory/);
+  assert.doesNotMatch(told.commsSection(comms, "ag_0", true), /memory|textarea/, "a connected app has no Memory to tell");
   const newest = {moment: "finished", label: "Finished", line: "Twelve <boats>", at: line.at};
   assert.match(render.rosterCard({...roster[0], newest_message: newest}), /Finished: Twelve &lt;boats&gt;/);
   const mine = {...data, agents: [{agent: {id: "ag_0", name: "Marketing lead", harness: "claude_code"}, comms}]};
@@ -742,11 +758,9 @@ console.log("Connection cards passed.");
   assert.match(memory.toldLine({ n: 1, newest: at }), /: 1 thing, from 1 May 2026\./);
   const thisYear = `${new Date().getFullYear()}-01-01T12:00:00Z`;
   assert.match(memory.toldLine({ n: 1, newest: thisYear }), /from 1 January\./);
-  const job = (told) => ({ id: "at_1", agent_id: "ag_0", request: "Count", status: "done", created_at: at, result: "Twelve", told });
+  const job = (told) => ({ task: { id: "at_1", request: "Count", brief: "Count", status: "done", result: "Twelve", told }, line: "Count", state: "finished", times: { finished: at } });
   for (const [told, said] of [[{ n: 2, newest: at }, true], [null, false]]) {
-    render.state({ ...data, tasks: [job(told)] }, "ag_0/results");
-    render.paint();
-    assert.equal(/Had what you told it: 2 things/.test(body.innerHTML), said);
+    assert.equal(/Had what you told it: 2 things/.test(Object.fromEntries(work.taskParts(job(told))).told), said);
   }
 
   // the tab: where it stands, locked, and for an app Hearthloom never runs
@@ -883,5 +897,155 @@ console.log("Connection cards passed.");
   p = await open();
   assert.equal(p.box(), "", "and what was typed");
   console.log("Memory: words, edit, undo, drafts and the lock passed.");
+}
+
+// An agent's tasks: rows, and one whole. What they say is anyone's words, so each screen is looked over for
+// a link that leads nowhere, a table come back, an id or a Markdown mark in sight.
+{
+  const ROUTES = new RegExp(`^(?:https?://[^ "]+|#/(?:tend|desk(?:/tasks(?:/tk_\\w+)?)?|notes/nt_\\w+|episode/ep_\\w+|ask/ask_\\w+`
+    + `|agents(?:/(?:decisions|runs(?:/at_\\w+)?|schedules|ag_\\w+(?:/(?:messages|tasks(?:/at_\\w+)?))?))?))$`);
+  const seen = (html) => html.replace(/<(code|pre)\b[^]*?<\/\1>/g, " ").split(/<[^>]*>/).join(" ").replace(/&[a-z#0-9]+;/g, "'").replace(/\s+/g, " ").trim();
+  const clean = (html, what, tables = 0) => {
+    for (const [, href] of html.matchAll(/\shref="([^"]*)"/g)) assert.match(href, ROUTES, `${what}: a link that leads nowhere`);
+    assert.equal((html.match(/<table/g) || []).length, tables, `${what}: a table`);
+    assert.doesNotMatch(seen(html), /\b(?:at|ag|ao|ap|ep|nt|tk|qr|or|ask)_[0-9a-z]{2,}/, `${what}: an id in sight`);
+    assert.doesNotMatch(seen(html), /\*\*|\]\(|`|(?:^| )#{1,6} |\|[ -]*-{3}|\bundefined\b|\bnull\b|\bNaN\b/, `${what}: a mark in sight`);
+    assert.ok(!/<script|\son\w+=/i.test(html.split("&lt;").join("")), `${what}: their words as code`);
+    return seen(html);
+  };
+  const now = new Date(2027, 0, 1, 15, 0);
+  const at = (day, hour = 9) => new Date(2026, 11, day, hour, 12).toISOString();
+  const row = (more) => ({ id: "at_a1", agent: { id: "ag_0", name: "Marketing lead" }, line: "Count the boats", from: { kind: "you" }, state: "finished",
+    says: "Finished.", excerpt: null, report_closed: false, has_report: true, started: at(31), finished: at(31), seconds: 1080, waiting_ok: false, checks: null, ...more });
+  const one = (more, ...rest) => clean(work.taskRow(row(more), "#/agents/ag_0/tasks", ...rest), JSON.stringify(more));
+
+  // one row: what it was, how it went, when; its own link, and an address's beside it
+  const plainRow = work.taskRow(row({ line: "Read example.com/boats and count", excerpt: "**Twelve** boats:\n- [red](https://example.com/r) ones\n\n| a | b |\n|---|---|\n| 1 | 2 |" }), "#/agents/ag_0/tasks");
+  assert.match(clean(plainRow, "a row"), /^Read example\.com\/boats and count Finished · \d+:12 \S+ · took 18 min Twelve boats: red ones$/);
+  assert.match(plainRow, /class="run-open" href="#\/agents\/ag_0\/tasks\/at_a1"/);
+  assert.match(plainRow, /href="https:\/\/example\.com\/boats"/);
+  assert.doesNotMatch(plainRow, /<a [^>]*>(?:(?!<\/a>)[^])*<a /, "no link within a link");
+  assert.match(one({ state: "waiting", waiting_ok: true, says: "Waiting for your OK before it starts.", finished: null, seconds: null }), /^Count the boats Needs your OK$/);
+  assert.match(one({ state: "working", says: "Running.", finished: null, seconds: 65 }), /Working · 1 min so far$/);
+  assert.match(one({ state: "unfinished", says: "Failed. Probably it ran out of time.", excerpt: "it ran past its limit" }), /Didn't finish · .* Failed\. Probably it ran out of time\. It ran past its limit$/);
+  assert.match(one({ state: "declined", says: 'It never ran: your agent settings don\'t allow "spend" actions.' }), /Not started · .* It never ran/);
+  assert.match(one({ report_closed: true, excerpt: null }), /Unlock the vault to read its report\.$/);
+  assert.match(one({ from: { kind: "schedule", name: "Weekly <plan>" }, checks: { passed: 1, of: 2 } }), /1 of 2 checks passed · on the schedule Weekly 'plan'/);
+  assert.match(one({}, true), /^Marketing lead Count the boats/);
+  assert.equal(work.taskRow(row({ line: "<script>x</script> &" }), "#/agents/runs").includes("<script"), false);
+
+  // the days, those under way first
+  const list = clean(work.taskRows([row({ state: "working", finished: null })], [row({ finished: new Date(2027, 0, 1, 8).toISOString() }),
+    row({ finished: at(31) }), row({ finished: at(31, 7) }), row({ finished: at(30) }), row({ finished: new Date(2025, 11, 30).toISOString() })], "#/agents/ag_0/tasks", false, now), "the list");
+  assert.deepEqual(list.match(/Now|Today|Yesterday|\w{3}, Dec 30(?:, 2025)?/g), ["Now", "Today", "Yesterday", "Wed, Dec 30", "Tue, Dec 30, 2025"]);
+  for (const [seconds, says] of [[0.4, "1 sec"], [40, "40 sec"], [1080, "18 min"], [3599, "1 h"], [3900, "1 h 5 min"], [86400, "1 day"], [190800, "2 days 5 h"]]) {
+    assert.equal(work.lasted(seconds), says);
+  }
+
+  // the report says DONE or NOT DONE first, and the page says it in its own words
+  for (const [text, body] of [["DONE. Twelve.", "Twelve."], ["**NOT DONE**: no oars", "no oars"], ["Done", ""], ["# DONE\n\nTwelve", "Twelve"], ["DONE:twelve", "twelve"],
+    ["DONE - twelve", "twelve"], ["DONE\n- red", "- red"], ["DONE.txt is there", "DONE.txt is there"], ["Done-ish", "Done-ish"], ["Donetsk is far", "Donetsk is far"]]) {
+    assert.equal(work.reportBody(text), body, text);
+  }
+
+  // what it read, in words; a cut address is no link
+  assert.match(work.readFrom("a web page (https://example.com/a?b=\"c d\")"), /href="https:\/\/example\.com\/a\?b=%22c%20d%22"/);
+  assert.doesNotMatch(work.readFrom(`a web page (https://example.com/${"a".repeat(150)})`), /href/);
+  assert.match(work.readFrom("what the fetch task at_0123456789 brought back"), /href="#\/agents\/runs\/at_0123456789">What another task brought back/);
+  assert.equal(work.readFrom("results from another tool (mcp__mail__find)"), "Results from another tool");
+
+  // one task, whole
+  const whole = { task: { id: "at_a1", request: "Count the boats.\n\nThey are at example.com/boats", brief: "Count the boats. Say DONE.", status: "done",
+    result: "DONE. Twelve.\n\n## Where\n\n| where | boats |\n|---|---|\n| shed | 12 |", told: { n: 2, newest: at(20) }, ask_id: "ask_1",
+    inputs: [{ what: "a web page (https://example.com/boats)" }, { what: "a web page (https://example.com/boats)" }, { what: "what the fetch task at_0123456789 brought back" }],
+    outputs: [{ kind: "note", id: "nt_1" }, { kind: "note", id: "nt_2" }, { kind: "proposal", id: "qr_1" }, { kind: "fact", id: "ep_2" }, { kind: "task", id: "tk_2" }] },
+    agent: { id: "ag_0", name: "Marketing lead" }, line: "Count the boats", from: { kind: "ask" }, state: "finished", says: "Finished.", report_closed: false,
+    approvals: [{ id: "ap_1", kind: "dispatch", status: "approved", decided_by: "human:owner", decided_at: at(30) }, { id: "ap_2", kind: "tool", status: "auto", decided_by: "system:governance", summary: "ls -l" },
+      { id: "ap_3", kind: "tool", status: "denied", decided_by: "human:owner", summary: "curl example.com/x" }],
+    checks: { recipe: null, checks: [{ index: 0, check: { kind: "owner", question: "Is it twelve?" }, answered: false }, { index: 1, check: { kind: "file", path: "boats.md" }, passed: true, answered: true, note: "boats.md is there" }] },
+    times: { created: at(30), started: at(30), finished: at(30, 10), seconds: 3600 }, report: { episode: "ep_1" }, cost: { usd: 0.123, estimated: true, models: ["big-model-1"] },
+    todo: { id: "tk_1", line: "Boats" }, next: [row({ id: "at_b2", agent: { id: "ag_1", name: "Research assistant" }, finished: null, seconds: null })] };
+  const log = { keep_days: 30, messages: [{ id: "al_2", at: at(30), moment: "finished", label: "Finished", text: "Twelve.", about: whole.task.request, task: "at_a1", report: "ep_1", agent: whole.agent,
+    delivery: [{ channel: "chat", state: "sent", label: "Sent to Chat" }] }, { id: "al_1", at: at(30), moment: "needs_you", waiting: true, label: "Needs you", text: "It needs your OK", about: "A message to Priya", task: "at_a1", agent: whole.agent }] };
+  const shown = (card, more = {}) => { const parts = work.taskParts(card, { log, names: { nt_1: "Boats & oars", ep_2: "", tk_2: "Ask Priya" }, approvalRows: render.approvalRows, base: "#/agents/runs", ...more });
+    return [parts.map(([, html]) => html).join("\n"), Object.fromEntries(parts)]; };
+  const [page, parts] = shown(whole);
+  const text = clean(page, "one task", 1);
+  for (const says of ["You asked for it in Ask , on your task list", "took 1 h · $0.12, estimated from a subscription", "What was asked Count the boats. They are at example.com/boats", "Its report Twelve.",
+    "Is it twelve? Yes No", "boats.md is there passed", "Sent to Chat", "https://example.com/boats (2 times)", "What another task brought back", "A note: Boats ' oars", "A note you can't open now",
+    "A suggestion for your memories", "A memory: Open it", "A task on your list: Ask Priya", "You let it start", "You didn't allow curl example.com/x", "1 action your rules allowed", "What came next Research assistant Count the boats",
+    "Had what you told it: 2 things"]) assert.ok(text.includes(says), `one task says: ${says}\n${text}`);
+  assert.doesNotMatch(text, /DONE\. Twelve|big-model/);
+  assert.match(parts.messages, /A message to Priya[^]*Decide/, "what waits elsewhere says where");
+  assert.doesNotMatch(parts.messages, /Whole report|Open the task/, "it is this task");
+  assert.match(parts.told, /<details data-fold="told">/);
+  assert.doesNotMatch(parts.answers, /href/, "nor is what it was told no to");
+
+  // nothing of a part that is empty
+  const bare = { task: { request: "Count", brief: "Count", status: "done" }, line: "Count", state: "finished", says: "Finished.", times: { finished: at(30) } };
+  assert.match(clean(shown(bare, { log: { keep_days: 30, messages: [] } })[0], "a bare task"), /^Count Finished · \S+ You asked for it$/);
+  // the vault shut: that there is a report, and nothing that could repeat it
+  const [closed] = shown({ ...whole, report_closed: true, report: null, task: { ...whole.task, result: null } });
+  assert.match(clean(closed, "the vault shut"), /Unlock the vault to read its report\./);
+  assert.doesNotMatch(closed, /What it was told|What it read|What it wrote|actions? your rules|curl/);
+  const [away] = shown({ ...bare, brief_closed: true, task: { ...bare.task, brief: null } }, { log: { keep_days: 30, messages: [] } });
+  assert.match(clean(away, "its note in the vault"), /What it was told Unlock the vault to read it\./);
+  // waiting for the OK: what is decided on shows the request, once
+  const [waits] = shown({ ...bare, agent: whole.agent, state: "waiting", says: "Waiting for your OK before it starts.", times: { created: at(30) },
+    task: { ...bare.task, status: "proposed", request: "Count\nall of them", brief: "Count\nall of them. Say DONE." },
+    approvals: [{ id: "ap_9", kind: "dispatch", status: "pending", summary: "Marketing lead", request: "Count\nall of them", brief: "Count\nall of them. Say DONE." }] }, { log: { keep_days: 30, messages: [] } });
+  assert.match(waits, /Needs your OK[^]*data-yes="1"/);
+  assert.doesNotMatch(waits, /What was asked|What it was told|data-act="stop"/);
+  // couldn't be read, and never kept
+  assert.match(shown(bare, { log: null })[0], /Couldn't load its messages/);
+  assert.match(shown({ ...bare, times: { started: at(1), finished: new Date(Date.now() - 40 * 864e5).toISOString() } }, { log: { keep_days: 30, messages: [] } })[0], /kept for 30 days/);
+  for (const [cost, says] of [[{ usd: null }, "cost not known"], [{ usd: 0.001 }, "less than $0.01"], [{ usd: 2, unknown: 1 }, "at least $2.00"]]) {
+    assert.ok(seen(shown({ ...bare, cost })[0]).includes(says), says);
+  }
+
+  // where they stand: a tab of the agent's page under both its names, and History, open without the vault
+  for (const [route, of, task] of [["ag_0/tasks", "ag_0", ""], ["ag_0/results", "ag_0", ""], ["ag_0/tasks/at_a1", "ag_0", "at_a1"], ["runs", "", ""], ["runs/at_a1", "", "at_a1"]]) {
+    for (const locked of [true, false]) {
+      render.state({ ...data, locked }, route);
+      render.paint();
+      assert.match(body.innerHTML, new RegExp(`data-tasks-of="${of}"`), route);
+      assert.equal(shownTasks.at(-1), task, route);
+      assert.doesNotMatch(body.innerHTML, /<table|spend-scroll/, route);
+      if (of) assert.match(body.innerHTML, /tasks" aria-current="page">Tasks</, route);
+    }
+  }
+  const wanted = [];
+  target.isConnected = true;
+  context.location.hash = "#/agents/ag_0/tasks";
+  await render.mount(target, { api: async (url) => { wanted.push(url); return { locked: false, agents: roster }; } });
+  assert.deepEqual(wanted, ["/v1/agents/roster"], "the tasks wait for nothing else of the page");
+
+  // the last report says what was asked and opens the task, and a to-do an agent closed opens its run
+  const last = [{ ...roster[0], last_report: { line: "Count the boats", title: "Marketing lead: Count the boats at len", link: "#/agents/ag_0/tasks/at_a1", at: at(30) } }];
+  for (const route of ["", "ag_0/work"]) {
+    render.state({ ...data, roster: { agents: last } }, route);
+    render.paint();
+    assert.match(body.innerHTML, /<a href="#\/agents\/ag_0\/tasks\/at_a1">Count the boats<\/a>/, route);
+  }
+  assert.match(summaries.changed(digest, [{ id: "tk_1", agent: "Hand", agent_id: "ag_1", job: "at_9", how: "said", at: "2026-01-02" }]), /#\/agents\/ag_1\/tasks\/at_9/);
+  assert.match(summaries.changed({ counts: { moved: 1 }, moved: [{ agent: "Hand", request: "x", link: "#/agents/ag_1/tasks/at_9" }] }), /#\/agents\/ag_1\/tasks\/at_9/);
+
+  // a memory Ask cites opens as itself; what can't be named is no link and shows no id
+  const cite = new Function("api", "esc", "CITE_ICONS", "openCitation", `${source("app.js").match(/^async function resolveCitations[\s\S]*?^}$/m)[0]}\nreturn resolveCitations;`)(
+    async () => ({ refs: [{ id: "ep_1", kind: "episode", label: "agent/agent_task: Boats", route: "search" }] }), esc, { episode: "•" }, () => {});
+  const host = { innerHTML: "", querySelectorAll: () => [] };
+  await cite(["ep_1", "ep_2", "nt_3"], host);
+  assert.match(host.innerHTML, /href="#\/episode\/ep_1"[^]*<span>Boats<[^]*href="#\/episode\/ep_2"[^]*A memory/);
+  assert.equal(clean(host.innerHTML, "citations"), "• Boats • A memory Can't be shown now");
+
+  // none of the pages about agents looks a thing up by its id, or goes to the tab's old name
+  for (const name of ["agents.js", "agent-tasks.js", "messages.js", "supervision.js"]) assert.doesNotMatch(source(name), /#\/search\/|\/results[`"]/, name);
+  // and the rows stay rows: whole width, no column, nothing to the right, every word able to wrap
+  const css = fs.readFileSync(path.join(assets, "app.css"), "utf8");
+  const block = css.slice(css.indexOf("/* an agent's tasks:"), css.indexOf("/* messaging channels (channels.js) */"));
+  assert.match(block, /\.agent-runs \{[^}]*overflow-wrap: anywhere/);
+  assert.doesNotMatch(block, /grid-template|display: table|float:|nowrap|text-align: right|flex-end|space-between/);
+  assert.doesNotMatch(css, /agent-activity/);
+  console.log("An agent's tasks: rows, days, one task whole, the vault shut, links, ids and marks passed.");
 }
 process.exit(0); // the Desk keeps looking while an agent has a task

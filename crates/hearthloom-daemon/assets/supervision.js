@@ -126,7 +126,7 @@ export function changed(digest, finished = [], lines = [], limit = 3) {
     <ul class="summary-list">${items.map((i) => {
       if (i.kind === "todo") {
         return `<li class="closed-row"><a class="update-row" href="${i.job && i.agent_id
-          ? `#/agents/${esc(encodeURIComponent(i.agent_id))}/results` : "#/desk/tasks"}"><span class="meta">${esc(preview(i.agent, 40))}
+          ? `#/agents/${esc(encodeURIComponent(i.agent_id))}/tasks/${esc(encodeURIComponent(i.job))}` : "#/desk/tasks"}"><span class="meta">${esc(preview(i.agent, 40))}
           <span class="state-ok">${HOW[i.how] || "finished"}</span></span><span>${esc(preview(i.description, 120))}${
           i.result ? ` <span class="meta">${esc(preview(i.result, 160))}</span>` : ""}</span></a>
           <button class="btn btn-quiet" data-reopen="${esc(i.id)}" aria-label="Reopen: ${esc(preview(i.description, 80))}">Reopen</button></li>`;
@@ -136,8 +136,7 @@ export function changed(digest, finished = [], lines = [], limit = 3) {
           esc(preview(i.agent, 40))}</span><span>Agents' own tasks: ${esc(ownFinished(i))}</span></a></li>`;
       }
       const [who, state, text] = row(i);
-      return `<li><a class="update-row" href="${esc(i.link?.startsWith("#/agents")
-        ? "#/agents/runs" : i.link || "#/agents/runs")}"><span class="meta">${esc(preview(who, 40))}${
+      return `<li><a class="update-row" href="${esc(i.link || "#/agents/runs")}"><span class="meta">${esc(preview(who, 40))}${
         state ? ` <span class="${i.status === "failed" ? "state-bad" : "state-ok"}">${state}</span>` : ""}</span>
         <span>${esc(preview(text, 120))}</span></a></li>`;
     }).join("")}</ul>

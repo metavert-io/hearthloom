@@ -15,7 +15,7 @@ const UNDER_WAY = ["choosing", "given", "needs_you", "queued", "running"];
 function standing(h) {
   const who = h.agent || "The agent";
   const work = h.agent_id && !h.pull ? `#/agents/${encodeURIComponent(h.agent_id)}` : "#/agents";
-  const results = h.agent_id && !h.pull ? `${work}/results` : "";
+  const results = h.agent_id && !h.pull ? `${work}/tasks${h.job ? `/${encodeURIComponent(h.job)}` : ""}` : "";
   return {
     choosing: ["AI is choosing the agent…", "", ""],
     given: ["Handed over", "", work],

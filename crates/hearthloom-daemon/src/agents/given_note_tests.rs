@@ -968,6 +968,35 @@ impl Web {
     }
 }
 
+/// NO YES TO WHAT CAN'T BE READ: a job whose note was put away since starts
+/// on an OK given with the vault open. A no needs nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_an_ok_waits_for_the_vault_once_the_note_is_in_it() {
+    let (state, _tmp) = state();
+    new_agent(&state, "Hand", json!({}));
+    let (key_id, key) = super::supervision_tests::admin(&state, "page");
+    let web = Web {
+        app: crate::http::router(state.clone()),
+        key,
+    };
+    let asks = || {
+        let (id, note) = task(&state, NOTE);
+        let card = give(&state, &id, &to("Hand", GiveNote::Unseen)).unwrap();
+        change(&state, "human:phone", &note, None, Some("private"));
+        let asked = &card["approvals"][0];
+        assert_eq!(asked["status"], "pending", "{card}");
+        format!("/v1/agents/approvals/{}", asked["id"].as_str().unwrap())
+    };
+    let (first, second) = (asks(), asks());
+    let (status, said) = web.post(&first, json!({"approve": true})).await;
+    assert_eq!(status, 403, "{said}");
+    let (status, _) = web.post(&second, json!({"approve": false})).await;
+    assert_eq!(status, 200);
+    super::supervision_tests::unlock(&state, &key_id);
+    let (status, said) = web.post(&first, json!({"approve": true})).await;
+    assert_eq!(status, 200, "{said}");
+}
+
 /// The route: no `note` sends it, `false` leaves it out, `{id, version}` is
 /// the one that was read, and anything else is refused. No `request`: the
 /// task's own line.

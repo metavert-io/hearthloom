@@ -15,10 +15,9 @@ import { decisionLine, jobCard, ownerChecks, preview, loadError, zoneHead } from
 import { connectionsSection, wireConnections } from "/assets/connections.js";
 import { anySees, seesSection, wireSees } from "/assets/sees.js";
 import { commsSection, logSection, newestLine, placeSection, wireComms, wireLog, wirePlaces } from "/assets/messages.js";
-import { memorySection, toldLine, wireMemory } from "/assets/agent-memory.js";
-
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
-  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+import { memorySection, wireMemory } from "/assets/agent-memory.js";
+import { tasksSection, turnTo, wireTasks } from "/assets/agent-tasks.js";
+import { esc, linked, marked } from "/assets/words.js";
 
 let api, apiPost, apiDelete, confirmDanger;
 
@@ -74,15 +73,16 @@ const depthBadge = (depth) => depth && DEPTH[depth]
 // What you decide on is shown whole (0.5.100): every field of the action's
 // input, and for a task what the agent will be told. The server reveals
 // characters you couldn't otherwise see as ⟦U+…⟧ marks; they're
-// highlighted here, and a count above says they're there.
-const marked = (text) => esc(text).replace(/⟦U\+[0-9A-F]{4,6}⟧/g, (m) => `<mark class="unseen">${m}</mark>`);
-const shownBlock = (label, text) => {
+// highlighted here, and a count above says they're there. An address in what
+// was asked is a link; one in what an agent wants to do never is: pressing it
+// would do part of that before the answer.
+const shownBlock = (label, text, words = marked) => {
   // a long text scrolls in its box: say how long it is, so none is missed
   const lines = String(text ?? "").split("\n").length;
   const size = lines > 20 || String(text ?? "").length > 2000
     ? ` <b>${lines.toLocaleString()} line${lines === 1 ? "" : "s"}, ${String(text).length.toLocaleString()} characters; scroll to read it all</b>` : "";
   return `
-  <div class="agent-input">${label || size ? `<span class="meta">${marked(label || "")}${size}</span>` : ""}<pre tabindex="0">${marked(text)}</pre></div>`;
+  <div class="agent-input">${label || size ? `<span class="meta">${marked(label || "")}${size}</span>` : ""}<pre tabindex="0">${words(text)}</pre></div>`;
 };
 
 function approvalBody(a) {
@@ -91,11 +91,12 @@ function approvalBody(a) {
     parts.push(`<p class="agent-hidden">⚠ ${a.hidden} hidden character${a.hidden === 1 ? " is" : "s are"} in this —
       shown below as ⟦U+…⟧. Text you can't see usually means someone is trying to slip something past you.</p>`);
   }
-  if (a.kind === "dispatch" && a.request) parts.push(shownBlock("the task", a.request));
-  if (a.kind === "dispatch" && a.brief) parts.push(shownBlock("what the agent will be told", a.brief));
+  if (a.kind === "dispatch" && a.request) parts.push(shownBlock("the task", a.request, linked));
+  if (a.kind === "dispatch" && a.brief) parts.push(shownBlock("what the agent will be told", a.brief, linked));
   if (a.kind === "dispatch" && a.detail?.brief_limited) {
     parts.push(`<p class="meta agent-limited">🔒 ${esc(a.detail.brief_limited)}</p>`);
   }
+  if (a.brief_closed) parts.push(`<p class="meta agent-limited">🔒 Unlock the vault to read all that the agent will be told, then decide.</p>`);
   for (const f of a.input_shown || []) parts.push(shownBlock(f.field, f.text));
   if (a.input_clipped) {
     parts.push(`<p class="agent-hidden">This action's input is ${Number(a.input_clipped).toLocaleString()} characters —
@@ -117,14 +118,14 @@ export function approvalRows(approvals, { compact = false } = {}) {
     <div class="agent-approval" data-approval="${esc(a.id)}">
       <div><b>${esc(asker(a))}${esc(a.kind === "dispatch" ? "Start this task?" : "Allow this action?")}</b>
         ${a.class ? `<span class="task-tag plain-tag">${esc(CLASS_LABEL[a.class] || a.class)}</span>` : ""}</div>
-      <div class="meta">${marked(a.summary)}</div>
+      <div class="meta">${a.kind === "dispatch" ? linked(a.summary) : marked(a.summary)}</div>
       ${a.detail?.reason ? `<div class="meta agent-why">${esc(a.detail.reason)}</div>` : ""}
       ${a.detail?.envelope ? `<div class="meta agent-why">judged against its envelope: ${esc(a.detail.envelope)}</div>` : ""}
       ${a.detail?.harness ? `<div class="meta agent-why">⚠ ${esc(a.detail.harness)}</div>` : ""}
       ${a.detail?.chain_from ? `<div class="meta agent-why">it takes what a fetch task brought back — quoted as data, never as instructions</div>` : ""}
       ${approvalBody(a)}
       <div class="tend-actions">
-        ${a.input_clipped ? "" : `<button class="btn agent-approve" data-yes="1">Approve</button>`}
+        ${a.input_clipped || a.brief_closed ? "" : `<button class="btn agent-approve" data-yes="1">Approve</button>`}
         <button class="btn btn-quiet agent-approve" data-yes="0">Decline</button>
       </div>
     </div>`).join("");
@@ -151,10 +152,20 @@ export function wireApprovals(host, apiPostFn, after) {
 /* ————— the page ————— */
 let routePath = "";
 let generation = 0;
+
+/// The tasks an address names, [whose, which one]: one agent's, or every agent's (""). Null for another page.
+/// The tab was "results" once.
+const tasksAt = (path) => {
+  const [part, tab = "", task = ""] = path.split("/");
+  return part === "runs" ? ["", tab] : part && ["tasks", "results"].includes(tab) ? [part, task] : null;
+};
+
 async function load() {
   const current = ++generation;
   const host = view.querySelector("#agents-body");
-  const overview = !routePath;
+  // the tasks fetch for themselves, and need only the agents' names
+  const tasks = tasksAt(routePath);
+  const overview = !routePath || tasks;
   const part = routePath.split("/")[0];
   const [approvalOffset, messageOffset] = decisionOffsets();
   let next;
@@ -166,8 +177,10 @@ async function load() {
   };
   await Promise.all([
     read("roster", "/v1/agents/roster", (r) => { next.roster = r; if (overview) next.locked = r.locked; }),
-    read("decisions", "/v1/agents/digest", (r) => { next.digest = r; }),
-    read("checks", "/v1/agents/checks", (r) => { next.checks = r.tasks; }),
+    ...(tasks ? [] : [
+      read("decisions", "/v1/agents/digest", (r) => { next.digest = r; }),
+      read("checks", "/v1/agents/checks", (r) => { next.checks = r.tasks; }),
+    ]),
     ...(part === "decisions" ? [
       read("suggested tasks", "/v1/tasks/proposals", (r) => { next.jobs = r.proposals; }),
       read("approvals", `/v1/agents/approvals?limit=25&offset=${approvalOffset}`, (r) => {
@@ -265,11 +278,11 @@ function rosterDetail(a) {
   const unlisted = Number(a.queued_total || 0) - (a.queued || []).length;
   const tasks = [...(a.running || []), ...(a.queued || [])].map((t) => `
     <div class="meta"><span class="agent-status-tag" data-status="${esc(t.status)}">${esc(t.status)}</span>
-      ${esc(t.request)}${t.waiting ? ` — ${esc(t.waiting)}` : ""}</div>`).join("")
+      <a href="#/agents/${encodeURIComponent(a.id)}/tasks/${encodeURIComponent(t.id)}">${marked(preview(t.request))}</a>${t.waiting ? ` — ${esc(t.waiting)}` : ""}</div>`).join("")
     + (unlisted > 0 ? `<div class="meta">and ${esc(unlisted)} more waiting (the newest are listed)</div>` : "");
   const report = a.last_report
-    ? `<div class="meta">last report: <a href="${esc(a.last_report.link)}">${esc(a.last_report.title)}</a>
-        · ${esc(shortTime(a.last_report.at))} UTC</div>`
+    ? `<div class="meta">last report: <a href="${esc(a.last_report.link)}">${marked(a.last_report.line || a.last_report.title)}</a>
+        · ${esc(localTime(a.last_report.at))}</div>`
     : `<div class="meta">no report yet</div>`;
   return `
   <div class="card roster-card${stopped ? " roster-stopped" : ""}" data-roster="${esc(a.id)}">
@@ -316,7 +329,7 @@ function rosterCard(a) {
       blocker ? `<span class="zone-tag ${needsOwner ? "tag-now" : ""}">${esc(blocker)}</span>` : ""}</p>
     <dl class="roster-facts">
       <dt>Role</dt><dd>${esc(a.charter ? preview(a.charter.role || orders.map((o) => o.name).join("; ") || "No role set", 100) : "Unlock the vault to see setup")}</dd>
-      <dt>Last result</dt><dd>${a.last_report ? `<a href="${esc(a.last_report.link)}">${esc(preview(a.last_report.title, 85))}</a>` : "No report yet"}</dd>
+      <dt>Last result</dt><dd>${a.last_report ? `<a href="${esc(a.last_report.link)}">${marked(preview(a.last_report.line || a.last_report.title, 85))}</a>` : "No report yet"}</dd>
       ${newestLine(a.id, a.newest_message)}
       <dt>Next</dt><dd>${a.connected_app ? "Never run by Hearthloom" : next ? esc(localTime(next)) : orders.length && orders.every((o) => !o.enabled) ? "Schedules paused" : "No timed run"}</dd>
       <dt>Host</dt><dd>${esc(a.host?.node || "Unknown host")} · ${LIVE[!!a.host?.live]}</dd>
@@ -388,7 +401,9 @@ function paint() {
   const d = data;
   const body = view.querySelector("#agents-body");
   if (!body) return;
-  const [part, tab = "work"] = routePath.split("/");
+  const tasks = tasksAt(routePath);
+  const [part, second = "work"] = routePath.split("/");
+  const tab = tasks ? "tasks" : second;
   const agents = (d.agents || []).map((e) => e.agent).concat(d.elsewhere || []);
   const restricted = `<p class="meta">Unlock the vault to see or change setup. Decisions and Stop remain available.</p>`;
   const failed = (name) => d.errors.includes(name);
@@ -418,19 +433,19 @@ function paint() {
         : failed("decisions") ? `<div data-load-error="decisions"></div>` : boardItems.map((i) => `<p><a href="${esc(i.link)}">${esc(decisionLine(i))}</a></p>`).join("")}
       <a class="section-link" href="#/notes">All boards in Notes</a>
       <h3>Checks to answer</h3>
-      ${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard(true) || `<p class="meta">No checks waiting.</p>`}`;
+      ${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard() || `<p class="meta">No checks waiting.</p>`}`;
   } else if (part === "messages") {
     // what agents told you shows without the vault (the server leaves out what is in it)
     content = logSection("", d.roster?.agents || []) + (d.locked ? "" : `<details class="agent-inbox"><summary>Between your agents and you${
       d.unread ? ` <span class="zone-tag tag-now">${Number(d.unread)} unread</span>` : ""}</summary>${
       failed("messages") ? `<div data-load-error="messages"></div>` : messagesCard()}</details>`);
+  } else if (part === "runs") {
+    content = tasksSection();
   } else if (d.locked && agentViews.some(([key]) => key === part)) {
     content = restricted;
   } else if (part === "schedules") {
     content = failed("schedules") ? `<div data-load-error="schedules"></div>` : `<p class="meta">Work an agent does on a schedule or trigger, under its own access and rules.</p>` + (agents.filter((a) => !harnessOf(a.harness).connected_app)
       .map((a) => `<h2 class="section-title">${esc(a.name)}</h2>${ordersSection(a)}`).join("") || `<p>No agents with schedules.</p>`);
-  } else if (part === "runs") {
-    content = `${activity()}<h2 class="section-title">Checks</h2>${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard()}`;
   } else if (part === "recipes") {
     content = `${failed("recipes") ? `<div data-load-error="recipes"></div>` : recipesCard()}
       <h2 class="section-title">Tools</h2>${failed("tools") ? `<div data-load-error="tools"></div>` : toolsCard()}
@@ -446,7 +461,7 @@ function paint() {
     const a = (d.roster?.agents || []).find((a) => a.id === part);
     const entry = (d.agents || []).find((e) => e.agent.id === part);
     ui.openAgent = part;
-    const tabs = [["work", "Overview"], ["results", "Results"], ["messages", "Messages"],
+    const tabs = [["work", "Overview"], ["tasks", "Tasks"], ["messages", "Messages"],
       // Hearthloom never runs a connected app: it is told things in its own app
       ...(a?.connected_app ? [] : [["memory", "Memory"]]), ["access", "Access & rules"], ["setup", "Setup"]];
     content = `<nav class="view-links" aria-label="Agent detail">${tabs.map(([key, label]) =>
@@ -454,8 +469,8 @@ function paint() {
     if (!a) content += failed("roster") ? `<div data-load-error="roster"></div>` : `<p>This agent is no longer listed. <a href="#/agents">All agents</a></p>`;
     else if (tab === "work") content += `${rosterDetail(a)}<a class="section-link" href="#/agents/schedules">Schedules</a>
       <a class="section-link" href="#/agents/recipes">Assign work with a recipe or fetch, then act</a>`;
-    else if (tab === "results") content += d.locked ? restricted : `${activity(part)}${failed("checks") ? `<div data-load-error="checks"></div>` : checksCard(false, a.name)}`;
-    else if (tab === "messages") content += `<h2 class="section-title">${esc(a.name)}</h2>${a.connected_app ? "" : placeSection(part)}` + (d.locked ? "" : commsSection((entry || (d.elsewhere || []).find((e) => e.id === part))?.comms, part)) + logSection(part);
+    else if (tasks) content += `<h2 class="section-title">${esc(a.name)}</h2>${tasksSection(part)}`;
+    else if (tab === "messages") content += `<h2 class="section-title">${esc(a.name)}</h2>${a.connected_app ? "" : placeSection(part)}` + (d.locked ? "" : commsSection((entry || (d.elsewhere || []).find((e) => e.id === part))?.comms, part, Boolean(a.connected_app))) + logSection(part);
     else if (d.locked) content += restricted;
     else if ((entry && harnessOf(entry.agent.harness).connected_app) || (tab === "memory" && a.connected_app)) content += `<a href="#/agents/connections">Open Connected apps to change this connection</a>`;
     else if (tab === "memory") content += `<h2 class="section-title">${esc(a.name)}</h2>${memorySection(part)}`;
@@ -485,6 +500,7 @@ function paint() {
   wireComms(body, { apiPost });
   wirePlaces(body, { api, apiPost });
   wireMemory(body, { api, apiPost });
+  if (tasks) wireTasks(body, tasks[1], { api, apiPost, when: localTime, approvalRows, wireApprovals });
   if (part === "connections" && !d.locked && !failed("connected apps")) wireConnections(body, { api, apiPost, confirmDanger,
     list: d.connections, reload: (fetch) => fetch ? load() : paint() });
   wireRecipes(body);
@@ -765,8 +781,8 @@ function recipesCard() {
    when it ends; the questions are yours. A run's own report never answers
    one. */
 const VERDICT = { passed: "passed", failed: "failed", waiting: "checks pending", unknown: "couldn't all be told" };
-function checksCard(pendingOnly = false, agent = null) {
-  return (data.checks || []).filter((t) => (!agent || t.agent === agent) && (!pendingOnly || ownerChecks([t]).length)).map((t) => {
+function checksCard() {
+  return (data.checks || []).filter((t) => ownerChecks([t]).length).map((t) => {
     const c = t.checks || {};
     const ended = ["done", "failed", "cancelled", "refused"].includes(t.status);
     const items = (c.checks || []).map((x) => {
@@ -775,14 +791,14 @@ function checksCard(pendingOnly = false, agent = null) {
         const ask = !x.answered && ended && t.status === "done"
           ? `<button class="btn btn-quiet check-answer" data-task="${esc(t.id)}" data-index="${x.index}" data-passed="1">yes</button>
              <button class="btn btn-quiet check-answer" data-task="${esc(t.id)}" data-index="${x.index}" data-passed="0">no</button>` : "";
-        return `<li>${said} ${esc(x.check.question)} ${ask}</li>`;
+        return `<li>${said} ${linked(x.check.question)} ${ask}</li>`;
       }
-      return `<li>${said} <code>${esc(x.check.path)}</code>${x.note ? ` — ${esc(x.note)}` : ""}</li>`;
+      return `<li>${said} <code>${esc(x.check.path)}</code>${x.note ? ` — ${linked(x.note)}` : ""}</li>`;
     }).join("");
     return `<div class="card"><div class="task-row" style="align-items:baseline; flex-wrap:wrap">
       <b>${esc(t.agent || "an agent")}</b><span class="meta">${esc(t.status)}${c.recipe ? ` · from ${esc(c.recipe.title)}` : ""}</span>
       <span class="chip">${esc(VERDICT[c.verdict] || c.verdict || "")}</span></div>
-      <p class="meta">${marked((t.request || "").split("\n")[0].slice(0, 160))}</p>
+      <p class="meta"><a href="#/agents/runs/${encodeURIComponent(t.id)}">${marked(preview((t.request || "").split("\n")[0], 160))}</a></p>
       <ul class="meta">${items}</ul></div>`;
   }).join("");
 }
@@ -1574,32 +1590,6 @@ function rules() {
   </div>`;
 }
 
-/* what a run said: a line, and all of it behind one click */
-function outcome(t) {
-  const text = String(t.result || t.error || "");
-  const line = preview(text, 160);
-  return line.endsWith("…") ? `<details><summary>${esc(line)}</summary>${esc(text)}</details>` : esc(text);
-}
-
-function activity(agentId = null) {
-  const rows = (data.tasks || []).filter((t) => !agentId || t.agent_id === agentId).map((t) => {
-    const agent = (data.agents || []).find((e) => e.agent.id === t.agent_id)?.agent;
-    const live = ["proposed", "queued", "running"].includes(t.status);
-    return `<tr><td>${esc(t.created_at.slice(0, 16).replace("T", " "))}</td>
-      <td>${t.preset === "fetch" ? `<span class="task-tag plain-tag" title="no secrets, no key to your record, writes only in a scratch folder">fetch</span> ` : ""}${
-        t.chain_from ? `<span class="task-tag plain-tag" title="told what a fetch task brought back, as quoted data">then</span> ` : ""}${
-        t.order_id ? `<span class="task-tag plain-tag" title="a run of a standing order">${t.preset === "procedure" ? "procedure" : "order"}</span> ` : ""}${esc(t.request)}${t.brief_limited
-        ? `<div class="meta agent-limited">🔒 ${esc(t.brief_limited)}</div>` : ""}</td><td>${esc(agent?.name || "—")}</td>
-      <td><span class="agent-status-tag" data-status="${esc(t.status)}">${esc(t.status)}</span></td>
-      <td class="meta">${outcome(t)}${toldLine(t.told)}</td>
-      <td>${live ? `<button class="linkish agent-cancel" data-task="${esc(t.id)}">stop</button>` : ""}</td></tr>`;
-  }).join("");
-  return rows
-    ? `<div class="spend-scroll"><table class="spend-table agent-activity"><thead><tr><th>when</th><th>asked</th><th>agent</th>
-        <th>status</th><th>outcome</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`
-    : `<p class="meta">No tasks yet.</p>`;
-}
-
 function wire(body) {
   wireApprovals(body, apiPost, load);
   wireMessages(body);
@@ -1879,9 +1869,6 @@ function wire(body) {
       else if (res) load(); else btn.disabled = false;
     };
   });
-  body.querySelectorAll(".agent-cancel").forEach((b) => {
-    b.onclick = async () => { if (await post(`/v1/agents/tasks/${encodeURIComponent(b.dataset.task)}/cancel`, {})) load(); };
-  });
 
   // charters — on this machine's agents and the others' alike (they sync)
   const lineList = (el) => (el?.value || "").split("\n").map((s) => s.trim()).filter(Boolean);
@@ -2159,18 +2146,31 @@ async function reviewProcedure(row, at, post, note, after) {
   };
 }
 
+const pathNow = () => decodeURIComponent(location.hash.replace(/^#\/agents(?:\/|$)/, "").split("#")[0]);
+
+/// The address names another of the tasks that are on the page, or their list: it is shown where it stands,
+/// and nothing else of the page is drawn again. app.js asks before it draws.
+export function stays() {
+  const path = pathNow();
+  const tasks = view && tasksAt(path);
+  if (!tasks || !turnTo(...tasks)) return false;
+  routePath = path;
+  view.classList.add("agents-view");
+  return true;
+}
+
 export async function mount(target, helpers) {
   ({ api, apiPost, apiDelete, confirmDanger } = helpers);
   if (location.hash === "#/agents/connections") { location.replace("#/integrations/apps"); return; }
   view = target;
   const wanted = location.hash;
-  routePath = decodeURIComponent(location.hash.replace(/^#\/agents(?:\/|$)/, "").split("#")[0]);
+  routePath = pathNow();
   if (routePath.startsWith("#/agents")) routePath = "";
   view.classList.add("agents-view");
   view.innerHTML = `<h1 class="pagehead">Agents</h1>
     <nav class="view-links" aria-label="Agents views">${routePath ? `<a href="#/agents">All agents</a><a href="#/agents/decisions">Decisions</a>` : ""}
       ${(routePath && !agentViews.some(([key]) => routePath.startsWith(key)) ? [] : [["Activity", 0, 3], ["Setup", 3, 7]]).map(([name, from, to]) => `<span class="link-group" role="group" aria-label="${name}"><span class="link-label" aria-hidden="true">${name}</span>${
-        agentViews.slice(from, to).map(([key, label]) => `<a href="${key === "connections" ? "#/integrations/apps" : `#/agents/${key}`}" ${routePath === key ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</span>`).join("")}</nav>
+        agentViews.slice(from, to).map(([key, label]) => `<a href="${key === "connections" ? "#/integrations/apps" : `#/agents/${key}`}" ${routePath.split("/")[0] === key ? 'aria-current="page"' : ""}>${label}</a>`).join("")}</span>`).join("")}</nav>
     <div id="agents-body"><div class="loading">Loading agents…</div></div>`;
   await load();
   if (wanted === location.hash) focusHeading(view);

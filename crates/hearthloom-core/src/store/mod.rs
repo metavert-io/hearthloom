@@ -7,6 +7,7 @@
 //! key; the change feed is a cursor over that log.
 
 mod agent_log;
+mod agent_work;
 mod agents;
 mod api_keys;
 mod ask;
@@ -79,9 +80,13 @@ mod vectors;
 mod verdicts;
 
 pub use agent_log::{
-    log_cutoff, says_done, AgentLogRow, AppReport, Comms, LogFilter, LogStanding, NewTell,
-    COMMS_DETAIL, COMMS_MOMENTS, COMMS_NOTE_CHARS, LOG_KEEP_DAYS, LOG_MOMENTS, LOG_NOTE,
-    NO_RESULT_WHY, REPORT_KEPT_FROM_AGENTS, TELLS_A_DAY, TELLS_A_RUN, TELL_CHARS,
+    ended_words, log_cutoff, report_body, says_done, AgentLogRow, AppReport, Comms, LogFilter,
+    LogStanding, NewTell, COMMS_DETAIL, COMMS_MOMENTS, COMMS_NOTE_CHARS, LOG_KEEP_DAYS,
+    LOG_MOMENTS, LOG_NOTE, NO_RESULT_WHY, REPORT_KEPT_FROM_AGENTS, TELLS_A_DAY, TELLS_A_RUN,
+    TELL_CHARS,
+};
+pub use agent_work::{
+    run_end, RunEnd, RunTodo, WorkCounts, WorkMark, WorkPage, WorkState, DECLINED_WHY,
 };
 pub use agents::{
     decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, NewAgentTask, Policy, TaskStart,

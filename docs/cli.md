@@ -229,7 +229,8 @@ hearthloom agents start research-agent           # needs the vault unlocked
 ```
 
 The roster shows each agent's host and whether it is live, whether it is
-stopped and why, its standing orders (state, next run), its last report,
+stopped and why, its standing orders (state, next run), its last report (the
+task it was for, and the command that prints it),
 everything it's running, the newest of what waits (and how many wait in
 all), what waits for your OK, and its unread messages; with the vault
 unlocked also its charter and this month's spend, clearance, boards and
@@ -244,6 +245,25 @@ harness ends it. The stop reaches your other machines with the next sync.
 `start` needs the vault unlocked and leaves the standing
 orders paused (`hearthloom orders resume <order>`). A name works where only
 one agent has it; otherwise give the id.
+
+### `agents tasks`, `agents task` — what an agent is doing and did
+
+```
+hearthloom agents tasks research-agent                     # now, then what ended, newest first
+hearthloom agents tasks research-agent --state unfinished  # or now, finished
+hearthloom agents tasks --limit 50                         # every agent's
+hearthloom agents task at_abc123                           # one, whole
+```
+
+Each task in the list has its id, when it ended, what was asked in a line, how
+it ended, how long it took, who asked for it, and how its report begins. An
+agent that says NOT DONE, a failed check, a stop and a task you declined all
+count as `unfinished`. When there are more, the last line says what to add to
+see the earlier ones. `agents task` prints all that was asked and the whole
+report, the to-do it was for, and, with the vault unlocked, what it cost: "not
+known" when nothing was recorded, never $0. Both work without the vault: tasks
+that come of it are left out and not counted, and a report that is in it is
+named as such. Both take `--json`.
 
 ### `agents accounts` — the Claude accounts agents run on
 

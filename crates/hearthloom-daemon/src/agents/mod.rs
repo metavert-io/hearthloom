@@ -79,6 +79,9 @@ mod supervision_tests;
 pub mod tools;
 #[cfg(test)]
 mod tools_tests;
+pub mod work;
+#[cfg(test)]
+mod work_tests;
 
 pub use clearance::{may_read_memory, AskReads};
 
@@ -1593,7 +1596,7 @@ pub fn task_card(state: &AppState, task: &AgentTaskRow) -> Result<Value> {
         }
     }
     // what the owner reads of the task: hidden characters shown as marks
-    for field in ["request", "brief"] {
+    for field in ["request", "brief", "result", "error"] {
         if let Some(text) = card["task"][field].as_str() {
             let shown = hearthloom_core::unseen::reveal(text).into_owned();
             card["task"][field] = json!(shown);
@@ -1648,6 +1651,7 @@ pub fn task_card(state: &AppState, task: &AgentTaskRow) -> Result<Value> {
             }
         }
     }
+    work::add_to_card(state, task, &mut card)?;
     Ok(card)
 }
 
@@ -2231,7 +2235,7 @@ pub fn decide_approval(
                 &task_id,
                 "cancelled",
                 None,
-                Some("you declined it"),
+                Some(hearthloom_core::store::DECLINED_WHY),
                 None,
             )?;
         }

@@ -126,9 +126,17 @@ fn read_task_checks(conn: &rusqlite::Connection, task_id: &str) -> Result<TaskCh
         recipe: recipe
             .and_then(|r| serde_json::from_str::<Value>(&r).ok())
             .filter(|v| !v.is_null()),
+        ..checks_of(checks, results)
+    })
+}
+
+/// A task's checks and their answers, from its two columns.
+pub(super) fn checks_of(checks: Option<String>, results: Option<String>) -> TaskChecks {
+    TaskChecks {
+        recipe: None,
         checks: parse(checks),
         results: parse(results),
-    })
+    }
 }
 
 impl Store {
