@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use hearthloom_core::store::{AgentRow, AgentTaskRow};
+use hearthloom_core::store::{run_end, AgentRow, AgentTaskRow, RunEnd, TaskChecks, DECLINED_WHY};
 use serde_json::Value;
 
 use super::orders::{Host, Hosts};
@@ -31,7 +31,7 @@ pub const STATES: &[&str] = &["going", "waiting", "finished", "failed"];
 const OWN_WORDS: &[&str] = &[
     hearthloom_core::store::STOPPED_WHY,
     "cancelled by you",
-    "you declined it",
+    DECLINED_WHY,
     "no result arrived in time",
 ];
 
@@ -134,7 +134,7 @@ pub struct Job {
     approvals: Vec<Value>,
     pub started: Option<String>,
     pub finished: Option<String>,
-    verdict: Option<&'static str>,
+    checks: TaskChecks,
     stopped: bool,
 }
 
@@ -176,7 +176,7 @@ impl Job {
             agent: agents.get(&id).map(|(a, _)| a.clone()),
             host: hosts.of(state, &id),
             approvals: state.store.task_approvals(&task.id)?,
-            verdict: state.store.task_checks(&task.id)?.verdict(),
+            checks: state.store.task_checks(&task.id)?,
             stopped: !id.is_empty() && state.store.agent_stopped(&id),
             started,
             finished,
@@ -189,6 +189,66 @@ impl Job {
             .as_ref()
             .map(|a| super::coordinator::line(&a.name, 60))
             .unwrap_or_else(|| "no agent yet".into())
+    }
+
+    /// How it ended; None while it hasn't.
+    pub fn end(&self) -> Option<RunEnd> {
+        run_end(
+            &self.task.status,
+            self.task.result.as_deref(),
+            self.task.error.as_deref(),
+            self.checks.verdict(),
+        )
+    }
+
+    /// Is it being worked on, rather than waiting?
+    pub fn going(&self) -> bool {
+        self.stands(Reader::Status).state == "going"
+    }
+
+    pub fn waits_for_ok(&self) -> bool {
+        self.end().is_none() && self.pending().is_some()
+    }
+
+    /// How many of its checks were answered yes, and how many there are.
+    pub fn checks_passed(&self) -> (usize, usize) {
+        let yes = |i: usize| {
+            self.checks
+                .results
+                .iter()
+                .any(|r| r.index == i && r.passed == Some(true))
+        };
+        let of = self.checks.checks.len();
+        ((0..of).filter(|i| yes(*i)).count(), of)
+    }
+
+    /// WHERE IT STANDS AS ONE SHORT SENTENCE to the owner: `stands`, and why.
+    pub fn sentence(&self) -> String {
+        if let Some(asked) = self.pending().filter(|_| self.waits_for_ok()) {
+            return if asked["kind"] == "tool" {
+                "Waiting for your OK on one of its steps.".into()
+            } else {
+                "Waiting for your OK before it starts.".into()
+            };
+        }
+        let Stands {
+            says, why, likely, ..
+        } = self.stands(Reader::Owner);
+        let text = match why {
+            // who ended it says that it ended
+            Some(why) if why == "cancelled by you" || why == DECLINED_WHY => why,
+            Some(why) if likely => format!("{says}. Probably {why}"),
+            Some(why) => format!("{says}: {why}"),
+            None => says,
+        };
+        let text = hearthloom_core::unseen::reveal(text.trim_end_matches('.')).into_owned();
+        let mut letters = text.chars();
+        let first: String = letters
+            .next()
+            .into_iter()
+            .flat_map(char::to_uppercase)
+            .collect();
+        format!("{first}{}.", letters.as_str())
     }
 
     fn pending(&self) -> Option<&Value> {
@@ -286,7 +346,7 @@ impl Job {
                 Some(away) => likely("going", "was running when last heard of", away),
                 None => known("going", "running", None),
             },
-            "done" => match (says_not_done(task.result.as_deref()), self.verdict) {
+            "done" => match (says_not_done(task.result.as_deref()), self.checks.verdict()) {
                 (true, _) => known(
                     "failed",
                     "ended, not done",

@@ -1192,6 +1192,9 @@ pub struct ReportRef {
     pub at: Option<String>,
     /// The run's status (done | failed); `done` for a thread's summary.
     pub status: String,
+    /// The run it is of, and what was asked ("" for a thread's summary).
+    pub task: String,
+    pub asked: String,
 }
 
 fn row_to_report(r: &rusqlite::Row) -> rusqlite::Result<ReportRef> {
@@ -1200,6 +1203,8 @@ fn row_to_report(r: &rusqlite::Row) -> rusqlite::Result<ReportRef> {
         title: r.get(1)?,
         at: r.get(2)?,
         status: r.get(3)?,
+        task: r.get(4)?,
+        asked: r.get(5)?,
     })
 }
 
@@ -1259,7 +1264,7 @@ fn summaries_in_view(
             let seen = conn
                 .query_row(
                     &format!(
-                        "SELECT e.id, e.title, e.event_time, 'done' FROM episodes e
+                        "SELECT e.id, e.title, e.event_time, 'done', '', '' FROM episodes e
                          WHERE e.id = ?1 AND e.superseded_by IS NULL{guard}"
                     ),
                     [&summary.episode_id],
@@ -1340,14 +1345,14 @@ pub struct SettledThread {
 /// the report each left (by its ref, on the episodes' unique index). The
 /// caller adds the episode guard and the order. `?1` agent, `?2` include
 /// runs born of a vault-open ask.
-const LAST_REPORT: &str = "SELECT e.id, e.title, e.event_time, t.status
+const LAST_REPORT: &str = "SELECT e.id, e.title, e.event_time, t.status, t.id, t.request
      FROM agent_tasks t
      JOIN episodes e ON e.source = 'agent' AND e.source_ref = 'task:' || t.id
      WHERE t.agent_id = ?1 AND t.finished_at IS NOT NULL AND (?2 OR t.sensitive = 0)
        AND e.superseded_by IS NULL";
 
 /// One run's report (the caller adds the guard). `?1` task.
-const REPORT_OF_TASK: &str = "SELECT e.id, e.title, e.event_time, t.status
+const REPORT_OF_TASK: &str = "SELECT e.id, e.title, e.event_time, t.status, t.id, t.request
      FROM agent_tasks t
      JOIN episodes e ON e.source = 'agent' AND e.source_ref = 'task:' || t.id
      WHERE t.id = ?1 AND e.superseded_by IS NULL";

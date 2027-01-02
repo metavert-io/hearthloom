@@ -19,7 +19,7 @@
 
 use anyhow::Result;
 use chrono::{Datelike, NaiveDate, Utc};
-use hearthloom_core::provider::usage_cost_usd;
+use hearthloom_core::provider::{usage_cost_usd, Usage};
 use hearthloom_core::store::Actor;
 
 use crate::AppState;
@@ -211,22 +211,54 @@ pub fn agent_spend(state: &AppState, agent_id: &str, today: NaiveDate) -> Result
     let (from, to) = month_bounds(today);
     let mut spend = AgentSpend::default();
     for (model, usage) in state.store.agent_usage_totals(agent_id, &from, &to)? {
-        match subscription_model(&model) {
-            Some(api_model) => {
-                if let Some(p) = crate::http::priced(&state.home, api_model) {
-                    let cost = usage_cost_usd(&p, &usage);
-                    spend.total += cost;
-                    spend.subscription += cost;
-                }
-            }
-            None => {
-                if let Some(p) = crate::http::priced(&state.home, &model) {
-                    spend.total += usage_cost_usd(&p, &usage);
-                }
-            }
+        let Some(cost) = run_price(state, &model, &usage) else {
+            continue;
+        };
+        spend.total += cost;
+        if subscription_model(&model).is_some() {
+            spend.subscription += cost;
         }
     }
     Ok(spend)
+}
+
+/// What an agent's tokens on one model come to (`agent_spend`); None when the
+/// model has no price on file.
+fn run_price(state: &AppState, model: &str, usage: &Usage) -> Option<f64> {
+    let of = subscription_model(model).unwrap_or(model);
+    crate::http::priced(&state.home, of).map(|p| usage_cost_usd(&p, usage))
+}
+
+/// WHAT ONE RUN COST, priced as its agent's budget is: `usd` null when nothing
+/// was recorded of it or no model it used has a price, `unknown` when that is
+/// so of any part, `estimated` when any was a subscription's. The vault open.
+pub fn run_cost(state: &AppState, task_id: &str) -> Result<serde_json::Value> {
+    let rows = state.store.llm_usage_for_ref(task_id)?;
+    let (mut usd, mut estimated) = (None, false);
+    let mut unknown = rows.is_empty();
+    let mut models: Vec<String> = Vec::new();
+    for row in &rows {
+        let model = row["model"].as_str().unwrap_or("");
+        let n = |key: &str| row[key].as_i64().unwrap_or(0);
+        let usage = Usage {
+            input_tokens: n("input_tokens"),
+            output_tokens: n("output_tokens"),
+            cache_creation_tokens: n("cache_creation_tokens"),
+            cache_read_tokens: n("cache_read_tokens"),
+        };
+        match run_price(state, model, &usage) {
+            Some(cost) => *usd.get_or_insert(0.0) += cost,
+            None => unknown = true,
+        }
+        estimated |= subscription_model(model).is_some();
+        let name = subscription_model(model).unwrap_or(model).to_string();
+        if !models.contains(&name) {
+            models.push(name);
+        }
+    }
+    Ok(serde_json::json!({
+        "usd": usd, "estimated": estimated, "models": models, "unknown": unknown,
+    }))
 }
 
 /// This month's estimated spend on one agent's runs, every node, as its

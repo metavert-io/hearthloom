@@ -652,6 +652,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/agents/approvals", get(agents_approvals))
         .route("/v1/agents/approvals/{id}", post(agents_approval_decide))
+        // one agent's tasks, a page at a time, and one of them (agents/work.rs)
+        .route("/v1/agents/tasks", get(agents_tasks_list))
         .route("/v1/agents/tasks/{id}", get(agents_task_get))
         .route("/v1/agents/tasks/{id}/cancel", post(agents_task_cancel))
         .route("/v1/agents/tasks/{id}/report", post(agents_task_report))
@@ -4321,6 +4323,8 @@ pub(crate) mod key_ceiling_tests {
             "/v1/agents/sees",
             "/v1/agents/sees/preview",
             "/v1/agents/log",
+            "/v1/agents/tasks",
+            "/v1/agents/tasks/at_x",
             "/v1/agents/comms",
             "/v1/agents/guidance",
             "/v1/channels",
@@ -17659,6 +17663,58 @@ async fn agents_approval_decide(
     Ok(Json(json!({"approval": decided})))
 }
 
+#[derive(Deserialize)]
+struct AgentTasksQuery {
+    /// an agent, by id or name; without it every agent's
+    agent: Option<String>,
+    /// now, finished, unfinished or all
+    state: Option<String>,
+    /// `next` of the page before
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+/// What an agent is doing and what it did, newest first (its page's Tasks,
+/// and History for every agent), as this viewer may see it.
+async fn agents_tasks_list(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Query(q): Query<AgentTasksQuery>,
+) -> Result<Json<Value>, ApiError> {
+    use hearthloom_core::store::WorkState;
+    require_owner(&auth, "see agent tasks")?;
+    let given = |v: &Option<String>| v.clone().filter(|v| !v.trim().is_empty());
+    let agent = match given(&q.agent) {
+        Some(wanted) => Some(agent_by_id_or_name(&state, &wanted)?.id),
+        None => None,
+    };
+    let which = match given(&q.state).as_deref() {
+        None | Some("all") => WorkState::All,
+        Some("now") => WorkState::Now,
+        Some("finished") => WorkState::Finished,
+        Some("unfinished") => WorkState::Unfinished,
+        Some(_) => {
+            return Err(bad_request(
+                "state is one of now, finished, unfinished, all",
+            ))
+        }
+    };
+    let before = match given(&q.before) {
+        Some(raw) => Some(
+            crate::agents::work::mark(&raw)
+                .ok_or_else(|| bad_request("before is the `next` of the page before"))?,
+        ),
+        None => None,
+    };
+    let limit = q.limit.unwrap_or(25).clamp(1, 100);
+    let page = crate::scoped::spawn_blocking(move || {
+        crate::agents::work::list(&state, agent.as_deref(), which, before.as_ref(), limit)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("reading the tasks stopped: {e}"))??;
+    Ok(Json(page))
+}
+
 async fn agents_task_get(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
@@ -17669,8 +17725,13 @@ async fn agents_task_get(
         .store
         .agent_task(&id)?
         .ok_or_else(|| bad_request("no such task"))?;
-    if task.sensitive {
-        agents_vault_open(&state)?;
+    // as on the page's list: with the vault shut, nothing of a task that came
+    // of it
+    if state.store.vault_status().0 && state.store.agent_run_hidden(&task)? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "unlock the vault to see this task".into(),
+        ));
     }
     Ok(Json(crate::agents::task_card(&state, &task)?))
 }

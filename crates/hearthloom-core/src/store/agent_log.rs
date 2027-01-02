@@ -126,12 +126,33 @@ fn cut(text: &str, most: usize) -> String {
 /// moment says, and what set that word apart. The rest is kept to the
 /// letter: it can begin with a path, an option or a name.
 fn report_words(text: &str, most: usize) -> String {
-    let rest = marker(text).and_then(|(_, rest)| {
-        let dressed = text.trim_start();
-        let dress = dressed.len() - dressed.trim_start_matches(['*', '_', '(', '[']).len();
-        after_marker(rest, dress)
-    });
-    cut(rest.unwrap_or(text), most)
+    cut(report_body(text), most)
+}
+
+/// A report without the word it begins with.
+pub fn report_body(text: &str) -> &str {
+    marker(text)
+        .and_then(|(_, rest)| {
+            let dressed = text.trim_start();
+            let dress = dressed.len() - dressed.trim_start_matches(['*', '_', '(', '[']).len();
+            after_marker(rest, dress)
+        })
+        .unwrap_or(text)
+}
+
+/// What a run that ended said, or why it didn't: the one of its two texts
+/// that says how it ended.
+pub fn ended_words(task: &AgentTaskRow) -> Option<&str> {
+    let filled = |t: &'_ Option<String>| t.as_ref().is_some_and(|t| !t.trim().is_empty());
+    let (first, second) = if task.status == "done" {
+        (&task.result, &task.error)
+    } else {
+        (&task.error, &task.result)
+    };
+    [first, second]
+        .into_iter()
+        .find(|t| filled(t))
+        .and_then(|t| t.as_deref())
 }
 
 /// What follows a marker, without its punctuation and as many closing `*`,
@@ -569,13 +590,8 @@ pub(super) fn log_task(conn: &Connection, actor: &Actor, id: &str, before: &str)
     row.updated_at = task.updated_at.clone();
     // what a fetch brought back is for the run that asked for it
     if part == "end" && task.preset.as_deref() != Some(PRESET_FETCH) {
-        let filled = |t: &Option<String>| t.clone().filter(|t| !t.trim().is_empty());
-        let words = if task.status == "done" {
-            filled(&task.result).or_else(|| filled(&task.error))
-        } else {
-            filled(&task.error).or_else(|| filled(&task.result))
-        };
-        row.text = report_words(&words.unwrap_or_default(), comms_in(conn, &agent)?.chars());
+        let words = ended_words(&task).unwrap_or("");
+        row.text = report_words(words, comms_in(conn, &agent)?.chars());
     }
     tell(conn, actor, &row)?;
     Ok(())
@@ -746,6 +762,20 @@ struct Facts {
     reports: Vec<String>,
 }
 
+/// The runs whose to-do is in the vault now.
+pub(super) fn runs_put_away(conn: &Connection) -> Result<BTreeSet<String>> {
+    conn.prepare(
+        "SELECT job FROM agent_todos WHERE job IS NOT NULL AND sensitive != 0
+         UNION
+         SELECT json_extract(handoff, '$.job') FROM tasks
+         WHERE handoff IS NOT NULL AND scope = 'private' AND json_valid(handoff)
+           AND json_extract(handoff, '$.job') IS NOT NULL",
+    )?
+    .query_map([], |r| r.get(0))?
+    .collect::<std::result::Result<_, _>>()
+    .map_err(Into::into)
+}
+
 /// What each line rests on, but for what its labels name.
 fn facts_of(conn: &Connection, rows: &[AgentLogRow]) -> Result<Vec<Facts>> {
     if rows.is_empty() {
@@ -754,16 +784,7 @@ fn facts_of(conn: &Connection, rows: &[AgentLogRow]) -> Result<Vec<Facts>> {
     let rules = load_rules(conn)?;
     // the runs of to-dos that are put away (a to-do can name its run after a
     // line about it was written)
-    let away: BTreeSet<String> = conn
-        .prepare(
-            "SELECT job FROM agent_todos WHERE job IS NOT NULL AND sensitive != 0
-             UNION
-             SELECT json_extract(handoff, '$.job') FROM tasks
-             WHERE handoff IS NOT NULL AND scope = 'private' AND json_valid(handoff)
-               AND json_extract(handoff, '$.job') IS NOT NULL",
-        )?
-        .query_map([], |r| r.get(0))?
-        .collect::<std::result::Result<_, _>>()?;
+    let away = runs_put_away(conn)?;
     rows.iter()
         .map(|row| {
             let mut f = Facts {
@@ -1137,6 +1158,42 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// MAY WHAT THESE RUNS SAID BE READ NOW, one answer per run: the rule of
+    /// the log's lines asked of each run's whole text, whether or not its line
+    /// was kept. For the runs that have ended.
+    pub fn agent_runs_standing(&self, runs: &[AgentTaskRow]) -> Result<Vec<LogStanding>> {
+        let lines = {
+            let conn = self.lock();
+            runs.iter()
+                .map(|run| {
+                    let id = format!("al_{}_end", run.id);
+                    // the line kept of it knows the to-do it was for, also when
+                    // that to-do was given again since
+                    let mut line = match entry_in(&conn, &id)? {
+                        Some(line) => line,
+                        None => line_of(
+                            &conn,
+                            run,
+                            run.agent_id.as_deref().unwrap_or(""),
+                            id,
+                            "finished",
+                            run.updated_at.clone(),
+                        )?,
+                    };
+                    line.about = run.request.clone();
+                    line.text = [&run.result, &run.error]
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    Ok(line)
+                })
+                .collect::<Result<Vec<_>>>()?
+        };
+        self.agent_log_standing(&lines)
     }
 
     /// `labels_read_again` for words taken from the log's lines: `private`
