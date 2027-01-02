@@ -3087,7 +3087,8 @@ async function renderTend() {
     if (give) give.onclick = async () => {
       const p = proposals.find((x) => x.id === give.dataset.giveProposal);
       // the to-do is made only when the owner gives it: closing the dialog leaves the proposal waiting
-      const task = { kind: "plain", description: proposalWords(p), done_when: p.content?.done_when || "",
+      const note = typeof p.content?.note === "string" ? p.content.note.trim() : "";
+      const task = { kind: "plain", description: proposalWords(p) + (note ? `\n\n${note}` : ""), done_when: p.content?.done_when || "",
         make: async () => (await decide("todo")).task_id };
       await openGive(task, { api, apiPost });
       if (task.id) { answered(card); refreshChips(); }

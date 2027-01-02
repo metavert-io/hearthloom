@@ -160,7 +160,8 @@ agent: the name is kept as written, and only the owner is shown whom it fits.
 The owner reads the note before it goes, or writes their own. Whoever suggests
 work, an agent, an app or a key of its own, may have 10 open and make 20 in 24
 hours; programs that use the owner's sign-in share one such limit. What was
-suggested while the vault was open shows only with it open.
+suggested while the vault was open shows only with it open, and its note stays in
+the vault: the agent gets the line, or what the owner writes in its place.
 
 HTTP, owner only: `GET /v1/tasks/proposals` (each as in the digest's
 `needs_you`, kind `job`), `GET /v1/tasks/proposals/{id}` (also `note`,

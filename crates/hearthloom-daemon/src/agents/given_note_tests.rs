@@ -998,8 +998,9 @@ async fn test_an_ok_waits_for_the_vault_once_the_note_is_in_it() {
 }
 
 /// The route: no `note` sends it, `false` leaves it out, `{id, version}` is
-/// the one that was read, and anything else is refused. No `request`: the
-/// task's own line.
+/// the one that was read, and anything else is refused: 409 when it is a note,
+/// but not the one it has now, so that the page shows that one. No `request`:
+/// the task's own line.
 #[tokio::test(flavor = "multi_thread")]
 async fn test_the_give_route_takes_the_note_three_ways() {
     let (state, _tmp) = state();
@@ -1007,16 +1008,17 @@ async fn test_the_give_route_takes_the_note_three_ways() {
     let web = Web::new(&state);
     let (id, note) = task(&state, NOTE);
     let uri = format!("/v1/tasks/{id}/give");
-    for bad in [
-        json!("yes"),
-        json!(1),
-        json!([]),
-        json!({"id": note}),
-        json!({"id": note, "version": 7}),
-        json!({"id": null, "version": 0}),
+    for (bad, answer) in [
+        (json!("yes"), 400),
+        (json!(1), 400),
+        (json!([]), 400),
+        (json!({"id": note}), 400),
+        (json!({"id": note, "version": 7}), 409),
+        (json!({"id": "nt_other", "version": 1}), 409),
+        (json!({"id": null, "version": 0}), 409),
     ] {
         let (status, said) = web.post(&uri, json!({"to": "Hand", "note": bad})).await;
-        assert_eq!(status, 400, "{said}");
+        assert_eq!(status, answer, "{said}");
     }
     let (status, _) = web.post(&uri, json!({"to": "Hand", "request": " "})).await;
     assert_eq!(status, 400, "no words");

@@ -19,7 +19,8 @@
 //!   together, and it is given as any other (`handoff::give`), by the agent's
 //!   own rules.
 //! - WHAT CAME OF THE VAULT shows, counts and is answered only with it open, and
-//!   its bell says nothing.
+//!   its bell says nothing. Its note stays there: the agent gets the line, or all
+//!   the owner writes in its place.
 
 use std::fmt;
 
@@ -231,6 +232,9 @@ fn card(state: &AppState, agents: &[(AgentRow, String)], t: &AgentTodoRow) -> Va
         "agent_id": agent.as_ref().map(|a| &a.id), "cannot": cannot,
         "from": t.creator_name, "what": t.words, "has_note": says_more(t),
         "in_vault": in_vault, "at": t.created_at, "link": LINK,
+        "note_left": (in_vault && !t.note.is_empty()).then_some(
+            "Its full instructions are in your vault and stay there: the agent won't get them."
+        ),
     })
 }
 
@@ -346,15 +350,18 @@ pub fn start(state: &AppState, id: &str, how: &Start) -> std::result::Result<Sta
                 .id
         }
     };
+    let area = area_of(state, &t);
+    // what is more than a line goes with the note, and one in the vault goes
+    // nowhere: then the owner's words go whole
+    let whole = how.request.filter(|_| area == "private");
     let give = Give {
         to: &to,
-        request: &line,
+        request: whole.unwrap_or(&line),
         when: how.done_when.unwrap_or(&t.done_when),
         decides: how.decides,
         via: None,
         note: GiveNote::Unseen,
     };
-    let area = area_of(state, &t);
     handoff::check(state, &give, area, rest.as_deref())?;
 
     // a note is the owner's only when none of it was suggested

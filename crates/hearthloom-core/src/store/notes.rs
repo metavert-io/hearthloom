@@ -1797,25 +1797,29 @@ pub(super) fn reindex_notes(
 /// as plain notes. Returns how many notes were changed: a second run, none.
 ///
 /// Each row's stamp moves by one second, so that it wins over a copy on a
-/// node that hasn't done this yet, and the note doesn't look edited today.
+/// node that hasn't done this yet, and the note doesn't look edited today. A
+/// note that came without a date stays without one.
 pub(super) fn repair_goal_notes(conn: &rusqlite::Connection, actor: &Actor) -> Result<usize> {
     let mut stmt = conn.prepare(
         "SELECT n.id, i.id, n.updated_at FROM notes_index n JOIN intents i ON i.name = n.primary_for
          ORDER BY n.status = 'deleted', n.updated_at DESC, n.id",
     )?;
     let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-    let rows: Vec<(String, String, String)> = rows.collect::<std::result::Result<_, _>>()?;
+    let rows: Vec<(String, String, Option<String>)> =
+        rows.collect::<std::result::Result<_, _>>()?;
     for (note, goal, updated_at) in &rows {
-        let stamp = chrono::DateTime::parse_from_rfc3339(updated_at)
-            .map(|t| t.with_timezone(&chrono::Utc) + chrono::Duration::seconds(1))
-            .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-            .unwrap_or_else(|_| now_utc());
+        let stamp = updated_at.as_deref().map(|at| {
+            chrono::DateTime::parse_from_rfc3339(at)
+                .map(|t| t.with_timezone(&chrono::Utc) + chrono::Duration::seconds(1))
+                .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                .unwrap_or_else(|_| now_utc())
+        });
         conn.execute(
             "UPDATE notes_index SET updated_at = ?3, primary_for = CASE WHEN EXISTS (
                  SELECT 1 FROM notes_index o WHERE o.primary_for = ?2 AND o.status != 'deleted')
                  THEN NULL ELSE ?2 END
              WHERE id = ?1",
-            [note, goal, &stamp],
+            rusqlite::params![note, goal, stamp],
         )?;
         super::journal_row(conn, actor, "note", "notes_index", note, "update")?;
     }
@@ -3006,7 +3010,8 @@ mod tests {
     }
 
     /// Opening a file from before v92: the notes that were filed under a
-    /// goal's name become the goal's, the newest one, once.
+    /// goal's name become the goal's, the newest one, once. An undated one (an
+    /// import can have no date) never keeps the file from opening.
     #[test]
     fn test_goal_notes_filed_by_name_are_repaired() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3017,7 +3022,8 @@ mod tests {
         let me = Actor::new("human:t");
         let goal = store.add_intent(&me, "garden", "garden retreat").unwrap();
         let boat = store.add_intent(&me, "boat", "a boat").unwrap();
-        let note = |title: &str, subject: &str, day: &str| {
+        let soup = store.add_intent(&me, "soup", "a good soup").unwrap();
+        let note = |title: &str, subject: &str, day: Option<&str>| {
             let id = store
                 .create_note(&me, &home, title, "", &[], "personal", None)
                 .unwrap();
@@ -3025,16 +3031,18 @@ mod tests {
                 .lock()
                 .execute(
                     "UPDATE notes_index SET primary_for = ?2, updated_at = ?3 WHERE id = ?1",
-                    [id.as_str(), subject, &format!("{day}T10:00:00Z")],
+                    rusqlite::params![id, subject, day.map(|day| format!("{day}T10:00:00Z"))],
                 )
                 .unwrap();
             id
         };
-        let older = note("Beds", "garden", "2026-10-01");
-        let newer = note("Beds and paths", "garden", "2026-10-02");
-        let right = note("The hull", &boat, "2026-10-01");
-        let extra = note("The sail", "boat", "2026-10-05");
-        let other = note("Kitchen", "en_kitchen", "2026-10-01");
+        let older = note("Beds", "garden", Some("2026-10-01"));
+        let newer = note("Beds and paths", "garden", Some("2026-10-02"));
+        let right = note("The hull", &boat, Some("2026-10-01"));
+        let extra = note("The sail", "boat", Some("2026-10-05"));
+        let other = note("Kitchen", "en_kitchen", Some("2026-10-01"));
+        let undated = note("Stock", "soup", None);
+        let beside = note("Seeds", "garden", None);
 
         store
             .lock()
@@ -3046,12 +3054,17 @@ mod tests {
             let conn = store.lock();
             let sql = "SELECT primary_for, updated_at FROM notes_index WHERE id = ?1";
             conn.query_row(sql, [id], |r| {
-                Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
             })
             .unwrap()
         };
         assert_eq!(row(&newer).0.as_deref(), Some(goal.as_str()));
-        assert_eq!(row(&newer).1, "2026-10-02T10:00:01Z");
+        assert_eq!(row(&newer).1.as_deref(), Some("2026-10-02T10:00:01Z"));
+        assert_eq!(row(&undated), (Some(soup), None));
+        assert_eq!(row(&beside), (None, None), "a dated one is newer");
         assert_eq!(row(&older).0, None);
         assert_eq!(row(&right).0.as_deref(), Some(boat.as_str()));
         assert_eq!(row(&extra).0, None);

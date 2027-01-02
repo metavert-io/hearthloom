@@ -1249,7 +1249,8 @@ pub async fn task_edit(
         if let Some(why) = note_state(&now["note"]) {
             bail!("{why}");
         }
-        body["note"] = json!({"text": text, "version": now["note"]["version"]});
+        let (version, id) = (&now["note"]["version"], &now["note"]["id"]);
+        body["note"] = json!({"text": text, "version": version, "id": id});
     }
     let res = client.post(&format!("/v1/tasks/{id}"), &body).await?;
     if as_json {

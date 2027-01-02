@@ -10,13 +10,13 @@
 //! and one whose request a privacy rule matches (`hidden`) — left out before
 //! the limit. What a run SAID is another question, `agent_runs_standing`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
 use rusqlite::Connection;
 use serde_json::json;
 
-use super::agent_log::{runs_put_away, says_done};
+use super::agent_log::{runs_put_away, says_done, TODO_RUNS};
 use super::agents::{row_to_task, AgentTaskRow, TASK_COLS};
 use super::checks::checks_of;
 use super::privacy::{load_rules, rules_match_text, PrivacyRule};
@@ -183,8 +183,8 @@ struct Hidden {
 impl Hidden {
     fn load(conn: &Connection) -> Result<Self> {
         let mut runs = runs_put_away(conn)?;
-        // an earlier run of a to-do that was given again since: the to-do no
-        // longer names it, its line does
+        // given again before hand-overs named their earlier runs: only the
+        // run's line says which to-do it was for
         let earlier: Vec<String> = conn
             .prepare(
                 "SELECT task FROM agent_log WHERE task IS NOT NULL AND todo IN
@@ -317,16 +317,19 @@ impl Store {
         let conn = self.lock();
         let ids = json!(runs).to_string();
         let mut out = HashMap::new();
-        for sql in [
+        let named = format!(
             "SELECT job, id, words, sensitive != 0, 0 FROM agent_todos
              WHERE job IN (SELECT value FROM json_each(?1))
              UNION ALL
-             SELECT run, id, description, scope = 'private', via IS NOT NULL
-             FROM (SELECT id, description, scope,
-                          json_extract(handoff, '$.job') AS run, json_extract(handoff, '$.via') AS via
-                   FROM tasks WHERE handoff IS NOT NULL AND json_valid(handoff))
-             WHERE run IN (SELECT value FROM json_each(?1))",
-            // given again since: what the run's own line says (kept a while)
+             SELECT run, id, description, scope = 'private',
+                    last AND json_extract(handoff, '$.via') IS NOT NULL
+             FROM ({TODO_RUNS}) JOIN tasks ON id = todo
+             WHERE run IN (SELECT value FROM json_each(?1))"
+        );
+        for sql in [
+            named.as_str(),
+            // one from before hand-overs named them all: what its own line
+            // says (kept a while)
             "SELECT l.task, t.id, t.description, t.scope = 'private', 0
              FROM json_each(?1) j
              CROSS JOIN agent_log l ON l.id = 'al_' || j.value || '_end'
@@ -350,6 +353,33 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Every run this to-do of the owner's was given for, as far as is known:
+    /// what its hand-over names, and what lines say of it.
+    pub fn runs_of_todo(&self, todo: &str) -> Result<Vec<String>> {
+        self.lock()
+            .prepare(&format!(
+                "SELECT run FROM ({TODO_RUNS}) WHERE todo = ?1
+                 UNION
+                 SELECT task FROM agent_log WHERE todo = ?1 AND task IS NOT NULL
+                 ORDER BY 1"
+            ))?
+            .query_map([todo], |r| r.get(0))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
+    }
+
+    /// The life area of the owner's to-do each run was given for, by run,
+    /// whoever asks: to decide with, never to show.
+    pub fn agent_run_areas(&self) -> Result<BTreeMap<String, String>> {
+        self.lock()
+            .prepare(&format!(
+                "SELECT run, scope FROM ({TODO_RUNS}) JOIN tasks ON id = todo"
+            ))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(Into::into)
     }
 }
 
@@ -465,6 +495,90 @@ mod tests {
         assert_eq!(first.ended.len(), 5);
         assert!(first.ended.iter().all(|t| t.id.starts_with("at_a_")));
         assert_eq!(first.next.unwrap().id, first.ended[4].id);
+    }
+
+    /// EVERY RUN OF A TO-DO GOES WHERE THE TO-DO GOES, those of the times it
+    /// was given before too. A hand-over nobody can read names none.
+    #[test]
+    fn test_every_run_of_a_to_do_goes_where_it_goes() {
+        let s = Store::open_in_memory().unwrap();
+        let scout = agent(&s, "Scout");
+        ran(&s, &scout, "a", 20);
+        let me = Actor::new("human:test");
+        let todo = |what: &str| {
+            (s.add_task(
+                &me,
+                "plain",
+                what,
+                None,
+                None,
+                "one-time",
+                "work",
+                None,
+                None,
+                &[],
+            ))
+            .unwrap()
+        };
+        let (boats, odd) = (todo("count the boats"), todo("count the gulls"));
+        let [first, second, last, none] = [4, 5, 6, 7].map(|n| format!("at_a_{n:05}"));
+        let given =
+            json!({"to": scout, "via": "a program", "job": last, "earlier": [first, second]});
+        s.set_task_handoff(&me, &boats, &given).unwrap();
+        for bad in [
+            json!({"job": 5, "earlier": [{"a": none}, 6, null]}).to_string(),
+            json!({"earlier": none}).to_string(),
+            "not json".into(),
+        ] {
+            let sql = "UPDATE tasks SET handoff = ?1 WHERE id = ?2";
+            s.lock().execute(sql, [&bad, &odd]).unwrap();
+            assert_eq!(s.agent_run_areas().unwrap().len(), 3, "{bad}");
+        }
+        assert_eq!(
+            s.runs_of_todo(&boats).unwrap(),
+            [&first, &second, &last].map(String::clone)
+        );
+        let runs = [&first, &second, &last, &none].map(String::as_str);
+        let named = s.agent_run_todos(&runs).unwrap();
+        for run in [&first, &second, &last] {
+            let of = &named[run];
+            assert_eq!((&of.id, of.private), (&boats, false));
+            assert_eq!(
+                of.by_program,
+                *run == last,
+                "who asked for those before isn't kept"
+            );
+        }
+        assert!(!named.contains_key(&none));
+
+        let finished = || {
+            (
+                s.agent_work_counts(Some(&scout), false).unwrap().finished,
+                (s.agent_work(Some(&scout), WorkState::Finished, false, None, 50))
+                    .unwrap()
+                    .ended
+                    .into_iter()
+                    .map(|t| t.id)
+                    .collect::<BTreeSet<_>>(),
+            )
+        };
+        let before = finished();
+        assert!([&first, &second, &last]
+            .iter()
+            .all(|r| before.1.contains(*r)));
+        let away = "UPDATE tasks SET scope = 'private' WHERE id = ?1";
+        s.lock().execute(away, [&boats]).unwrap();
+        let after = finished();
+        assert_eq!(after.0, before.0 - 3);
+        assert!(after.1.contains(&none));
+        assert!(![&first, &second, &last]
+            .iter()
+            .any(|r| after.1.contains(*r)));
+        assert!(s
+            .agent_run_areas()
+            .unwrap()
+            .values()
+            .all(|a| a == "private"));
     }
 
     /// How a run ended is read from what it says and its checks, not from

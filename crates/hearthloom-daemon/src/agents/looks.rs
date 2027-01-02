@@ -1032,14 +1032,8 @@ struct Areas {
 
 impl Areas {
     fn read(state: &AppState) -> Result<Self> {
-        // read past the reader's scope: only the area is used, to decide
-        let mut handed = state.store.task_handoffs(false, true, 500)?;
-        handed.extend(state.store.task_handoffs(false, false, 500)?);
         Ok(Areas {
-            todos: handed
-                .into_iter()
-                .filter_map(|k| Some((k.handoff["job"].as_str()?.to_string(), k.scope)))
-                .collect(),
+            todos: state.store.agent_run_areas()?,
         })
     }
 }

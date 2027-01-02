@@ -17,7 +17,7 @@
 //! - NOWHERE ELSE: never in the job's request, in `tasks.handoff`, in a
 //!   label or in a log line, all of which outlive the note.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use hearthloom_core::store::{
     Actor, AgentRow, AgentTaskRow, ContentLabel, GivenStands, NoteConflict, NoteEdit, NoteText,
     NoteWriter, TaskEdit, TaskNote, TaskRow, GIVEN_NOTE, OWNER_WORDS, TASK_BRIEF_CHARS,
@@ -67,7 +67,17 @@ pub struct Going {
     pub left: Option<String>,
 }
 
-const CHANGED: &str = "Its note was changed since you opened this. Look again.";
+/// The note isn't the one that was read. Read again, it can be given.
+#[derive(Debug)]
+pub struct NoteChanged;
+
+impl std::fmt::Display for NoteChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Its note was changed since you opened this. Look again.")
+    }
+}
+
+impl std::error::Error for NoteChanged {}
 
 const TAG: &[&str] = &["the", "task", "note"];
 const OPENS: &str = "<the_task_note>";
@@ -195,7 +205,7 @@ pub(super) fn going(
     };
     let seen = matches!(give, GiveNote::Seen { .. });
     let held = match state.store.task_text(&state.home, task)?.note {
-        TaskNote::None if seen => bail!(CHANGED),
+        TaskNote::None if seen => bail!(NoteChanged),
         TaskNote::None => return Ok(Going::default()),
         TaskNote::Hidden => return left(in_the_vault()),
         TaskNote::Missing => {
@@ -210,7 +220,7 @@ pub(super) fn going(
         Some(id) => state
             .store
             .note_to_give(&state.home, &task.id, id)?
-            .ok_or_else(|| anyhow!(CHANGED))?,
+            .ok_or(NoteChanged)?,
     };
     if let GiveNote::Seen { id, version, text } = give {
         let same = held.id.as_deref() == id
@@ -218,7 +228,7 @@ pub(super) fn going(
             && text.is_none_or(|t| t.trim() == held.text.trim())
             && (id.is_some() || text.is_some());
         if !same {
-            bail!(CHANGED);
+            bail!(NoteChanged);
         }
     }
     if held.text.trim().is_empty() {
@@ -283,6 +293,7 @@ fn too_old(state: &AppState, agent: &AgentRow) -> Option<String> {
 fn made_real(state: &AppState, task: &TaskRow, note: GivenNote) -> Result<Going> {
     let edit = TaskEdit {
         note: Some(NoteEdit {
+            id: Some(None),
             text: Some(&note.text),
             version: Some(0),
         }),
@@ -292,7 +303,7 @@ fn made_real(state: &AppState, task: &TaskRow, note: GivenNote) -> Result<Going>
         .store
         .edit_task_text(&Actor::new("system:handoff"), &state.home, &task.id, &edit)
         .map_err(|e| match e.downcast_ref::<NoteConflict>() {
-            Some(_) => anyhow!(CHANGED),
+            Some(_) => NoteChanged.into(),
             None => e,
         })?;
     crate::bus::touch(state, "operational.changed");

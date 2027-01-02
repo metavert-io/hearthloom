@@ -733,10 +733,15 @@ fn test_what_the_rules_shut() {
         "extra/lib/.git",
         "work/shared-hooks",
         "work/linked/.git",
+        "work/.gemini/tools/lib/.git",
     ] {
         std::fs::create_dir_all(b.root.join(dir)).unwrap();
     }
-    std::fs::write(b.work().join("deep/.env"), "A=1").unwrap();
+    // a `.env` in an agents' folder isn't read either
+    let envs = ["deep/.env", "deep/.CLAUDE/.env", ".gemini/tools/.env"];
+    for env in envs {
+        std::fs::write(b.work().join(env), "A=1").unwrap();
+    }
     std::fs::write(b.work().join("deep/plain.txt"), "").unwrap();
     std::os::unix::fs::symlink(
         b.work().join("shared-hooks"),
@@ -774,7 +779,13 @@ fn test_what_the_rules_shut() {
     ] {
         assert!(shut("write_file", &b.root.join(path)), "{path}");
     }
-    assert!(!deny.iter().any(|r| r.contains("plain.txt")));
+    for env in envs {
+        for what in ["read_file", "write_file"] {
+            assert!(shut(what, &b.work().join(env)), "{what} {env}");
+        }
+    }
+    let needless = ["plain.txt", ".gemini/tools/lib"];
+    assert!(!deny.iter().any(|r| needless.iter().any(|n| r.contains(n))));
     let home = PathBuf::from(std::env::var("HOME").unwrap());
     let data = b.state.home.root().to_path_buf();
     let dirs = b.dirs();

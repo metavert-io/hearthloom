@@ -5845,13 +5845,13 @@ async fn resolve_quarantine(
             // can land as a photo day, the digest or the owner's words.
             // Trust is always `agent`: a human accepting it doesn't make
             // it the owner's own.
-            let text = entry
-                .content
-                .get("text")
-                .and_then(|t| t.as_str())
-                .map(String::from)
-                .unwrap_or_else(|| entry.content.to_string());
             let field = |key: &str| entry.content.get(key).and_then(|v| v.as_str());
+            let note = field("note").filter(|n| !n.trim().is_empty());
+            let text = match (field("text"), note) {
+                (Some(text), Some(note)) => format!("{text}\n\n{note}"),
+                (Some(text), None) => text.to_string(),
+                (None, _) => entry.content.to_string(),
+            };
             let promoted = entry
                 .content
                 .pointer("/promoted_from/virtual_source")
@@ -19988,6 +19988,10 @@ struct TaskNoteBody {
     /// The version that was read: null when there was no note, 0 for the words
     /// of a task from before.
     version: Option<i64>,
+    /// The note that was read: null when there was none or its words are the
+    /// task's own. Left out by a caller from before.
+    #[serde(default, with = "double_option")]
+    id: Option<Option<String>>,
 }
 
 /// Distinguish "absent" from "present but null" for clearable fields.
@@ -20018,6 +20022,7 @@ async fn task_update(
         note: body.note.as_ref().map(|n| NoteEdit {
             text: n.text.as_deref(),
             version: n.version,
+            id: n.id.as_ref().map(|id| id.as_deref()),
         }),
         payload: body.payload.as_ref(),
         status: body.status.as_deref(),
@@ -20153,6 +20158,16 @@ impl TaskGiveBody {
     }
 }
 
+/// Why a to-do wasn't given: 409 when its note isn't the one that was read,
+/// which the dialog then shows again.
+fn not_given(e: anyhow::Error) -> ApiError {
+    let why = format!("{e:#}");
+    if e.is::<crate::agents::given_note::NoteChanged>() {
+        return ApiError(StatusCode::CONFLICT, why);
+    }
+    bad_request(why)
+}
+
 /// Give a to-do to an agent. `ask` answers at once and chooses in the
 /// background: the to-do says how that ended. Owner only.
 async fn task_give(
@@ -20172,12 +20187,12 @@ async fn task_give(
         .await
         .map_err(anyhow::Error::from)?
         .map(Json)
-        .map_err(|e| bad_request(format!("{e:#}")));
+        .map_err(not_given);
     }
     let asked = body
         .words(&state, &id)
         .and_then(|words| handoff::ask_begins(&state, &id, &body.give(&words)?))
-        .map_err(|e| bad_request(format!("{e:#}")))?;
+        .map_err(not_given)?;
     let answer = asked.answer.clone();
     ask_chooses(state, id, asked);
     Ok(Json(answer))

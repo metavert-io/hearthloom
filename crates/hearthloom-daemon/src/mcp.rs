@@ -1117,6 +1117,8 @@ fn tool_propose_memory(
                             text: &description,
                             note: entry.get("note").and_then(|n| n.as_str()),
                             remind_at: entry.get("remind_at").and_then(|r| r.as_str()),
+                            // an agent's words, whatever actor was named
+                            origin: hearthloom_core::store::AGENT_ORIGIN,
                             ..Default::default()
                         },
                     )?;
@@ -1944,6 +1946,21 @@ mod tests {
         let (note, text) = note.unwrap().unwrap();
         assert_eq!(note.origin, hearthloom_core::store::AGENT_ORIGIN);
         assert!(text.ends_with("ask for less.\n\nBy Monday."), "{text}");
+
+        // the actor it names doesn't make the words the owner's
+        let commit = json!({"kind": "task", "mode": "commit", "actor": "human:dashboard",
+                            "entries": [{"description": "Ring Priya", "note": "At noon."}]});
+        let done = call(&state, None, "propose_memory", commit).await.unwrap();
+        let id = done["committed"][0].as_str().unwrap();
+        let task = state.store.task(id).unwrap().unwrap();
+        let note = state
+            .store
+            .note_uncounted(&state.home, &task.linked_note.unwrap());
+        let (note, text) = note.unwrap().unwrap();
+        assert_eq!(
+            (note.origin.as_str(), text.trim()),
+            (hearthloom_core::store::AGENT_ORIGIN, "At noon.")
+        );
     }
 
     /// INSTRUCTIONS: an agent's key learns who it is, its role, what it may

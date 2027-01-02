@@ -479,8 +479,9 @@ fn say_of_the_note(answer: &mut Value, went: bool, left: Option<&str>) {
     }
 }
 
-/// What the row keeps of a hand-over from the start.
-fn begun(state: &AppState, to: &str, task: &TaskRow, give: &Give) -> Value {
+/// What the row keeps of a hand-over from the start, the runs it was given for
+/// before with it (core agent_log.rs `TODO_RUNS`).
+fn begun(state: &AppState, to: &str, task: &TaskRow, give: &Give) -> Result<Value> {
     // a form or a workout is the owner's to fill in, so theirs to close
     let decides = match give.decides {
         "file" => "file",
@@ -488,11 +489,12 @@ fn begun(state: &AppState, to: &str, task: &TaskRow, give: &Give) -> Value {
         _ if matches!(task.kind.as_str(), "form" | "workout") => "me",
         _ => "agent",
     };
-    json!({
+    Ok(json!({
         "to": to, "turn": uuid::Uuid::new_v4().simple().to_string(), "at": now_utc(), "node": super::node_id(state), "via": give.via,
         "words": give.request.trim(),
         "done": {"decides": decides, "when": give.when.trim()},
-    })
+        "earlier": state.store.runs_of_todo(&task.id)?,
+    }))
 }
 
 const OWNER: &str = "human:dashboard";
@@ -557,7 +559,7 @@ pub(super) fn check(state: &AppState, give: &Give, area: &str, note: Option<&str
 pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
     let (todo, checks) = ready(state, task_id, give)?;
     let agent = taker(state, give, &todo.scope)?;
-    let mut kept = begun(state, &agent.id, &todo, give);
+    let mut kept = begun(state, &agent.id, &todo, give)?;
     let words = give.request.trim();
     let Going { note, left } = given_note::going(state, &todo, give.note, Some(&agent), |note| {
         told(words, Some(note), give.when, give.decides)
@@ -675,7 +677,7 @@ pub(super) fn choosing(state: &AppState, task_id: &str, give: &Give) -> Result<C
     let Going { note, left } = given_note::going(state, &todo, give.note, None, |note| {
         given_note::with_note(&question, note)
     })?;
-    let mut kept = begun(state, ASK, &todo, give);
+    let mut kept = begun(state, ASK, &todo, give)?;
     kept["state"] = json!("choosing");
     keep(state, OWNER, task_id, &kept)?;
     let mut answer = json!({"choosing": true});
@@ -765,6 +767,7 @@ pub fn take_back(state: &AppState, task_id: &str) -> Result<()> {
             super::cancel(state, job, OWNER)?;
         }
     }
+    kept["earlier"] = json!(state.store.runs_of_todo(task_id)?);
     kept["job"] = Value::Null;
     kept["pull"] = json!(false);
     kept["state"] = json!("taken_back");

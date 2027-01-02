@@ -480,14 +480,25 @@ pub(super) fn name_in(conn: &Connection, agent: &str) -> Result<String> {
     ))
 }
 
+/// EVERY RUN A TO-DO OF THE OWNER'S WAS GIVEN FOR, as its hand-over names them:
+/// `todo`, `run`, and whether it is the `last` one (`job`) or one of those
+/// before (`earlier`). THE ONE READING of it: what puts the to-do away puts all
+/// of them away.
+pub(super) const TODO_RUNS: &str = "
+    SELECT t.id AS todo, r.value AS run, r.path = '$' AS last
+    FROM tasks t, json_tree(CASE WHEN json_valid(t.handoff) THEN t.handoff ELSE '{}' END) r
+    WHERE t.handoff IS NOT NULL AND r.type = 'text'
+      AND (r.fullkey = '$.job' OR r.path = '$.earlier')";
+
 /// The to-do a run is for: the owner's, or one an agent made.
 fn todo_in(conn: &Connection, task: &str) -> Result<Option<String>> {
     conn.query_row(
-        "SELECT id FROM agent_todos WHERE job = ?1
-         UNION ALL
-         SELECT id FROM tasks WHERE handoff IS NOT NULL
-             AND CASE WHEN json_valid(handoff) THEN json_extract(handoff, '$.job') END = ?1
-         LIMIT 1",
+        &format!(
+            "SELECT id FROM agent_todos WHERE job = ?1
+             UNION ALL
+             SELECT todo FROM ({TODO_RUNS}) WHERE run = ?1
+             LIMIT 1"
+        ),
         [task],
         |r| r.get(0),
     )
@@ -764,13 +775,11 @@ struct Facts {
 
 /// The runs whose to-do is in the vault now.
 pub(super) fn runs_put_away(conn: &Connection) -> Result<BTreeSet<String>> {
-    conn.prepare(
+    conn.prepare(&format!(
         "SELECT job FROM agent_todos WHERE job IS NOT NULL AND sensitive != 0
          UNION
-         SELECT json_extract(handoff, '$.job') FROM tasks
-         WHERE handoff IS NOT NULL AND scope = 'private' AND json_valid(handoff)
-           AND json_extract(handoff, '$.job') IS NOT NULL",
-    )?
+         SELECT run FROM ({TODO_RUNS}) JOIN tasks ON id = todo WHERE scope = 'private'"
+    ))?
     .query_map([], |r| r.get(0))?
     .collect::<std::result::Result<_, _>>()
     .map_err(Into::into)

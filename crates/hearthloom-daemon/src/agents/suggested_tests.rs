@@ -294,7 +294,8 @@ async fn test_it_waits_in_needs_you_after_approvals_and_is_counted_once() {
         cards[2],
         json!({"kind": "job", "id": id, "agent": "Gardener", "agent_id": hand.id,
                "cannot": null, "from": "planner", "what": LINE, "has_note": true,
-               "in_vault": false, "at": cards[2]["at"], "link": "#/agents/decisions"})
+               "in_vault": false, "at": cards[2]["at"], "link": "#/agents/decisions",
+               "note_left": null})
     );
     assert_eq!(
         (
@@ -331,13 +332,15 @@ async fn test_it_waits_in_needs_you_after_approvals_and_is_counted_once() {
         .as_str()
         .unwrap()
         .starts_with("Stopped"));
+    // that ended its run too, and with it the OK that waited
+    assert_eq!(count(&digest()), before + 2);
 
     let (status, _) = w
         .owner("POST", &format!("/v1/tasks/{id}/dismiss"), json!({}))
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(how(&w.state, &id), "stopped");
-    assert_eq!(count(&digest()), before + 2);
+    assert_eq!(count(&digest()), before + 1);
     let (status, _) = w.owner("GET", &format!("{DOOR}/{id}"), json!({})).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
@@ -412,6 +415,8 @@ async fn test_one_written_with_the_vault_open_shows_only_then() {
     let (_, all) = w.owner("GET", DOOR, json!({})).await;
     let card = &all["proposals"][0];
     assert_eq!((&card["id"], &card["in_vault"]), (&json!(id), &json!(true)));
+    let left = card["note_left"].as_str().unwrap();
+    assert!(left.contains("stay there"), "{left}");
     let (_, whole) = w.owner("GET", &format!("{DOOR}/{id}"), json!({})).await;
     let uri = format!("{DOOR}/{id}/start");
     // never to a connected app, and then nothing changed
@@ -424,8 +429,14 @@ async fn test_one_written_with_the_vault_open_shows_only_then() {
         (how(&w.state, &id).as_str(), made_so_far(&w.state)),
         ("open", before)
     );
+    // what the owner writes in its place goes, all of it; the note doesn't
+    let words = "Call the orchid clinic on Monday.\nAsk for Ines, who has the pots.";
     let (status, out) = w
-        .owner("POST", &uri, json!({"seen": whole["digest"]}))
+        .owner(
+            "POST",
+            &uri,
+            json!({"seen": whole["digest"], "request": words}),
+        )
         .await;
     assert_eq!(status, StatusCode::OK, "{out}");
     let _me = hearthloom_core::store::enter_viewer("key:suggested-test");
@@ -433,13 +444,21 @@ async fn test_one_written_with_the_vault_open_shows_only_then() {
     let task = out["task_id"].as_str().unwrap();
     let task = w.state.store.task(task).unwrap().unwrap();
     assert_eq!(task.scope, "private");
+    assert_eq!(task.description, "Call the orchid clinic on Monday");
+    let note = w.state.store.task_text(&w.state.home, &task).unwrap().note;
+    let TaskNote::Here(note) = note else {
+        panic!("its note isn't here")
+    };
+    for kept in ["Ask for Ines", MARK] {
+        assert!(note.text.contains(kept), "{kept}: {}", note.text);
+    }
     assert_eq!(
         out["note_sent"], false,
         "a note of the vault stays there: {out}"
     );
     let job = out["task"]["id"].as_str().unwrap();
     let brief = w.state.store.agent_task(job).unwrap().unwrap().brief;
-    assert!(!brief.contains(MARK), "{brief}");
+    assert!(brief.starts_with(words) && !brief.contains(MARK), "{brief}");
 }
 
 /// EACH ONE'S OWN LIMIT, and a key that is no agent's has one too: one that

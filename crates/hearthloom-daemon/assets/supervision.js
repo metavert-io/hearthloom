@@ -72,7 +72,7 @@ export function jobCard(j) {
     aria-label="${esc(`${label}: ${preview(j.what, 80)}`)}">${label}</button>`;
   return `<li class="job-card" data-job="${esc(j.id)}" tabindex="-1">
     <p class="job-line"><b>${j.agent_id ? marked(preview(j.agent, 60)) : "No agent yet"}</b> <q>${linked(j.what)}</q></p>
-    <p class="meta">Suggested by ${marked(preview(j.from, 60))}. Nothing has started.${why ? ` ${marked(why)}` : ""}</p>
+    <p class="meta">Suggested by ${marked(preview(j.from, 60))}. Nothing has started.${why ? ` ${marked(why)}` : ""}${j.note_left ? ` ${esc(j.note_left)}` : ""}</p>
     <div class="job-full" role="region" aria-label="Full instructions" tabindex="-1" hidden></div>
     <p class="job-error" role="alert" hidden></p>
     <div class="job-acts">${ready ? act("start", j.has_note ? "Start…" : "Start", false) : act("change", "Choose an agent", false)}

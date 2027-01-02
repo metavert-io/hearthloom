@@ -13,7 +13,7 @@
 //! first sentence is shown as the line and its other words as its note, one
 //! with no id and version 0; the first change of either makes them a real one.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use anyhow::{anyhow, Result};
@@ -266,36 +266,35 @@ fn last_word(text: &str) -> &str {
         .unwrap_or("")
 }
 
-/// A bracket opened before here is still open.
-fn in_brackets(text: &str) -> bool {
-    let mut open = 0i32;
-    for c in text.chars() {
-        match c {
-            '(' | '[' => open += 1,
-            ')' | ']' => open = (open - 1).max(0),
-            _ => {}
-        }
+/// How many brackets are still open, one character further on.
+fn brackets(open: usize, c: char) -> usize {
+    match c {
+        '(' | '[' => open + 1,
+        ')' | ']' => open.saturating_sub(1),
+        _ => open,
     }
-    open > 0
 }
 
 /// Where each sentence of a line ends, its closing quote or bracket with it.
+/// Looked for as far as a task's line can go: a text can be very long.
 fn sentence_ends(text: &str) -> Vec<usize> {
     const CLOSING: &[char] = &[
         '.', '!', '?', '…', '。', '！', '？', '"', '\'', '”', '’', ')', ']', '»', '」', '』', '）',
     ];
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut ends = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
+    let (mut i, mut open) = (0, 0);
+    while i < chars.len().min(TASK_LINE_CHARS) {
         let (at, c) = chars[i];
+        open = brackets(open, c);
         let wide = matches!(c, '。' | '！' | '？');
         if !wide && !matches!(c, '.' | '!' | '?' | '…') {
             i += 1;
             continue;
         }
         let mut j = i + 1;
-        while chars.get(j).is_some_and(|(_, c)| CLOSING.contains(c)) {
+        while let Some((_, c)) = chars.get(j).filter(|(_, c)| CLOSING.contains(c)) {
+            open = brackets(open, *c);
             j += 1;
         }
         let spaced = chars.get(j).is_none_or(|(_, c)| c.is_whitespace());
@@ -303,7 +302,7 @@ fn sentence_ends(text: &str) -> Vec<usize> {
         let begins = next.is_none_or(|(_, c)| !c.is_lowercase());
         let short_form = c == '.' && j == i + 1 && is_short_form(last_word(&text[..at]));
         let end = chars.get(j).map_or(text.len(), |(at, _)| *at);
-        if (wide || (spaced && begins && !short_form)) && !in_brackets(&text[..end]) {
+        if (wide || (spaced && begins && !short_form)) && open == 0 {
             ends.push(end);
         }
         i = j;
@@ -312,20 +311,23 @@ fn sentence_ends(text: &str) -> Vec<usize> {
 }
 
 /// Where a clause ends, and where the one after it begins: at a colon, a
-/// semicolon or a dash with space around it.
+/// semicolon or a dash with space around it. As far as `sentence_ends` looks.
 fn clause_ends(text: &str) -> Vec<(usize, usize)> {
     let mut ends = Vec::new();
-    for (at, c) in text.char_indices() {
+    let mut open = 0;
+    for (n, (at, c)) in text.char_indices().enumerate() {
         let after = at + c.len_utf8();
-        if !text[after..].starts_with(char::is_whitespace) || in_brackets(&text[..at]) {
-            continue;
+        let may = match c {
+            ':' | ';' => true,
+            '-' | '–' | '—' => text[..at].ends_with(char::is_whitespace),
+            _ => false,
+        };
+        if may && open == 0 && text[after..].starts_with(char::is_whitespace) {
+            ends.push((at, after));
         }
-        match c {
-            ':' | ';' => ends.push((at, after)),
-            '-' | '–' | '—' if text[..at].ends_with(char::is_whitespace) => {
-                ends.push((at, after))
-            }
-            _ => {}
+        open = brackets(open, c);
+        if n >= TASK_LINE_CHARS && !c.is_whitespace() {
+            break;
         }
     }
     ends
@@ -455,11 +457,14 @@ pub struct TaskEdit<'a> {
 }
 
 /// A change to a task's note. `text`: None or blank takes it off. `version`:
-/// the one that was read, None when there was none.
+/// the one that was read, None when there was none. `id`: the note that was
+/// read, since its number may be another note's by now; Some(None) for words the
+/// row holds itself or when there was none, None from a caller that doesn't say.
 #[derive(Debug, Clone, Copy)]
 pub struct NoteEdit<'a> {
     pub text: Option<&'a str>,
     pub version: Option<i64>,
+    pub id: Option<Option<&'a str>>,
 }
 
 /// A task as this reader may see it.
@@ -501,6 +506,20 @@ fn joined(texts: &[Option<&str>]) -> Option<String> {
         .map(|t| t.trim_end())
         .collect();
     (!said.is_empty()).then(|| said.join("\n\n"))
+}
+
+/// Does this text say that one again, a few of its words changed or not? It does
+/// when it has two thirds of its pairs of words, whatever the space between them.
+fn says_again(text: &str, that: &str) -> bool {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let that: Vec<&str> = that.split_whitespace().collect();
+    if that.len() < 2 {
+        return that.iter().all(|word| words.contains(word));
+    }
+    let said: HashSet<(&str, &str)> = words.windows(2).map(|w| (w[0], w[1])).collect();
+    let pairs = that.windows(2).map(|w| (w[0], w[1]));
+    let again = pairs.filter(|pair| said.contains(pair)).count();
+    again * 3 >= (that.len() - 1) * 2
 }
 
 /// What a task's note is called: its line, without the tags.
@@ -640,11 +659,11 @@ impl Store {
         let words: Option<Option<String>> = match (&edit.note, &now.note) {
             (Some(_), _) if out_of_reach => return Err(NoteOutOfReach.into()),
             (Some(new), held) => {
-                let held = match held {
-                    TaskNote::Here(note) => Some(note.version),
-                    _ => None,
+                let (id, held) = match held {
+                    TaskNote::Here(note) => (note.id.as_deref(), Some(note.version)),
+                    _ => (None, None),
                 };
-                if new.version != held {
+                if new.version != held || new.id.is_some_and(|read| read != id) {
                     return Err(NoteConflict {
                         held,
                         sent: new.version,
@@ -654,8 +673,11 @@ impl Store {
                 Some(joined(&[more, beside, new.text]))
             }
             (None, _) if out_of_reach => None,
-            // a longer text says again what the row said
-            (None, _) if own.is_some() && typed.is_some() => Some(joined(&[more.or(own)])),
+            // a whole new text can say again what the row said: that is kept once
+            (None, _) if own.is_some() && typed.is_some() => {
+                let again = |own: &&str| more.is_some_and(|more| says_again(more, own));
+                Some(joined(&[more, own.filter(|own| !again(own))]))
+            }
             (None, TaskNote::Here(note)) if more.is_some() || beside.is_some() => {
                 Some(joined(&[more, beside, Some(&note.text)]))
             }
@@ -1284,6 +1306,7 @@ mod tests {
     fn note<'a>(text: &'a str, version: Option<i64>) -> TaskEdit<'a> {
         TaskEdit {
             note: Some(NoteEdit {
+                id: None,
                 text: Some(text),
                 version,
             }),
@@ -1390,6 +1413,31 @@ mod tests {
         assert!(store.task(id).unwrap().unwrap().linked_note.is_none());
         let err = edit(id, &note("The red one.", Some(first.version))).unwrap_err();
         assert!(err.is::<NoteConflict>(), "{err}");
+
+        // nor in place of another one, at the same version, that came since
+        let red = edit(id, &note("The red one.", None)).unwrap();
+        let red = here(&red);
+        let read = |it: Option<&str>| {
+            let mut by = note("The last word.", Some(red.version));
+            by.note.as_mut().unwrap().id = Some(it);
+            edit(id, &by)
+        };
+        for other in [first.id.as_deref(), None] {
+            assert!(read(other).unwrap_err().is::<NoteConflict>());
+        }
+        let now = read(red.id.as_deref()).unwrap();
+        assert_eq!(here(&now).text, "The last word.");
+    }
+
+    /// Where its line ends is looked for in the first words alone: a text
+    /// without one full stop took hours when all of it was read again for
+    /// every word.
+    #[test]
+    fn test_a_very_long_line_is_split_at_once() {
+        let long = "the boats (all of them), ".repeat(80_000);
+        let split = split_task(&long);
+        assert!(size(&split.line) <= TASK_LINE_CHARS, "{}", split.line);
+        assert!(size(&split.rest.unwrap()) > 1_900_000);
     }
 
     /// A row from before says what it said: its words beyond the line are its
@@ -1474,6 +1522,19 @@ mod tests {
             "said once: {}",
             here(&edited).text
         );
+        // a line that grew past its length isn't one: what the row said stays
+        let task = add(&me, LONG);
+        let grown = format!(
+            "{} for the boats in the harbour",
+            "Plan the spring campaign ".repeat(5)
+        );
+        let edited = store
+            .edit_task_text(&me, &home, &task.id, &words(&grown))
+            .unwrap();
+        let text = &here(&edited).text;
+        let shown = format!("{} {text}", edited.line);
+        assert!(shown.contains("boats in the harbour"), "{shown}");
+        assert!(text.contains("\n\nUse public pages only"), "{text}");
 
         // one that has a note of its own too: both are shown, and kept
         let task = add(&me, LONG);

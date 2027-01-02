@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 
 use super::notes::AGENT_ORIGIN;
+use super::own_tasks::TODO_NOTE_CHARS;
 use super::task_note::{split_work, Split};
 use super::{record_mutation, Actor, Store};
 use crate::ids;
@@ -242,8 +243,9 @@ impl Store {
     /// way work an agent proposed becomes work — on the Desk, theirs, until
     /// they give it out. Returns the to-do's id. The words are the
     /// proposer's, with what "done" means after them (as when the owner takes
-    /// a task an agent made), more than a line of them in its note; no #tag of
-    /// theirs sets anything. The decision and the to-do are one transaction.
+    /// a task an agent made), more than a line of them in its note, before the
+    /// note it came with; no #tag of theirs sets anything. The decision and
+    /// the to-do are one transaction.
     pub fn proposal_to_todo(&self, actor: &Actor, home: &Home, id: &str) -> Result<String> {
         let entry = self
             .quarantine_entry(id)?
@@ -256,8 +258,9 @@ impl Store {
         if words.is_empty() {
             return Err(anyhow!("this proposal says nothing to do"));
         }
-        let when = clipped(entry.content["done_when"].as_str().unwrap_or(""), 300);
-        let Split { line, rest } = split_work(&words, None, &when);
+        let field = |key: &str, most| clipped(entry.content[key].as_str().unwrap_or(""), most);
+        let note = field("note", TODO_NOTE_CHARS);
+        let Split { line, rest } = split_work(&words, Some(&note), &field("done_when", 300));
         let made = self.note_then_task(
             actor,
             home,
@@ -488,7 +491,8 @@ mod tests {
                 &Actor::new("agent:key:Planner"),
                 &[
                     json!({"kind": "task", "done_when": "the C# port builds #daily",
-                         "text": "Fix issue #7 (https://example.com/a#part)\n#weekly #x tidy"}),
+                         "text": "Fix issue #7 (https://example.com/a#part)\n#weekly #x tidy",
+                         "note": "Start with the parser."}),
                 ],
             )
             .unwrap();
@@ -504,7 +508,7 @@ mod tests {
         let (note, text) = store.note_uncounted(&home, note).unwrap().unwrap();
         assert_eq!(
             text,
-            "#weekly #x tidy\n\nDone when: the C# port builds #daily"
+            "#weekly #x tidy\n\nStart with the parser.\n\nDone when: the C# port builds #daily"
         );
         assert_eq!(note.origin, AGENT_ORIGIN, "its words are an agent's");
         assert!(task.tags.is_empty(), "{:?}", task.tags);

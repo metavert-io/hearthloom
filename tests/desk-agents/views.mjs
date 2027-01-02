@@ -118,6 +118,7 @@ assert.deepEqual([...jobCard.matchAll(/data-act="(\w+)"/g)].map((m) => m[1]), ["
 assert.match(jobCard, />Start…</, "its instructions are read first");
 assert.match(summaries.jobCard({...job, has_note: false}), />Start</);
 assert.doesNotMatch(summaries.jobCard({...job, has_note: false}), /data-act="read"/);
+assert.match(summaries.jobCard({...job, in_vault: true, note_left: "Its <note> stays."}), /Nothing has started\. Its &lt;note&gt; stays\.<\/p>/);
 for (const [odd, says] of [[{agent: "Gard<en>er", agent_id: null}, /No agent yet<[\s\S]*You have no agent called “Gard&lt;en&gt;er”/],
   [{agent: "", agent_id: null}, /It names no agent/], [{cannot: "Stopped. Start it again."}, /<b>Marketing lead<[\s\S]*Stopped\. Start it again\./]]) {
   const html = summaries.jobCard({...job, ...odd});
@@ -169,7 +170,7 @@ const element = (key) => {
   return elements.get(key);
 };
 const home = {innerHTML: "", classList: {add() {}}, querySelector: (q) => element(q)};
-const handoff = new Function("containDialog", "agentMark", "esc", "linked", "marked", "vaultEpoch", "document", `${source("handoff.js")}\nreturn {drawJobs, startedSays, EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, proposalBody, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark, esc, linked, marked, vault.vaultEpoch, {activeElement: null});
+const handoff = new Function("containDialog", "agentMark", "esc", "linked", "marked", "vaultEpoch", "document", `${source("handoff.js")}\nreturn {drawJobs, jobNote, startedSays, EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, proposalBody, stepsOf, wireHandoffs, workTabs};`)(() => {}, summaries.agentMark, esc, linked, marked, vault.vaultEpoch, {activeElement: null});
 // the notes page's own code, with a server, a clock and a page that are only played
 const server = {answer: null, asked: []}, clock = [], pageEvents = {};
 const tick = async () => { for (const t of clock.splice(0)) t.fire(); await new Promise((r) => setTimeout(r)); };
@@ -218,10 +219,20 @@ for (const all of ["title:", "Seats", "Prefers window seats", "extra:", "&lt;pay
 assert.match(proposal({title: "Pay <Ada>", text: "Prefers window seats"}), /Pay &lt;Ada&gt;[\s\S]*\[md Prefers window seats\]/);
 assert.doesNotMatch(proposal({title: "Prefers", text: "Prefers window seats"}), /<b>/, "a title its words already say");
 assert.match(proposal({text: 7, more: "x"}), /text:[\s\S]*7[\s\S]*more:/, "a text that isn't words is saved whole");
+assert.match(proposal({text: "Fix it", note: "Start <here>"}), /\[md Fix it\][\s\S]*\[md Start <here>\]/, "its note is saved too");
 // what came of giving a suggested task, as the server says it
-for (const [made, says] of [[{status: "queued"}, /^Hand has it\.$/], [{status: "proposed"}, /OK before it starts/], [{status: "refused"}, /nothing started\. The task is on your list/],
-  [{waiting: true}, /next time it looks/], [{choosing: true}, /AI is choosing/], [{status: "queued", note_left: "Its note wasn't sent."}, /^Hand has it\. Its note wasn't sent\.$/]]) {
+const job_ = (status) => ({task: {id: "at_1", status}});
+for (const [made, says] of [[job_("queued"), /^Hand has it\.$/], [job_("proposed"), /OK before it starts/], [job_("refused"), /nothing started\. The task is on your list/],
+  [{waiting: true}, /next time it looks/], [{choosing: true}, /AI is choosing/], [{...job_("queued"), note_left: "Its note wasn't sent."}, /^Hand has it\. Its note wasn't sent\.$/]]) {
   assert.match(handoff.startedSays("Hand", made), says);
+}
+// its note in the dialog: one that stays in the vault can't be changed there
+for (const [more, edits] of [[{}, true], [{note_left: "It <stays>."}, false]]) {
+  const at = {innerHTML: "", querySelector: (q) => (q === ".job-edit" ? {} : null)};
+  assert.equal(handoff.jobNote(at, {from: "Chat", note: "Start here", ...more})(), undefined, "as it was written");
+  assert.equal(/job-edit/.test(at.innerHTML), edits);
+  assert.equal(/Start here/.test(at.innerHTML), edits);
+  assert.equal(/It &lt;stays&gt;\. Put what it needs in the words above\./.test(at.innerHTML), !edits);
 }
 const parts = handoff.groups([{id: "a"}, {id: "b"}], {tasks: {b: {side: "agent"}}, other: [{}], own: []});
 assert.deepEqual([parts.mine.length, parts.agents.length], [1, 1]);
@@ -299,7 +310,7 @@ console.log("Desk bounds, undated labels and failed-load state passed.");
   let held = {state: "here", id: "n", text: "Old", version: 3, writer: "owner"};
   const says = [], works = async (body) => {
     if (!body) return [200, {note: held}];
-    if ((body.note.version ?? null) !== (held?.version ?? null)) return [409, {error: "changed"}];
+    if (["version", "id"].some((k) => (body.note[k] ?? null) !== (held?.[k] ?? null))) return [409, {error: "changed"}];
     held = body.note.text === null ? null : {...held, text: body.note.text, version: (held?.version ?? 0) + 1};
     return [200, {note: held}];
   };
@@ -983,6 +994,9 @@ console.log("Connection cards passed.");
   assert.doesNotMatch(parts.messages, /Whole report|Open the task/, "it is this task");
   assert.match(parts.told, /<details data-fold="told">/);
   assert.doesNotMatch(parts.answers, /href/, "nor is what it was told no to");
+
+  // a task an agent made is on no list of the owner's
+  assert.doesNotMatch(shown({ ...whole, from: { kind: "agent", name: "Scout" }, todo: { id: "ao_1", line: "Boats" } })[0], /desk\/tasks\/ao_|your task list/);
 
   // nothing of a part that is empty
   const bare = { task: { request: "Count", brief: "Count", status: "done" }, line: "Count", state: "finished", says: "Finished.", times: { finished: at(30) } };

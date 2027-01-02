@@ -293,7 +293,7 @@ export function taskDraft(id) {
   const later = (state, why) => { set(state, why); if (state !== "vault") wait(AGAIN); };
   const send = async (text, again = false) => {
     set("saving");
-    const note = { text: text.trim() ? text : null, version: d.note?.version ?? null };
+    const note = { text: text.trim() ? text : null, version: d.note?.version ?? null, id: d.note?.id ?? null };
     try {
       // it goes on when the page is left; a browser carries 64 KB that way
       took((await apiPost(url, { actor: ACTOR, note }, { keepalive: text.length < 15000 })).note, text);

@@ -999,6 +999,9 @@ Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`, bar core
 - ONE NODE CLOSES IT, the one it was given on, on its runner's tick
   (`settle`). The memory it leaves names the agent and carries agent trust
   unless the owner confirmed it. What the owner reopens stays open.
+- ITS ROW NAMES EVERY RUN IT WAS GIVEN FOR (`job`, and those before in
+  `earlier`), so that what puts the to-do in the vault puts them all away. Core
+  `TODO_RUNS` is THE reading of it; a new writer of `handoff` keeps `earlier`.
 - The agent's rules, approvals and daily limit apply as to any task. `give`
   over MCP is tainted and held (`hand_over_held`): it ALWAYS waits for the
   owner's OK, the taint rule off or not, never goes to Ask
@@ -1039,7 +1042,7 @@ Rules (`agents/handoff.rs` is the only writer of `tasks.handoff`, bar core
   place. A REFUSAL CHANGES NOTHING: what could refuse is asked first
   (`handoff::check`), then its end and the owner's task are one transaction,
   then `handoff::give`. One that came of the vault shows, counts and is answered
-  only with it open, and its bell says nothing. Who suggests is the server's to
+  only with it open, its bell says nothing and its note stays there. Who suggests is the server's to
   say; only the owner's own sign-in gives a name, and without one it is "a
   program", never the owner.
   ON THE PAGE (`jobCard`, `drawJobs`) it shows as it was written (`linked`),

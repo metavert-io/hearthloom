@@ -48,14 +48,16 @@ const chipOf = (h) => {
 };
 
 /// WHAT SAVING A PROPOSAL STORES, all of it, as its card shows it (http.rs `resolve_quarantine`): its
-/// title and `text`; without a `text`, the whole of what was sent, so every field is shown by its name.
+/// title, `text` and `note`; without a `text`, the whole of what was sent, so every field is shown by its name.
 export function proposalBody(p, md) {
   const c = p.content;
   if (!c || typeof c !== "object") return `<div class="md">${md(String(c ?? ""))}</div>`;
   const said = (v) => typeof v === "string" ? v : JSON.stringify(v);
   if (typeof c.text === "string") {
     const title = typeof c.title === "string" && !c.text.startsWith(c.title) ? c.title : "";
+    const note = typeof c.note === "string" && c.note.trim() ? c.note : "";
     return `${title ? `<p><b>${esc(title)}</b></p>` : ""}<div class="md">${md(c.text)}</div>
+      ${note ? `<div class="md">${md(note)}</div>` : ""}
       ${p.reads_like_work && c.done_when ? `<p class="meta">Done when: ${esc(said(c.done_when))}</p>` : ""}`;
   }
   return Object.entries(c).filter(([k, v]) => k !== "kind" || v !== p.kind)
@@ -230,12 +232,15 @@ const QUIET = 600; // ms: the second half of a double click must not answer the 
 
 const stillWaits = async (api, id) => ((await api("/v1/tasks/proposals")).proposals || []).some((p) => p.id === id);
 
+/// Whether the agent's rules turned it down: how its job stands is in `task`.
+const wasRefused = (made) => made.task?.status === "refused";
+
 /// What came of giving one, in words.
 function startedSays(name, made) {
   const said = made.choosing ? "AI is choosing the agent."
     : made.waiting ? `${name} sees it the next time it looks at its tasks.`
-      : made.status === "proposed" ? `${name} has it, and its rules ask for your OK before it starts.`
-        : made.status === "refused" ? `${name} isn't allowed to do this, so nothing started. The task is on your list.`
+      : made.task?.status === "proposed" ? `${name} has it, and its rules ask for your OK before it starts.`
+        : wasRefused(made) ? `${name} isn't allowed to do this, so nothing started. The task is on your list.`
           : `${name} has it.`;
   return made.note_left ? `${said} ${made.note_left}` : said;
 }
@@ -334,7 +339,7 @@ function wireJob(card, { api, apiPost, done }) {
       if (!p || reading.has(id)) return;
     }
     const made = await apiPost(`${jobUrl(id)}/start`, { seen: p.digest });
-    await done(startedSays(p.agent, made), { given: made.status !== "refused", mine: made.status === "refused" });
+    await done(startedSays(p.agent, made), { given: !wasRefused(made), mine: wasRefused(made) });
   });
   act("change", "Not started.", async () => {
     const p = await read();
@@ -343,7 +348,7 @@ function wireJob(card, { api, apiPost, done }) {
     if (!end) return;
     if (end.gone) await done("That one was already answered somewhere else.");
     else if (end.mine) await done("It's on your list.", { mine: true });
-    else await done(startedSays(end.name, end), { given: end.status !== "refused", mine: end.status === "refused" });
+    else await done(startedSays(end.name, end), { given: !wasRefused(end), mine: wasRefused(end) });
   });
   act("dismiss", "Not dismissed.", async () => {
     await apiPost(`/v1/tasks/${encodeURIComponent(id)}/dismiss`, {});
@@ -389,9 +394,14 @@ function giveNote(at, id, say) {
   };
 }
 
-/// The note of a suggested task: shown as it was written, until the owner changes it.
+/// The note of a suggested task: shown as it was written, until the owner changes it. One that stays in
+/// the vault isn't for changing here: what the agent should have goes with the words.
 function jobNote(at, job) {
   if (!job.note) { at.innerHTML = ""; return () => undefined; }
+  if (job.note_left) {
+    at.innerHTML = `<p class="meta">${esc(job.note_left)} Put what it needs in the words above.</p>`;
+    return () => undefined;
+  }
   at.innerHTML = `<div class="task-note-head"><b>Full instructions</b><button type="button" class="btn btn-quiet job-edit">Edit</button>
       <span class="meta">Written by ${marked(job.from)}, not by you</span></div>
     <div class="give-note" role="region" aria-label="Full instructions" tabindex="0"><div class="task-note-words as-written">${linked(job.note)}</div></div>`;

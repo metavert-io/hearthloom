@@ -45,6 +45,10 @@ pin release tags, never a branch.
 - With the vault locked, a task's card could show what a run said although its
   report was in the vault, and a goal the title of its note.
 - Another app's key could swap the note on a task.
+- Putting a task in your vault now puts away every run it was given for, the
+  earlier ones too.
+- An Antigravity agent's commands can no longer read a `.env` inside a
+  `.claude`, `.gemini`, `.codex` or `.agents` folder.
 
 ## 0.5.117 — 2027-01-01
 

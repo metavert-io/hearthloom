@@ -140,7 +140,7 @@ function costSays(cost) {
 /// Who asked for it, and where that stands.
 function askedBy(c) {
   const { kind, name } = c.from || {};
-  const todo = c.todo ? `<a href="#/desk/tasks/${enc(c.todo.id)}">your task list</a>` : "";
+  const todo = c.todo && !String(c.todo.id).startsWith("ao_") ? `<a href="#/desk/tasks/${enc(c.todo.id)}">your task list</a>` : "";
   const who = kind === "schedule" ? `From the schedule <a href="#/agents/schedules">${marked(name)}</a>`
     : kind === "ask" ? `You asked for it in <a href="#/ask/${enc(c.task.ask_id)}">Ask</a>`
       : name ? `Asked by ${marked(name)}` : todo ? `From ${todo}` : "You asked for it";

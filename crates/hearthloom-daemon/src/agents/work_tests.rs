@@ -349,10 +349,12 @@ async fn test_nothing_of_the_vault_is_listed_or_counted_while_it_is_shut() {
             &[],
         )
         .unwrap();
+    let before = ends("count the coins", false, "NOT DONE. The box is shut.");
     let put_away = ends("count the coins", false, "DONE. Nine.");
+    let given = json!({"to": scout.id, "job": put_away, "earlier": [before]});
     state
         .store
-        .set_task_handoff(&owner(), &todo, &json!({"to": scout.id, "job": put_away}))
+        .set_task_handoff(&owner(), &todo, &given)
         .unwrap();
     let list = "/v1/agents/tasks?agent=scout";
     let (_, page) = owners.get(list).await;
@@ -378,13 +380,16 @@ async fn test_nothing_of_the_vault_is_listed_or_counted_while_it_is_shut() {
         json!({"now": 0, "finished": 1, "unfinished": 0})
     );
     assert!(!page.to_string().contains("clinic"), "{page}");
-    for id in [&born, &matched, &put_away] {
+    for id in [&born, &matched, &put_away, &before] {
         let (status, body) = owners.get(&format!("/v1/agents/tasks/{id}")).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
     }
     owners.unlock(&state);
     let (_, page) = owners.get(list).await;
-    assert_eq!(page["counts"]["finished"], 4);
+    assert_eq!(
+        page["counts"],
+        json!({"now": 0, "finished": 4, "unfinished": 1})
+    );
     let (_, card) = owners.get(&format!("/v1/agents/tasks/{put_away}")).await;
     assert_eq!(card["todo"], json!({"id": todo, "line": "count the coins"}));
 }
