@@ -22,6 +22,7 @@ pin release tags, never a branch.
 - **Work suggested for an agent waits on your Desk, not in your list.** Each is
   one line, who would do what, with Start, Change and Dismiss, and its full
   instructions a click away. It no longer waits among Tend's proposed memories.
+  In the shell: `hearthloom task propose`.
 - **An agent's tasks, readable.** The Results tab is now Tasks: a list by day,
   with filters. Open a task for the whole request, its report, what it told you,
   its checks, what it read and wrote, and what it cost. In the shell:
