@@ -151,6 +151,15 @@ impl NoteWriter {
             NoteWriter::Imported => "imported",
         }
     }
+
+    /// As an answer or a label names this writer.
+    pub fn says(self) -> &'static str {
+        match self {
+            NoteWriter::Owner => "owner",
+            NoteWriter::Agent => "agent",
+            NoteWriter::Imported => "imported",
+        }
+    }
 }
 
 /// A note changed since the writer read it: nothing was written.

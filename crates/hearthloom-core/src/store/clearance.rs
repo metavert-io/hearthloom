@@ -43,6 +43,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::compartments::{check_compartments, Compartment, CompartmentFilter};
+use super::given_note::{GivenStands, GIVEN_NOTE};
+use super::notes::NoteWriter;
 use super::{record_mutation, Actor, Store};
 
 /// The kind of label the owner's own words carry (their question, earlier
@@ -521,6 +523,18 @@ impl ContentLabel {
         }
     }
 
+    /// A note: its area and who wrote it, outside text unless the owner did.
+    pub fn note(id: &str, area: &str, writer: NoteWriter) -> Self {
+        ContentLabel {
+            kind: "note".into(),
+            id: Some(id.into()),
+            area: Some(area.into()),
+            writer: Some(writer.says().into()),
+            outside: writer != NoteWriter::Owner,
+            ..Default::default()
+        }
+    }
+
     /// The fixed text of an adopted recipe from an installed ember:
     /// `ember@version`, and the hash it was adopted at.
     pub fn package_words(ember: &str, digest: &str) -> Self {
@@ -597,6 +611,7 @@ impl ContentLabel {
         let mut out = match self.kind.as_str() {
             OWNER_WORDS => "your own words".to_string(),
             PACKAGE_WORDS => "an adopted recipe's text".to_string(),
+            GIVEN_NOTE => "the task's note".to_string(),
             "episode" => "a memory".to_string(),
             "entity" => "a person, place or thing in your record".to_string(),
             "note" => "a note".to_string(),
@@ -852,6 +867,8 @@ pub(crate) fn clearance_lww(
 /// It fails closed:
 /// - the vault never reaches an agent, at any level, by any channel;
 /// - `none` admits only the owner's own words;
+/// - the note the owner gave with a task (`GIVEN_NOTE`) passes at every
+///   level in a BRIEF alone; anywhere else it is the note it is;
 /// - `all` admits anything else not private, but content whose area isn't
 ///   known only when it was read with the vault locked;
 /// - `compartments` admits what its compartments admit, and nothing whose
@@ -898,6 +915,10 @@ pub fn flow_check(
             ));
         }
         if label.kind == OWNER_WORDS || label.kind == PACKAGE_WORDS {
+            continue;
+        }
+        // the owner gave it with the task: in the brief, and nowhere else
+        if matches!(via, Channel::Brief) && label.kind == GIVEN_NOTE {
             continue;
         }
         if matches!(via, Channel::Brief) && label.kind == UNLABELED {
@@ -1502,7 +1523,7 @@ impl Store {
     /// entity's life area as it is now (the rest of its label as it was), a
     /// message's (`LOG_WORDS`) put away or not, the rest as they were. One
     /// the record no longer holds keeps its old label; a message no longer
-    /// held is private.
+    /// held is private, and so is a task's note (`GIVEN_NOTE`).
     pub fn labels_read_again(&self, labels: &[ContentLabel]) -> Result<Vec<ContentLabel>> {
         let mut fresh = self.record_labels_read_again(labels)?;
         self.log_labels_read_again(&mut fresh)?;
@@ -1522,7 +1543,7 @@ impl Store {
                 .collect()
         };
         let episodes = self.episode_labels(&ids_of(&["episode"]))?;
-        let notes = self.note_labels(&ids_of(&["note", BOARD_WORDS]))?;
+        let notes = self.note_labels(&ids_of(&["note", BOARD_WORDS, GIVEN_NOTE]))?;
         let entities = self.entity_labels(&ids_of(&["entity"]))?;
         Ok(labels
             .iter()
@@ -1535,6 +1556,15 @@ impl Store {
                         if let Some(now) = entities.iter().find(|f| f.id == label.id) {
                             label.area = now.area.clone();
                         }
+                        return label;
+                    }
+                    // one deleted, or not here to ask about, goes no further
+                    GIVEN_NOTE => {
+                        let id = label.id.as_deref().unwrap_or_default();
+                        let here = self.given_note_stands(id).ok() == Some(GivenStands::Here);
+                        let now = notes.iter().find(|f| here && f.id == label.id);
+                        let mut label = label.clone();
+                        label.area = now.map_or(Some("private".into()), |n| n.area.clone());
                         return label;
                     }
                     _ => return label.clone(),
@@ -1641,22 +1671,7 @@ impl Store {
                 out.push(label);
                 continue;
             }
-            let writer = super::notes::NoteWriter::of(&origin);
-            out.push(ContentLabel {
-                kind: "note".into(),
-                id: Some(id),
-                area: Some(scope),
-                writer: Some(
-                    match writer {
-                        super::notes::NoteWriter::Owner => "owner",
-                        super::notes::NoteWriter::Agent => "agent",
-                        super::notes::NoteWriter::Imported => "imported",
-                    }
-                    .into(),
-                ),
-                outside: writer != super::notes::NoteWriter::Owner,
-                ..Default::default()
-            });
+            out.push(ContentLabel::note(&id, &scope, NoteWriter::of(&origin)));
         }
         Ok(out)
     }

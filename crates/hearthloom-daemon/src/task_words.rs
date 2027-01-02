@@ -12,8 +12,8 @@
 use std::collections::HashMap;
 
 use hearthloom_core::store::{
-    capture_read_scope, Actor, NoteConflict, NoteMark, NoteOutOfReach, NoteWriter, ReadScopeGuard,
-    TaskEdit, TaskNote, TaskRow, TaskText,
+    capture_read_scope, Actor, NoteConflict, NoteMark, NoteOutOfReach, ReadScopeGuard, TaskEdit,
+    TaskNote, TaskRow, TaskText,
 };
 use serde_json::{json, Value};
 
@@ -94,11 +94,7 @@ impl TaskReach {
             TaskNote::None => Value::Null,
             TaskNote::Here(n) => json!({
                 "state": "here", "id": n.id, "text": n.text, "version": n.version,
-                "writer": match n.writer {
-                    NoteWriter::Owner => "owner",
-                    NoteWriter::Agent => "agent",
-                    NoteWriter::Imported => "imported",
-                },
+                "writer": n.writer.says(),
             }),
             TaskNote::Hidden | TaskNote::Missing if !self.owner => Value::Null,
             TaskNote::Hidden => json!({"state": "vault"}),

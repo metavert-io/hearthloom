@@ -27,6 +27,7 @@ mod device_state;
 mod episodes;
 mod export_all;
 mod galaxy;
+mod given_note;
 mod graph;
 mod groups;
 mod growing;
@@ -128,6 +129,7 @@ pub use deadline::{
 pub use device_state::DeviceStateIn;
 pub use episodes::{printable_name, source_lines, EpisodeRow, PendingExtraction, SourceShare};
 pub use export_all::{is_internal_table, TableClass, TABLE_CLASSES};
+pub use given_note::{GivenStands, GIVEN_NOTE};
 pub use graph::{
     ClaimOutcome, DossierEdge, EntityDossier, EntityRow, MergeRecord, ReviewItem, TraverseHop,
 };

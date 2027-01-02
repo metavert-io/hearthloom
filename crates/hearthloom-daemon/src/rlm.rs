@@ -296,7 +296,8 @@ impl AskLimits {
 }
 
 /// WHAT A QUESTION BRINGS WITH IT besides its words, when it comes from a
-/// messaging channel (`channels/ask.rs`). Nothing, for any other ask.
+/// messaging channel (`channels/ask.rs`), or is about a task that has a note
+/// (`http::owner_ask`). Nothing, for any other ask.
 #[derive(Debug, Clone, Default)]
 pub struct AskOpening {
     /// What it counts as in AI usage (none: "ask").
@@ -307,8 +308,12 @@ pub struct AskOpening {
     /// lookup of its: (why, handle, arguments). One that gives nothing isn't
     /// told.
     pub looks: Vec<(&'static str, &'static str, Value)>,
-    /// Said beside the question: Hearthloom's own words.
+    /// Said beside the question: Hearthloom's own words, or a task's note in
+    /// its fence.
     pub note: Option<String>,
+    /// `note` holds what somebody other than the owner wrote: no friend's
+    /// Hearthloom is asked anything once it was read.
+    pub others_wrote: bool,
     /// What is searched for first, when that isn't the whole question: the
     /// asker's own words, never those of others in it.
     pub search: Option<String>,
@@ -2635,7 +2640,9 @@ fn reads_as_fence_tag(rest: &str) -> bool {
     crate::fence::reads_as_tag(rest, &["tool", "result"])
 }
 
-/// The owner's Ask (`AskReach::Full`, the panel's limits).
+/// The owner's Ask (`AskReach::Full`, the panel's limits) with nothing beside
+/// the question (tests; the live path is `http::owner_ask`).
+#[cfg(test)]
 pub async fn run_query(
     state: &AppState,
     ask_id: &str,
@@ -3091,7 +3098,12 @@ pub async fn run_query_with(
                 ));
                 continue;
             }
-            let outcome = if FRIEND_TOOLS.contains(&tool.as_str()) {
+            let outcome = if FRIEND_TOOLS.contains(&tool.as_str()) && opening.others_wrote {
+                Err(anyhow!(
+                    "blocked — the task's note was written by somebody else, and nothing read \
+                     from it may travel in a query to another person's brain. Don't retry."
+                ))
+            } else if FRIEND_TOOLS.contains(&tool.as_str()) {
                 match flow.outbound_block(&user_text, friend) {
                     Some(reason) => Err(anyhow!(reason)),
                     None => run_tool_bounded(state, &tool, &args, reach, tool_limit()).await,
@@ -4191,6 +4203,7 @@ mod tests {
                 evidence: labels,
                 taint_labels: vec![],
             },
+            None,
         )
         .unwrap();
         let task = &card["task"];
@@ -4296,6 +4309,7 @@ mod tests {
                 evidence: labels,
                 taint_labels: vec![],
             },
+            None,
         )
         .unwrap();
         let brief = card["task"]["brief"].as_str().unwrap();

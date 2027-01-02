@@ -1740,13 +1740,14 @@ mod tests {
             // the threads grouped from the index (`settled`, or a count's
             // subquery), the approvals ranked from theirs (`ranked`) — rows
             // made by the statement itself — and one run's own `outputs`
-            // (`wrote`, at most 200 entries of the row in hand) are read in
-            // turn
+            // (`wrote`, at most 200 entries of the row in hand) or its brief's
+            // labels (`label`, at most `MAX_BRIEF_LABELS`) are read in turn
             assert!(
                 plan.iter().all(|step| !step.starts_with("SCAN")
                     || step == "SCAN settled"
                     || step == "SCAN ranked"
                     || step.starts_with("SCAN wrote VIRTUAL TABLE")
+                    || step.starts_with("SCAN label VIRTUAL TABLE")
                     || step.starts_with("SCAN (subquery-")),
                 "a table of {tables:?} is scanned:\n{sql}\n{plan:?}"
             );

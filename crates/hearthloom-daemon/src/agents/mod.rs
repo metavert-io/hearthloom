@@ -45,6 +45,9 @@ mod contribution_tests;
 pub mod coordination;
 pub mod coordinator;
 pub mod envelope;
+pub mod given_note;
+#[cfg(test)]
+mod given_note_tests;
 pub mod handoff;
 #[cfg(test)]
 mod handoff_tests;
@@ -808,6 +811,9 @@ pub fn publish_self(state: &AppState) {
         // puts what the owner told an agent in front of its runs (v91,
         // memory.rs `GUIDANCE_ROLE`)
         "agent_guidance": true,
+        // asks again, before a run, whether the note given with a task may
+        // still go to its agent (given_note.rs `ROLE`)
+        "agent_given_note": true,
         // holds a Codex agent to its envelope, in Codex's own sandbox
         // (`CODEX_ENVELOPE_ROLE`)
         "agent_codex_envelope": true,
@@ -1593,6 +1599,13 @@ pub fn task_card(state: &AppState, task: &AgentTaskRow) -> Result<Value> {
             card["task"][field] = json!(shown);
         }
     }
+    // a note given with it that was put away since shows with the vault open
+    // only (its approvals' cards: `close_brief`)
+    let locked = state.store.vault_status().0;
+    if locked && state.store.given_note_put_away(&task.brief_labels) {
+        card["task"]["brief"] = Value::Null;
+        card["brief_closed"] = json!(true);
+    }
     if task.agent_id.is_none() {
         // a connected app takes no task: it isn't one of the agents meant here
         let runnable: Vec<_> = agents
@@ -1699,7 +1712,7 @@ pub fn dispatch_classes(agent: &AgentRow, claimed: &[String]) -> Vec<String> {
 }
 
 /// Ask's hand-off with nothing known of what the ask read (tests; the
-/// live paths call `propose_with`).
+/// live path is `propose_with`).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn propose(
@@ -1722,6 +1735,7 @@ pub fn propose(
         wanted_agent,
         tainted,
         &AskReads::default(),
+        None,
     )
 }
 
@@ -1730,6 +1744,9 @@ pub fn propose(
 /// FLOW CHECK for the chosen agent's clearance, or is cut back to the
 /// owner's own words (`clearance::brief_for`, said on the card); the
 /// labels of the outside text that tainted the ask go on the task.
+/// `note`: that of the owner's task the ask was about. It goes after the
+/// brief, whatever became of that, and under a label of its own. Ask read it
+/// too, so what Ask wrote is held to who may read it.
 #[allow(clippy::too_many_arguments)]
 pub fn propose_with(
     state: &AppState,
@@ -1741,8 +1758,19 @@ pub fn propose_with(
     wanted_agent: Option<&str>,
     tainted: Option<&str>,
     reads: &AskReads,
+    note: Option<&given_note::GivenNote>,
 ) -> Result<Value> {
     let actor = Actor::new("system:ask");
+    let unread = note.and_then(given_note::GivenNote::unread);
+    let tainted = tainted.or(unread);
+    let mut reads = reads.clone();
+    if let Some(note) = note {
+        reads.evidence.push(note.as_read());
+        if unread.is_some() {
+            reads.taint_labels.push(note.as_read());
+        }
+    }
+    let reads = &reads;
     let agents: Vec<AgentRow> = all_agents(state).into_iter().map(|(a, _)| a).collect();
     // ASK MAY USE ONLY THE AGENTS THE OWNER LET IT (the charter's switch,
     // synced with the governance; fails closed): enforced here, where the
@@ -1768,7 +1796,13 @@ pub fn propose_with(
     }
     let agent = pick_agent(&usable, wanted_agent, classes);
     let brief = match &agent {
-        Some(agent) => clearance::brief_for(state, agent, request, brief, reads, sensitive),
+        Some(agent) => {
+            let brief = clearance::brief_for(state, agent, request, brief, reads, sensitive);
+            match note {
+                Some(note) => given_note::after_asks_brief(state, agent, brief, note, request),
+                None => brief,
+            }
+        }
         // guidance only: nothing is dispatched (a task keeps its agent)
         None => clearance::Brief {
             text: brief.to_string(),
@@ -1796,7 +1830,7 @@ pub fn propose_with(
     let Some(agent) = agent else {
         return task_card(state, &task); // guidance, nothing dispatched
     };
-    hand_over(state, &actor, &agent, &task, sensitive)
+    hand_over_held(state, &actor, &agent, &task, sensitive, unread)
 }
 
 /// WORK THE OWNER ASKED AN AGENT FOR IN ITS OWN CHANNEL (`channels/ask/

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::clearance::ContentLabel;
+use super::given_note::{close_brief, put_away_sql};
 use super::{record_mutation, Actor, Store};
 use crate::time::now_utc;
 use crate::unseen;
@@ -77,10 +78,11 @@ pub const HARNESSES: &[&str] = &[
 pub const MODES: &[&str] = &["auto", "ask", "never"];
 
 /// The most of a task's brief a task keeps, in characters (made, or given
-/// a new one). A brief built to carry fenced text (the daemon's
+/// a new one): room for the task and its note (`agents/given_note.rs`, which
+/// refuses one that is longer). A brief built to carry fenced text (the daemon's
 /// `chain::chained_brief`) fits itself within it, so its closing tag is
 /// never the part cut off.
-pub const TASK_BRIEF_CHARS: usize = 8000;
+pub const TASK_BRIEF_CHARS: usize = 16_000;
 
 /// The note a chained task carries while one pass hands its fetch on
 /// (`Store::claim_chained_task`).
@@ -1807,7 +1809,7 @@ impl Store {
     ) -> Result<(Vec<Value>, usize)> {
         let seen = pending_seen(include_sensitive);
         let clause = format!("a.status = 'pending'{seen}");
-        let rows = self.approvals_where_offset(&clause, &[], limit, offset)?;
+        let rows = self.approvals_where_offset(&clause, &[], limit, offset, include_sensitive)?;
         let total: i64 = self.lock().query_row(
             &format!(
                 "SELECT COUNT(*) FROM agent_approvals a LEFT JOIN agent_tasks t ON t.id = a.task_id
@@ -1839,7 +1841,9 @@ impl Store {
         let conn = self.lock();
         let mut stmt = conn.prepare(&approvals_by_agent_sql(seen))?;
         let rows = stmt.query_map([per_agent as i64], |row| {
-            Ok((row_to_approval(row)?, row.get::<_, i64>("total")?))
+            let mut card = row_to_approval(row)?;
+            close_brief(&mut card, include_sensitive);
+            Ok((card, row.get::<_, i64>("total")?))
         })?;
         let mut out: std::collections::HashMap<String, (Vec<Value>, usize)> =
             std::collections::HashMap::new();
@@ -1878,7 +1882,7 @@ impl Store {
     }
 
     fn approvals_where(&self, clause: &str, params: &[&str], limit: usize) -> Result<Vec<Value>> {
-        self.approvals_where_offset(clause, params, limit, 0)
+        self.approvals_where_offset(clause, params, limit, 0, self.private_visible())
     }
 
     fn approvals_where_offset(
@@ -1887,14 +1891,20 @@ impl Store {
         params: &[&str],
         limit: usize,
         offset: usize,
+        open: bool,
     ) -> Result<Vec<Value>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(&format!(
-            "SELECT {APPROVAL_COLS}
+            "SELECT {}
              FROM agent_approvals a LEFT JOIN agent_tasks t ON t.id = a.task_id
-             WHERE {clause} ORDER BY a.created_at DESC, a.id DESC LIMIT {limit} OFFSET {offset}"
+             WHERE {clause} ORDER BY a.created_at DESC, a.id DESC LIMIT {limit} OFFSET {offset}",
+            approval_cols()
         ))?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), row_to_approval)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |row| {
+            let mut card = row_to_approval(row)?;
+            close_brief(&mut card, open);
+            Ok(card)
+        })?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(Into::into)
     }
@@ -2846,9 +2856,13 @@ fn shown_input(detail: &Value) -> Option<Value> {
 
 /// An approval's columns as `row_to_approval` reads them (`a` the approval,
 /// `t` its task).
-const APPROVAL_COLS: &str =
-    "a.id, a.task_id, a.kind, a.class, a.summary, a.detail, a.status, a.decided_by,
-     a.decided_at, a.created_at, t.request, t.sensitive, t.agent_id, t.brief";
+fn approval_cols() -> String {
+    format!(
+        "a.id, a.task_id, a.kind, a.class, a.summary, a.detail, a.status, a.decided_by,
+         a.decided_at, a.created_at, t.request, t.sensitive, t.agent_id, t.brief, {}",
+        put_away_sql("t.brief_labels")
+    )
+}
 
 /// The pending approvals of every agent, its newest `?1` (ordered by
 /// agent, then newest first), each with `total`, how many its agent has —
@@ -2882,7 +2896,7 @@ pub(crate) fn pending_counts_of_agent_sql(seen: &str) -> String {
 
 pub(crate) fn approvals_by_agent_sql(seen: &str) -> String {
     format!(
-        "SELECT {APPROVAL_COLS}, ranked.total AS total
+        "SELECT {}, ranked.total AS total
          FROM (SELECT a.id AS id,
                       ROW_NUMBER() OVER w AS n,
                       COUNT(*) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING
@@ -2893,11 +2907,13 @@ pub(crate) fn approvals_by_agent_sql(seen: &str) -> String {
          JOIN agent_approvals a ON a.id = ranked.id
          LEFT JOIN agent_tasks t ON t.id = a.task_id
          WHERE ranked.n <= ?1
-         ORDER BY t.agent_id, a.created_at DESC"
+         ORDER BY t.agent_id, a.created_at DESC",
+        approval_cols()
     )
 }
 
-/// An approval as its card shows it (`APPROVAL_COLS`, in that order).
+/// An approval as its card shows it (`approval_cols`, in that order), for a
+/// viewer whose vault is open: `close_brief` comes before any other sees it.
 fn row_to_approval(row: &rusqlite::Row) -> rusqlite::Result<Value> {
     let detail = row
         .get::<_, Option<String>>(5)?
@@ -2942,6 +2958,8 @@ fn row_to_approval(row: &rusqlite::Row) -> rusqlite::Result<Value> {
         "created_at": row.get::<_, String>(9)?,
         "request": request.as_deref().map(unseen::reveal),
         "brief": brief.as_deref().map(unseen::reveal),
+        // (so far) that a note given with the task is put away by now
+        "brief_closed": row.get::<_, i64>(14)? != 0,
         "sensitive": row.get::<_, Option<i64>>(11)?.unwrap_or(0) != 0,
         "agent_id": row.get::<_, Option<String>>(12)?,
     }))

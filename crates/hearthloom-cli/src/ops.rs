@@ -1558,6 +1558,7 @@ pub async fn task_give(
     id: &str,
     to: Option<String>,
     say: Option<String>,
+    with_note: bool,
     (done_when, decides): (&str, &str),
     as_json: bool,
 ) -> Result<()> {
@@ -1568,36 +1569,34 @@ pub async fn task_give(
             .map(String::from)
             .ok_or_else(|| anyhow::anyhow!("say who: --to <agent> or --ask"))?,
     };
-    let request = match say {
-        Some(words) => words,
-        None => {
-            let tasks = client
-                .get(
-                    "/v1/tasks",
-                    &[("status", "open".to_string()), ("limit", "500".to_string())],
-                )
-                .await?;
-            tasks["tasks"]
-                .as_array()
-                .and_then(|l| l.iter().find(|t| t["id"] == id))
-                .and_then(|t| t["description"].as_str())
-                .map(String::from)
-                .ok_or_else(|| anyhow::anyhow!("no open task {id} (see: hearthloom task list)"))?
-        }
-    };
-    let res = client
-        .post(
-            &format!("/v1/tasks/{id}/give"),
-            &json!({"to": to, "request": request, "done_when": done_when, "decides": decides}),
-        )
-        .await?;
+    // without words of its own it is given the task's, by the node
+    let mut body = json!({"to": to, "done_when": done_when, "decides": decides});
+    if let Some(words) = say {
+        body["request"] = json!(words);
+    }
+    if !with_note {
+        body["note"] = json!(false);
+    }
+    let res = client.post(&format!("/v1/tasks/{id}/give"), &body).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
     }
     let given = client.get("/v1/tasks/handoffs", &[]).await?;
     println!("✓ {}", handoff_words(&given["tasks"][id]));
+    if let Some(said) = note_words(&res) {
+        println!("  {said}");
+    }
     Ok(())
+}
+
+/// What became of the task's note as it was given; nothing where it has none,
+/// or it was left out as asked.
+fn note_words(answer: &Value) -> Option<String> {
+    if answer["note_sent"] == true {
+        return Some("Its note was sent too.".into());
+    }
+    answer["note_left"].as_str().map(String::from)
 }
 
 pub async fn note_new(client: &Client, title: Option<String>) -> Result<()> {
@@ -1911,6 +1910,23 @@ pub fn secret_list(home: &hearthloom_core::Home) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether a task's note went along is always said, unless it has none.
+    #[test]
+    fn test_giving_a_task_says_what_became_of_its_note() {
+        let said = |answer: Value| note_words(&answer);
+        assert_eq!(
+            said(json!({"note_sent": true})).as_deref(),
+            Some("Its note was sent too.")
+        );
+        let why = "Its note is in your vault, so it wasn't sent.";
+        assert_eq!(
+            said(json!({"note_sent": false, "note_left": why})).as_deref(),
+            Some(why)
+        );
+        assert_eq!(said(json!({"note_sent": false})), None);
+        assert_eq!(said(json!({"waiting": true})), None, "an older node");
+    }
 
     /// Something that answers one request with `status` and `body`.
     async fn answers(status: &'static str, body: &'static str) -> String {
