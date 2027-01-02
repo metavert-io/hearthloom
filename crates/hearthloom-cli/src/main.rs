@@ -404,6 +404,29 @@ enum AuthCmd {
 enum TaskCmd {
     /// Add a task — #tags and @[mentions] work like the Desk.
     Add { description: Vec<String> },
+    /// Suggest work for one of your agents, as a program would: it waits
+    /// for you under "Needs your decision" and nothing runs before you start
+    /// it. To hand work over yourself, use `task give`.
+    Propose {
+        /// What should be done, in one short line.
+        #[arg(required = true)]
+        line: Vec<String>,
+        /// The agent it is for, by name (left out: you choose).
+        #[arg(long = "for", default_value = "")]
+        agent: String,
+        /// Everything the agent needs to know.
+        #[arg(long, conflicts_with = "note_file")]
+        note: Option<String>,
+        /// The same from a file, or `-` for standard input.
+        #[arg(long)]
+        note_file: Option<PathBuf>,
+        /// What done means.
+        #[arg(long, default_value = "")]
+        done_when: String,
+        /// The name shown as who suggests it.
+        #[arg(long, default_value = "the command line")]
+        from: String,
+    },
     /// The to-do list by whose turn it is: yours, with your agents, and
     /// agents' own (tasks they made, and what they are settling between
     /// themselves). A flag shows one part.
@@ -2603,6 +2626,25 @@ async fn main() -> Result<()> {
             TaskCmd::Add { description } => {
                 let client = Client::with_url(home, url.clone())?;
                 ops::task_add(&client, &description.join(" ")).await?;
+            }
+            TaskCmd::Propose {
+                line,
+                agent,
+                note,
+                note_file,
+                done_when,
+                from,
+            } => {
+                let note = match note_file {
+                    Some(path) => ops::text_from(&path)?,
+                    None => note.unwrap_or_default(),
+                };
+                let client = Client::with_url(home, url.clone())?;
+                let work = json!({
+                    "line": line.join(" "), "note": note, "agent": agent,
+                    "done_when": done_when, "from": from,
+                });
+                ops::task_propose(&client, &work, as_json).await?;
             }
             TaskCmd::List {
                 mine,

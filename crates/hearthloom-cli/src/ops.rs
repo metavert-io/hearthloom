@@ -1182,6 +1182,34 @@ pub async fn task_add(client: &Client, description: &str) -> Result<()> {
     Ok(())
 }
 
+/// The text of a file, or of standard input for `-`.
+pub fn text_from(path: &std::path::Path) -> Result<String> {
+    use std::io::Read;
+    if path == std::path::Path::new("-") {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        return Ok(text);
+    }
+    std::fs::read_to_string(path).with_context(|| format!("couldn't read {}", path.display()))
+}
+
+/// Work suggested for an agent. The node says the same whether or not there
+/// is such an agent, and so does this.
+pub async fn task_propose(client: &Client, work: &Value, as_json: bool) -> Result<()> {
+    let made = client.post("/v1/tasks/proposals", work).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&made)?);
+        return Ok(());
+    }
+    println!(
+        "✓ suggested: {}  {}",
+        made["id"].as_str().unwrap_or(""),
+        made["line"].as_str().unwrap_or("")
+    );
+    println!("  Nothing runs until you start it in Hearthloom.");
+    Ok(())
+}
+
 /// Where a handed-over task stands, in a few words.
 fn handoff_words(h: &Value) -> String {
     let who = h["agent"].as_str().unwrap_or("Ask");
@@ -1212,7 +1240,8 @@ fn handoff_words(h: &Value) -> String {
 /// The list as the Desk parts it: `mine`, `with_agents`, `other_work` (asked
 /// of agents, not a to-do), `agents_own` (what agents are settling),
 /// `agents_own_tasks` (tasks they made; `_finished` a line per agent since you
-/// last looked, `_ended` each one), `finished`. Each to-do carries its
+/// last looked, `_ended` each one), `suggested` (work for an agent that waits
+/// for your answer), `finished`. Each to-do carries its
 /// `handoff`.
 async fn task_parts(client: &Client) -> Result<Value> {
     let tasks = client
@@ -1222,6 +1251,8 @@ async fn task_parts(client: &Client) -> Result<Value> {
         )
         .await?;
     let given = client.get("/v1/tasks/handoffs", &[]).await?;
+    // an older node doesn't know these
+    let waiting = client.get("/v1/tasks/proposals", &[]).await;
     let (mut mine, mut with) = (vec![], vec![]);
     for mut task in tasks["tasks"].as_array().cloned().unwrap_or_default() {
         let stands = given["tasks"][task["id"].as_str().unwrap_or("")].clone();
@@ -1233,7 +1264,7 @@ async fn task_parts(client: &Client) -> Result<Value> {
         "mine": mine, "with_agents": with, "other_work": given["other"],
         "agents_own": given["own"], "agents_own_tasks": given["own_tasks"],
         "agents_own_finished": given["own_finished"], "agents_own_ended": given["own_ended"],
-        "finished": given["finished"],
+        "suggested": waiting.unwrap_or_default()["proposals"], "finished": given["finished"],
         "agents": given["agents"], "ask": given["ask"], "last": given["last"],
     }))
 }
@@ -1261,10 +1292,18 @@ fn own_line(task: &Value) -> String {
     let whom = match task["kind"].as_str() {
         Some("note") => format!("{by}, for itself"),
         Some("proposal") => format!("{by}, for you"),
+        Some("job") => {
+            let who = task["agent"].as_str().filter(|a| !a.is_empty());
+            let by = task["from"].as_str().unwrap_or(by);
+            format!("{by}, for {}", who.unwrap_or("an agent you choose"))
+        }
         _ => format!("{by}, for {}", task["for"].as_str().unwrap_or("an agent")),
     };
     let stands = match task["state"].as_str().unwrap_or("") {
         "to_do" => "not started".into(),
+        "" if task["kind"] == "job" => {
+            "start it in Hearthloom, take it back to do it yourself, or dismiss it".into()
+        }
         "proposed" => "take it back to make it yours, or dismiss it".into(),
         "stopped" => "stopped".into(),
         "taken" => "you took it".into(),
@@ -1356,23 +1395,36 @@ pub async fn task_list(client: &Client, only: Option<&str>, as_json: bool) -> Re
             println!("  {}", finished_line(line));
         }
     }
+    let waiting = rows("suggested");
+    if only.is_none() && !waiting.is_empty() {
+        heading("Suggested for your agents", waiting.len());
+        waiting.iter().for_each(|t| println!("  {}", own_line(t)));
+    }
     Ok(())
 }
 
 pub async fn task_show(client: &Client, id: &str, as_json: bool) -> Result<()> {
     let parts = task_parts(client).await?;
-    if let Some(task) = ["agents_own_tasks", "agents_own_ended"]
-        .iter()
-        .filter_map(|part| parts[*part].as_array())
-        .flatten()
-        .find(|t| t["id"] == id)
-    {
+    let find = |names: &[&str]| {
+        let rows = names.iter().filter_map(|part| parts[*part].as_array());
+        rows.flatten().find(|t| t["id"] == id).cloned()
+    };
+    let made = match find(&["suggested"]) {
+        // the list has its line only
+        Some(_) => Some(
+            client
+                .get(&format!("/v1/tasks/proposals/{id}"), &[])
+                .await?,
+        ),
+        None => find(&["agents_own_tasks", "agents_own_ended"]),
+    };
+    if let Some(task) = &made {
         if as_json {
             println!("{}", serde_json::to_string_pretty(task)?);
             return Ok(());
         }
         println!("{}", own_line(task));
-        for (name, field) in [("done when: ", "done_when"), ("", "note")] {
+        for (name, field) in [("", "details"), ("done when: ", "done_when"), ("", "note")] {
             if let Some(text) = task[field].as_str().filter(|t| !t.is_empty()) {
                 println!("{name}{text}");
             }
