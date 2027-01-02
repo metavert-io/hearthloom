@@ -232,6 +232,11 @@ impl KeyGrants {
         {
             return GrantVerdict::Denied;
         }
+        // What agents and apps suggest to the owner: a key may add one, and
+        // only the owner sees what waits, or starts it.
+        if path.starts_with("/v1/tasks/proposals/") || (get && path == "/v1/tasks/proposals") {
+            return GrantVerdict::Denied;
+        }
         if under("/v1/tasks") {
             return if get {
                 allow(self.tasks.can_read(), true)
@@ -870,6 +875,18 @@ mod tests {
         ] {
             assert_eq!(all.permits("GET", p), GrantVerdict::Denied, "{p}");
         }
+        // work suggested to the owner: added by a key, and nothing more
+        for (m, p) in [
+            ("GET", "/v1/tasks/proposals"),
+            ("GET", "/v1/tasks/proposals/ao_1"),
+            ("POST", "/v1/tasks/proposals/ao_1/start"),
+        ] {
+            assert_eq!(all.permits(m, p), GrantVerdict::Denied, "{m} {p}");
+        }
+        assert!(matches!(
+            all.permits("POST", "/v1/tasks/proposals"),
+            GrantVerdict::Allowed { reads: false, .. }
+        ));
     }
 
     /// A connected app's key reaches /mcp and nothing else, whatever

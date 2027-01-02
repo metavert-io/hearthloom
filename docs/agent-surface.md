@@ -15,7 +15,7 @@ Five memory tools (add detail levels, not tools):
 | `fetch` | one memory in full by id: title, text, link, metadata | no |
 | `recall` | reconstruct a day/span/entity with citations | no |
 | `traverse` | capped bi-temporal graph walk (`as_of` time travel) | no |
-| `propose_memory` | *suggest* a memory | into **quarantine**, never the graph |
+| `propose_memory` | *suggest* a memory, or work for an agent | into **quarantine**, never the graph; work waits for the owner |
 | `ask` | Hearthloom's Ask: a question in, a cited answer and a `thread` out — only for a key holding the Ask grant (and the owner), on a node with an AI provider | no |
 | `tasks` | the owner's to-do list, and work handed to agents (see "The to-do list" below) | yes, as the caller may |
 
@@ -61,10 +61,9 @@ same switches apply to `ask` and to the owner's preview.
 below) that only an agent's own key ever sees: `inbox`, `send`, `board`.
 Modes are parameters, never more tools.
 
-`propose_memory` with kind `assignment` (entries: `request`, optional `agent`
-and `done_when`) asks the owner to give work to one of their agents. It always
-waits for them, whatever that agent may do by itself, and the answer doesn't
-say whether there is such an agent.
+`propose_memory` with kind `assignment` (entries: `request`, optional `note`,
+`agent` and `done_when`) suggests work for one of the owner's agents; see "Work
+for one of the owner's agents" below.
 
 `propose_memory` is the only mutation of the record an agent can express,
 and it lands in a quarantine queue a human resolves on the Tend page
@@ -87,7 +86,8 @@ caller is only shown the modes it may use:
 | an agent's key, a connected app's included | `list`, `get`, `add`, `start`, `done`, `not_done`, on what the owner gave it and on tasks agents made that are its own; `tell` |
 
 - `list` groups by whose turn it is: `mine` (the owner's) and `with_agents`,
-  and for the owner `other_work`, `agents_own`, `agents_own_tasks`, `finished_lately` and the
+  and for the owner `other_work`, `agents_own`, `agents_own_tasks`, `suggested`
+  (work suggested for an agent), `finished_lately` and the
   `agents` that can take work. A key learns that an agent has a to-do and how
   it stands, never which agent.
 - `give` (`id`, `to`, optional `request`, `done_when`, `decides`,
@@ -111,7 +111,8 @@ caller is only shown the modes it may use:
   its place means the note that was given can't be shown any more: ask the
   owner to give the to-do again.
 
-An agent can also make tasks: `add` with `text`, optional `done_when`, and
+An agent can also make tasks: `add` with `text` (one short line), optional
+`note` (everything else whoever does it needs to know) and `done_when`, and
 `to`:
 
 | `to` | what happens |
@@ -128,7 +129,40 @@ once it may go (the owner approved it, or the rules let it); its maker can
 only withdraw it, before it begins. What an agent wrote in a run started from
 the owner's vault shows only to such a run. An agent may have 10 open and make 20 in 24
 hours, and a task made while working on another agent's task goes no more than
-2 deep; a refusal says which limit was met.
+2 deep; a refusal says which limit was met. More than a line of `text` is kept
+in the note, which goes wherever the line does.
+
+### Work for one of the owner's agents
+
+What an agent should do isn't put on the owner's list: it is suggested, and
+waits under "Needs your decision" in Hearthloom until the owner starts it, does
+it themself or dismisses it. Nothing runs before, whatever that agent may do
+unasked. Three ways, which come to the same:
+
+- `tasks`, mode `add`, with `text`, `for_agent` (the agent's name; blank lets
+  the owner choose), and optional `note` and `done_when`. Any caller that may
+  add to-dos can;
+- `propose_memory`, kind `assignment`;
+- `POST /v1/tasks/proposals` `{line, note?, agent?, done_when?, from?}`, for the
+  owner or a key with the `write` scope or write access to tasks. It answers
+  `{id, line, has_note}`. `from` is the name to show, and only counts from the
+  owner's own sign-in, for a program using it; a key is named by the server.
+
+Put the work in one short line, and everything the agent needs to know in the
+note (up to 12,000 characters). The answer never says whether there is such an
+agent: the name is kept as written, and only the owner is shown whom it fits.
+The owner reads the note before it goes, or writes their own. Whoever suggests
+work, an agent, an app or a key of its own, may have 10 open and make 20 in 24
+hours; programs that use the owner's sign-in share one such limit. What was
+suggested while the vault was open shows only with it open.
+
+HTTP, owner only: `GET /v1/tasks/proposals` (each as in the digest's
+`needs_you`, kind `job`), `GET /v1/tasks/proposals/{id}` (also `note`,
+`done_when` and `digest`), and `POST /v1/tasks/proposals/{id}/start` `{seen,
+to?, request?, note?, done_when?, decides?}`. `seen` is that `digest`, of what
+the owner read: 409 when it is missing and there is more than the line, or when
+it isn't what the work says. `to` is an agent, a connected app or `ask`. `POST
+/v1/tasks/{id}/take-back` makes it the owner's own task, and `/dismiss` ends it.
 
 ### What an agent tells the owner
 

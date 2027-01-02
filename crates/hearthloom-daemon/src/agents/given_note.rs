@@ -110,6 +110,19 @@ impl GivenNote {
         }
     }
 
+    /// One that isn't made yet, to see that it fits: somebody else's, whose
+    /// sentence is the longest of those the owner read.
+    pub(super) fn not_made(text: &str) -> Self {
+        GivenNote {
+            id: String::new(),
+            version: 0,
+            text: text.to_string(),
+            area: "personal".into(),
+            writer: NoteWriter::Agent,
+            seen: true,
+        }
+    }
+
     /// The note in its fence, after the sentence that says what it is.
     pub fn fenced(&self) -> String {
         let says = match (self.writer, self.seen) {
@@ -223,13 +236,7 @@ pub(super) fn going(
                 .into(),
         );
     }
-    let all = size(&brief(&note));
-    if all > TASK_BRIEF_CHARS {
-        bail!(
-            "With its note this is {all} characters, and an agent can be given at most \
-             {TASK_BRIEF_CHARS}. Shorten the note, or leave it out."
-        );
-    }
+    fits(&brief(&note))?;
     if note.id.is_empty() {
         return made_real(state, task, note);
     }
@@ -237,6 +244,18 @@ pub(super) fn going(
         note: Some(note),
         left: None,
     })
+}
+
+/// A brief with a note in it is sent whole or not at all.
+pub(super) fn fits(brief: &str) -> Result<()> {
+    let all = size(brief);
+    if all > TASK_BRIEF_CHARS {
+        bail!(
+            "With its note this is {all} characters, and an agent can be given at most \
+             {TASK_BRIEF_CHARS}. Shorten the note, or leave it out."
+        );
+    }
+    Ok(())
 }
 
 fn in_the_vault() -> String {

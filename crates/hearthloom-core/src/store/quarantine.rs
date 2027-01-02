@@ -17,9 +17,9 @@ use crate::time::now_utc;
 
 /// Kinds an outside proposer (an agent over MCP, a key on /v1/propose)
 /// may propose. Any other kind is stored as a plain `memory`. An
-/// `assignment` asks for work to be done by one of the owner's agents
-/// (`agent`, the words, `done_when`): never a memory — the owner makes it a
-/// to-do and gives it out, or rejects it.
+/// `assignment` asks for work to be done by one of the owner's agents: never a
+/// memory, so it doesn't wait here but among the tasks agents made
+/// (own_tasks.rs, v92; the daemon's `agents/suggested.rs` takes it).
 pub const PROPOSAL_KINDS: &[&str] = &["memory", "note", "task", "fact", "preference", "assignment"];
 
 /// Fields only the server writes into a proposal: the provenance a
@@ -58,7 +58,7 @@ pub fn outside_proposal(entry: &JsonValue) -> JsonValue {
 }
 
 /// A proposal's own words.
-fn words_of(content: &JsonValue) -> String {
+pub(super) fn words_of(content: &JsonValue) -> String {
     ["text", "description", "request", "content", "body"]
         .iter()
         .find_map(|k| content.get(*k).and_then(|v| v.as_str()))
@@ -154,6 +154,9 @@ impl Store {
         if entries.is_empty() {
             return Err(anyhow!("propose_memory requires at least one entry"));
         }
+        if entries.iter().any(|e| e["kind"] == "assignment") {
+            return Err(anyhow!("work for an agent isn't a memory to review"));
+        }
         let conn = self.lock();
         let mut ids = Vec::with_capacity(entries.len());
         for entry in entries {
@@ -211,12 +214,13 @@ impl Store {
     }
 
     /// Previously decided proposals (accepted|rejected), most recent first —
-    /// the Tend "recently decided" history so a past yes/no is findable.
+    /// the Tend "recently decided" history so a past yes/no is findable. What
+    /// was `moved` to where work waits (v92) was never decided.
     pub fn resolved_memories(&self, limit: usize) -> Result<Vec<QuarantineEntry>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id, proposed_at, actor, session_id, kind, content, status
-             FROM quarantine WHERE status != 'pending'
+             FROM quarantine WHERE status NOT IN ('pending', 'moved')
              ORDER BY proposed_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |row| {
@@ -319,7 +323,12 @@ impl Store {
     }
 }
 
-fn decide_in(conn: &rusqlite::Connection, actor: &Actor, id: &str, status: &str) -> Result<()> {
+pub(super) fn decide_in(
+    conn: &rusqlite::Connection,
+    actor: &Actor,
+    id: &str,
+    status: &str,
+) -> Result<()> {
     let changed = conn.execute(
         "UPDATE quarantine SET status = ?1 WHERE id = ?2 AND status = 'pending'",
         [status, id],
@@ -346,6 +355,21 @@ mod tests {
         let home = Home::at(dir.path().join("home"));
         home.init().unwrap();
         (dir, home, Store::open_in_memory().unwrap())
+    }
+
+    /// One as it waited here before v92.
+    fn old_assignment(store: &Store, content: JsonValue) -> String {
+        let id = store
+            .propose_memories(
+                &Actor::new("agent:key:Planner"),
+                &[json!({"kind": "memory"})],
+            )
+            .unwrap()
+            .remove(0);
+        let sql = "UPDATE quarantine SET kind = 'assignment', content = ?2 WHERE id = ?1";
+        let set = rusqlite::params![id, content.to_string()];
+        store.lock().execute(sql, set).unwrap();
+        id
     }
 
     #[test]
@@ -428,7 +452,7 @@ mod tests {
             .propose_memories(
                 &Actor::new("agent:key:Planner"),
                 &[
-                    json!({"kind": "assignment", "agent": "Scout",
+                    json!({"kind": "task",
                            "text": "Compare three greenhouse kits #daily #today"}),
                     json!({"kind": "memory", "text": "  "}),
                 ],
@@ -463,7 +487,7 @@ mod tests {
             .propose_memories(
                 &Actor::new("agent:key:Planner"),
                 &[
-                    json!({"kind": "assignment", "done_when": "the C# port builds #daily",
+                    json!({"kind": "task", "done_when": "the C# port builds #daily",
                          "text": "Fix issue #7 (https://example.com/a#part)\n#weekly #x tidy"}),
                 ],
             )
@@ -487,7 +511,9 @@ mod tests {
         assert_eq!(task.frequency, "one-time");
     }
 
-    /// An `assignment` is never accepted, however many wait before it.
+    /// An `assignment` doesn't wait here any more, and one that does (a file an
+    /// older build wrote to since) is never accepted, however many wait before
+    /// it.
     #[test]
     fn test_a_request_for_work_is_never_accepted_as_a_memory() {
         let store = Store::open_in_memory().unwrap();
@@ -496,14 +522,16 @@ mod tests {
             .collect();
         let agent = Actor::new("agent:key:Planner");
         store.propose_memories(&agent, &many).unwrap();
-        let ids = store
-            .propose_memories(&agent, &[json!({"kind": "assignment", "text": "Prune it"})])
-            .unwrap();
+        let asked = json!({"kind": "assignment", "text": "Prune it"});
+        assert!(store
+            .propose_memories(&agent, std::slice::from_ref(&asked))
+            .is_err());
+        let id = old_assignment(&store, asked);
         let owner = Actor::new("human:dashboard");
-        assert!(store.resolve_quarantine(&owner, &ids[0], true).is_err());
-        let entry = store.quarantine_entry(&ids[0]).unwrap().unwrap();
+        assert!(store.resolve_quarantine(&owner, &id, true).is_err());
+        let entry = store.quarantine_entry(&id).unwrap().unwrap();
         assert_eq!(entry.status, "pending", "it still waits");
-        store.resolve_quarantine(&owner, &ids[0], false).unwrap();
+        store.resolve_quarantine(&owner, &id, false).unwrap();
     }
 
     #[test]

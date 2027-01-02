@@ -1139,9 +1139,11 @@ pub fn digest(state: &AppState) -> Result<Value> {
         }
     }
 
-    // WHAT NEEDS THE OWNER: approvals, proposed posts and held entries on
-    // boards, held sends
-    let mut needs = Vec::new();
+    // WHAT NEEDS THE OWNER: work suggested for an agent first, then
+    // approvals, proposed posts and held entries on boards, held sends
+    let mut needs = super::suggested::waiting(state)?;
+    let jobs_unlisted = needs.len().saturating_sub(LISTED);
+    needs.truncate(LISTED);
     // the newest listed, every one the viewer may see counted
     let (approvals, approvals_total) = state.store.pending_approvals_page(open, LISTED)?;
     let approvals_unlisted = approvals_total.saturating_sub(approvals.len());
@@ -1234,7 +1236,11 @@ pub fn digest(state: &AppState) -> Result<Value> {
         "counts": {
             "moved": moved_total.max(moved.len()),
             "stuck": stuck.len() + stuck_unlisted,
-            "needs_you": needs.len() + approvals_unlisted + entries_unlisted + held_unlisted,
+            "needs_you": needs.len()
+                + jobs_unlisted
+                + approvals_unlisted
+                + entries_unlisted
+                + held_unlisted,
         },
         "moved": moved,
         "stuck": stuck,

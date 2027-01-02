@@ -400,9 +400,9 @@ fn threads(state: &AppState, open: bool) -> Result<HashMap<String, Vec<Value>>> 
     Ok(out)
 }
 
-/// The to-do and the words to hand over, checked: it is open, and not already
-/// with an agent.
-fn ready(state: &AppState, task_id: &str, give: &Give) -> Result<(TaskRow, Vec<Check>)> {
+/// The words to hand over, checked by themselves, and how it will be known
+/// that it is done.
+fn words_checked(give: &Give) -> Result<Vec<Check>> {
     if give.request.trim().is_empty() {
         bail!("say what the agent should do");
     }
@@ -413,7 +413,7 @@ fn ready(state: &AppState, task_id: &str, give: &Give) -> Result<(TaskRow, Vec<C
     if when.chars().count() > WHEN_CHARS {
         bail!("keep \"done when\" under {WHEN_CHARS} characters");
     }
-    let checks = match give.decides {
+    Ok(match give.decides {
         "" | "agent" => vec![],
         "me" if when.is_empty() => vec![Check::Owner {
             question: "Is this done the way you wanted?".into(),
@@ -424,7 +424,13 @@ fn ready(state: &AppState, task_id: &str, give: &Give) -> Result<(TaskRow, Vec<C
         "file" if when.is_empty() => bail!("name the file the agent must leave"),
         "file" => vec![Check::parse(&format!("file {when}"))?],
         other => bail!("who decides it's done is agent, me or file (not {other:?})"),
-    };
+    })
+}
+
+/// The to-do and the words to hand over, checked: it is open, and not already
+/// with an agent.
+fn ready(state: &AppState, task_id: &str, give: &Give) -> Result<(TaskRow, Vec<Check>)> {
+    let checks = words_checked(give)?;
     let task = state
         .store
         .task(task_id)?
@@ -500,29 +506,58 @@ fn keep(state: &AppState, by: &str, task_id: &str, handoff: &Value) -> Result<()
     Ok(())
 }
 
-/// Give it to the agent the owner chose. Claimed as `read`: a harness that
-/// shows Hearthloom each action has every further one judged as it comes, and
-/// for the others `dispatch_classes` judges the send on everything they can
-/// do. A connected app is only told when it looks.
-pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
-    let (todo, checks) = ready(state, task_id, give)?;
+/// The agent a task of this life area is given to, if it can take it now.
+fn taker(state: &AppState, give: &Give, area: &str) -> Result<AgentRow> {
     let agent = super::supervision::find(state, give.to)
         .map_err(|_| anyhow!("no one agent is called {:?}", give.to.trim()))?;
     if let Some(why) = cannot_take(state, &agent) {
         bail!("{}: {why}", agent.name);
     }
-    let mut kept = begun(state, &agent.id, &todo, give);
     if super::is_connected_app(&agent) {
         if give.via.is_some() {
             bail!("only you can give work to a connected app, on the Desk");
         }
-        if todo.scope == "private" {
+        if area == "private" {
             bail!("this task is in your vault, which no connected app sees");
         }
         if give.decides == "file" {
             bail!("Hearthloom can't see the files {} works with", agent.name);
         }
     }
+    Ok(agent)
+}
+
+/// EVERYTHING `give` AND `ask_begins` REFUSE, asked of a task that isn't made
+/// yet and the note it will have, so that a refusal changes nothing
+/// (suggested.rs).
+pub(super) fn check(state: &AppState, give: &Give, area: &str, note: Option<&str>) -> Result<()> {
+    words_checked(give)?;
+    let to_ask = give.to.trim() == ASK;
+    if to_ask {
+        ask_can(state)?;
+    } else {
+        taker(state, give, area)?;
+    }
+    // one in the vault stays there
+    let Some(note) = note.filter(|_| area != "private") else {
+        return Ok(());
+    };
+    let note = GivenNote::not_made(note);
+    given_note::fits(&if to_ask {
+        given_note::with_note(&question(give), &note)
+    } else {
+        told(give.request, Some(&note), give.when, give.decides)
+    })
+}
+
+/// Give it to the agent the owner chose. Claimed as `read`: a harness that
+/// shows Hearthloom each action has every further one judged as it comes, and
+/// for the others `dispatch_classes` judges the send on everything they can
+/// do. A connected app is only told when it looks.
+pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
+    let (todo, checks) = ready(state, task_id, give)?;
+    let agent = taker(state, give, &todo.scope)?;
+    let mut kept = begun(state, &agent.id, &todo, give);
     let words = give.request.trim();
     let Going { note, left } = given_note::going(state, &todo, give.note, Some(&agent), |note| {
         told(words, Some(note), give.when, give.decides)
@@ -611,21 +646,32 @@ pub struct Choosing {
     pub answer: Value,
 }
 
-/// Ask is to choose: the to-do says so, and what to ask comes back.
-pub fn ask_begins(state: &AppState, task_id: &str, give: &Give) -> Result<Choosing> {
+/// Can Ask choose an agent now?
+fn ask_can(state: &AppState) -> Result<()> {
     if let Some(why) = view(state)?["ask"]["cannot"].as_str() {
         bail!("{why}");
     }
+    Ok(())
+}
+
+/// Ask is to choose: the to-do says so, and what to ask comes back.
+pub fn ask_begins(state: &AppState, task_id: &str, give: &Give) -> Result<Choosing> {
+    ask_can(state)?;
     choosing(state, task_id, give)
+}
+
+/// What Ask is asked, without the note.
+fn question(give: &Give) -> String {
+    format!(
+        "{}\n\n(This is a task from my Desk. Hand it to whichever of my agents fits it best, \
+         and pass on how it should say it has finished.)",
+        told(give.request, None, give.when, give.decides)
+    )
 }
 
 pub(super) fn choosing(state: &AppState, task_id: &str, give: &Give) -> Result<Choosing> {
     let (todo, _) = ready(state, task_id, give)?;
-    let question = format!(
-        "{}\n\n(This is a task from my Desk. Hand it to whichever of my agents fits it best, \
-         and pass on how it should say it has finished.)",
-        told(give.request, None, give.when, give.decides)
-    );
+    let question = question(give);
     let Going { note, left } = given_note::going(state, &todo, give.note, None, |note| {
         given_note::with_note(&question, note)
     })?;

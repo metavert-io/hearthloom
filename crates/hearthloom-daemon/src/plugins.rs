@@ -1621,6 +1621,8 @@ pub const EMBER_UNREADABLE_WITHIN: &[&str] = &[
     // origin: the owner's (their handlers check, 0.5.102)
     "/v1/tasks/deleted",
     "/v1/notes/origins",
+    // what agents and apps suggest to the owner (the handlers check)
+    "/v1/tasks/proposals",
 ];
 
 /// `path` is `prefix` or below it, on a segment boundary (`/v1/notes`

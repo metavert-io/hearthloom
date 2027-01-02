@@ -145,7 +145,7 @@ pub fn task_line(description: &str) -> String {
 
 /// Work somebody else wrote down, as a task: with what "done" means behind the
 /// line where both fit, else at the end of the note.
-pub(super) fn split_work(text: &str, note: Option<&str>, when: &str) -> Split {
+pub fn split_work(text: &str, note: Option<&str>, when: &str) -> Split {
     let Split { mut line, rest } = split_task(text);
     let mut rest = joined(&[rest.as_deref(), note]);
     let when = when.trim();

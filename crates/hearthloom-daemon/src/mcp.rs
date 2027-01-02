@@ -657,7 +657,7 @@ fn call_tool(
         "fetch" => tool_fetch(state, &args),
         "traverse" => tool_traverse(state, &args),
         "recall" => tool_recall(state, &args),
-        "propose_memory" => tool_propose_memory(state, auth, &args),
+        "propose_memory" => tool_propose_memory(state, auth, resolved.as_ref(), &args),
         // THE COORDINATION SET: a tool this caller doesn't see is refused as
         // unknown — `tools/list` and `tools/call` agree. The writer is the
         // key's agent, named here, never by the arguments, and what it reads
@@ -1049,6 +1049,7 @@ fn tool_recall(state: &AppState, args: &Value) -> anyhow::Result<Value> {
 fn tool_propose_memory(
     state: &AppState,
     auth: &crate::http::AuthInfo,
+    access: Option<&crate::agents::clearance::KeyAccess>,
     args: &Value,
 ) -> anyhow::Result<Value> {
     let entries = args
@@ -1153,33 +1154,30 @@ fn tool_propose_memory(
     {
         anyhow::bail!("this key has no grant to propose anything");
     }
-    // WORK FOR ONE OF THE OWNER'S AGENTS: a proposal like any other, which
-    // ALWAYS waits for the owner, whatever that agent may do unasked. What it
-    // says is checked for shape only: the answer never tells whether there is
-    // such an agent.
-    if kind == "assignment" {
-        let mut asked = Vec::new();
-        for entry in entries {
-            let words = text_of(entry, &["request", "text", "description"]);
-            if words.is_empty() {
-                anyhow::bail!("an assignment needs a 'request': what should be done");
-            }
-            asked.push(json!({
-                "kind": "assignment",
-                "agent": clip(&hearthloom_core::one_line(&text_of(entry, &["agent"])), 80),
-                "text": clip(&words, 4000),
-                "done_when": clip(&hearthloom_core::one_line(&text_of(entry, &["done_when"])), 300),
+    // WORK FOR ONE OF THE OWNER'S AGENTS waits for the owner with the other
+    // work agents and apps suggest (agents/suggested.rs), whatever that agent
+    // may do unasked. The answer never tells whether there is such an agent.
+    // It is taken first, since it can be refused: then nothing of the call is
+    // kept.
+    let (work, entries): (Vec<&Value>, Vec<&Value>) = entries
+        .iter()
+        .partition(|e| kind == "assignment" || e["kind"] == "assignment");
+    let mut ids = Vec::new();
+    if !work.is_empty() || kind == "assignment" {
+        use crate::agents::suggested::{in_entry, suggest, By};
+        let by = By::of(state, auth, access, Some(By::name_in(&actor.actor)))?;
+        let work: Vec<_> = work.into_iter().map(in_entry).collect();
+        ids.extend(suggest(state, &by, &work)?.into_iter().map(|t| t.id));
+        if entries.is_empty() {
+            return Ok(json!({
+                "quarantined": ids,
+                "note": "asked of the owner: nothing starts until they give it to an agent in Hearthloom",
             }));
         }
-        let ids = state.store.propose_memories(&actor, &asked)?;
-        return Ok(json!({
-            "quarantined": ids,
-            "note": "asked of the owner: nothing starts until they give it to an agent in Hearthloom",
-        }));
     }
     // Proposed tasks/notes ride the same review queue, tagged by kind.
     let tagged: Vec<Value> = entries
-        .iter()
+        .into_iter()
         .map(|entry| {
             // Only the words and a kind: provenance is the server's.
             let mut entry = hearthloom_core::store::outside_proposal(entry);
@@ -1189,7 +1187,7 @@ fn tool_propose_memory(
             entry
         })
         .collect();
-    let ids = state.store.propose_memories(&actor, &tagged)?;
+    ids.extend(state.store.propose_memories(&actor, &tagged)?);
     Ok(json!({
         "quarantined": ids,
         "note": "entries await human review; they are not yet part of the graph",
@@ -1299,7 +1297,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "propose_memory",
-            "description": "Offer something to the owner's memory. Default: entries go to a review queue for the owner — nothing enters the record without their yes. With kind \"task\" or \"note\" and mode \"commit\", a key that holds write on that class adds it directly (the owner can undo it). Memories can only be proposed. Kind \"assignment\" asks the owner to give work to one of their agents: it always waits for them, and nothing runs before.",
+            "description": "Offer something to the owner's memory. Default: entries go to a review queue for the owner — nothing enters the record without their yes. With kind \"task\" or \"note\" and mode \"commit\", a key that holds write on that class adds it directly (the owner can undo it). Memories can only be proposed. Kind \"assignment\" suggests work for one of the owner's agents: it always waits for the owner, and nothing runs before.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1308,7 +1306,7 @@ fn tool_definitions() -> Value {
                         "items": {"type": "object"},
                         "description": "Proposed memories; each should carry a 'kind' (note|preference|fact) and content fields"
                     },
-                    "kind": {"type": "string", "enum": ["memory", "task", "note", "assignment"], "description": "What the entries are (default memory). Task entries carry 'description' (+ optional 'remind_at'); note entries carry 'title' and 'body'; assignment entries carry 'request' (+ optional 'agent', the agent you suggest, and 'done_when')."},
+                    "kind": {"type": "string", "enum": ["memory", "task", "note", "assignment"], "description": "What the entries are (default memory). Task entries carry 'description' (+ optional 'remind_at'); note entries carry 'title' and 'body'; assignment entries carry 'request' in one line (+ optional 'note', all the agent needs to know, 'agent', the agent you suggest, and 'done_when')."},
                     "mode": {"type": "string", "enum": ["propose", "commit"], "description": "propose = queue for review (default); commit = write a task/note directly, if this key may."},
                     "actor": {"type": "string", "description": "Proposing agent identity, e.g. agent:claude-code (a key's writes are always recorded under the key's own name)"},
                     "session_id": {"type": "string"}
@@ -1421,6 +1419,7 @@ mod tests {
         let out = tool_propose_memory(
             &state,
             &crate::http::AuthInfo(None),
+            None,
             &json!({"kind": "note", "mode": "commit", "actor": "human:dashboard",
                     "entries": [{"title": "Plan", "body": "ask @[Bob] to forward the files"}]}),
         )
