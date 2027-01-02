@@ -1612,3 +1612,44 @@ async fn test_what_an_agent_sees_waits_for_a_host_that_keeps_it() {
     let (status, out) = w.owner("POST", "/v1/agents/sees", no).await;
     assert_eq!(status, StatusCode::OK, "{out}");
 }
+
+/// A to-do's note is a note: an agent reads it with the to-do only where it
+/// sees notes, and only one it could open itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_to_dos_note_follows_what_an_agent_sees_of_notes() {
+    let w = world();
+    let with_note = |line: &str, note: &str, area: &str| {
+        let id = todo(&w.state, line, "work");
+        let (store, home) = (&w.state.store, &w.state.home);
+        let note = store
+            .create_note(&owner(), home, line, note, &[], area, None)
+            .unwrap();
+        let task = store.task(&id).unwrap().unwrap();
+        assert!(store.first_task_note(&owner(), &task, &note).unwrap());
+        id
+    };
+    let plain = with_note("Mend the fern shed", "The hinge is brass.", "work");
+    let apart = with_note("Paint the fern shed", "Ask about the rash.", "health");
+    let reach = |notes: &str| {
+        json!({"compartments": ["area:work"],
+               "sees": {"notes": notes, "tasks": "on", "agents": "off"}})
+    };
+    let (_, both) = w.connect("both", "compartments", reach("on")).await;
+    let (_, tasks) = w.connect("tasks", "compartments", reach("off")).await;
+    for (key, id, sees) in [
+        (&both, &plain, true),
+        (&both, &apart, false),
+        (&tasks, &plain, false),
+        (&tasks, &apart, false),
+    ] {
+        let one = w.tool(key, "fetch", json!({"id": id})).await.to_string();
+        assert!(one.contains("the fern shed"), "{one}");
+        assert_eq!(one.contains("hinge"), sees, "{one}");
+        assert!(!one.contains("rash"), "{one}");
+        let find = json!({"in": "tasks", "query": "shed"});
+        let list = w.tool(key, "search", find).await.to_string();
+        assert!(list.contains("Mend the fern shed"), "{list}");
+        assert_eq!(list.contains("has a note"), key == &both, "{list}");
+        assert!(!list.contains("hinge") && !list.contains("rash"), "{list}");
+    }
+}
