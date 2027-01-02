@@ -450,7 +450,7 @@ assert.deepEqual([saved.sent.length, saved.said], [0, "Nothing changed."]);
   // an agent's own channel, on its Messages tab: what is so in one line, with the server's reason when it
   // isn't the one who answers there, and how to change it
   const tell = (channel, v = view) => told.placeRows({ ...v, channels: [entry(channel)] }, "ag_1");
-  const plain = (html) => html.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+  const plain = (html) => html.split(/<[^>]*>/).join("").replace(/\s+/g, " ").trim();
   const on = { ...paired, answers };
   const hearth = { id: "C2", name: "#hearth", dm: false };
   const its = (more = {}, why = null) => ({ ...on, places: { ag_1: { id: "C1", name: "#scout <i>", dm: false, why } }, ...more });
