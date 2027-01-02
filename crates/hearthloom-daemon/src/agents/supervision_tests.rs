@@ -41,7 +41,7 @@ async fn call(
 }
 
 /// An admin key — the owner's own hand — as (its id, its secret).
-fn admin(state: &AppState, name: &str) -> (String, String) {
+pub(super) fn admin(state: &AppState, name: &str) -> (String, String) {
     let (row, secret) = state
         .store
         .create_api_key_scoped(&owner(), name, &["admin".into()], None, None)
@@ -50,7 +50,7 @@ fn admin(state: &AppState, name: &str) -> (String, String) {
 }
 
 /// Open the vault for the viewer that key reads as.
-fn unlock(state: &AppState, key_id: &str) {
+pub(super) fn unlock(state: &AppState, key_id: &str) {
     let _me = hearthloom_core::store::enter_viewer(&format!("key:{key_id}"));
     state.store.vault_unlock(5);
 }
@@ -1390,7 +1390,7 @@ async fn next_second() {
 
 /// A message row as a peer sends it on the messages leg: a thread an agent
 /// settled at `at`, its summary filed as `summary`.
-fn settled_message(agent: &AgentRow, i: usize, at: &str, summary: &str) -> Value {
+pub(super) fn settled_message(agent: &AgentRow, i: usize, at: &str, summary: &str) -> Value {
     json!({
         "id": format!("am_settled{i:03}"), "thread": format!("th_settled{i:03}"),
         "sender": format!("agent:{}", agent.id), "sender_name": agent.name,
@@ -1552,7 +1552,7 @@ async fn looked(app: &axum::Router, admin: &str, digest: &Value) {
 
 /// A thread summary filed under `source_ref` (the source threads are filed
 /// in, `coordination`), in the open; its id.
-fn file_summary(state: &AppState, source_ref: &str, title: &str) -> String {
+pub(super) fn file_summary(state: &AppState, source_ref: &str, title: &str) -> String {
     state
         .store
         .apply_batch(

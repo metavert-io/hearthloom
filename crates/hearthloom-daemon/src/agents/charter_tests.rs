@@ -2202,16 +2202,20 @@ async fn test_an_agent_moves_only_to_a_node_that_keeps_its_envelope_and_charter(
     assert!(move_refusal(&state, &hand, Some("nd_stop"), "Stop")
         .unwrap()
         .contains("let Hand see"));
+    let mut roles = json!({"agent_charters": true, "agent_memory_opt_in": true,
+                           "agent_stop": true, "agent_sees": true});
     state
         .store
-        .publish_node(
-            "nd_new",
-            "New",
-            "laptop",
-            &json!({"agent_charters": true, "agent_memory_opt_in": true, "agent_stop": true,
-                    "agent_sees": true}),
-            "0.5.103",
-        )
+        .publish_node("nd_sees", "Sees", "laptop", &roles, "0.5.117")
+        .unwrap();
+    // one that wouldn't ask again about a note given with a waiting job (v92)
+    assert!(move_refusal(&state, &hand, Some("nd_sees"), "Sees")
+        .unwrap()
+        .contains("whether a note you gave it may still go"));
+    roles[super::given_note::ROLE] = json!(true);
+    state
+        .store
+        .publish_node("nd_new", "New", "laptop", &roles, "0.5.118")
         .unwrap();
     assert!(move_refusal(&state, &hand, Some("nd_new"), "New").is_none());
 

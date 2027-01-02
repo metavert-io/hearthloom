@@ -1263,6 +1263,7 @@ impl Store {
             None,
             BOARD_KIND,
             Some((name, &compartment.label())),
+            None,
         )?;
         self.board_by_id(&id)?
             .ok_or_else(|| anyhow!("the board vanished"))

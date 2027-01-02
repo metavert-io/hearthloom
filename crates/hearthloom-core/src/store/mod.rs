@@ -7,6 +7,7 @@
 //! key; the change feed is a cursor over that log.
 
 mod agent_log;
+mod agent_work;
 mod agents;
 mod api_keys;
 mod ask;
@@ -27,6 +28,7 @@ mod device_state;
 mod episodes;
 mod export_all;
 mod galaxy;
+mod given_note;
 mod graph;
 mod groups;
 mod growing;
@@ -69,6 +71,7 @@ mod self_model;
 mod sharing;
 mod supervision;
 mod sync;
+mod task_note;
 mod tasks;
 mod telemetry;
 #[cfg(test)]
@@ -77,9 +80,13 @@ mod vectors;
 mod verdicts;
 
 pub use agent_log::{
-    log_cutoff, says_done, AgentLogRow, AppReport, Comms, LogFilter, LogStanding, NewTell,
-    COMMS_DETAIL, COMMS_MOMENTS, COMMS_NOTE_CHARS, LOG_KEEP_DAYS, LOG_MOMENTS, LOG_NOTE,
-    NO_RESULT_WHY, REPORT_KEPT_FROM_AGENTS, TELLS_A_DAY, TELLS_A_RUN, TELL_CHARS,
+    ended_words, log_cutoff, report_body, says_done, AgentLogRow, AppReport, Comms, LogFilter,
+    LogStanding, NewTell, COMMS_DETAIL, COMMS_MOMENTS, COMMS_NOTE_CHARS, LOG_KEEP_DAYS,
+    LOG_MOMENTS, LOG_NOTE, NO_RESULT_WHY, REPORT_KEPT_FROM_AGENTS, TELLS_A_DAY, TELLS_A_RUN,
+    TELL_CHARS,
+};
+pub use agent_work::{
+    run_end, RunEnd, RunTodo, WorkCounts, WorkMark, WorkPage, WorkState, DECLINED_WHY,
 };
 pub use agents::{
     decide, decide_all, AgentIn, AgentRow, AgentTaskRow, Decision, NewAgentTask, Policy, TaskStart,
@@ -127,6 +134,7 @@ pub use deadline::{
 pub use device_state::DeviceStateIn;
 pub use episodes::{printable_name, source_lines, EpisodeRow, PendingExtraction, SourceShare};
 pub use export_all::{is_internal_table, TableClass, TABLE_CLASSES};
+pub use given_note::{GivenStands, GIVEN_NOTE};
 pub use graph::{
     ClaimOutcome, DossierEdge, EntityDossier, EntityRow, MergeRecord, ReviewItem, TraverseHop,
 };
@@ -145,6 +153,7 @@ pub use movements::{
     SCOPES as MOVEMENT_SCOPES,
 };
 pub use network::{GrantRow, NetworkHit, GRANTABLE_SPHERES};
+pub use notes::NoteConflict;
 pub use notes::{note_prefill_for_task, parse_template, render_template, NoteRow, TemplateDef};
 pub use notes::{
     owner_words_kind, NoteImport, NoteWriter, AGENT_ORIGIN, AGENT_RECIPE_KIND, NATIVE_ORIGIN,
@@ -162,8 +171,8 @@ pub use orders::{
     ORDER_BRIEF_CHARS, PRESET_PROCEDURE, RUN_KINDS,
 };
 pub use own_tasks::{
-    is_agent_todo, AgentTodoRow, NewAgentTodo, OPEN_TODOS, TODOS_A_DAY, TODO_CHARS, TODO_DEPTH,
-    TODO_KEEP_DAYS, TODO_OWNER, TODO_WHEN_CHARS,
+    is_agent_todo, suggested_name, AgentTodoRow, NewAgentTodo, OPEN_TODOS, TODOS_A_DAY, TODO_CHARS,
+    TODO_DEPTH, TODO_KEEP_DAYS, TODO_NOTE_CHARS, TODO_OWNER, TODO_WHEN_CHARS,
 };
 pub use owned::{
     git_author, git_commit_concern, git_commit_head, git_repo_key, key_of_ref, not_ownable_reason,
@@ -178,7 +187,9 @@ pub use photo::{
 pub use plugins::{Contribution, ContributionIn, PluginRow};
 pub use privacy::{rules_match_text, PrivacyRule, PrivateMemory};
 pub use provenance::{others_words, trust_for, Hop, Origin, OTHERS_WORDS_SOURCES};
-pub use quarantine::{outside_proposal, reads_like_work, QuarantineEntry, PROPOSAL_KINDS};
+pub use quarantine::{
+    outside_proposal, proposed_work, reads_like_work, ProposedWork, QuarantineEntry, PROPOSAL_KINDS,
+};
 pub use raw_sql::{RawSqlClass, RAW_SQL_CLASSES, SQLITE_TABLES};
 pub use recall::DayView;
 pub use relationships::{DirectoryRow, RelationshipRow, RELATIONSHIP_KINDS};
@@ -202,6 +213,10 @@ pub use supervision::{
     SettledThread, StopOutcome, WaitingEntries, GOVERNANCE_DECIDER, STOPPED_WHY, STOP_WHY_CHARS,
 };
 pub use sync::{SyncPage, PEER_CURSOR_KEYS};
+pub use task_note::{
+    split_task, split_work, task_line, NewTask, NoteEdit, NoteMark, NoteOutOfReach, NoteText,
+    Split, TaskEdit, TaskNote, TaskText, TASK_LINE_CHARS,
+};
 pub use tasks::{
     CompletionOutcome, DoneBy, HandedOver, TaskRow, TaskTemplate, TASK_FREQUENCIES, TASK_KINDS,
 };
@@ -291,6 +306,10 @@ thread_local! {
     /// board reaches an agent only through the board (`board_check`).
     /// Set only through `ReadScope::enter`.
     static BOARDS_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The read on THIS thread is for a key that may not read notes: a task's
+    /// note is out of its reach, whatever it may see of the task. Set only
+    /// through `ReadScope::enter`.
+    static NOTES_HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// SQL that leaves out the saved copies of the kinds the owner turned
     /// off for this reader (`sees.rs`), for `Store::episode_guard`. Set only
     /// through `ReadScope::enter`.
@@ -347,6 +366,11 @@ impl SavedHidden {
 /// Are boards left out of the note reads on this thread?
 pub(crate) fn boards_hidden() -> bool {
     BOARDS_HIDDEN.with(|b| b.get())
+}
+
+/// Are notes left out of the reads on this thread?
+pub(crate) fn notes_hidden() -> bool {
+    NOTES_HIDDEN.with(|n| n.get())
 }
 
 /// What `episode_guard` adds for `SAVED_HIDDEN` ("" when nothing is).
@@ -421,6 +445,8 @@ pub struct ReadScope {
     compartments: Option<std::sync::Arc<CompartmentFilter>>,
     /// A request by a key that isn't the owner's: no boards in note reads.
     boards_hidden: bool,
+    /// No notes at all (`without_notes`).
+    notes_hidden: bool,
     /// The saved copies of what the owner turned off for this reader.
     saved_hidden: Option<std::sync::Arc<SavedHidden>>,
 }
@@ -431,6 +457,7 @@ pub fn capture_read_scope() -> ReadScope {
         viewer: VIEWER.with(|v| v.borrow().clone()),
         compartments: compartments::current_compartments(),
         boards_hidden: boards_hidden(),
+        notes_hidden: notes_hidden(),
         saved_hidden: SAVED_HIDDEN.with(|h| h.borrow().clone()),
     }
 }
@@ -449,6 +476,7 @@ impl ReadScope {
             viewer: Some(viewer.to_string()),
             compartments: filter.map(std::sync::Arc::new),
             boards_hidden: false,
+            notes_hidden: false,
             saved_hidden: None,
         }
     }
@@ -475,16 +503,25 @@ impl ReadScope {
         self
     }
 
+    /// The same scope without any note: for a task's words, read or changed
+    /// for a key that may not do that with notes.
+    pub fn without_notes(mut self) -> Self {
+        self.notes_hidden = true;
+        self
+    }
+
     /// Make this the read scope of the current thread until the guard drops.
     pub fn enter(&self) -> ReadScopeGuard {
         let viewer = VIEWER.with(|v| std::mem::replace(&mut *v.borrow_mut(), self.viewer.clone()));
         let compartments = compartments::swap_compartments(self.compartments.clone());
         let boards_hidden = BOARDS_HIDDEN.with(|b| b.replace(self.boards_hidden));
+        let notes_hidden = NOTES_HIDDEN.with(|n| n.replace(self.notes_hidden));
         let saved_hidden = SAVED_HIDDEN.with(|h| h.replace(self.saved_hidden.clone()));
         ReadScopeGuard {
             viewer: Some(viewer),
             compartments: Some(compartments),
             boards_hidden: Some(boards_hidden),
+            notes_hidden: Some(notes_hidden),
             saved_hidden: Some(saved_hidden),
         }
     }
@@ -495,6 +532,7 @@ pub struct ReadScopeGuard {
     viewer: Option<Option<String>>,
     compartments: Option<Option<std::sync::Arc<CompartmentFilter>>>,
     boards_hidden: Option<bool>,
+    notes_hidden: Option<bool>,
     saved_hidden: Option<Option<std::sync::Arc<SavedHidden>>>,
 }
 
@@ -509,13 +547,16 @@ impl Drop for ReadScopeGuard {
         if let Some(hidden) = self.boards_hidden.take() {
             BOARDS_HIDDEN.with(|b| b.set(hidden));
         }
+        if let Some(hidden) = self.notes_hidden.take() {
+            NOTES_HIDDEN.with(|n| n.set(hidden));
+        }
         if let Some(saved) = self.saved_hidden.take() {
             SAVED_HIDDEN.with(|h| *h.borrow_mut() = saved);
         }
     }
 }
 
-const SCHEMA_VERSION: i64 = 91;
+const SCHEMA_VERSION: i64 = 92;
 
 const SCHEMA_V1: &str = "
     -- L2: append-only ground truth. Raw content lives on disk at
@@ -3471,6 +3512,22 @@ impl Store {
             // in, and what it did to what that agent was told
             add_missing_columns(&conn, channels::ASK_AGENT_COLUMNS)?;
         }
+        if version < 92 {
+            // v92: a task an agent made has a note beside its line, and may be
+            // work it suggests for one of the owner's agents: `suggests`, the
+            // agent's name as written, '' for none, NULL = no such thing. Work
+            // that waited among the proposed memories is moved there. A goal's
+            // note is filed under the goal's id, and no longer its name.
+            add_missing_columns(
+                &conn,
+                &[
+                    ("agent_todos", "suggests", "TEXT"),
+                    ("agent_todos", "note", "TEXT NOT NULL DEFAULT ''"),
+                ],
+            )?;
+            own_tasks::take_in_assignments(&conn)?;
+            notes::repair_goal_notes(&conn, &Actor::new("system:migration"))?;
+        }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
@@ -3595,6 +3652,9 @@ impl Store {
         let mut clause = self.scope_guard(&format!("{prefix}scope"));
         if boards_hidden() {
             clause.push_str(&format!(" AND {prefix}kind != 'board'"));
+        }
+        if notes_hidden() {
+            clause.push_str(" AND 0");
         }
         clause
     }

@@ -33,18 +33,23 @@ pub type MetricPoint = (String, String, f64, Option<String>);
 pub const TASK_KINDS: &[&str] = &["plain", "checklist", "workout", "form"];
 pub const TASK_FREQUENCIES: &[&str] = &["one-time", "daily", "weekly", "monthly"];
 
+/// A word that is a #tag.
+pub(super) fn is_hashtag(word: &str) -> bool {
+    word.strip_prefix('#').is_some_and(|t| {
+        t.len() >= 2
+            && t.chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
 /// codi's hashtag capture, kept: pull #tags out of a description,
 /// returning (cleaned text, lowercase tags in order of appearance).
 pub fn extract_hashtags(text: &str) -> (String, Vec<String>) {
     let mut tags = Vec::new();
     let mut clean = Vec::new();
     for word in text.split_whitespace() {
-        if let Some(tag) = word.strip_prefix('#').filter(|t| {
-            t.len() >= 2
-                && t.chars()
-                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
-        }) {
-            let tag = tag.to_lowercase();
+        if is_hashtag(word) {
+            let tag = word[1..].to_lowercase();
             if !tags.contains(&tag) {
                 tags.push(tag);
             }
@@ -58,7 +63,11 @@ pub fn extract_hashtags(text: &str) -> (String, Vec<String>) {
 /// Rebuild a task's @[Name] mention links from its description — the
 /// note_mentions pattern: derived data, name-resolved, merge-aware at
 /// read time; an unknown name simply stays text.
-fn index_task_mentions(conn: &rusqlite::Connection, task_id: &str, text: &str) -> Result<()> {
+pub(super) fn index_task_mentions(
+    conn: &rusqlite::Connection,
+    task_id: &str,
+    text: &str,
+) -> Result<()> {
     conn.execute("DELETE FROM task_mentions WHERE task_id = ?1", [task_id])?;
     for (ty, name) in super::notes::extract_mentions_typed(text) {
         if let Some(entity_id) = super::notes::resolve_mention(conn, ty.as_deref(), &name)? {
@@ -92,29 +101,43 @@ pub struct TaskRow {
 
 /// A plain, one-time to-do in these exact words: no #tag of theirs means
 /// anything. For words the owner didn't write but took as theirs
-/// (own_tasks.rs), inside the caller's transaction.
+/// (own_tasks.rs), inside the caller's transaction, its note made before it
+/// (`Store::note_then_task`).
 pub(super) fn insert_plain_task(
     conn: &rusqlite::Connection,
     actor: &Actor,
-    words: &str,
+    id: &str,
+    line: &str,
     scope: &str,
-) -> Result<String> {
-    let id = ids::task_id();
+    note: Option<&str>,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO tasks (id, kind, description, tags, frequency, scope, created_at, updated_at)
-         VALUES (?1, 'plain', ?2, '[]', 'one-time', ?3, ?4, ?4)",
-        rusqlite::params![id, words, scope, now_utc()],
+        "INSERT INTO tasks (id, kind, description, tags, frequency, scope, created_at, updated_at,
+             linked_note)
+         VALUES (?1, 'plain', ?2, '[]', 'one-time', ?3, ?4, ?4, ?5)",
+        rusqlite::params![id, line, scope, now_utc(), note],
     )?;
-    index_task_mentions(conn, &id, words)?;
+    index_task_mentions(conn, id, line)?;
     record_mutation(
         conn,
         actor,
         "task_added",
         &format!("task_added:{id}"),
-        &json!({"id": id, "kind": "plain", "description": words, "tags": []}),
+        &json!({"id": id, "kind": "plain", "description": line, "tags": []}),
     )?;
-    super::journal_row(conn, actor, "task", "tasks", &id, "create")?;
-    Ok(id)
+    super::journal_row(conn, actor, "task", "tasks", id, "create")?;
+    Ok(())
+}
+
+/// The status an edit may give a task. "deleted" is an old name for archived.
+pub(super) fn check_status(status: &str) -> Result<&str> {
+    match status {
+        "deleted" => Ok("archived"),
+        "open" | "backlog" | "archived" => Ok(status),
+        _ => Err(anyhow!(
+            "status must be open|backlog|archived (completion has its own path)"
+        )),
+    }
 }
 
 /// A to-do that was handed over, with what its row keeps of it
@@ -373,13 +396,58 @@ impl Store {
         remind_at: Option<&str>,
         carry_tags: &[String],
     ) -> Result<String> {
-        let (clean, mut tags) = extract_hashtags(description.trim());
+        let id = ids::task_id();
+        self.insert_task(
+            &id,
+            actor,
+            kind,
+            description,
+            payload,
+            template_id,
+            frequency,
+            scope,
+            goal_id,
+            remind_at,
+            carry_tags,
+            None,
+        )?;
+        Ok(id)
+    }
+
+    /// `add_task` under an id of the caller's, with the note it has from the
+    /// start (`task_note.rs`, where the text was made one line).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert_task(
+        &self,
+        id: &str,
+        actor: &Actor,
+        kind: &str,
+        description: &str,
+        payload: Option<&Value>,
+        template_id: Option<&str>,
+        frequency: &str,
+        scope: &str,
+        goal_id: Option<&str>,
+        remind_at: Option<&str>,
+        carry_tags: &[String],
+        linked_note: Option<&str>,
+    ) -> Result<()> {
+        // as `update_task` reads them: what stands below the line is only words
+        let (line, below) = match description.trim().split_once('\n') {
+            Some((line, below)) => (line, Some(below)),
+            None => (description.trim(), None),
+        };
+        let (clean, mut tags) = extract_hashtags(line);
         for tag in carry_tags {
             if !tags.contains(tag) {
                 tags.push(tag.clone());
             }
         }
-        let description = clean.trim();
+        let description = match below {
+            Some(below) => format!("{}\n{below}", clean.trim()),
+            None => clean,
+        };
+        let description = description.trim();
         if description.is_empty() {
             return Err(anyhow!("task description is required"));
         }
@@ -435,12 +503,11 @@ impl Store {
                 return Err(anyhow!("unknown template {template:?}"));
             }
         }
-        let id = ids::task_id();
         let now = now_utc();
         conn.execute(
             "INSERT INTO tasks (id, kind, description, tags, payload, template_id,
-                 frequency, scope, goal_id, remind_at, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                 frequency, scope, goal_id, remind_at, created_at, updated_at, linked_note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)",
             rusqlite::params![
                 id,
                 kind,
@@ -453,9 +520,10 @@ impl Store {
                 goal_id,
                 remind_at,
                 now,
+                linked_note,
             ],
         )?;
-        index_task_mentions(&conn, &id, description)?;
+        index_task_mentions(&conn, id, description)?;
         record_mutation(
             &conn,
             actor,
@@ -463,8 +531,8 @@ impl Store {
             &format!("task_added:{id}"),
             &json!({"id": id, "kind": kind, "description": description, "tags": tags}),
         )?;
-        super::journal_row(&conn, actor, "task", "tasks", &id, "create")?;
-        Ok(id)
+        super::journal_row(&conn, actor, "task", "tasks", id, "create")?;
+        Ok(())
     }
 
     /// Open + backlog tasks (and recently completed for the Desk's
@@ -657,32 +725,29 @@ impl Store {
         remind_at: Option<Option<&str>>,
         goal_id: Option<Option<&str>>,
     ) -> Result<()> {
-        // "deleted" is accepted as a legacy alias for archived — a
-        // task leaves the desk softly; perma-delete is its own path.
-        let status = status.map(|s| if s == "deleted" { "archived" } else { s });
-        if let Some(status) = status {
-            if !matches!(status, "open" | "backlog" | "archived") {
-                return Err(anyhow!(
-                    "status must be open|backlog|archived (completion has its own path)"
-                ));
-            }
-        }
+        // a task leaves the desk softly; perma-delete is its own path
+        let status = status.map(check_status).transpose()?;
         let conn = self.lock();
         let now = now_utc();
         let mut changed = 0;
         if let Some(raw) = description.map(str::trim).filter(|d| !d.is_empty()) {
-            // Edits stay hashtag-aware: "#urgent fix the fence" retags.
-            let (clean, new_tags) = extract_hashtags(raw);
-            let clean = if clean.trim().is_empty() {
-                raw
+            // Edits stay hashtag-aware: "#urgent fix the fence" retags. What
+            // stands below the line (task_note.rs) is only words.
+            let (line, below) = raw.split_once('\n').unwrap_or((raw, ""));
+            let (clean, new_tags) = extract_hashtags(line);
+            let mut clean = if clean.is_empty() {
+                line.to_string()
             } else {
-                clean.trim()
+                clean
             };
+            if !below.is_empty() {
+                clean = format!("{clean}\n{below}");
+            }
             changed += conn.execute(
                 "UPDATE tasks SET description = ?1, updated_at = ?2 WHERE id = ?3",
                 rusqlite::params![clean, now, id],
             )?;
-            index_task_mentions(&conn, id, clean)?;
+            index_task_mentions(&conn, id, &clean)?;
             if !new_tags.is_empty() {
                 let existing: Option<String> =
                     conn.query_row("SELECT tags FROM tasks WHERE id = ?1", [id], |row| {
@@ -913,6 +978,9 @@ impl Store {
             "task_done"
         };
         let mut body = render_completion_body(&task, template.as_ref());
+        if let Some(note) = self.note_to_name(&task)? {
+            body.push_str(&format!("note: {note}\n"));
+        }
         if let Some(by) = &done_by {
             body.push_str(&format!("done by: {}\n", by.line));
         }
@@ -924,7 +992,7 @@ impl Store {
             source: "desk".into(),
             source_ref: format!("{episode_kind}:{id}:{now}"),
             kind: episode_kind.into(),
-            title: task.description.clone(),
+            title: super::task_line(&task.description),
             body,
             event_time: crate::time::EventTime {
                 utc: Some(now.clone()),
@@ -991,26 +1059,29 @@ impl Store {
                 .as_deref()
                 .and_then(|r| next_occurrence(r, &task.frequency))
                 .or_else(|| next_occurrence(&now, &task.frequency));
-            Some(
-                self.add_task(
-                    actor,
-                    &task.kind,
-                    &task.description,
-                    // Checklists recur unchecked; forms recur empty.
-                    match task.kind.as_str() {
-                        "checklist" => task.payload.clone().map(|p| reset_checklist(&p)),
-                        "form" | "workout" => None,
-                        _ => task.payload.clone(),
-                    }
-                    .as_ref(),
-                    task.template_id.as_deref(),
-                    &task.frequency,
-                    &task.scope,
-                    task.goal_id.as_deref(),
-                    next_remind.as_deref(),
-                    &task.tags,
-                )?,
-            )
+            let next = self.add_task(
+                actor,
+                &task.kind,
+                &task.description,
+                // Checklists recur unchecked; forms recur empty.
+                match task.kind.as_str() {
+                    "checklist" => task.payload.clone().map(|p| reset_checklist(&p)),
+                    "form" | "workout" => None,
+                    _ => task.payload.clone(),
+                }
+                .as_ref(),
+                task.template_id.as_deref(),
+                &task.frequency,
+                &task.scope,
+                task.goal_id.as_deref(),
+                next_remind.as_deref(),
+                &task.tags,
+            )?;
+            // the note says how it is done, so it goes on with the task
+            if self.note_stands(&task)?.is_some() {
+                self.link_task_note(actor, &next, None, task.linked_note.as_deref())?;
+            }
+            Some(next)
         } else {
             None
         };
@@ -1054,15 +1125,6 @@ impl Store {
             &json!({"id": id}),
         )?;
         super::journal_row(&conn, actor, "task", "tasks", id, "update")?;
-        Ok(())
-    }
-
-    pub fn set_task_note(&self, id: &str, note_id: &str) -> Result<()> {
-        let conn = self.lock();
-        conn.execute(
-            "UPDATE tasks SET linked_note = ?1 WHERE id = ?2",
-            [note_id, id],
-        )?;
         Ok(())
     }
 
@@ -1558,6 +1620,44 @@ mod tests {
         );
         // Double-complete fails; the original is done.
         assert!(store.complete_task(&actor(), &home, &id, None).is_err());
+    }
+
+    /// What stands below a task's line is only words: the next one has them as
+    /// they were, and no tag is read from them.
+    #[test]
+    fn test_the_words_below_a_line_go_on_as_they_are() {
+        let (_tmp, home, store) = setup();
+        let add = |text: &str| {
+            let frequency = "weekly";
+            (store.add_task(
+                &actor(),
+                "plain",
+                text,
+                None,
+                None,
+                frequency,
+                "personal",
+                None,
+                None,
+                &[],
+            ))
+            .unwrap()
+        };
+        let below = "Two cups,  #today or not.\n\n- the big one first";
+        let id = add(&format!("water the ferns #garden\n{below}"));
+        let first = store.task(&id).unwrap().unwrap();
+        assert!(first.remind_at.is_none());
+        let done = store.complete_task(&actor(), &home, &id, None).unwrap();
+        let next = store.task(&done.next_task_id.unwrap()).unwrap().unwrap();
+        for task in [first, next] {
+            assert_eq!(task.description, format!("water the ferns\n{below}"));
+            assert_eq!(task.tags, ["garden"]);
+        }
+        // a line of tags alone: the words begin below it
+        let id = add("#garden\nwater the moss");
+        let task = store.task(&id).unwrap().unwrap();
+        assert_eq!(task.description, "water the moss");
+        assert_eq!(task.tags, ["garden"]);
     }
 
     #[test]

@@ -259,14 +259,15 @@ impl Rules {
 
 /// What in `root`, however deep and in any case, git or a coding agent
 /// trusts, and every `.env`: each with its kind, `d` a folder, `l` a link,
-/// `f` anything else. Of a `.git` folder, its links too. None when the look
-/// didn't finish. In a child process.
+/// `f` anything else. Of a `.git` folder, its links too. Inside a coding
+/// agent's folder, which is shut whole, only the `.env`s: those are shut to
+/// reading as well. None when the look didn't finish. In a child process.
 fn inside(root: &Path) -> Option<Vec<(char, PathBuf)>> {
     const SEARCH: &str = r#"[ -e "$1" ] || [ -L "$1" ] || exit 0
 cd -P -- "$1" || exit 3
 here=$(pwd -P) kept=$2
 shift 2
-find . \( "$@" \) -prune -exec /bin/sh -c '
+find . \( ! \( "$@" \) -o -exec /bin/sh -c '
 here=$1 kept=$2; shift 2
 for f; do
   k=f; [ -d "$f" ] && k=d; [ -L "$f" ] && k=l
@@ -276,23 +277,31 @@ for f; do
     [ -L "$f/$n" ] && printf "l%s/%s/%s\0" "$here" "${f#./}" "$n"
   done
 done
-exit 0' sh "$here" "$kept" {} + 2>/dev/null
+exit 0' sh "$here" "$kept" {} + \) \( -iname .git -o -iname .env \) -prune 2>/dev/null
 # a folder this account can't open (find says so and goes on) is one the
 # run, as the same account, can't write either
 [ $? -le 1 ]"#;
-    let mut names: Vec<&str> = Vec::new();
-    for name in NEVER_EDITED.iter().copied().chain([".env"]) {
-        if !names.is_empty() {
-            names.push("-o");
-        }
-        names.extend(["-iname", name]);
-    }
+    let any = |test: &str, of: Vec<String>| {
+        let each = of.into_iter().flat_map(|n| ["-o".into(), test.into(), n]);
+        ["(".to_string()]
+            .into_iter()
+            .chain(each.skip(1))
+            .chain([")".to_string()])
+            .collect::<Vec<_>>()
+    };
+    let named = NEVER_EDITED.iter().map(|n| n.to_string()).collect();
+    let folders = NEVER_EDITED.iter().filter(|n| **n != ".git");
+    let inside_one = folders.map(|n| format!("*/{n}/*")).collect();
     let mut command = std::process::Command::new("/bin/sh");
     command
         .args(["-c", SEARCH, "sh"])
         .arg(root)
         .arg(GIT_KEPT.join(" "))
-        .args(names)
+        .args(["-iname", ".env", "-o", "("])
+        .args(any("-iname", named))
+        .arg("!")
+        .args(any("-ipath", inside_one))
+        .arg(")")
         .env_clear()
         .envs(crate::child_env::inherited());
     let out = crate::child_env::run_within(command, None, SEARCH_WAIT)

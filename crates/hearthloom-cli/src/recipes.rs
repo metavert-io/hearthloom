@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use crate::client::Client;
 
 /// A recipe's title or a task id as one segment of a request path.
-fn path_part(raw: &str) -> String {
+pub(crate) fn path_part(raw: &str) -> String {
     raw.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {

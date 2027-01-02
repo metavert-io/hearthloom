@@ -4,6 +4,7 @@
 
 mod accounts;
 mod agent_memory;
+mod agent_work;
 mod bench;
 mod calendar;
 mod channels;
@@ -29,7 +30,7 @@ mod tools;
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
@@ -402,8 +403,33 @@ enum AuthCmd {
 
 #[derive(Subcommand)]
 enum TaskCmd {
-    /// Add a task — #tags and @[mentions] work like the Desk.
-    Add { description: Vec<String> },
+    /// Add a task: one short line (#tags and @[mentions] work like the Desk),
+    /// and a note for everything longer.
+    Add {
+        #[arg(required = true)]
+        description: Vec<String>,
+        #[command(flatten)]
+        note: NoteWords,
+    },
+    /// Suggest work for one of your agents, as a program would: it waits
+    /// for you under "Needs your decision" and nothing runs before you start
+    /// it. To hand work over yourself, use `task give`.
+    Propose {
+        /// What should be done, in one short line.
+        #[arg(required = true)]
+        line: Vec<String>,
+        /// The agent it is for, by name (left out: you choose).
+        #[arg(long = "for", default_value = "")]
+        agent: String,
+        #[command(flatten)]
+        note: NoteWords,
+        /// What done means.
+        #[arg(long, default_value = "")]
+        done_when: String,
+        /// The name shown as who suggests it.
+        #[arg(long, default_value = "the command line")]
+        from: String,
+    },
     /// The to-do list by whose turn it is: yours, with your agents, and
     /// agents' own (tasks they made, and what they are settling between
     /// themselves). A flag shows one part.
@@ -419,8 +445,20 @@ enum TaskCmd {
         #[arg(long)]
         agents_own: bool,
     },
-    /// One task: who has it, how it stands and what the agent said.
+    /// One task: its note, who has it, how it stands and what the agent said.
     Show { id: String },
+    /// Change a task's line or its note.
+    Edit {
+        id: String,
+        /// The task, in one short line.
+        #[arg(long)]
+        line: Option<String>,
+        #[command(flatten)]
+        note: NoteWords,
+        /// Take its note off.
+        #[arg(long, conflicts_with_all = ["note", "note_file"])]
+        no_note: bool,
+    },
     /// Tick a task off.
     Done { id: String },
     /// Put a finished task back on your list.
@@ -432,7 +470,8 @@ enum TaskCmd {
     Dismiss { id: String },
     /// Give a task to one of your agents, or let AI choose the agent. With neither
     /// --to nor --ask it goes where the last one went. The agent's own rules
-    /// apply, so it may wait for your OK.
+    /// apply, so it may wait for your OK. The task's note goes along, unless
+    /// it is in your vault; one you didn't write waits for your OK.
     Give {
         /// The task's id (`hearthloom task list`).
         id: String,
@@ -445,6 +484,9 @@ enum TaskCmd {
         /// What to do, in your words (default: the task's text).
         #[arg(long)]
         say: Option<String>,
+        /// Leave the task's note out.
+        #[arg(long)]
+        no_note: bool,
         /// What done means; with --decides file, the file it must leave.
         #[arg(long, default_value = "")]
         done_when: String,
@@ -452,6 +494,37 @@ enum TaskCmd {
         #[arg(long, value_parser = ["agent", "me", "file"], default_value = "agent")]
         decides: String,
     },
+}
+
+/// The note of a task, as it is given to a command.
+#[derive(clap::Args)]
+struct NoteWords {
+    /// Its note: everything longer than a line ("-" reads it from stdin).
+    #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
+    note: Option<String>,
+    /// Its note, from a file ("-" reads it from stdin).
+    #[arg(long, value_name = "PATH", conflicts_with = "note")]
+    note_file: Option<PathBuf>,
+}
+
+impl NoteWords {
+    fn read(self) -> Result<Option<String>> {
+        let from_stdin = || -> Result<String> {
+            use std::io::Read;
+            let mut text = String::new();
+            std::io::stdin().read_to_string(&mut text)?;
+            Ok(text)
+        };
+        Ok(match (self.note, self.note_file) {
+            (Some(text), _) if text != "-" => Some(text),
+            (None, None) => None,
+            (None, Some(path)) if path.as_os_str() != "-" => Some(
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading {}", path.display()))?,
+            ),
+            _ => Some(from_stdin()?),
+        })
+    }
 }
 
 #[derive(Subcommand)]
@@ -711,8 +784,8 @@ enum ConnectionsCmd {
         ask: bool,
         #[arg(long)]
         asks_per_day: Option<u32>,
-        /// Let it propose memories, and work for your agents (each waits
-        /// for your yes on Tend).
+        /// Let it propose memories, and suggest work for your agents (each
+        /// waits for your yes).
         #[arg(long)]
         may_propose: bool,
         /// How it signs in: oauth | key (left out: ChatGPT and, where OAuth
@@ -1042,6 +1115,16 @@ enum AgentsCmd {
     /// With the vault unlocked, also its charter and spend, clearance,
     /// boards and envelope.
     Roster,
+    /// What an agent is doing now and what it did, newest first: each task in
+    /// a line, how it ended, how long it took and how its report begins.
+    /// Works without the vault, leaving out what is in it.
+    Tasks(agent_work::Which),
+    /// One of an agent's tasks, whole: what was asked and by whom, its
+    /// report, its times and its cost (with the vault unlocked).
+    Task {
+        /// The task's id (at_…), as `agents tasks` lists it.
+        id: String,
+    },
     /// Stop an agent: every task of it that hasn't ended ends (a running
     /// one's process is stopped), its standing orders pause, and nothing of
     /// it runs — Ask can't hand it work, its key reads nothing, messages
@@ -2596,9 +2679,38 @@ async fn main() -> Result<()> {
             ops::doctor(&client).await?;
         }
         Cmd::Task { command } => match command {
-            TaskCmd::Add { description } => {
+            TaskCmd::Add { description, note } => {
+                let note = note.read()?;
                 let client = Client::with_url(home, url.clone())?;
-                ops::task_add(&client, &description.join(" ")).await?;
+                ops::task_add(&client, &description.join(" "), note, as_json).await?;
+            }
+            TaskCmd::Edit {
+                id,
+                line,
+                note,
+                no_note,
+            } => {
+                let note = match no_note {
+                    true => Some(None),
+                    false => note.read()?.map(Some),
+                };
+                let client = Client::with_url(home, url.clone())?;
+                ops::task_edit(&client, &id, line, note, as_json).await?;
+            }
+            TaskCmd::Propose {
+                line,
+                agent,
+                note,
+                done_when,
+                from,
+            } => {
+                let note = note.read()?.unwrap_or_default();
+                let client = Client::with_url(home, url.clone())?;
+                let work = json!({
+                    "line": line.join(" "), "note": note, "agent": agent,
+                    "done_when": done_when, "from": from,
+                });
+                ops::task_propose(&client, &work, as_json).await?;
             }
             TaskCmd::List {
                 mine,
@@ -2639,12 +2751,14 @@ async fn main() -> Result<()> {
                 to,
                 ask,
                 say,
+                no_note,
                 done_when,
                 decides,
             } => {
                 let client = Client::with_url(home, url.clone())?;
                 let to = if ask { Some("ask".to_string()) } else { to };
-                ops::task_give(&client, &id, to, say, (&done_when, &decides), as_json).await?;
+                let done = (done_when.as_str(), decides.as_str());
+                ops::task_give(&client, &id, to, say, !no_note, done, as_json).await?;
             }
         },
         Cmd::Note { command } => {
@@ -2979,6 +3093,18 @@ async fn main() -> Result<()> {
         } => {
             let client = Client::with_url(home, url.clone())?;
             supervision::roster(&client, as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Tasks(which),
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            agent_work::list(&client, &which, as_json).await?;
+        }
+        Cmd::Agents {
+            command: AgentsCmd::Task { id },
+        } => {
+            let client = Client::with_url(home, url.clone())?;
+            agent_work::show(&client, &id, as_json).await?;
         }
         Cmd::Agents {
             command: AgentsCmd::Stop { agent, why },

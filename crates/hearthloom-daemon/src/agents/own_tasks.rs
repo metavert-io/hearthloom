@@ -5,7 +5,8 @@
 //!
 //! - FOR ITSELF: a note of what is left. It starts nothing.
 //! - FOR THE OWNER: a proposal. It becomes a task of theirs only when they
-//!   take it (`owner_takes`).
+//!   take it (`owner_takes`). One that suggests work for an agent is kept in
+//!   the same table but shown and answered elsewhere (suggested.rs).
 //! - FOR ANOTHER AGENT: work between agents, by the rules there already are.
 //!   The maker's talk list must name the other, whose clearance must hold
 //!   what the words carry (`Channel::Message`, then `Channel::Brief`), and it
@@ -14,6 +15,10 @@
 //!   waits for the owner's OK by default; from a CONNECTED APP it always
 //!   does (`hold`). It is checked again right before it runs
 //!   (`may_still_go`).
+//!
+//! ONE SHORT LINE AND A NOTE, like the owner's tasks (core `split_work`): what
+//! is too long for the line is in the row's `note`, and goes wherever the
+//! line does.
 //!
 //! THE WORDS ARE AN AGENT'S, wherever they go: labelled as its messages are,
 //! fenced for a model (`fenced`), and tainting whoever opens them, the
@@ -28,8 +33,9 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use hearthloom_core::store::{
-    flow_check, Actor, AgentRow, AgentTaskRow, AgentTodoRow, Channel, ContentLabel, NewAgentTodo,
-    AGENT_WORDS, BOARD_WORDS, MAX_BRIEF_LABELS, OWNER_WORDS, TODO_KEEP_DAYS, TODO_OWNER,
+    flow_check, split_work, Actor, AgentRow, AgentTaskRow, AgentTodoRow, Channel, ContentLabel,
+    NewAgentTodo, AGENT_ORIGIN, AGENT_WORDS, BOARD_WORDS, MAX_BRIEF_LABELS, OWNER_WORDS,
+    TODO_KEEP_DAYS, TODO_OWNER,
 };
 use hearthloom_core::{one_line, unseen};
 use serde_json::{json, Value};
@@ -53,7 +59,7 @@ fn listed(state: &AppState, since: &str) -> Result<Vec<AgentTodoRow>> {
     state.store.agent_todos(since, 1000)
 }
 
-fn by_agent(agent: &AgentRow) -> Actor {
+pub(super) fn by_agent(agent: &AgentRow) -> Actor {
     Actor::new(format!("agent:{}", agent.name))
 }
 
@@ -139,25 +145,49 @@ fn meant(state: &AppState, agent: &AgentRow, to: &str) -> Result<For> {
     }
 }
 
-/// AN AGENT ADDS A TASK.
-pub fn add(
+/// What is to be done, as somebody else than the owner wrote it.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Said<'a> {
+    /// Split when it is more than a line.
+    pub text: &'a str,
+    /// What goes in its note beside what `text` was too long for.
+    pub note: &'a str,
+    pub done_when: &'a str,
+}
+
+impl Said<'_> {
+    /// As it is kept: one line, its note, and what done means.
+    pub(super) fn into_todo(self) -> NewAgentTodo {
+        let clean = |text: &str| unseen::for_model(text).into_owned();
+        let split = split_work(&clean(self.text), Some(&clean(self.note)), "");
+        NewAgentTodo {
+            words: split.line,
+            note: split.rest.unwrap_or_default(),
+            done_when: one_line(&clean(self.done_when)),
+            ..Default::default()
+        }
+    }
+}
+
+/// WHAT AN AGENT WROTE, before it is known whom for: under its own rules,
+/// with the labels its words carry and the runs it was written in. And what
+/// tainted it.
+pub(super) fn written(
     state: &AppState,
     agent: &AgentRow,
-    text: &str,
-    done_when: &str,
-    to: &str,
-) -> Result<Value> {
+    said: Said,
+) -> Result<(NewAgentTodo, Option<String>)> {
     if state.store.agent_stopped(&agent.id) {
         bail!("{} is stopped", agent.name);
     }
-    let whom = meant(state, agent, to)?;
     let (tainted, made_in, carried) = coordination::writer_taint(state, &agent.id);
-    let tainted = tainted.as_deref();
     // it changes what Hearthloom holds, so a policy of never refuses it.
     // Nothing else is asked: a note or a proposal starts nothing, and work
     // for another agent is decided below
     let write = coordination::BOARD_WRITE_CLASS;
-    if let ("refused", why) = coordination::decide_write(state, agent, write, tainted, "live") {
+    if let ("refused", why) =
+        coordination::decide_write(state, agent, write, tainted.as_deref(), "live")
+    {
         bail!("{}", why.unwrap_or_else(|| "your policy says no".into()));
     }
     let mut labels = vec![coordination::words_label(state, agent)?];
@@ -165,12 +195,10 @@ pub fn add(
     let mut new = NewAgentTodo {
         creator: agent.id.clone(),
         creator_name: one_line(&agent.name),
-        words: unseen::for_model(text).trim().to_string(),
-        done_when: one_line(&unseen::for_model(done_when)),
         labels,
         made_in,
         node: super::node_id(state),
-        ..Default::default()
+        ..said.into_todo()
     };
     for id in state.store.running_agent_tasks(&agent.id)? {
         let run = state
@@ -182,6 +210,14 @@ pub fn add(
             new.working_on.push(id);
         }
     }
+    Ok((new, tainted))
+}
+
+/// AN AGENT ADDS A TASK.
+pub fn add(state: &AppState, agent: &AgentRow, said: Said, to: &str) -> Result<Value> {
+    let whom = meant(state, agent, to)?;
+    let (mut new, tainted) = written(state, agent, said)?;
+    let tainted = tainted.as_deref();
     let (assignee, name, note) = match &whom {
         For::Itself => (
             agent.id.as_str(),
@@ -200,7 +236,10 @@ pub fn add(
     let For::Other(other) = &whom else {
         let made = state.store.agent_todo_add(&by_agent(agent), &new)?;
         crate::bus::touch(state, "operational.changed");
-        return Ok(json!({"id": made.id, "for": new.assignee_name, "note": note}));
+        return Ok(
+            json!({"id": made.id, "for": new.assignee_name, "text": made.words,
+                         "has_details": !made.note.is_empty(), "note": note}),
+        );
     };
 
     if new.sensitive {
@@ -243,6 +282,7 @@ pub fn add(
     let now = state.store.agent_todo(&made.id)?.unwrap_or(made);
     Ok(
         json!({"id": now.id, "for": now.assignee_name, "state": stands(state, &now)?["state"],
+              "text": now.words, "has_details": !now.note.is_empty(),
               "note": "needs_you means the owner must allow it before anything runs"}),
     )
 }
@@ -285,8 +325,12 @@ fn give(
     Ok(())
 }
 
+/// All its maker wrote, its note too, in one fence.
 fn words_for_model(t: &AgentTodoRow) -> String {
     let mut body = t.words.clone();
+    if !t.note.is_empty() {
+        body.push_str(&format!("\n\n{}", t.note));
+    }
     if !t.done_when.is_empty() {
         body.push_str(&format!("\n\nDone when: {}", t.done_when));
     }
@@ -520,7 +564,7 @@ pub fn stop_ended(state: &AppState, job: Option<&str>) -> usize {
 
 /// Which of these may this viewer see? With the vault shut, none made in a
 /// run born of the vault or carrying anything of it.
-fn shown(state: &AppState, todos: &[AgentTodoRow]) -> Vec<bool> {
+pub(super) fn shown(state: &AppState, todos: &[AgentTodoRow]) -> Vec<bool> {
     if !state.store.vault_status().0 {
         return vec![true; todos.len()];
     }
@@ -556,15 +600,24 @@ pub fn view(state: &AppState, threads: &mut HashMap<String, Vec<Value>>) -> Resu
     let mut lines: Vec<(String, Value)> = Vec::new();
     for (t, ok) in todos.iter().zip(shown(state, &todos)) {
         let steps = t.job.as_ref().and_then(|j| threads.remove(j));
-        if !ok {
+        // work suggested for an agent waits elsewhere (suggested.rs)
+        let suggested = t.suggests.is_some();
+        if !ok || (suggested && t.status == "open") {
             continue;
         }
         let now = stands(state, t)?;
         let row = json!({
             "id": t.id, "by": t.creator_name, "by_id": t.creator,
             "for": t.assignee_name, "for_id": t.assignee,
-            "kind": if is_note(t) { "note" } else if t.assignee == TODO_OWNER { "proposal" } else { "asked" },
-            "what": t.words, "done_when": t.done_when, "at": t.created_at,
+            "agent": t.suggests,
+            "kind": match () {
+                _ if suggested => "job",
+                _ if is_note(t) => "note",
+                _ if t.assignee == TODO_OWNER => "proposal",
+                _ => "asked",
+            },
+            "what": t.words, "details": Some(&t.note).filter(|n| !n.is_empty()),
+            "done_when": t.done_when, "at": t.created_at,
             "state": now["state"], "job": t.job, "steps": steps.unwrap_or_default(),
             "note": t.result.clone().map_or(now["note"].clone(), |r| json!(r)),
         });
@@ -611,7 +664,7 @@ pub fn view(state: &AppState, threads: &mut HashMap<String, Vec<Value>>) -> Resu
     Ok(own)
 }
 
-fn owners_look(state: &AppState, id: &str) -> Result<AgentTodoRow> {
+pub(super) fn owners_look(state: &AppState, id: &str) -> Result<AgentTodoRow> {
     state
         .store
         .agent_todo(id)?
@@ -635,20 +688,32 @@ pub fn owner_closes(state: &AppState, id: &str, how: &str) -> Result<()> {
     Ok(())
 }
 
+/// The life area of the owner's task one becomes: what is shown only with the
+/// vault open stays in the vault.
+pub(super) fn area_of(state: &AppState, t: &AgentTodoRow) -> &'static str {
+    if super::supervision::shown_while_locked_one(state, &t.labels) && !t.sensitive {
+        "personal"
+    } else {
+        "private"
+    }
+}
+
 /// The owner makes one theirs: it ends here and is a task on their list, as
 /// they saw it. Returns the new task's id.
 pub fn owner_takes(state: &AppState, id: &str) -> Result<String> {
     let t = owners_look(state, id)?;
-    // shown only with the vault open: it stays in the vault
-    let locked = super::supervision::shown_while_locked_one(state, &t.labels) && !t.sensitive;
-    let words = match t.done_when.as_str() {
-        "" => t.words.clone(),
-        when => format!("{} (done when: {when})", t.words),
-    };
-    let scope = if locked { "personal" } else { "private" };
     let task = state
         .store
-        .agent_todo_take(&Actor::new("human:dashboard"), id, &words, scope)?
+        .agent_todo_take(
+            &Actor::new("human:dashboard"),
+            &state.home,
+            id,
+            &t.words,
+            Some(&t.note),
+            &t.done_when,
+            area_of(state, &t),
+            AGENT_ORIGIN,
+        )?
         .ok_or_else(|| anyhow!("it has already ended"))?;
     stop_ended(state, t.job.as_deref());
     crate::bus::touch(state, "operational.changed");

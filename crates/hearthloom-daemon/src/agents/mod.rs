@@ -51,6 +51,9 @@ pub mod coordination;
 pub mod coordinator;
 pub mod envelope;
 pub mod folders;
+pub mod given_note;
+#[cfg(test)]
+mod given_note_tests;
 pub mod handoff;
 #[cfg(test)]
 mod handoff_tests;
@@ -77,12 +80,18 @@ pub mod run_keys;
 #[cfg(test)]
 mod sees_tests;
 pub mod stdio;
+pub mod suggested;
+#[cfg(test)]
+mod suggested_tests;
 pub mod supervision;
 #[cfg(test)]
 mod supervision_tests;
 pub mod tools;
 #[cfg(test)]
 mod tools_tests;
+pub mod work;
+#[cfg(test)]
+mod work_tests;
 
 pub use clearance::{may_read_memory, AskReads};
 
@@ -876,6 +885,9 @@ pub fn publish_self(state: &AppState) {
         // puts what the owner told an agent in front of its runs (v91,
         // memory.rs `GUIDANCE_ROLE`)
         "agent_guidance": true,
+        // asks again, before a run, whether the note given with a task may
+        // still go to its agent (given_note.rs `ROLE`)
+        "agent_given_note": true,
         // holds a Codex agent to its envelope, in Codex's own sandbox
         // (`CODEX_ENVELOPE_ROLE`)
         "agent_codex_envelope": true,
@@ -1140,66 +1152,46 @@ pub fn host_announces(state: &AppState, agent_id: &str, role: &str) -> bool {
 /// doesn't hold, or that sent no id (an older build), doesn't. Nor one
 /// that doesn't keep the owner's stop switch (`supervision::STOP_ROLE`,
 /// v80): it would run the agent while it is stopped. Nor one that doesn't
-/// keep what the owner lets it see (`SEES_ROLE`, v87). Nor, for an agent in
-/// its harness's own sandbox, one that doesn't hold it to its envelope
-/// (`OwnSandbox::role`).
+/// keep what the owner lets it see (`SEES_ROLE`, v87), nor one that would
+/// start a waiting job without asking again whether the note given with it may
+/// still go (`given_note::ROLE`, v92). Nor, for an agent in its harness's own
+/// sandbox, one that doesn't hold it to its envelope (`OwnSandbox::role`).
 pub fn move_refusal(
     state: &AppState,
     agent: &AgentRow,
     to_node: Option<&str>,
     to_name: &str,
 ) -> Option<String> {
-    match to_node {
-        Some(node)
-            if node_announces(state, node, CHARTERS_ROLE)
-                && node_announces(state, node, MEMORY_OPT_IN_ROLE)
-                && node_announces(state, node, supervision::STOP_ROLE)
-                && node_announces(state, node, SEES_ROLE) =>
-        {
-            let harness = harness_of(agent)?;
-            let own = harness.own_sandbox?;
-            (!node_announces(state, node, own.role)).then(|| {
-                format!(
-                    "{to_name} runs a Hearthloom too old to hold {} to its envelope ({} would run \
-                     there without it) — update it, let the nodes sync, then move the agent",
-                    agent.name, harness.label
-                )
-            })
+    let keeps = |role: &str| to_node.is_some_and(|node| node_announces(state, node, role));
+    let name = &agent.name;
+    let too_old = if !keeps(CHARTERS_ROLE) {
+        format!("keep {name}'s envelope and charter (it would run there without them)")
+    } else if !keeps(MEMORY_OPT_IN_ROLE) {
+        format!(
+            "know that an agent's memory is yours to give (it could let {name} read your whole \
+             record)"
+        )
+    } else if !keeps(supervision::STOP_ROLE) {
+        format!("keep your stop switch (it would run {name} even while you have it stopped)")
+    } else if !keeps(SEES_ROLE) {
+        format!("keep what you let {name} see beside its memories")
+    } else if !keeps(given_note::ROLE) {
+        format!("ask again, before {name} starts, whether a note you gave it may still go")
+    } else {
+        let harness = harness_of(agent)?;
+        let own = harness.own_sandbox?;
+        if keeps(own.role) {
+            return None;
         }
-        Some(node)
-            if node_announces(state, node, CHARTERS_ROLE)
-                && node_announces(state, node, MEMORY_OPT_IN_ROLE)
-                && node_announces(state, node, supervision::STOP_ROLE) =>
-        {
-            Some(format!(
-                "{to_name} runs a Hearthloom too old to keep what you let {} see beside its \
-                 memories — update it, let the nodes sync, then move the agent",
-                agent.name
-            ))
-        }
-        Some(node)
-            if node_announces(state, node, CHARTERS_ROLE)
-                && node_announces(state, node, MEMORY_OPT_IN_ROLE) =>
-        {
-            Some(format!(
-                "{to_name} runs a Hearthloom too old to keep your stop switch (it would run {} \
-                 even while you have it stopped) — update it, let the nodes sync, then move the \
-                 agent",
-                agent.name
-            ))
-        }
-        Some(node) if node_announces(state, node, CHARTERS_ROLE) => Some(format!(
-            "{to_name} runs a Hearthloom too old to know that an agent's memory is yours to give \
-             (it could let {} read your whole record) — update it, let the nodes sync, then move \
-             the agent",
-            agent.name
-        )),
-        _ => Some(format!(
-            "{to_name} runs a Hearthloom too old to keep {}'s envelope and charter (it would run \
-             there without them) — update it, let the nodes sync, then move the agent",
-            agent.name
-        )),
-    }
+        format!(
+            "hold {name} to its envelope ({} would run there without it)",
+            harness.label
+        )
+    };
+    Some(format!(
+        "{to_name} runs a Hearthloom too old to {too_old} — update it, let the nodes sync, then \
+         move the agent"
+    ))
 }
 
 /// The bus topic for "a node's row changed": every peer that hears a hint
@@ -1665,11 +1657,18 @@ pub fn task_card(state: &AppState, task: &AgentTaskRow) -> Result<Value> {
         }
     }
     // what the owner reads of the task: hidden characters shown as marks
-    for field in ["request", "brief"] {
+    for field in ["request", "brief", "result", "error"] {
         if let Some(text) = card["task"][field].as_str() {
             let shown = hearthloom_core::unseen::reveal(text).into_owned();
             card["task"][field] = json!(shown);
         }
+    }
+    // a note given with it that was put away since shows with the vault open
+    // only (its approvals' cards: `close_brief`)
+    let locked = state.store.vault_status().0;
+    if locked && state.store.given_note_put_away(&task.brief_labels) {
+        card["task"]["brief"] = Value::Null;
+        card["brief_closed"] = json!(true);
     }
     if task.agent_id.is_none() {
         // a connected app takes no task: it isn't one of the agents meant here
@@ -1713,6 +1712,7 @@ pub fn task_card(state: &AppState, task: &AgentTaskRow) -> Result<Value> {
             }
         }
     }
+    work::add_to_card(state, task, &mut card)?;
     Ok(card)
 }
 
@@ -1777,7 +1777,7 @@ pub fn dispatch_classes(agent: &AgentRow, claimed: &[String]) -> Vec<String> {
 }
 
 /// Ask's hand-off with nothing known of what the ask read (tests; the
-/// live paths call `propose_with`).
+/// live path is `propose_with`).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn propose(
@@ -1800,6 +1800,7 @@ pub fn propose(
         wanted_agent,
         tainted,
         &AskReads::default(),
+        None,
     )
 }
 
@@ -1808,6 +1809,9 @@ pub fn propose(
 /// FLOW CHECK for the chosen agent's clearance, or is cut back to the
 /// owner's own words (`clearance::brief_for`, said on the card); the
 /// labels of the outside text that tainted the ask go on the task.
+/// `note`: that of the owner's task the ask was about. It goes after the
+/// brief, whatever became of that, and under a label of its own. Ask read it
+/// too, so what Ask wrote is held to who may read it.
 #[allow(clippy::too_many_arguments)]
 pub fn propose_with(
     state: &AppState,
@@ -1819,8 +1823,19 @@ pub fn propose_with(
     wanted_agent: Option<&str>,
     tainted: Option<&str>,
     reads: &AskReads,
+    note: Option<&given_note::GivenNote>,
 ) -> Result<Value> {
     let actor = Actor::new("system:ask");
+    let unread = note.and_then(given_note::GivenNote::unread);
+    let tainted = tainted.or(unread);
+    let mut reads = reads.clone();
+    if let Some(note) = note {
+        reads.evidence.push(note.as_read());
+        if unread.is_some() {
+            reads.taint_labels.push(note.as_read());
+        }
+    }
+    let reads = &reads;
     let agents: Vec<AgentRow> = all_agents(state).into_iter().map(|(a, _)| a).collect();
     // ASK MAY USE ONLY THE AGENTS THE OWNER LET IT (the charter's switch,
     // synced with the governance; fails closed): enforced here, where the
@@ -1846,7 +1861,13 @@ pub fn propose_with(
     }
     let agent = pick_agent(&usable, wanted_agent, classes);
     let brief = match &agent {
-        Some(agent) => clearance::brief_for(state, agent, request, brief, reads, sensitive),
+        Some(agent) => {
+            let brief = clearance::brief_for(state, agent, request, brief, reads, sensitive);
+            match note {
+                Some(note) => given_note::after_asks_brief(state, agent, brief, note, request),
+                None => brief,
+            }
+        }
         // guidance only: nothing is dispatched (a task keeps its agent)
         None => clearance::Brief {
             text: brief.to_string(),
@@ -1874,7 +1895,7 @@ pub fn propose_with(
     let Some(agent) = agent else {
         return task_card(state, &task); // guidance, nothing dispatched
     };
-    hand_over(state, &actor, &agent, &task, sensitive)
+    hand_over_held(state, &actor, &agent, &task, sensitive, unread)
 }
 
 /// WORK THE OWNER ASKED AN AGENT FOR IN ITS OWN CHANNEL (`channels/ask/
@@ -2275,7 +2296,7 @@ pub fn decide_approval(
                 &task_id,
                 "cancelled",
                 None,
-                Some("you declined it"),
+                Some(hearthloom_core::store::DECLINED_WHY),
                 None,
             )?;
         }
@@ -3159,6 +3180,13 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
             return;
         }
     }
+    // given on another computer, it can be here before its note is: a matter
+    // of seconds, so nobody is rung
+    if given_note::on_its_way(&state, &task) {
+        let why = format!("waiting: for its note, which isn't on {node} yet");
+        say_waiting(&state, &actor, &task, &why);
+        return;
+    }
     // a standing order's procedure: the daemon runs the approved script,
     // no model, no harness (procedure.rs)
     let procedure_run = task.preset.as_deref() == Some(hearthloom_core::store::PRESET_PROCEDURE);
@@ -3385,15 +3413,24 @@ async fn run_one(state: AppState, agent: AgentRow, task: AgentTaskRow) {
 }
 
 /// A task that can't start yet says why (in its `error`, while queued) —
-/// written only when the reason changes: every write syncs. The owner
-/// hears once per wait, not once per task.
-fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str, title: &str) {
+/// written only when the reason changes: every write syncs. True when it did.
+fn say_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str) -> bool {
     if task.error.as_deref() == Some(why) {
-        return;
+        return false;
     }
     let _ = state
         .store
         .set_agent_task_status(actor, &task.id, &task.status, None, Some(why), None);
+    crate::bus::touch(state, "operational.changed");
+    true
+}
+
+/// The same for a wait the owner should know of: they hear once per wait, not
+/// once per task.
+fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str, title: &str) {
+    if !say_waiting(state, actor, task, why) {
+        return;
+    }
     let _ = state.store.notify(
         &Actor::new("system:governance"),
         "system:governance",
@@ -3404,7 +3441,6 @@ fn note_waiting(state: &AppState, actor: &Actor, task: &AgentTaskRow, why: &str,
         Some(&format!("claude-wait:{why}")),
     );
     crate::bus::touch(state, "notification.created");
-    crate::bus::touch(state, "operational.changed");
 }
 
 /// An OpenClaw (or other) agent reporting its result for a task.

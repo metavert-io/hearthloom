@@ -151,7 +151,40 @@ impl NoteWriter {
             NoteWriter::Imported => "imported",
         }
     }
+
+    /// As an answer or a label names this writer.
+    pub fn says(self) -> &'static str {
+        match self {
+            NoteWriter::Owner => "owner",
+            NoteWriter::Agent => "agent",
+            NoteWriter::Imported => "imported",
+        }
+    }
 }
+
+/// A note changed since the writer read it: nothing was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteConflict {
+    /// The version it has now; None when it is another note by now, or none.
+    pub held: Option<i64>,
+    /// The version that was changed; None when the writer named none.
+    pub sent: Option<i64>,
+}
+
+impl std::fmt::Display for NoteConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.held {
+            Some(held) => write!(f, "version conflict: note is at v{held}, ")?,
+            None => write!(f, "version conflict: the note is no longer there, ")?,
+        }
+        match self.sent {
+            Some(sent) => write!(f, "you edited v{sent}"),
+            None => write!(f, "and the change didn't say which version it is of"),
+        }
+    }
+}
+
+impl std::error::Error for NoteConflict {}
 
 /// An actor the server files as an agent (`agent:…`; a scoped key's is
 /// fixed to `agent:key:<name>`). What it writes is never the owner's.
@@ -361,11 +394,13 @@ impl Store {
             timestamps,
             kind,
             None,
+            None,
         )
     }
 
     /// Write a new note's file and index row. `board` = a board's (name,
-    /// compartment), for kind `board` only.
+    /// compartment), for kind `board` only. `tail`: what its file's name ends
+    /// in, for a title that others may have too.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn insert_note(
         &self,
@@ -380,6 +415,7 @@ impl Store {
         timestamps: Option<(&str, &str)>,
         kind: &str,
         board: Option<(&str, &str)>,
+        tail: Option<&str>,
     ) -> Result<String> {
         if (kind == super::coordination::BOARD_KIND) != board.is_some() {
             return Err(anyhow!("a board needs a name and a compartment"));
@@ -401,7 +437,10 @@ impl Store {
         }
         let conn = self.lock();
         // Unique slug: base, base-2, base-3…
-        let base = slugify(title);
+        let base = match tail {
+            Some(tail) => format!("{}-{tail}", slugify(title)),
+            None => slugify(title),
+        };
         let mut slug = base.clone();
         let mut n = 1;
         loop {
@@ -707,10 +746,35 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<NoteRow>> {
+        self.notes_listed(q, tag, limit, offset, "")
+    }
+
+    /// `list_notes_filtered` without the notes of tasks that are still to be
+    /// done: those are read with their tasks.
+    pub fn list_notes_beside_tasks(
+        &self,
+        q: Option<&str>,
+        tag: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<NoteRow>> {
+        let clause = " AND id NOT IN (SELECT linked_note FROM tasks
+              WHERE status IN ('open', 'backlog') AND linked_note IS NOT NULL)";
+        self.notes_listed(q, tag, limit, offset, clause)
+    }
+
+    fn notes_listed(
+        &self,
+        q: Option<&str>,
+        tag: Option<&str>,
+        limit: usize,
+        offset: usize,
+        also: &str,
+    ) -> Result<Vec<NoteRow>> {
         let guard = self.note_guard("");
         let conn = self.lock();
         let q = q.map(str::trim).filter(|s| !s.is_empty());
-        let mut clauses = String::new();
+        let mut clauses = also.to_string();
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(q) = q {
             let fts: String = q
@@ -814,6 +878,28 @@ impl Store {
             let excerpt: String = body.chars().take(240).collect();
             (id, title, excerpt)
         }))
+    }
+
+    /// Has this subject a note that this read may not see? To give it another
+    /// would take that one's place without a word.
+    pub fn primary_note_hidden(&self, subject: &str) -> Result<bool> {
+        let any: bool = self.lock().query_row(
+            "SELECT EXISTS (SELECT 1 FROM notes_index
+             WHERE primary_for = ?1 AND status != 'deleted')",
+            [subject],
+            |row| row.get(0),
+        )?;
+        Ok(any && self.primary_note_id(subject)?.is_none())
+    }
+
+    fn primary_note_id(&self, subject: &str) -> Result<Option<String>> {
+        let guard = self.note_guard("");
+        let sql = format!(
+            "SELECT id FROM notes_index
+             WHERE primary_for = ?1 AND status != 'deleted'{guard} LIMIT 1"
+        );
+        let id = self.lock().query_row(&sql, [subject], |row| row.get(0));
+        Ok(id.optional()?)
     }
 
     /// Tag census for the quick tabs + # typeahead: (tag, note count),
@@ -1040,10 +1126,11 @@ impl Store {
             ));
         }
         if row.version != expected_version {
-            return Err(anyhow!(
-                "version conflict: note is at v{}, you edited v{expected_version}",
-                row.version
-            ));
+            return Err(NoteConflict {
+                held: Some(row.version),
+                sent: Some(expected_version),
+            }
+            .into());
         }
         // An agent's edit makes the text partly the agent's: an owner note
         // it touches is filed as `agent` from here on (its snapshots stop
@@ -1667,6 +1754,78 @@ fn board_snapshot_ref(id: &str, version: i64, owners: &[super::BoardEntryRow]) -
     source_ref
 }
 
+/// Write the search index, mentions and links of these notes again, from
+/// their rows and files: what a sync brought is found as what was written
+/// here. (A board's index is `reindex_board`'s.)
+pub(super) fn reindex_notes(
+    conn: &rusqlite::Connection,
+    home: &Home,
+    note_ids: &[&str],
+) -> Result<()> {
+    if note_ids.is_empty() {
+        return Ok(());
+    }
+    let ids = serde_json::to_string(note_ids)?;
+    // in one go: the index has no index on `note_id`, so each DELETE reads it
+    // from end to end
+    conn.execute(
+        "DELETE FROM notes_fts WHERE note_id IN (SELECT value FROM json_each(?1))",
+        [&ids],
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT id, title, path FROM notes_index
+         WHERE kind != 'board' AND id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = stmt.query_map([&ids], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows: Vec<(String, String, String)> = rows.collect::<std::result::Result<_, _>>()?;
+    for (id, title, path) in rows {
+        let body = home.read_note(&path).unwrap_or_default();
+        conn.execute(
+            "INSERT INTO notes_fts (title, body, note_id) VALUES (?1, ?2, ?3)",
+            rusqlite::params![title, body, id],
+        )?;
+        index_mentions(conn, &id, &format!("{title}\n{body}"))?;
+        index_wiki_links(conn, &id, &body)?;
+    }
+    Ok(())
+}
+
+/// Give a goal the note that was made for it. Until this version the page
+/// asked for a goal's note by the goal's NAME and the name was stored, where
+/// a goal looks for its id: the note was there and the goal never showed it.
+/// The newest of them becomes the goal's, unless it has one; the others stay
+/// as plain notes. Returns how many notes were changed: a second run, none.
+///
+/// Each row's stamp moves by one second, so that it wins over a copy on a
+/// node that hasn't done this yet, and the note doesn't look edited today. A
+/// note that came without a date stays without one.
+pub(super) fn repair_goal_notes(conn: &rusqlite::Connection, actor: &Actor) -> Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT n.id, i.id, n.updated_at FROM notes_index n JOIN intents i ON i.name = n.primary_for
+         ORDER BY n.status = 'deleted', n.updated_at DESC, n.id",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    let rows: Vec<(String, String, Option<String>)> =
+        rows.collect::<std::result::Result<_, _>>()?;
+    for (note, goal, updated_at) in &rows {
+        let stamp = updated_at.as_deref().map(|at| {
+            chrono::DateTime::parse_from_rfc3339(at)
+                .map(|t| t.with_timezone(&chrono::Utc) + chrono::Duration::seconds(1))
+                .map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                .unwrap_or_else(|_| now_utc())
+        });
+        conn.execute(
+            "UPDATE notes_index SET updated_at = ?3, primary_for = CASE WHEN EXISTS (
+                 SELECT 1 FROM notes_index o WHERE o.primary_for = ?2 AND o.status != 'deleted')
+                 THEN NULL ELSE ?2 END
+             WHERE id = ?1",
+            rusqlite::params![note, goal, stamp],
+        )?;
+        super::journal_row(conn, actor, "note", "notes_index", note, "update")?;
+    }
+    Ok(rows.len())
+}
+
 /// Rebuild a note's wiki-links from its current body (derived, like
 /// note_mentions; an unknown title stays plain text — it may resolve
 /// on a later save once the target note exists).
@@ -1924,7 +2083,7 @@ pub fn render_template(template: &TemplateDef, task: &super::tasks::TaskRow) -> 
         .unwrap_or_default();
     let subst = |text: &str| -> String {
         let mut out = text.to_string();
-        out = out.replace("{{task}}", &task.description);
+        out = out.replace("{{task}}", &super::task_line(&task.description));
         out = out.replace("{{date}}", &crate::time::now_utc()[..10]);
         for (key, value) in &values {
             let rendered = match value {
@@ -1943,8 +2102,9 @@ pub fn render_template(template: &TemplateDef, task: &super::tasks::TaskRow) -> 
 /// payload rendered as a starting point for what was learned. Tasks
 /// bound to a template render its skeleton instead (render_template).
 pub fn note_prefill_for_task(task: &super::tasks::TaskRow) -> (String, String) {
-    let title = format!("Notes: {}", task.description);
-    let mut body = format!("_from task: {}_\n\n", task.description);
+    let line = super::task_line(&task.description);
+    let title = format!("Notes: {line}");
+    let mut body = format!("_from task: {line}_\n\n");
     if let Some(Value::Object(payload)) = &task.payload {
         if let Some(Value::Object(values)) = payload.get("values") {
             for (key, value) in values {
@@ -2847,5 +3007,72 @@ mod tests {
             )
             .unwrap();
         assert_eq!(filed(&page).0, "notion");
+    }
+
+    /// Opening a file from before v92: the notes that were filed under a
+    /// goal's name become the goal's, the newest one, once. An undated one (an
+    /// import can have no date) never keeps the file from opening.
+    #[test]
+    fn test_goal_notes_filed_by_name_are_repaired() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::at(tmp.path());
+        home.init().unwrap();
+        let path = tmp.path().join("db");
+        let store = Store::open(&path).unwrap();
+        let me = Actor::new("human:t");
+        let goal = store.add_intent(&me, "garden", "garden retreat").unwrap();
+        let boat = store.add_intent(&me, "boat", "a boat").unwrap();
+        let soup = store.add_intent(&me, "soup", "a good soup").unwrap();
+        let note = |title: &str, subject: &str, day: Option<&str>| {
+            let id = store
+                .create_note(&me, &home, title, "", &[], "personal", None)
+                .unwrap();
+            store
+                .lock()
+                .execute(
+                    "UPDATE notes_index SET primary_for = ?2, updated_at = ?3 WHERE id = ?1",
+                    rusqlite::params![id, subject, day.map(|day| format!("{day}T10:00:00Z"))],
+                )
+                .unwrap();
+            id
+        };
+        let older = note("Beds", "garden", Some("2026-10-01"));
+        let newer = note("Beds and paths", "garden", Some("2026-10-02"));
+        let right = note("The hull", &boat, Some("2026-10-01"));
+        let extra = note("The sail", "boat", Some("2026-10-05"));
+        let other = note("Kitchen", "en_kitchen", Some("2026-10-01"));
+        let undated = note("Stock", "soup", None);
+        let beside = note("Seeds", "garden", None);
+
+        store
+            .lock()
+            .execute_batch("PRAGMA user_version = 91;")
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let row = |id: &str| {
+            let conn = store.lock();
+            let sql = "SELECT primary_for, updated_at FROM notes_index WHERE id = ?1";
+            conn.query_row(sql, [id], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .unwrap()
+        };
+        assert_eq!(row(&newer).0.as_deref(), Some(goal.as_str()));
+        assert_eq!(row(&newer).1.as_deref(), Some("2026-10-02T10:00:01Z"));
+        assert_eq!(row(&undated), (Some(soup), None));
+        assert_eq!(row(&beside), (None, None), "a dated one is newer");
+        assert_eq!(row(&older).0, None);
+        assert_eq!(row(&right).0.as_deref(), Some(boat.as_str()));
+        assert_eq!(row(&extra).0, None);
+        assert_eq!(row(&other).0.as_deref(), Some("en_kitchen"));
+        let again = repair_goal_notes(&store.lock(), &me).unwrap();
+        assert_eq!(again, 0);
+        let goals = store.list_intents().unwrap();
+        let named = goals.iter().find(|g| g.id == goal).unwrap();
+        assert_eq!(named.primary_note.as_ref().unwrap().0, newer);
     }
 }

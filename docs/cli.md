@@ -229,7 +229,8 @@ hearthloom agents start research-agent           # needs the vault unlocked
 ```
 
 The roster shows each agent's host and whether it is live, whether it is
-stopped and why, its standing orders (state, next run), its last report,
+stopped and why, its standing orders (state, next run), its last report (the
+task it was for, and the command that prints it),
 everything it's running, the newest of what waits (and how many wait in
 all), what waits for your OK, and its unread messages; with the vault
 unlocked also its charter and this month's spend, clearance, boards and
@@ -244,6 +245,25 @@ harness ends it. The stop reaches your other machines with the next sync.
 `start` needs the vault unlocked and leaves the standing
 orders paused (`hearthloom orders resume <order>`). A name works where only
 one agent has it; otherwise give the id.
+
+### `agents tasks`, `agents task` — what an agent is doing and did
+
+```
+hearthloom agents tasks research-agent                     # now, then what ended, newest first
+hearthloom agents tasks research-agent --state unfinished  # or now, finished
+hearthloom agents tasks --limit 50                         # every agent's
+hearthloom agents task at_abc123                           # one, whole
+```
+
+Each task in the list has its id, when it ended, what was asked in a line, how
+it ended, how long it took, who asked for it, and how its report begins. An
+agent that says NOT DONE, a failed check, a stop and a task you declined all
+count as `unfinished`. When there are more, the last line says what to add to
+see the earlier ones. `agents task` prints all that was asked and the whole
+report, the to-do it was for, and, with the vault unlocked, what it cost: "not
+known" when nothing was recorded, never $0. Both work without the vault: tasks
+that come of it are left out and not counted, and a report that is in it is
+named as such. Both take `--json`.
 
 ### `agents accounts` — the Claude accounts agents run on
 
@@ -684,8 +704,8 @@ hearthloom quarantine reject qr_123
 
 Reviews what agents propose. `accept` saves a memory and runs nothing;
 `todo` makes its words one of your to-dos, to do or to give to an agent
-(`hearthloom task give`). Work a connected app proposes can only be made a
-to-do or rejected. This is deliberately a human act — don't script it.
+(`hearthloom task give`). Work suggested for one of your agents isn't here but
+with your tasks (`hearthloom task list`). This is deliberately a human act — don't script it.
 
 ### `connections sees`, `agents sees` — what one can see
 
@@ -964,19 +984,30 @@ The hybrid peer sync loop, on demand.
 ```
 hearthloom task add "call the accountant #today"
 hearthloom task add "weekly review #daily @[Jane Smith]"
+hearthloom task add "plan the offsite" --note "Two days, near the train."
+hearthloom task add "plan the offsite" --note-file plan.md   # or - for stdin
+hearthloom task edit ID --line "book the offsite"            # or its note: --note, --note-file, --no-note
 hearthloom task list                       # Mine, With agents, Agents' own
 hearthloom task list --with-agents         # one part: --mine, --with-agents, --agents-own
-hearthloom task show ID                    # who has it, how it stands, what was said
+hearthloom task show ID                    # its note, who has it, how it stands, what was said
 hearthloom task give ID --to Researcher --done-when "three sources, one page"
 hearthloom task give ID --ask              # let AI choose the agent
 hearthloom task give ID --to Coder --decides file --done-when report.md
+hearthloom task give ID --to Coder --no-note   # leave the task's note out
 hearthloom task take-back ID               # stops a run under way
 hearthloom task done ID
 hearthloom task reopen ID
 hearthloom task list --agents-own          # tasks agents made, and what they are settling
 hearthloom task take-back ao_ID            # one an agent made becomes yours
 hearthloom task dismiss ao_ID              # or goes away; a run under way is stopped
+hearthloom task propose "compare the two quotes" --for Researcher --note-file brief.md
 ```
+
+A task is one short line; everything longer is its note. Words too long for
+the line aren't refused: the first line, or the first sentence, becomes the
+task and the rest goes in its note. `list` marks a task that has one. `add` and
+`edit` print the task's id, and `edit` never writes over a note that was changed
+meanwhile. A note in your vault is named but not shown until you unlock it.
 
 The same list as the Desk's Next actions and the MCP `tasks` tool
 ([agent-surface.md](agent-surface.md)). `give` without `--to` or `--ask`
@@ -985,9 +1016,25 @@ may wait for your OK. `--decides` says whose word closes the task: `agent`
 (the default), `me` (you're asked to check it) or `file` (the file named in
 `--done-when` is there). Every command takes `--json`.
 
+The task's note goes along with `give`, whole, as it is at that moment; what
+you change in it afterwards doesn't reach the agent. The command says whether
+it went, and why if it didn't (`note_sent` and `note_left` in `--json`). One
+in your vault is never sent, and one you didn't write makes the job wait for
+your OK.
+
 Tasks agents make for themselves, for each other or to propose to you have
 ids that start `ao_`. They are only in Agents' own; `show`, `done`,
 `take-back` and `dismiss` work on them.
+
+`propose` suggests work for one of your agents, as a program would: for a
+script that finds something an agent should do. It waits for you under "Needs
+your decision" in Hearthloom and nothing runs before you start it there. Put
+the work in one short line and everything the agent needs to know in the note
+(`--note TEXT`, or `--note-file FILE`, `-` for standard input); `--done-when`
+says what done means, and `--from` is the name shown as who suggests it ("the
+command line"). It doesn't say whether there is such an agent. `task list` ends
+with what waits, `task show ao_ID` prints all of it, `take-back` makes it your
+own task and `dismiss` ends it.
 
 Quick capture to the Desk; `#tags` (`#urgent`, `#today`, `#daily`,
 template names) and `@[mentions]` work exactly as they do there.

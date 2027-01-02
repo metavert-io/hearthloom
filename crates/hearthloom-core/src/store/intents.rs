@@ -165,8 +165,10 @@ impl Store {
     }
 
     pub fn list_intents(&self) -> Result<Vec<IntentRow>> {
+        // a goal never says the title of a note the read may not see
+        let guard = self.note_guard("n.");
         let conn = self.lock();
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT i.id, i.name, i.query, i.created_at, i.last_checked,
                     (SELECT COUNT(*) FROM intent_matches m
                      WHERE m.intent_id = i.id AND m.seen = 0 AND m.episode_id NOT IN (SELECT id FROM episodes WHERE superseded_by IS NOT NULL)),
@@ -179,10 +181,10 @@ impl Store {
                      JOIN entities p ON p.id = gp.project_id AND p.merged_into IS NULL
                      WHERE gp.goal_id = i.id),
                     (SELECT n.id || char(31) || n.title FROM notes_index n
-                     WHERE n.primary_for = i.id AND n.status != 'deleted' LIMIT 1)
+                     WHERE n.primary_for = i.id AND n.status != 'deleted'{guard} LIMIT 1)
              FROM intents i
-             ORDER BY CASE i.status WHEN 'active' THEN 0 ELSE 1 END, i.name",
-        )?;
+             ORDER BY CASE i.status WHEN 'active' THEN 0 ELSE 1 END, i.name"
+        ))?;
         let rows = stmt.query_map([], |row| {
             let subs: Option<String> = row.get(7)?;
             let projects: Option<String> = row.get(12)?;
@@ -857,5 +859,27 @@ mod tests {
         let titles: Vec<&str> = matches.iter().map(|m| m.episode.title.as_str()).collect();
         assert!(titles.contains(&"funding news"));
         assert!(titles.contains(&"hardware note"));
+    }
+
+    /// A goal names its note, unless that is in the vault: then not even its
+    /// title is said.
+    #[test]
+    fn test_a_goals_note_in_the_vault_isnt_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::at(tmp.path());
+        home.init().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let me = Actor::new("human:t");
+        let goal = store.add_intent(&me, "garden", "garden retreat").unwrap();
+        let note = store
+            .create_note(&me, &home, "Where it hurts", "", &[], "health", None)
+            .unwrap();
+        store.set_primary_note(&me, &note, Some(&goal)).unwrap();
+        let named = || store.list_intents().unwrap()[0].primary_note.clone();
+        assert_eq!(named().unwrap().1, "Where it hurts");
+        store
+            .update_note(&me, &home, &note, None, None, None, Some("private"), 1)
+            .unwrap();
+        assert_eq!(named(), None);
     }
 }

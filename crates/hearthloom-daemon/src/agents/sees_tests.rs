@@ -15,15 +15,15 @@ use super::order_tests::{new_agent, owner, packed, state_at};
 use super::*;
 use crate::ask_restricted_tests::Script;
 
-struct World {
-    state: AppState,
-    script: Arc<Script>,
-    app: axum::Router,
+pub(super) struct World {
+    pub(super) state: AppState,
+    pub(super) script: Arc<Script>,
+    pub(super) app: axum::Router,
     admin: String,
     _tmp: tempfile::TempDir,
 }
 
-async fn call(
+pub(super) async fn call(
     app: &axum::Router,
     method: &str,
     uri: &str,
@@ -53,7 +53,7 @@ const REPORT: &str = "The fern beds need two bags of compost. DONE";
 /// A node with an invented garden: a note, a to-do, a goal, an agent with
 /// one finished and one waiting job, a folder read in place — and one thing
 /// of each kind in the vault.
-fn world() -> World {
+pub(super) fn world() -> World {
     let tmp = tempfile::tempdir().unwrap();
     let mut state = state_at(&tmp.path().join("home"));
     let script = Arc::new(Script::default());
@@ -159,12 +159,12 @@ fn run(state: &AppState, job: &str, ok: bool, said: &str) {
 }
 
 impl World {
-    async fn owner(&self, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn owner(&self, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
         call(&self.app, method, uri, body, &self.admin).await
     }
 
     /// A connection as the form makes it: (its id, its key).
-    async fn connect(&self, name: &str, reach: &str, more: Value) -> (String, String) {
+    pub(super) async fn connect(&self, name: &str, reach: &str, more: Value) -> (String, String) {
         let mut body = json!({"name": name, "client": "claude_code", "reach": reach,
                               "ask": true, "may_propose": true});
         for (k, v) in more.as_object().into_iter().flatten() {
@@ -185,7 +185,7 @@ impl World {
         out["result"].clone()
     }
 
-    async fn tool(&self, key: &str, name: &str, args: Value) -> Value {
+    pub(super) async fn tool(&self, key: &str, name: &str, args: Value) -> Value {
         self.rpc(key, "tools/call", json!({"name": name, "arguments": args}))
             .await
     }
@@ -697,89 +697,6 @@ async fn test_looking_changes_nothing() {
     assert_eq!(rows(), before);
 }
 
-/// WORK A CONNECTION PROPOSES ALWAYS WAITS, whatever the agent it names may
-/// do unasked; the answer never says whether there is such an agent. A yes
-/// can't save it as a memory: it becomes a to-do of the owner's, which goes
-/// to an agent by the usual hand-over.
-#[tokio::test(flavor = "multi_thread")]
-async fn test_a_proposed_assignment_always_waits_for_the_owner() {
-    let w = world();
-    let (_, key) = w
-        .connect("planner", "none", json!({"sees": {"tasks": "on"}}))
-        .await;
-    let hand = w
-        .state
-        .store
-        .agents()
-        .unwrap()
-        .into_iter()
-        .find(|a| a.name == "Gardener")
-        .unwrap();
-    w.state
-        .store
-        .set_policy(
-            &owner(),
-            &hand.id,
-            &json!({"modes": {"read": "auto", "files": "auto"}}),
-        )
-        .unwrap();
-    let jobs = w.state.store.agent_tasks(50, true).unwrap().len();
-    let ask = |agent: &str| {
-        json!({"kind": "assignment", "entries": [
-            {"agent": agent, "request": "Mulch the fern beds #daily", "done_when": "it is mulched"}]})
-    };
-    let mut notes = Vec::new();
-    for agent in ["Gardener", "Nobody at all"] {
-        let out = w.tool(&key, "propose_memory", ask(agent)).await;
-        assert_eq!(out["isError"], false, "{out}");
-        notes.push(out["structuredContent"]["note"].clone());
-    }
-    assert_eq!(notes[0], notes[1], "never tells who exists");
-    let commit = w
-        .tool(
-            &key,
-            "propose_memory",
-            json!({"kind": "assignment", "mode": "commit",
-            "entries": [{"request": "now"}]}),
-        )
-        .await;
-    assert_eq!(commit["isError"], true, "{commit}");
-    assert_eq!(
-        w.state.store.agent_tasks(50, true).unwrap().len(),
-        jobs,
-        "nothing began"
-    );
-
-    let (_, waiting) = w.owner("GET", "/v1/quarantine", json!({})).await;
-    let first = &waiting["pending"][0];
-    assert_eq!(first["reads_like_work"], true, "{first}");
-    let uri = format!("/v1/quarantine/{}", first["id"].as_str().unwrap());
-    let decide = |how: &str| json!({"actor": "human:dashboard", "resolution": how});
-    let (status, _) = w.owner("POST", &uri, decide("accept")).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "it is no memory");
-    let (status, made) = w.owner("POST", &uri, decide("todo")).await;
-    assert_eq!(status, StatusCode::OK, "{made}");
-    let id = made["task_id"].as_str().unwrap();
-    assert_eq!(
-        w.state.store.task(id).unwrap().unwrap().frequency,
-        "one-time"
-    );
-    assert_eq!(
-        w.state.store.agent_tasks(50, true).unwrap().len(),
-        jobs,
-        "a to-do, not a job"
-    );
-    let (status, given) = w
-        .owner(
-            "POST",
-            &format!("/v1/tasks/{id}/give"),
-            json!({"to": hand.id, "request": "Mulch the fern beds"}),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{given}");
-    assert_eq!(w.state.store.agent_tasks(50, true).unwrap().len(), jobs + 1);
-}
-
 /// WHAT SAVING STORES is what the card shows (assets/handoff.js
 /// `proposalBody`): the title and the `text`, or, without one, every field.
 #[tokio::test(flavor = "multi_thread")]
@@ -844,6 +761,52 @@ async fn test_saving_a_proposed_memory_starts_nothing() {
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(counts(), before);
+}
+
+/// WHAT A PROPOSAL'S CARD GIVES AN AGENT IS WHAT IT SHOWED, its note apart from
+/// its words: sent as the one that was read, and kept nowhere but in the brief.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_proposal_is_given_on_as_it_was_shown() {
+    let w = world();
+    let (_, key) = w.connect("planner", "all", json!({})).await;
+    let entry = json!({"kind": "task", "text": "Mulch the fern beds",
+                       "note": "The compost is behind the periwinkle shed.",
+                       "done_when": "the beds are dark"});
+    w.tool(&key, "propose_memory", json!({"entries": [entry]}))
+        .await;
+    let (_, waiting) = w.owner("GET", "/v1/quarantine", json!({})).await;
+    let pending = &waiting["pending"][0];
+    let whole = "The compost is behind the periwinkle shed.\n\nDone when: the beds are dark";
+    let shown = json!({"line": "Mulch the fern beds", "done_when": "the beds are dark",
+                       "note": whole});
+    assert_eq!(pending["work"], shown);
+    let uri = format!("/v1/quarantine/{}", pending["id"].as_str().unwrap());
+    let todo = json!({"actor": "human:dashboard", "resolution": "todo"});
+    let (status, made) = w.owner("POST", &uri, todo).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let note = &made["note"];
+    assert_eq!(
+        (&note["state"], &note["text"]),
+        (&json!("here"), &json!(whole))
+    );
+
+    let agents = w.state.store.agents().unwrap();
+    let hand = &agents.iter().find(|a| a.name == "Gardener").unwrap().id;
+    let give = format!("/v1/tasks/{}/give", made["task_id"].as_str().unwrap());
+    let body = |text: &str| {
+        json!({"to": hand, "request": "Mulch the fern beds", "done_when": "the beds are dark",
+               "note": {"id": note["id"], "version": note["version"], "text": text}})
+    };
+    let (status, out) = w.owner("POST", &give, body("something else")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "not what was shown: {out}");
+    let (status, out) = w.owner("POST", &give, body(whole)).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["note_sent"], true);
+    let job = out["task"]["id"].as_str().unwrap();
+    let job = w.state.store.agent_task(job).unwrap().unwrap();
+    assert!(job.brief.contains("periwinkle"), "{}", job.brief);
+    assert!(!job.request.contains("periwinkle"), "{}", job.request);
+    assert_eq!(job.tainted, None, "the owner read it");
 }
 
 /// A TURN THAT LOOKED AT A KIND SINCE SWITCHED OFF is withheld from the
@@ -1611,4 +1574,45 @@ async fn test_what_an_agent_sees_waits_for_a_host_that_keeps_it() {
     publish(json!({"agent_charters": true, "agent_stop": true, "agent_sees": true}));
     let (status, out) = w.owner("POST", "/v1/agents/sees", no).await;
     assert_eq!(status, StatusCode::OK, "{out}");
+}
+
+/// A to-do's note is a note: an agent reads it with the to-do only where it
+/// sees notes, and only one it could open itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_to_dos_note_follows_what_an_agent_sees_of_notes() {
+    let w = world();
+    let with_note = |line: &str, note: &str, area: &str| {
+        let id = todo(&w.state, line, "work");
+        let (store, home) = (&w.state.store, &w.state.home);
+        let note = store
+            .create_note(&owner(), home, line, note, &[], area, None)
+            .unwrap();
+        let task = store.task(&id).unwrap().unwrap();
+        assert!(store.first_task_note(&owner(), &task, &note).unwrap());
+        id
+    };
+    let plain = with_note("Mend the fern shed", "The hinge is brass.", "work");
+    let apart = with_note("Paint the fern shed", "Ask about the rash.", "health");
+    let reach = |notes: &str| {
+        json!({"compartments": ["area:work"],
+               "sees": {"notes": notes, "tasks": "on", "agents": "off"}})
+    };
+    let (_, both) = w.connect("both", "compartments", reach("on")).await;
+    let (_, tasks) = w.connect("tasks", "compartments", reach("off")).await;
+    for (key, id, sees) in [
+        (&both, &plain, true),
+        (&both, &apart, false),
+        (&tasks, &plain, false),
+        (&tasks, &apart, false),
+    ] {
+        let one = w.tool(key, "fetch", json!({"id": id})).await.to_string();
+        assert!(one.contains("the fern shed"), "{one}");
+        assert_eq!(one.contains("hinge"), sees, "{one}");
+        assert!(!one.contains("rash"), "{one}");
+        let find = json!({"in": "tasks", "query": "shed"});
+        let list = w.tool(key, "search", find).await.to_string();
+        assert!(list.contains("Mend the fern shed"), "{list}");
+        assert_eq!(list.contains("has a note"), key == &both, "{list}");
+        assert!(!list.contains("hinge") && !list.contains("rash"), "{list}");
+    }
 }

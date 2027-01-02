@@ -139,7 +139,7 @@ async fn test_what_ask_chose_is_kept_on_the_to_do() {
     let ask = || {
         choosing(&state, &id, &plain("ask", "Compare them"))
             .unwrap()
-            .1
+            .turn
     };
     let turn = ask();
     assert_eq!(stands(&state, &id), ("choosing".into(), "agent".into()));
@@ -349,7 +349,8 @@ async fn test_a_file_check_closes_only_when_it_passes() {
     assert_eq!(stands(&state, &id), ("unproven".into(), "me".into()));
 }
 
-/// Taken back: the run stops, and the to-do is the owner's again.
+/// Taken back: the run stops, and the to-do is the owner's again. Given again,
+/// it still names every run it was given for.
 #[tokio::test]
 async fn test_a_to_do_can_be_taken_back() {
     let (state, _tmp) = state();
@@ -364,7 +365,16 @@ async fn test_a_to_do_can_be_taken_back() {
         "cancelled"
     );
     assert_eq!(stands(&state, &id).1, "me");
-    give(&state, &id, "Hand", "Tidy them now").unwrap();
+    let earlier = || state.store.task_handoff(&id).unwrap().unwrap()["earlier"].clone();
+    assert_eq!(earlier(), json!([job]));
+    let card = give(&state, &id, "Hand", "Tidy them now").unwrap();
+    assert_eq!(earlier(), json!([job]));
+    let second = card["task"]["id"].as_str().unwrap();
+    ends(&state, second, "NOT DONE. The notes are open elsewhere.");
+    give(&state, &id, "Hand", "Tidy them tomorrow").unwrap();
+    let mut both = [job, second];
+    both.sort();
+    assert_eq!(earlier(), json!(both));
 }
 
 /// WORDS A PROGRAM HANDED OVER wait for the owner even where the agent may do

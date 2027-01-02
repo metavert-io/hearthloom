@@ -16,6 +16,8 @@
 //! stay home, and a synced episode's write-actor on the receiving node
 //! is `peer:<name>` (original actors remain in the origin's record).
 
+use std::path::{Path, PathBuf};
+
 use anyhow::Result;
 use serde_json::json;
 
@@ -556,6 +558,10 @@ impl Store {
         let tx = conn.transaction()?;
         let mut applied = 0usize;
         let mut boards: std::collections::BTreeSet<String> = Default::default();
+        // the notes whose row was written
+        let mut notes: Vec<String> = Vec::new();
+        let notes_dir = home.root().join("notes");
+        std::fs::create_dir_all(&notes_dir).ok();
         for (table, rows) in state.as_object().into_iter().flatten() {
             // `llm` is the Phase-5 key-sync envelope (provider + sealed key +
             // clear tier models), handled by the daemon's /v1/sync/operational
@@ -796,6 +802,21 @@ impl Store {
                             .collect(),
                         None => vec![],
                     };
+                // A note's words come with its row. Where they can't be had now
+                // the row waits for the next sync, or the old words here would
+                // pass for this version's for good. Only a move into the vault
+                // doesn't wait.
+                if table == "notes_index" {
+                    let said = |c: &str| obj.get(c).and_then(|v| v.as_str()).unwrap_or("");
+                    if let Err(why) = take_words(state, &notes_dir, said("path")) {
+                        tracing::warn!("a note from another node waits for its words: {why}");
+                        if said("scope") == "private" {
+                            let away = "UPDATE notes_index SET scope = 'private' WHERE id = ?1";
+                            tx.execute(away, [said("id")])?;
+                        }
+                        continue;
+                    }
+                }
                 tx.execute(&sql, rusqlite::params_from_iter(params))?;
                 // a board whose entries (or row) changed: its search index
                 // is written again once its file is here (below)
@@ -816,6 +837,9 @@ impl Store {
                     _ => {}
                 }
                 if let Some(id) = obj.get("id").and_then(|v| v.as_str()) {
+                    if table == "notes_index" {
+                        notes.push(id.to_string());
+                    }
                     for (c, v) in keep {
                         tx.execute(
                             &format!("UPDATE {table} SET {c} = ?1 WHERE id = ?2"),
@@ -970,20 +994,28 @@ impl Store {
                 )?;
             }
         }
-        tx.commit()?;
-        drop(conn);
-        if let Some(files) = state.get("note_files").and_then(|v| v.as_object()) {
-            let dir = home.root().join("notes");
-            std::fs::create_dir_all(&dir).ok();
-            for (name, body) in files {
-                if name.contains('/') || name.contains("..") {
-                    continue;
-                }
-                if let Some(body) = body.as_str() {
-                    let _ = std::fs::write(dir.join(name), body);
-                }
+        // The sender sends every file it can read, those of notes that are
+        // newer here too: one taken without its row would put the old words
+        // back. Only one that is missing here is, for a note this node has (one
+        // deleted for good here stays away); what can't be written now is
+        // tried again by the next sync.
+        let files = state.get("note_files").and_then(|v| v.as_object());
+        for name in files.into_iter().flat_map(|files| files.keys()) {
+            let path = format!("notes/{name}");
+            let Some((file, Some(body))) = sent_words(state, &notes_dir, &path) else {
+                continue;
+            };
+            let known = "SELECT EXISTS (SELECT 1 FROM notes_index WHERE path = ?1)";
+            if !file.exists() && tx.query_row(known, [&path], |r| r.get::<_, bool>(0))? {
+                write_whole(&file, body).ok();
             }
         }
+        let ids: Vec<&str> = (notes.iter().map(String::as_str))
+            .filter(|id| !boards.contains(*id))
+            .collect();
+        super::notes::reindex_notes(&tx, home, &ids)?;
+        tx.commit()?;
+        drop(conn);
         // v79: a board's search index holds its live entries, each with its
         // writer (coordination.rs `board_index_body`) — written again for
         // every board the mirror changed
@@ -1336,6 +1368,44 @@ pub const PEER_CURSOR_KEYS: &[&str] = &[
     "peer_fail_streak",
 ];
 
+/// Where the note at `path` has its file here, and the words a sync brought
+/// for it, if it did. None when it brought no files, or `path` isn't one.
+fn sent_words<'a>(
+    state: &'a serde_json::Value,
+    dir: &Path,
+    path: &str,
+) -> Option<(PathBuf, Option<&'a str>)> {
+    let files = state.get("note_files")?.as_object()?;
+    let name = path
+        .strip_prefix("notes/")
+        .filter(|name| !name.contains('/') && !name.contains(".."))?;
+    Some((dir.join(name), files.get(name).and_then(|v| v.as_str())))
+}
+
+/// Write what a sync brought for the note at `path`. An error when its words
+/// can't be had now: they can't be written, or the sender couldn't read them
+/// and older ones lie here.
+fn take_words(state: &serde_json::Value, dir: &Path, path: &str) -> Result<()> {
+    match sent_words(state, dir, path) {
+        Some((file, Some(body))) => write_whole(&file, body)?,
+        Some((file, None)) if file.exists() => anyhow::bail!("the other node didn't send them"),
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Write a file whole or not at all: beside it first (not as a `.md`, which
+/// would be sent on), then in its place.
+fn write_whole(file: &Path, body: &str) -> std::io::Result<()> {
+    let file = file.canonicalize().unwrap_or_else(|_| file.to_path_buf());
+    let beside = file.with_extension("md.arriving");
+    std::fs::write(&beside, body)
+        .and_then(|()| std::fs::rename(&beside, &file))
+        .inspect_err(|_| {
+            std::fs::remove_file(&beside).ok();
+        })
+}
+
 fn forget_peer_cursors(conn: &rusqlite::Connection) -> Result<()> {
     for key in PEER_CURSOR_KEYS {
         conn.execute("DELETE FROM consolidation_state WHERE key = ?1", [key])?;
@@ -1676,6 +1746,145 @@ mod tests {
         };
         assert_eq!(kind, "friend");
         assert!(!created.is_empty());
+    }
+
+    /// Every note file of the sender comes with every sync, those of notes
+    /// that are older there too: they never take back what was written here.
+    #[test]
+    fn test_a_note_file_arrives_only_with_its_newer_row() {
+        let (a, a_home, _ta) = seeded();
+        let (b, b_home, _tb) = seeded();
+        let actor = Actor::new("human:t");
+        let send = |from: &Store, from_home: &Home, to: &Store, to_home: &Home| {
+            to.apply_operational(to_home, &from.export_operational(from_home).unwrap())
+                .unwrap()
+        };
+        let id = a
+            .create_note(&actor, &a_home, "Plan", "first", &[], "personal", None)
+            .unwrap();
+        send(&a, &a_home, &b, &b_home);
+        let text = |s: &Store, home: &Home| s.note_uncounted(home, &id).unwrap().unwrap().1;
+        assert_eq!(text(&b, &b_home), "first");
+
+        b.update_note(&actor, &b_home, &id, None, Some("second"), None, None, 1)
+            .unwrap();
+        b.lock()
+            .execute(
+                "UPDATE notes_index SET updated_at = '2099-01-01T00:00:00Z'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(send(&a, &a_home, &b, &b_home), 0);
+        assert_eq!(text(&b, &b_home), "second", "the older file stayed out");
+        send(&b, &b_home, &a, &a_home);
+        assert_eq!(text(&a, &a_home), "second");
+
+        // one that is missing here is taken, whatever its row says
+        std::fs::remove_file(b_home.root().join("notes/plan.md")).unwrap();
+        assert_eq!(send(&a, &a_home, &b, &b_home), 0);
+        assert_eq!(text(&b, &b_home), "second");
+    }
+
+    /// Where a note's words can't be had its row waits, and nothing else does:
+    /// the next sync brings both, where a newer row over older words would
+    /// have been taken for settled. A move into the vault comes at once.
+    #[test]
+    fn test_a_note_waits_for_its_words() {
+        let (a, a_home, _ta) = seeded();
+        let (b, b_home, _tb) = seeded();
+        let actor = Actor::new("human:t");
+        let id = a
+            .create_note(&actor, &a_home, "Plan", "first", &[], "personal", None)
+            .unwrap();
+        let send = || {
+            b.apply_operational(&b_home, &a.export_operational(&a_home).unwrap())
+                .unwrap()
+        };
+        let stamp = |to: &str| {
+            let sql = format!("UPDATE notes_index SET {to}");
+            a.lock().execute(&sql, []).unwrap();
+        };
+        let held = || {
+            let sql = "SELECT version, scope FROM notes_index WHERE id = ?1";
+            b.lock()
+                .query_row(sql, [&id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .unwrap()
+        };
+        let text = || b.note_uncounted(&b_home, &id).unwrap().unwrap().1;
+        send();
+        a.update_note(&actor, &a_home, &id, None, Some("second"), None, None, 1)
+            .unwrap();
+        stamp("updated_at = '2099-01-01T00:00:00Z'");
+        a.add_intent(&actor, "garden", "garden retreat").unwrap();
+        // a folder stands where the file goes: nobody can write that
+        let file = b_home.root().join("notes/plan.md");
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert_eq!(send(), 1, "the goal came all the same");
+        assert_eq!(held(), (1, "personal".into()));
+        let left = std::fs::read_dir(b_home.root().join("notes")).unwrap();
+        assert_eq!(left.count(), 1, "nothing half written is left");
+
+        std::fs::remove_dir(&file).unwrap();
+        assert_eq!(send(), 1);
+        assert_eq!((held().0, text().as_str()), (2, "second"));
+        assert_eq!(send(), 0);
+
+        // words the sender couldn't read: what lies here isn't this version's
+        let at_a = a_home.root().join("notes/plan.md");
+        a.update_note(&actor, &a_home, &id, None, Some("third"), None, None, 2)
+            .unwrap();
+        stamp("updated_at = '2099-01-02T00:00:00Z', scope = 'private'");
+        std::fs::remove_file(&at_a).unwrap();
+        assert_eq!(send(), 0);
+        assert_eq!(held(), (2, "private".into()), "it is put away all the same");
+        std::fs::write(&at_a, "third").unwrap();
+        assert_eq!(send(), 1);
+        b.vault_unlock(5);
+        assert_eq!((held().0, text().as_str()), (3, "third"));
+    }
+
+    /// A note from the other node is found, and leads on, as one written here.
+    #[test]
+    fn test_a_note_that_arrives_is_in_the_index() {
+        let (a, a_home, _ta) = seeded();
+        let (b, b_home, _tb) = seeded();
+        let actor = Actor::new("human:t");
+        let note = |title: &str, body: &str| {
+            a.create_note(&actor, &a_home, title, body, &[], "personal", None)
+                .unwrap()
+        };
+        let from = note("Boats", "Ask @[Ada] about the harbour, see [[Ropes]].");
+        let to = note("Ropes", "Three of them.");
+        let send = || {
+            b.apply_operational(&b_home, &a.export_operational(&a_home).unwrap())
+                .unwrap()
+        };
+        send();
+        let found = |word: &str| -> Vec<String> {
+            let rows = b.list_notes(Some(word), 10).unwrap();
+            rows.into_iter().map(|n| n.id).collect()
+        };
+        assert_eq!(found("harbour"), [from.as_str()]);
+        assert_eq!(b.note_links(&from).unwrap()[0].0, to);
+        let mentions = b.note_mention_entities(&from).unwrap();
+        assert_eq!(mentions[0].1, "Ada");
+
+        // an edit there takes its old words out of the index here
+        a.update_note(&actor, &a_home, &from, None, Some("Sold."), None, None, 1)
+            .unwrap();
+        a.lock()
+            .execute(
+                "UPDATE notes_index SET updated_at = '2099-01-01T00:00:00Z' WHERE id = ?1",
+                [&from],
+            )
+            .unwrap();
+        send();
+        assert!(found("harbour").is_empty());
+        assert_eq!(found("sold"), [from.as_str()]);
+        assert!(b.note_links(&from).unwrap().is_empty());
     }
 
     #[test]

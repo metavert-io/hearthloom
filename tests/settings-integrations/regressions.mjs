@@ -131,14 +131,15 @@ for (const [name, first, second] of [["talk", ".agent-talk", ".agent-board"], ["
   config.configurationVaultChanged({ locked: true });
   assert.equal(after, 1); assert.equal(broken.innerHTML, "");
   // noticed by the poll: an unlock keeps what is being typed, a lock never does
-  for (const locked of [true, false]) {
+  // (`loose`: words their page doesn't keep by itself, unlike a task's note)
+  for (const [locked, loose] of [[true, true], [true, false], [false, true]]) {
     let cleared = false, told = 0;
     const deps = { view: { replaceChildren: () => { cleared = true; } }, toast: () => told++, location: { hash: "#/tend" }, route: noop,
       vaultButton: { classList: { add: noop, remove: noop } }, bodyCache: new Map(), configurationVaultChanged: noop, refreshChips: noop,
       askVaultChanged: async () => {}, document: { querySelectorAll: () => [] }, confirmOverlay: { hidden: true } };
-    const paint = new Function(...Object.keys(deps), `let vaultLocked=${!locked},typedHere=true;${paintSource}\nreturn paintVault;`)(...Object.values(deps));
+    const paint = new Function(...Object.keys(deps), `let vaultLocked=${!locked},typedHere=true,typedLoose=${loose};${paintSource}\nreturn paintVault;`)(...Object.values(deps));
     paint({ locked, seconds_remaining: 60 }, true);
-    assert.equal(cleared, locked); assert.equal(told, Number(locked));
+    assert.equal(cleared, locked); assert.equal(told, Number(locked && loose));
   }
   privateRegion.isConnected = false;
   config.configurationVaultChanged({ locked: false });

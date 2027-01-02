@@ -10,9 +10,13 @@ use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use hearthloom_core::store::Actor;
+use hearthloom_core::store::{
+    split_task, Actor, NewTask, NoteEdit, Split, TaskEdit, TASK_LINE_CHARS,
+};
 use hearthloom_core::{brain_index, IngestBatch};
 
+use crate::agents::clearance::KeyAccess;
+use crate::task_words::TaskReach;
 use crate::{mcp, AppState};
 
 pub fn router(state: AppState) -> Router {
@@ -496,9 +500,18 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/lint", get(lint_list))
         .route("/v1/lint/{id}/resolve", post(lint_resolve))
         .route("/v1/tasks", get(tasks_list).post(task_add))
-        .route("/v1/tasks/{id}", post(task_update).delete(task_purge))
+        .route(
+            "/v1/tasks/{id}",
+            get(task_one).post(task_update).delete(task_purge),
+        )
         .route("/v1/tasks/deleted", get(tasks_deleted))
         .route("/v1/tasks/handoffs", get(task_handoffs))
+        .route(
+            "/v1/tasks/proposals",
+            get(tasks_suggested).post(task_suggest),
+        )
+        .route("/v1/tasks/proposals/{id}", get(task_suggested))
+        .route("/v1/tasks/proposals/{id}/start", post(task_suggested_start))
         .route("/v1/tasks/{id}/take-back", post(task_take_back))
         .route("/v1/tasks/{id}/dismiss", post(task_dismiss))
         .route("/v1/tasks/{id}/give", post(task_give))
@@ -652,6 +665,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/agents/approvals", get(agents_approvals))
         .route("/v1/agents/approvals/{id}", post(agents_approval_decide))
+        // one agent's tasks, a page at a time, and one of them (agents/work.rs)
+        .route("/v1/agents/tasks", get(agents_tasks_list))
         .route("/v1/agents/tasks/{id}", get(agents_task_get))
         .route("/v1/agents/tasks/{id}/cancel", post(agents_task_cancel))
         .route("/v1/agents/tasks/{id}/report", post(agents_task_report))
@@ -925,6 +940,7 @@ const KEY_ROUTES: &[(&str, &str, &[&str])] = &[
     ("GET", "/v1/selfmodel", &["read"]),
     ("GET", "/v1/opportunities", &["read"]),
     ("GET", "/v1/tasks", &["read"]),
+    ("GET", "/v1/tasks/{id}", &["read"]),
     ("GET", "/v1/templates", &["read"]),
     ("GET", "/v1/notes", &["read"]),
     ("GET", "/v1/notes/tags", &["read"]),
@@ -946,6 +962,9 @@ const KEY_ROUTES: &[(&str, &str, &[&str])] = &[
     // write — the Desk and the graph's curation, never labels or privacy.
     ("POST", "/v1/entity/{name}/importance", &["write"]),
     ("POST", "/v1/tasks", &["write"]),
+    // work for one of the owner's agents: it waits for the owner, who alone
+    // sees what waits and starts it
+    ("POST", "/v1/tasks/proposals", &["write"]),
     ("POST", "/v1/tasks/{id}", &["write"]),
     ("DELETE", "/v1/tasks/{id}", &["write"]),
     ("POST", "/v1/tasks/{id}/complete", &["write"]),
@@ -1360,7 +1379,13 @@ mod owned_source_tests {
             StatusCode::FORBIDDEN,
             "on: the record"
         );
-        for owner_view in ["/v1/tasks/deleted", "/v1/notes/origins", "/v1/nodes"] {
+        for owner_view in [
+            "/v1/tasks/deleted",
+            "/v1/tasks/proposals",
+            "/v1/tasks/proposals/ao_1",
+            "/v1/notes/origins",
+            "/v1/nodes",
+        ] {
             assert_eq!(
                 call(owner_view).await,
                 StatusCode::FORBIDDEN,
@@ -3436,6 +3461,7 @@ mod ingest_origin_tests {
             Some("Hand"),
             None,
             &reads,
+            None,
         )
         .unwrap();
         let brief = card["task"]["brief"].as_str().unwrap();
@@ -4315,12 +4341,15 @@ pub(crate) mod key_ceiling_tests {
             "/v1/lint",
             "/v1/onboarding",
             "/v1/notes/vaulted",
+            "/v1/tasks/deleted",
             "/v1/agents",
             "/v1/agents/connections",
             "/v1/agents/connections/ag_x",
             "/v1/agents/sees",
             "/v1/agents/sees/preview",
             "/v1/agents/log",
+            "/v1/agents/tasks",
+            "/v1/agents/tasks/at_x",
             "/v1/agents/comms",
             "/v1/agents/guidance",
             "/v1/channels",
@@ -4340,6 +4369,7 @@ pub(crate) mod key_ceiling_tests {
             "/v1/notes",
             "/v1/notes/n1",
             "/v1/tasks",
+            "/v1/tasks/tk_1",
             "/v1/timeline/notable",
         ] {
             assert!(plugin_route_allowed(record, "GET", &read), "{record}");
@@ -4400,6 +4430,9 @@ pub(crate) mod key_ceiling_tests {
         assert!(may(&["read"], "GET", "/brain/{*path}"));
         assert!(may(&["read"], "POST", "/mcp") && may(&["mcp"], "POST", "/mcp"));
         assert!(!may(&["read"], "POST", "/v1/tasks"));
+        assert!(may(&["read"], "GET", "/v1/tasks/{id}"));
+        assert!(!may(&["write"], "GET", "/v1/tasks/{id}"));
+        assert!(!may(&["read"], "POST", "/v1/tasks/{id}"));
         // The escalations that made "a read key can do anything" true.
         for (method, template) in [
             ("POST", "/v1/keys"),
@@ -4422,6 +4455,9 @@ pub(crate) mod key_ceiling_tests {
             ("GET", "/v1/events"),
             ("GET", "/v1/monitor/logs"),
             ("POST", "/v1/quarantine/{id}"),
+            ("GET", "/v1/tasks/proposals"),
+            ("GET", "/v1/tasks/proposals/{id}"),
+            ("POST", "/v1/tasks/proposals/{id}/start"),
             ("POST", "/v1/retire"),
             ("GET", "/v1/notes/vaulted"),
         ] {
@@ -4443,6 +4479,8 @@ pub(crate) mod key_ceiling_tests {
         }
         // write, ingest, notify, peer: each its own surface.
         assert!(may(&["write"], "POST", "/v1/tasks") && !may(&["write"], "GET", "/v1/search"));
+        assert!(may(&["write"], "POST", "/v1/tasks/proposals"));
+        assert!(!may(&["read", "mcp"], "POST", "/v1/tasks/proposals"));
         assert!(
             may(&["ingest"], "POST", "/v1/ingest/health") && !may(&["ingest"], "POST", "/v1/tasks")
         );
@@ -4613,6 +4651,7 @@ mod friend_ceiling_tests {
         // that share the /v1/network prefix.
         for (method, path) in [
             ("GET", "/v1/tasks"),
+            ("GET", "/v1/tasks/tk_1"),
             ("POST", "/v1/tasks"),
             ("POST", "/v1/vault"),
             ("GET", "/v1/keys"),
@@ -5693,11 +5732,13 @@ async fn quarantine(State(state): State<AppState>) -> Result<Json<Value>, ApiErr
         .quarantine_pending(100)?
         .into_iter()
         .map(|entry| {
-            let work = hearthloom_core::store::reads_like_work(&entry.kind, &entry.content);
+            use hearthloom_core::store::{proposed_work, reads_like_work};
+            let work = reads_like_work(&entry.kind, &entry.content);
             let mut out = json!(entry);
             // what a yes does is said by the card; one that reads like work
-            // is offered to an agent too
+            // is offered to an agent too, as the to-do it would become
             out["reads_like_work"] = json!(work);
+            out["work"] = json!(work.then(|| proposed_work(&entry.content)).flatten());
             out
         })
         .collect();
@@ -5717,6 +5758,8 @@ struct QuarantineResolveBody {
 
 async fn resolve_quarantine(
     State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
     Path(id): Path<String>,
     Json(body): Json<QuarantineResolveBody>,
 ) -> Result<Json<Value>, ApiError> {
@@ -5726,7 +5769,10 @@ async fn resolve_quarantine(
     let accept = match body.resolution.as_str() {
         "accept" => true,
         "reject" => false,
-        "todo" => return proposal_to_todo(&state, &Actor::new(body.actor), &id),
+        "todo" => {
+            let reach = TaskReach::of(&auth, access.as_deref());
+            return proposal_to_todo(&state, &reach, &Actor::new(body.actor), &id);
+        }
         other => {
             return Err(bad_request(format!(
                 "resolution must be accept|reject|todo, got {other:?}"
@@ -5806,13 +5852,13 @@ async fn resolve_quarantine(
             // can land as a photo day, the digest or the owner's words.
             // Trust is always `agent`: a human accepting it doesn't make
             // it the owner's own.
-            let text = entry
-                .content
-                .get("text")
-                .and_then(|t| t.as_str())
-                .map(String::from)
-                .unwrap_or_else(|| entry.content.to_string());
             let field = |key: &str| entry.content.get(key).and_then(|v| v.as_str());
+            let note = field("note").filter(|n| !n.trim().is_empty());
+            let text = match (field("text"), note) {
+                (Some(text), Some(note)) => format!("{text}\n\n{note}"),
+                (Some(text), None) => text.to_string(),
+                (None, _) => entry.content.to_string(),
+            };
             let promoted = entry
                 .content
                 .pointer("/promoted_from/virtual_source")
@@ -5875,18 +5921,30 @@ async fn resolve_quarantine(
 }
 
 /// A proposal's words as a to-do on the owner's Desk, for them to do or to
-/// give to an agent there (agents/handoff.rs) — nothing starts by itself.
-fn proposal_to_todo(state: &AppState, actor: &Actor, id: &str) -> Result<Json<Value>, ApiError> {
+/// give to an agent there (agents/handoff.rs) — nothing starts by itself. The
+/// answer names the note it was given, which whoever gives it on sends as the
+/// one they read.
+fn proposal_to_todo(
+    state: &AppState,
+    reach: &TaskReach,
+    actor: &Actor,
+    id: &str,
+) -> Result<Json<Value>, ApiError> {
     let task = state
         .store
-        .proposal_to_todo(actor, id)
+        .proposal_to_todo(actor, &state.home, id)
         .map_err(|e| bad_request(format!("{e:#}")))?;
     crate::bus::touch(state, "operational.changed");
+    let note = match state.store.task(&task)?.filter(|_| reach.reads_tasks) {
+        Some(made) => reach.note(&reach.words(state, &made)?.note),
+        None => Value::Null,
+    };
     Ok(Json(json!({
         "id": id,
         "resolution": "todo",
         "landed": "todo",
         "task_id": task,
+        "note": note,
     })))
 }
 
@@ -7559,19 +7617,16 @@ async fn ingest_capture(
         _ => None,
     };
     let (kind, id) = if as_task {
-        let id = state.store.add_task(
+        let made = state.store.add_task_text(
             &actor,
-            "plain",
-            &text,
-            None,
-            None,
-            "one-time",
-            "personal",
-            None,
-            None,
-            &["capture".to_string()],
+            &state.home,
+            &NewTask {
+                text: &text,
+                tags: &["capture".to_string()],
+                ..Default::default()
+            },
         )?;
-        ("task", id)
+        ("task", made.id)
     } else {
         let title: String = text.lines().next().unwrap_or("").chars().take(60).collect();
         let mut note = text.clone();
@@ -7605,7 +7660,24 @@ async fn ingest_capture(
 
 #[cfg(test)]
 mod capture_tests {
-    use super::capture_reads_as_task;
+    use super::{capture_reads_as_task, forked_words};
+
+    #[test]
+    fn test_a_friends_long_task_keeps_every_word() {
+        let (line, note) = forked_words("Fix the fence #urgent", "Ada");
+        assert_eq!(line, "Fix the fence #urgent (from Ada's hearth)");
+        assert_eq!(note, None);
+        let (line, note) = forked_words("Fix the fence\n\nThe north side.", "Ada");
+        assert_eq!(line, "Fix the fence (from Ada's hearth)");
+        assert_eq!(note.as_deref(), Some("The north side."));
+        let most = "fence ".repeat(19);
+        let (line, note) = forked_words(&format!("{most}\nThe north side."), "Ada");
+        assert_eq!(line, most.trim());
+        assert_eq!(
+            note.as_deref(),
+            Some("The north side.\n\nFrom Ada's hearth.")
+        );
+    }
 
     #[test]
     fn test_capture_task_guess() {
@@ -13061,6 +13133,22 @@ struct ForkBody {
     id: String,
 }
 
+/// A friend's task as one of the owner's: its line says whose it was, or the
+/// end of its note when that is too much for a line.
+fn forked_words(description: &str, friend: &str) -> (String, Option<String>) {
+    let Split { line, rest } = split_task(description);
+    let from = format!("{line} (from {friend}'s hearth)");
+    if from.chars().count() <= TASK_LINE_CHARS {
+        return (from, rest);
+    }
+    let whose = format!("From {friend}'s hearth.");
+    let note = match rest {
+        Some(rest) => format!("{rest}\n\n{whose}"),
+        None => whose,
+    };
+    (line, Some(note))
+}
+
 /// The one materialize gesture: copy a friend-shared item into THIS
 /// record as my own (provenance recorded; it diverges freely after).
 async fn friends_fork(
@@ -13083,23 +13171,23 @@ async fn friends_fork(
                 .ok_or_else(|| bad_request("they don't share that task (anymore)"))?
                 .clone();
             let payload = task.get("payload").filter(|p| !p.is_null()).cloned();
-            let id = state.store.add_task(
-                &actor,
-                task.get("kind").and_then(|k| k.as_str()).unwrap_or("plain"),
-                &format!(
-                    "{} (from {name}'s hearth)",
-                    task.get("description")
-                        .and_then(|d| d.as_str())
-                        .unwrap_or("")
-                ),
-                payload.as_ref(),
-                None,
-                "one-time",
-                "personal",
-                None,
-                None,
-                &[],
-            )?;
+            let words = task.get("description").and_then(|d| d.as_str());
+            let (line, note) = forked_words(words.unwrap_or(""), &name);
+            let id = (state.store)
+                .add_task_text(
+                    &actor,
+                    &state.home,
+                    &NewTask {
+                        kind: task.get("kind").and_then(|k| k.as_str()).unwrap_or("plain"),
+                        text: &line,
+                        note: note.as_deref(),
+                        payload: payload.as_ref(),
+                        // a friend's words are never the owner's own
+                        origin: "network",
+                        ..Default::default()
+                    },
+                )?
+                .id;
             crate::bus::touch(&state, "operational.changed");
             Ok(Json(json!({"forked": id})))
         }
@@ -14533,6 +14621,7 @@ struct ProposeBody {
 async fn propose(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<crate::agents::clearance::KeyAccess>>,
     Json(body): Json<ProposeBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
@@ -14549,7 +14638,22 @@ async fn propose(
         .iter()
         .map(hearthloom_core::store::outside_proposal)
         .collect();
-    let ids = state.store.propose_memories(&actor, &entries)?;
+    // work for an agent waits elsewhere (agents/suggested.rs). It is taken
+    // first, since it can be refused, and then nothing of the call is kept
+    let (work, entries): (Vec<_>, Vec<_>) =
+        entries.into_iter().partition(|e| e["kind"] == "assignment");
+    let mut ids = Vec::new();
+    if !work.is_empty() {
+        use crate::agents::suggested::{in_entry, suggest, By};
+        let access = access.as_deref();
+        let made = By::of(&state, &auth, access, Some(By::name_in(&actor.actor)))
+            .and_then(|by| suggest(&state, &by, &work.iter().map(in_entry).collect::<Vec<_>>()))
+            .map_err(|e| bad_request(format!("{e:#}")))?;
+        ids.extend(made.into_iter().map(|t| t.id));
+    }
+    if !entries.is_empty() || ids.is_empty() {
+        ids.extend(state.store.propose_memories(&actor, &entries)?);
+    }
     Ok(Json(json!({"quarantined": ids})))
 }
 
@@ -15307,6 +15411,7 @@ pub(crate) async fn run_ask(
             d,
             outcome.tainted.as_deref(),
             reads,
+            None,
         )),
         _ => None,
     };
@@ -15378,6 +15483,7 @@ struct QueryStreamParams {
 /// Ask asked for something to be DONE: create the task under governance.
 /// Only an ask the owner asked hands work on — its question becomes the
 /// task's request, the owner's words an agent of any clearance is told.
+#[allow(clippy::too_many_arguments)]
 fn propose_from_ask(
     state: &AppState,
     ask_id: &str,
@@ -15386,6 +15492,7 @@ fn propose_from_ask(
     delegate: &Value,
     tainted: Option<&str>,
     reads: &crate::agents::AskReads,
+    note: Option<&crate::agents::given_note::GivenNote>,
 ) -> anyhow::Result<Value> {
     if !asked_by_owner(asker) {
         return Err(anyhow::anyhow!(
@@ -15419,6 +15526,7 @@ fn propose_from_ask(
         delegate["agent"].as_str(),
         tainted,
         reads,
+        note,
     )
 }
 
@@ -17671,6 +17779,13 @@ async fn agents_approval_decide(
     if approval["sensitive"] == json!(true) {
         agents_vault_open(&state)?;
     }
+    // no yes to what can't be read: its note is in the vault now, or gone
+    if body.approve && approval["brief_closed"] == json!(true) {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "unlock the vault to read all that the agent will be told, then decide".into(),
+        ));
+    }
     let by = auth
         .0
         .as_ref()
@@ -17679,6 +17794,58 @@ async fn agents_approval_decide(
     let decided = crate::agents::decide_approval(&state, &id, body.approve, &by)
         .map_err(|e| bad_request(format!("{e:#}")))?;
     Ok(Json(json!({"approval": decided})))
+}
+
+#[derive(Deserialize)]
+struct AgentTasksQuery {
+    /// an agent, by id or name; without it every agent's
+    agent: Option<String>,
+    /// now, finished, unfinished or all
+    state: Option<String>,
+    /// `next` of the page before
+    before: Option<String>,
+    limit: Option<usize>,
+}
+
+/// What an agent is doing and what it did, newest first (its page's Tasks,
+/// and History for every agent), as this viewer may see it.
+async fn agents_tasks_list(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Query(q): Query<AgentTasksQuery>,
+) -> Result<Json<Value>, ApiError> {
+    use hearthloom_core::store::WorkState;
+    require_owner(&auth, "see agent tasks")?;
+    let given = |v: &Option<String>| v.clone().filter(|v| !v.trim().is_empty());
+    let agent = match given(&q.agent) {
+        Some(wanted) => Some(agent_by_id_or_name(&state, &wanted)?.id),
+        None => None,
+    };
+    let which = match given(&q.state).as_deref() {
+        None | Some("all") => WorkState::All,
+        Some("now") => WorkState::Now,
+        Some("finished") => WorkState::Finished,
+        Some("unfinished") => WorkState::Unfinished,
+        Some(_) => {
+            return Err(bad_request(
+                "state is one of now, finished, unfinished, all",
+            ))
+        }
+    };
+    let before = match given(&q.before) {
+        Some(raw) => Some(
+            crate::agents::work::mark(&raw)
+                .ok_or_else(|| bad_request("before is the `next` of the page before"))?,
+        ),
+        None => None,
+    };
+    let limit = q.limit.unwrap_or(25).clamp(1, 100);
+    let page = crate::scoped::spawn_blocking(move || {
+        crate::agents::work::list(&state, agent.as_deref(), which, before.as_ref(), limit)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("reading the tasks stopped: {e}"))??;
+    Ok(Json(page))
 }
 
 async fn agents_task_get(
@@ -17691,8 +17858,13 @@ async fn agents_task_get(
         .store
         .agent_task(&id)?
         .ok_or_else(|| bad_request("no such task"))?;
-    if task.sensitive {
-        agents_vault_open(&state)?;
+    // as on the page's list: with the vault shut, nothing of a task that came
+    // of it
+    if state.store.vault_status().0 && state.store.agent_run_hidden(&task)? {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "unlock the vault to see this task".into(),
+        ));
     }
     Ok(Json(crate::agents::task_card(&state, &task)?))
 }
@@ -18623,11 +18795,14 @@ struct AskEnd {
 /// THE OWNER'S ASK, start to finish: run, traced, recorded, and handed to
 /// governance when it delegates. Its events go to `sender` as they happen
 /// (the Ask panel's stream); the Desk's "Let AI Choose the Agent" reads only how it
-/// ended.
+/// ended. `note`: the note of the task asked about, which the model reads
+/// beside the question and the agent is given by itself. It is never part of
+/// the question, which the trace keeps and the agent's job is named by.
 async fn owner_ask(
     state: AppState,
     question: String,
     thread_ids: Vec<String>,
+    note: Option<crate::agents::given_note::GivenNote>,
     sender: tokio::sync::mpsc::UnboundedSender<Value>,
 ) -> AskEnd {
     let mut end = AskEnd::default();
@@ -18656,13 +18831,22 @@ async fn owner_ask(
     end.ask_id = Some(ask_id.clone());
     let _ = sender_final.send(json!({"type": "meta", "ask_id": ask_id}));
     let started = std::time::Instant::now();
-    match crate::rlm::run_query(
+    let others_wrote = note.as_ref().is_some_and(|note| !note.owners());
+    let opening = crate::rlm::AskOpening {
+        note: note.as_ref().map(|note| note.for_ask()),
+        others_wrote,
+        ..Default::default()
+    };
+    match crate::rlm::run_query_with(
         &state,
         &ask_id,
         &question,
         &actor,
         &thread.turns,
         Some(sender),
+        &crate::rlm::AskReach::Full,
+        crate::rlm::AskLimits::default(),
+        &opening,
     )
     .await
     {
@@ -18687,6 +18871,11 @@ async fn owner_ask(
                         .store
                         .ask_set_taint_labels(&ask_id, &reads.taint_labels);
                 }
+            } else if others_wrote {
+                // the answer can quote it, and replays into what is asked next
+                let _ = state
+                    .store
+                    .ask_set_tainted(&ask_id, "a task's note that somebody else wrote");
             }
             let _ = state.store.ask_finish(
                 &ask_id,
@@ -18709,6 +18898,7 @@ async fn owner_ask(
                     delegate,
                     outcome.tainted.as_deref(),
                     reads,
+                    note.as_ref(),
                 ) {
                     Ok(card) => {
                         end.job = card["task"]["id"].as_str().map(String::from);
@@ -18783,7 +18973,7 @@ async fn deep_query_stream(
         .collect();
     crate::scoped::spawn(async move {
         // channel drop closes the stream
-        owner_ask(state, question, thread_ids, sender).await;
+        owner_ask(state, question, thread_ids, None, sender).await;
     });
 
     let stream = async_stream::stream! {
@@ -19685,20 +19875,48 @@ fn default_task_limit() -> usize {
 
 async fn tasks_list(
     State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
     Query(params): Query<TasksListParams>,
 ) -> Result<Json<Value>, ApiError> {
+    let reach = TaskReach::of(&auth, access.as_deref());
     if let Some(name) = params.mentions.as_deref().filter(|n| !n.trim().is_empty()) {
         let entity = resolve_entity_row(&state, name)?;
         let tasks = state
             .store
             .tasks_mentioning(&entity.id, params.limit.min(100))?;
+        let tasks = reach.rows(&state, &tasks)?;
         return Ok(Json(json!({"tasks": tasks, "mentions": entity.name})));
     }
     let tasks = state
         .store
         .list_tasks(params.status.as_deref(), params.limit.min(500))?;
+    let tasks = reach.rows(&state, &tasks)?;
     let completions = state.store.task_completions_by_day(14)?;
     Ok(Json(json!({"tasks": tasks, "completions": completions})))
+}
+
+/// One task: its line, and its note when this caller may read it
+/// (task_words.rs). It counts as no look at the note.
+async fn task_one(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    let reach = TaskReach::of(&auth, access.as_deref());
+    let task = state.store.task(&id)?.ok_or_else(|| no_such_task(&id))?;
+    let words = reach.words(&state, &task)?;
+    Ok(Json(json!({
+        "task": reach.row(&task),
+        "line": words.line,
+        "rest": words.rest,
+        "note": reach.note(&words.note),
+    })))
+}
+
+fn no_such_task(id: &str) -> ApiError {
+    ApiError(StatusCode::NOT_FOUND, format!("no such task: {id}"))
 }
 
 #[derive(Deserialize)]
@@ -19706,7 +19924,11 @@ struct TaskAddBody {
     actor: String,
     #[serde(default = "default_task_kind")]
     kind: String,
+    /// The task, in one short line; what is longer goes in its note.
+    #[serde(default)]
     description: String,
+    /// Everything longer than a line.
+    note: Option<String>,
     payload: Option<Value>,
     template_id: Option<String>,
     #[serde(default = "default_frequency")]
@@ -19729,31 +19951,45 @@ fn default_task_scope() -> String {
 async fn task_add(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
     Json(body): Json<TaskAddBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
         return Err(bad_request("actor is required on every write"));
     }
-    let id = state.store.add_task(
+    if body.description.trim().is_empty() {
+        return Err(bad_request(
+            "a task needs a line: say what it is in description",
+        ));
+    }
+    let made = state.store.add_task_text(
         &write_actor(&auth, body.actor),
-        &body.kind,
-        &body.description,
-        body.payload.as_ref(),
-        body.template_id.as_deref(),
-        &body.frequency,
-        &body.scope,
-        body.goal_id.as_deref(),
-        body.remind_at.as_deref(),
-        &[],
+        &state.home,
+        &NewTask {
+            kind: &body.kind,
+            text: &body.description,
+            note: body.note.as_deref(),
+            payload: body.payload.as_ref(),
+            template_id: body.template_id.as_deref(),
+            frequency: &body.frequency,
+            scope: &body.scope,
+            goal_id: body.goal_id.as_deref(),
+            remind_at: body.remind_at.as_deref(),
+            ..Default::default()
+        },
     )?;
     crate::bus::touch(&state, "operational.changed");
-    Ok(Json(json!({"id": id})))
+    let reach = TaskReach::of(&auth, access.as_deref());
+    Ok(Json(reach.written(&state, made, true)?))
 }
 
 #[derive(Deserialize)]
 struct TaskUpdateBody {
     actor: String,
     description: Option<String>,
+    note: Option<TaskNoteBody>,
+    /// Attach a note that exists. Owner only.
+    note_id: Option<String>,
     payload: Option<Value>,
     /// open | backlog | deleted (completion has its own route)
     status: Option<String>,
@@ -19762,6 +19998,19 @@ struct TaskUpdateBody {
     remind_at: Option<Option<String>>,
     #[serde(default, with = "double_option")]
     goal_id: Option<Option<String>>,
+}
+
+/// What a task's note is to say: null or blank takes it off.
+#[derive(Deserialize)]
+struct TaskNoteBody {
+    text: Option<String>,
+    /// The version that was read: null when there was no note, 0 for the words
+    /// of a task from before.
+    version: Option<i64>,
+    /// The note that was read: null when there was none or its words are the
+    /// task's own. Left out by a caller from before.
+    #[serde(default, with = "double_option")]
+    id: Option<Option<String>>,
 }
 
 /// Distinguish "absent" from "present but null" for clearable fields.
@@ -19777,23 +20026,43 @@ mod double_option {
 
 async fn task_update(
     State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
     Path(id): Path<String>,
     Json(body): Json<TaskUpdateBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
         return Err(bad_request("actor is required on every write"));
     }
-    state.store.update_task(
-        &Actor::new(body.actor),
-        &id,
-        body.description.as_deref(),
-        body.payload.as_ref(),
-        body.status.as_deref(),
-        body.remind_at.as_ref().map(|o| o.as_deref()),
-        body.goal_id.as_ref().map(|o| o.as_deref()),
-    )?;
+    let reach = TaskReach::of(&auth, access.as_deref());
+    let actor = write_actor(&auth, body.actor);
+    let edit = TaskEdit {
+        text: body.description.as_deref(),
+        note: body.note.as_ref().map(|n| NoteEdit {
+            text: n.text.as_deref(),
+            version: n.version,
+            id: n.id.as_ref().map(|id| id.as_deref()),
+        }),
+        payload: body.payload.as_ref(),
+        status: body.status.as_deref(),
+        remind_at: body.remind_at.as_ref().map(|o| o.as_deref()),
+        goal_id: body.goal_id.as_ref().map(|o| o.as_deref()),
+    };
+    if state.store.task(&id)?.is_none() {
+        return Err(no_such_task(&id));
+    }
+    if let Some(note) = &body.note_id {
+        require_owner(&auth, "attach a note to a task")?;
+        if edit.note.is_some() {
+            return Err(bad_request("send note or note_id, not both"));
+        }
+        // refused, a change changes nothing: not the note either
+        state.store.check_task_edit(&id, &edit)?;
+        reach.attach(&state, &actor, &id, note)?;
+    }
+    let now = reach.edit(&state, &actor, &id, &edit)?;
     crate::bus::touch(&state, "operational.changed");
-    Ok(Json(json!({"id": id})))
+    Ok(Json(reach.written(&state, now, edit.text.is_some())?))
 }
 
 /// The agents a to-do can be given to, the owner's last choice, and where
@@ -19813,14 +20082,20 @@ async fn task_handoffs(
 struct TaskGiveBody {
     /// `ask`, an agent's id, or a name only one agent has
     to: String,
-    /// what the agent is asked to do, as the owner saw and could edit it
-    request: String,
+    /// what the agent is asked to do, as the owner saw and could edit it;
+    /// left out: the task's own words
+    request: Option<String>,
     /// what "done" means, or (decides = file) the file it must leave
     #[serde(default)]
     done_when: String,
     /// who says it is done: agent (default) | me | file
     #[serde(default)]
     decides: String,
+    /// the task's note: `{id, version}` of the one the owner read (with its
+    /// `text` where it has no id yet), `false` to leave it out; left out
+    /// here, it goes, as one nobody says they read
+    #[serde(default)]
+    note: Value,
 }
 
 /// Take a to-do back from an agent: a run under way is stopped. Owner only.
@@ -19872,15 +20147,46 @@ async fn task_dismiss(
 }
 
 impl TaskGiveBody {
-    fn give(&self) -> crate::agents::handoff::Give<'_> {
-        crate::agents::handoff::Give {
+    /// The words to give where the body has none, then what was asked for.
+    fn words(&self, state: &AppState, id: &str) -> anyhow::Result<String> {
+        match &self.request {
+            Some(words) => Ok(words.clone()),
+            None => crate::agents::handoff::own_words(state, id),
+        }
+    }
+
+    fn give<'a>(&'a self, request: &'a str) -> anyhow::Result<crate::agents::handoff::Give<'a>> {
+        use crate::agents::given_note::GiveNote;
+        let note = match &self.note {
+            Value::Null | Value::Bool(true) => GiveNote::Unseen,
+            Value::Bool(false) => GiveNote::LeaveOut,
+            read => GiveNote::Seen {
+                id: read["id"].as_str(),
+                version: read["version"].as_i64().ok_or_else(|| {
+                    anyhow::anyhow!("note is {{id, version}} of the one you read, or false")
+                })?,
+                text: read["text"].as_str(),
+            },
+        };
+        Ok(crate::agents::handoff::Give {
             to: &self.to,
-            request: &self.request,
+            request,
             when: &self.done_when,
             decides: self.decides.trim(),
             via: None,
-        }
+            note,
+        })
     }
+}
+
+/// Why a to-do wasn't given: 409 when its note isn't the one that was read,
+/// which the dialog then shows again.
+fn not_given(e: anyhow::Error) -> ApiError {
+    let why = format!("{e:#}");
+    if e.is::<crate::agents::given_note::NoteChanged>() {
+        return ApiError(StatusCode::CONFLICT, why);
+    }
+    bad_request(why)
 }
 
 /// Give a to-do to an agent. `ask` answers at once and chooses in the
@@ -19895,27 +20201,167 @@ async fn task_give(
     require_owner(&auth, "hand work to your agents")?;
     if body.to.trim() != handoff::ASK {
         let st = state.clone();
-        return crate::scoped::spawn_blocking(move || handoff::give(&st, &id, &body.give()))
-            .await
-            .map_err(anyhow::Error::from)?
-            .map(Json)
-            .map_err(|e| bad_request(format!("{e:#}")));
+        return crate::scoped::spawn_blocking(move || {
+            let words = body.words(&st, &id)?;
+            handoff::give(&st, &id, &body.give(&words)?)
+        })
+        .await
+        .map_err(anyhow::Error::from)?
+        .map(Json)
+        .map_err(not_given);
     }
-    let (question, turn) = handoff::ask_begins(&state, &id, &body.give())
-        .map_err(|e| bad_request(format!("{e:#}")))?;
+    let asked = body
+        .words(&state, &id)
+        .and_then(|words| handoff::ask_begins(&state, &id, &body.give(&words)?))
+        .map_err(not_given)?;
+    let answer = asked.answer.clone();
+    ask_chooses(state, id, asked);
+    Ok(Json(answer))
+}
+
+/// Ask picks the agent for a to-do, in the background: the to-do says how
+/// that ended.
+fn ask_chooses(state: AppState, id: String, asked: crate::agents::handoff::Choosing) {
     crate::scoped::spawn(async move {
         let (sender, _) = tokio::sync::mpsc::unbounded_channel::<Value>();
-        let end = owner_ask(state.clone(), question, vec![], sender).await;
-        handoff::ask_ended(
+        let end = owner_ask(state.clone(), asked.question, vec![], asked.note, sender).await;
+        crate::agents::handoff::ask_ended(
             &state,
             &id,
-            &turn,
+            &asked.turn,
             end.ask_id.as_deref(),
             end.job.as_deref(),
             end.ok,
         );
     });
-    Ok(Json(json!({"choosing": true})))
+}
+
+/* ————— work suggested for an agent (agents/suggested.rs) ————— */
+
+#[derive(Deserialize)]
+struct TaskSuggestBody {
+    /// what should be done: a line (more than one is moved to the note)
+    line: String,
+    #[serde(default)]
+    note: String,
+    /// the agent it is for, by name; left out, the owner chooses
+    #[serde(default)]
+    agent: String,
+    #[serde(default)]
+    done_when: String,
+    /// the name to show as who suggests it. Only the owner's own sign-in gives
+    /// one (a program using it); any key is named by the server
+    from: Option<String>,
+}
+
+/// Suggest work for one of the owner's agents. It waits for the owner, and the
+/// answer is the same whether or not there is such an agent.
+async fn task_suggest(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<crate::agents::clearance::KeyAccess>>,
+    Json(body): Json<TaskSuggestBody>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::agents::{own_tasks::Said, suggested};
+    crate::scoped::spawn_blocking(move || {
+        let access = access.as_deref();
+        let by = suggested::By::of(&state, &auth, access, body.from.as_deref())?;
+        let work = suggested::Suggestion {
+            said: Said {
+                text: &body.line,
+                note: &body.note,
+                done_when: &body.done_when,
+            },
+            agent: &body.agent,
+        };
+        let made = suggested::suggest(&state, &by, &[work])?;
+        Ok::<_, anyhow::Error>(made.first().map(suggested::answer))
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map(|made| Json(json!(made)))
+    .map_err(|e| bad_request(format!("{e:#}")))
+}
+
+impl From<crate::agents::suggested::Refused> for ApiError {
+    fn from(why: crate::agents::suggested::Refused) -> Self {
+        use crate::agents::suggested::Refused;
+        let status = match why {
+            Refused::Gone => StatusCode::NOT_FOUND,
+            Refused::NotSeen | Refused::Answered => StatusCode::CONFLICT,
+            Refused::Cannot(_) => StatusCode::BAD_REQUEST,
+        };
+        ApiError(status, why.to_string())
+    }
+}
+
+/// The work that waits for the owner's answer. Owner only.
+async fn tasks_suggested(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see the work suggested for your agents")?;
+    let waiting = crate::scoped::spawn_blocking(move || crate::agents::suggested::waiting(&state))
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(Json(json!({ "proposals": waiting })))
+}
+
+/// One of them, with all it says. Owner only.
+async fn task_suggested(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+) -> Result<Json<Value>, ApiError> {
+    require_owner(&auth, "see the work suggested for your agents")?;
+    let whole = crate::scoped::spawn_blocking(move || crate::agents::suggested::whole(&state, &id))
+        .await
+        .map_err(anyhow::Error::from)??;
+    Ok(Json(whole))
+}
+
+#[derive(Deserialize)]
+struct TaskStartBody {
+    /// the digest of what the owner read (the one `GET` gave)
+    seen: Option<String>,
+    /// `ask`, an agent's id, or a name only one agent has; left out, the one
+    /// that was suggested
+    to: Option<String>,
+    // each as the owner changed it; left out, as it was suggested
+    request: Option<String>,
+    note: Option<String>,
+    done_when: Option<String>,
+    #[serde(default)]
+    decides: String,
+}
+
+/// Start one: it becomes the owner's task and is given at once. Owner only.
+async fn task_suggested_start(
+    State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
+    Path(id): Path<String>,
+    Json(body): Json<TaskStartBody>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::agents::suggested::{start, Start};
+    require_owner(&auth, "hand work to your agents")?;
+    let st = state.clone();
+    let started = crate::scoped::spawn_blocking(move || {
+        let how = Start {
+            seen: body.seen.as_deref(),
+            to: body.to.as_deref(),
+            request: body.request.as_deref(),
+            note: body.note.as_deref(),
+            done_when: body.done_when.as_deref(),
+            decides: body.decides.trim(),
+        };
+        start(&st, &id, &how)
+    })
+    .await
+    .map_err(anyhow::Error::from)??;
+    if let Some(asked) = started.ask {
+        ask_chooses(state, started.task, asked);
+    }
+    Ok(Json(started.given))
 }
 
 #[derive(Deserialize)]
@@ -20117,6 +20563,8 @@ struct NotesListParams {
     offset: usize,
     #[serde(default = "default_task_limit")]
     limit: usize,
+    /// "no" leaves out the notes of tasks that are still to be done.
+    tasks: Option<String>,
 }
 
 async fn notes_list(
@@ -20130,18 +20578,13 @@ async fn notes_list(
             .notes_mentioning(&entity.id, params.limit.min(500))?;
         return Ok(Json(json!({"notes": notes, "mentions": entity.name})));
     }
-    if params.tag.is_some() || params.offset > 0 {
-        let notes = state.store.list_notes_filtered(
-            params.q.as_deref(),
-            params.tag.as_deref(),
-            params.limit.min(500),
-            params.offset,
-        )?;
-        return Ok(Json(json!({"notes": notes})));
-    }
-    let notes = state
-        .store
-        .list_notes(params.q.as_deref(), params.limit.min(500))?;
+    let (q, tag) = (params.q.as_deref(), params.tag.as_deref());
+    let (limit, offset) = (params.limit.min(500), params.offset);
+    let notes = if params.tasks.as_deref() == Some("no") {
+        state.store.list_notes_beside_tasks(q, tag, limit, offset)?
+    } else {
+        state.store.list_notes_filtered(q, tag, limit, offset)?
+    };
     Ok(Json(json!({"notes": notes})))
 }
 
@@ -20517,29 +20960,58 @@ struct NotePrimaryBody {
     /// id/name, or a goal name); null clears the note's primary role.
     subject: Option<String>,
 }
+/// What a note is asked to describe: an id as it is, else a goal's name, else
+/// a project's. A name that is neither was once stored as it came, and no goal
+/// ever found its note.
+fn note_subject(state: &AppState, said: &str) -> Result<String, ApiError> {
+    if said.starts_with("en_") || said.starts_with("in_") {
+        return Ok(said.to_string());
+    }
+    if let Some(goal) = state.store.intent_id_by_name(said)? {
+        return Ok(goal);
+    }
+    match state.store.entity_by_name(said)? {
+        Some(entity) => Ok(entity.id),
+        None => Err(bad_request(
+            "no goal or project has that name, so the note can't be its note",
+        )),
+    }
+}
+
+/// Its note would be put aside unseen: refused.
+fn subject_is_free(state: &AppState, auth: &AuthInfo, subject: &str) -> Result<(), ApiError> {
+    if !state.store.primary_note_hidden(subject)? {
+        return Ok(());
+    }
+    let owner = (auth.0.as_ref()).is_none_or(|c| is_owner_claims(c, c.grants.is_some()));
+    Err(ApiError(
+        StatusCode::CONFLICT,
+        if owner {
+            "It already has a note, in your vault. Unlock the vault to change it."
+        } else {
+            "This key can't change what its note is."
+        }
+        .into(),
+    ))
+}
+
 async fn note_set_primary(
     State(state): State<AppState>,
+    axum::Extension(auth): axum::Extension<AuthInfo>,
     Path(id): Path<String>,
     Json(body): Json<NotePrimaryBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
         return Err(bad_request("actor is required on every write"));
     }
-    // resolve a project NAME to its entity id; a goal name stays as-is
-    let subject = match body.subject.as_deref().filter(|s| !s.trim().is_empty()) {
-        Some(s) if s.starts_with("en_") || s.starts_with("in_") => Some(s.to_string()),
-        Some(s) => Some(
-            state
-                .store
-                .entity_by_name(s)?
-                .map(|e| e.id)
-                .unwrap_or_else(|| s.to_string()),
-        ),
-        None => None,
-    };
+    let subject = (body.subject.as_deref().map(str::trim)).filter(|s| !s.is_empty());
+    let subject = subject.map(|s| note_subject(&state, s)).transpose()?;
+    if let Some(subject) = &subject {
+        subject_is_free(&state, &auth, subject)?;
+    }
     state
         .store
-        .set_primary_note(&Actor::new(body.actor), &id, subject.as_deref())?;
+        .set_primary_note(&write_actor(&auth, body.actor), &id, subject.as_deref())?;
     crate::bus::touch(&state, "operational.changed");
     Ok(Json(json!({"note": id, "subject": subject})))
 }
@@ -20650,6 +21122,7 @@ struct NoteAddBody {
 async fn note_add(
     State(state): State<AppState>,
     axum::Extension(auth): axum::Extension<AuthInfo>,
+    access: Option<axum::Extension<KeyAccess>>,
     Json(body): Json<NoteAddBody>,
 ) -> Result<Json<Value>, ApiError> {
     if body.actor.trim().is_empty() {
@@ -20659,6 +21132,16 @@ async fn note_add(
         (Some(c), Some(u)) => Some((c.as_str(), u.as_str())),
         _ => None,
     };
+    let kind = body.kind.as_deref().unwrap_or("note");
+    // a task's note is the task's: a key that may not write tasks leaves it be
+    let reach = TaskReach::of(&auth, access.as_deref());
+    let linked_task = (body.linked_task.as_deref()).filter(|_| reach.writes_tasks);
+    // before the note is made: a refusal leaves nothing behind
+    let subject = (body.primary_for.as_deref().map(str::trim)).filter(|s| !s.is_empty());
+    let subject = subject.map(|s| note_subject(&state, s)).transpose()?;
+    if let Some(subject) = &subject {
+        subject_is_free(&state, &auth, subject)?;
+    }
     let id = state.store.create_note_kind(
         &write_actor(&auth, body.actor.clone()),
         &state.home,
@@ -20666,27 +21149,21 @@ async fn note_add(
         &body.body,
         &body.tags,
         &body.scope,
-        body.linked_task.as_deref(),
+        linked_task,
         body.origin.as_deref().unwrap_or("hearthloom"),
         timestamps,
-        body.kind.as_deref().unwrap_or("note"),
+        kind,
     )?;
-    if let Some(task_id) = &body.linked_task {
-        state.store.set_task_note(task_id, &id)?;
+    // it becomes the task's note only where there is none yet
+    if let Some(task) = linked_task.filter(|_| kind == "note") {
+        if let Some(task) = state.store.task(task)? {
+            let actor = write_actor(&auth, body.actor.clone());
+            state.store.first_task_note(&actor, &task, &id)?;
+        }
     }
-    if let Some(subject) = body.primary_for.as_deref().filter(|s| !s.trim().is_empty()) {
-        let subject = if subject.starts_with("en_") || subject.starts_with("in_") {
-            subject.to_string()
-        } else {
-            state
-                .store
-                .entity_by_name(subject)?
-                .map(|e| e.id)
-                .unwrap_or_else(|| subject.to_string())
-        };
-        state
-            .store
-            .set_primary_note(&Actor::new(body.actor.clone()), &id, Some(&subject))?;
+    if let Some(subject) = &subject {
+        let actor = write_actor(&auth, body.actor.clone());
+        state.store.set_primary_note(&actor, &id, Some(subject))?;
     }
     crate::bus::touch(&state, "operational.changed");
     Ok(Json(json!({"id": id})))

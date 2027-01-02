@@ -6,36 +6,14 @@
 //
 // Lazy-loaded like atlas/pulse; helpers passed in from app.js.
 
-import { decisions, changed, ownFinished, stuckLine, preview, loadError, zoneHead } from "/assets/supervision.js";
-import { buildNoteEditor, attachMentionTypeahead, MENTION_RE } from "/assets/notes.js";
+import { decisions, changed, ownFinished, stuckLine, preview, loadError, noteMark, zoneHead } from "/assets/supervision.js";
+import { buildNoteEditor, attachMentionTypeahead, taskDraft, taskLine, taskNote, MENTION_RE } from "/assets/notes.js";
+import { watchVault } from "/assets/configuration.js";
+import { esc, linked } from "/assets/words.js";
 import { handOver, openLinks } from "/assets/ember-shell.js";
 import {
-  EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, stepsOf, wireHandoffs, workTabs,
+  drawJobs, EMPTY, groups, handoffControls, loadHandoffs, openGive, otherRow, ownRow, stepsOf, wireHandoffs, workTabs,
 } from "/assets/handoff.js";
-
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
-  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&#39;", "'": "&#39;" }[c]));
-
-// Escape text AND turn bare http(s):// URLs into clickable links. Trailing
-// sentence punctuation is left outside the link; only http/https is linked
-// (never javascript:, mailto:, etc.), and the whole string stays escaped.
-const URL_RE = /https?:\/\/[^\s]+/g;
-function linkify(raw) {
-  const s = String(raw ?? "");
-  let out = "", last = 0, m;
-  URL_RE.lastIndex = 0;
-  while ((m = URL_RE.exec(s)) !== null) {
-    out += esc(s.slice(last, m.index));
-    let url = m[0], trail = "";
-    const t = url.match(/[.,;:!?)\]}'"]+$/);
-    if (t) { trail = url.slice(url.length - t[0].length); url = url.slice(0, url.length - t[0].length); }
-    const safe = esc(url);
-    out += `<a href="${safe}" class="task-link" target="_blank" rel="noopener noreferrer">${safe}</a>${esc(trail)}`;
-    last = m.index + m[0].length;
-  }
-  out += esc(s.slice(last));
-  return out;
-}
 
 let api, apiPost, confirmDanger, mdRender;
 const ACTOR = "human:dashboard";
@@ -127,6 +105,184 @@ function flashNewCard(cardEl) {
 
 /* ————— tasks ————— */
 
+const taskUrl = (id) => `/v1/tasks/${encodeURIComponent(id)}`;
+
+// What a list shows of a task. The server says it; a deleted one comes as it was stored.
+const lineOf = (t) => t.line ?? preview(t.description, 120);
+// Words alone, where the whole line is one link.
+const plainLine = (t) => lineOf(t).replace(MENTION_RE, "@$1");
+
+const noteSays = (note) => note ? note.state === "vault" ? "has a note in your vault" : "has a note" : "";
+// Where the line itself can hold links, the mark is the button that opens the task. One without a note
+// has it too, seen when it is reached for.
+const openButton = (t) => `<button type="button" class="note-mark${t.note ? "" : " none"}" aria-expanded="false"
+  title="Open" aria-label="Open: ${esc(plainLine(t))}${t.note ? `, ${noteSays(t.note)}` : ""}">${noteMark}</button>`;
+function markNote(row, task) {
+  const mark = row?.querySelector(".note-mark"), says = noteSays(task.note);
+  if (!mark) return;
+  mark.classList.toggle("none", !task.note);
+  if (mark.tagName === "BUTTON") mark.setAttribute("aria-label", `Open: ${plainLine(task)}${says ? `, ${says}` : ""}`);
+  else mark.querySelector(".sr-only").textContent = says ? `, ${says}` : "";
+}
+
+/* — a task open where it stands: its note, then what its kind holds — */
+const opened = new WeakMap(); // the open element → its task, its note, and how its details are drawn
+const rowOf = (at) => at.closest("[data-task], [data-past]");
+const expanded = (at, open) => rowOf(at)?.querySelector("[aria-expanded]")?.setAttribute("aria-expanded", String(open));
+
+// `details`: draws the due date, the items and the buttons into the element it is given; none for a
+// task that is over. `foot`: what stands under them.
+function openTask(at, task, details, foot = "") {
+  at.innerHTML = `<div class="task-note"></div>${details ? `<div class="task-rest"></div>` : ""}${foot}`;
+  at.hidden = false;
+  const it = { task, details };
+  opened.set(at, it);
+  it.note = taskNote(at.firstElementChild, task.id, { none: task.note === null, say: toast, noted: (note) => {
+    it.task.note = note && { state: note.state, id: note.id };
+    markNote(rowOf(at), it.task);
+  } });
+  details?.(at.querySelector(".task-rest"), task);
+  expanded(at, true);
+}
+function closeTask(at) {
+  opened.get(at)?.note.close();
+  opened.delete(at);
+  at.hidden = true;
+  at.innerHTML = "";
+  expanded(at, false);
+}
+const toggleTask = (at, task, details) => opened.has(at) ? closeTask(at) : openTask(at, task, details);
+
+// A click on the line opens it, one on a link in it or one that ends a selection doesn't.
+function opensOn(row, toggle) {
+  row.querySelector(".task-desc").addEventListener("click", (e) => {
+    const button = e.target.closest("a, button, input");
+    if (button ? button.classList.contains("note-mark") : String(getSelection()) === "") toggle();
+  });
+}
+
+// The cards' lines: {edit, finish}, and the cards whose line is being edited. Leaving saves them; by then
+// the page may have drawn the next one over them, so they are held here and not looked for in it.
+const lineEditors = new WeakMap(), beingEdited = new Set();
+const unsaved = new Map(); // a line that couldn't be saved on leaving, by its task: back in its box when the list is next drawn
+for (const leaving of ["hashchange", "pagehide"]) globalThis.addEventListener?.(leaving, () => {
+  for (const card of beingEdited) lineEditors.get(card).finish(true, true);
+});
+
+/// A list is about to be drawn again. What is open in it stays: the same elements, with the words being
+/// typed, their place and the focus. Returns what puts them back, given the tasks as they are now.
+function holdOpen(host) {
+  const panels = [...host.querySelectorAll(".task-detail")].filter((p) => opened.has(p));
+  const lines = [...host.querySelectorAll(".task-inline-desc")].map((el) => ({ id: rowOf(el).dataset.task,
+    value: el.value, at: [el.selectionStart, el.selectionEnd], focus: el === document.activeElement }));
+  host.querySelectorAll(".task-inline-desc").forEach((el) => beingEdited.delete(rowOf(el)));
+  if (!panels.length && !lines.length) return () => {};
+  const ids = panels.map((p) => rowOf(p)?.dataset.task || rowOf(p)?.dataset.past);
+  const focus = panels.some((p) => p.contains(document.activeElement)) ? document.activeElement : null;
+  const places = panels.flatMap((p) => [...p.querySelectorAll("textarea")].map((el) => [el, el.scrollTop]));
+  const row = (id) => id && host.querySelector(`[data-task="${CSS.escape(id)}"], [data-past="${CSS.escape(id)}"]`);
+  return (tasks) => {
+    panels.forEach((p, i) => {
+      const it = opened.get(p), to = row(ids[i]);
+      if (!to) { it.note.close(); return; }
+      const place = to.querySelector(".task-detail");
+      if (place) place.replaceWith(p); else to.append(p);
+      expanded(p, true);
+      it.task = tasks.find((t) => t.id === ids[i]) || it.task;
+      it.note.again();
+      // its details are drawn anew unless something is being typed in them
+      const rest = p.querySelector(".task-rest");
+      const typed = rest && [...rest.querySelectorAll("input:not([type=checkbox])")].some((el) => el === focus || el.value !== el.defaultValue);
+      if (rest && !typed) it.details?.(rest, it.task);
+    });
+    for (const line of lines) lineEditors.get(row(line.id))?.edit(line);
+    places.forEach(([el, top]) => { el.scrollTop = top; });
+    if (focus?.isConnected) focus.focus({ preventScroll: true });
+  };
+}
+
+/* — adding one: the line, and the note behind it. What is typed here is kept until it is added, whatever
+   page is looked at meanwhile: the last of these drafts is in the form. One before it waits while a
+   suggestion of Ask's has the form; while the vault is locked they all are away. — */
+let drafts = [], away = [], form = null;
+const TASK_LINE_CHARS = 120; // core task_note.rs
+const tooLong = (text) => [...text.trim().replace(/(?:\s+#[\w-]+)+$/, "")].length > TASK_LINE_CHARS;
+const ITEM = /^\s*(?:[-*+•]|\d{1,3}[.)])\s+/;
+const holds = (d) => !!(d?.line.trim() || d?.note.trim());
+const sayDraft = () => {
+  form.hint.textContent = [tooLong(form.line.value) && "The first sentence becomes the task. The rest goes in its note.",
+    drafts.slice(0, -1).some(holds) && "What you were writing comes back once this is added."].filter(Boolean).join(" ");
+};
+/// The form with the last draft that holds anything. `plain`: in the place of another, whose kind and date go.
+function drawDraft(plain = false) {
+  drafts = drafts.filter(holds);
+  const d = drafts.at(-1) ?? { line: "", note: "" };
+  form.line.value = d.line;
+  form.note.value = d.note;
+  if (d.note) form.showNote(false);
+  if (plain) form.plain();
+  sayDraft();
+}
+/// What is in the form is the last draft. Returns it.
+function keepDraft() {
+  const d = { line: form.line.value, note: form.note.value };
+  drafts.splice(Math.max(0, drafts.length - 1), 1, d);
+  sayDraft();
+  return d;
+}
+/// A suggestion of Ask's takes the form whole, its line and its note. An earlier one nobody changed goes.
+function suggestDraft(line, note) {
+  drafts = drafts.filter((d) => !d.suggested);
+  drafts.push({ line: String(line ?? ""), note: String(note ?? ""), suggested: true });
+  drawDraft();
+}
+/// It was added as it was `sent`. Its draft goes, on whatever page that is by now, unless more was typed in it.
+function draftAdded(sent) {
+  for (const list of [drafts, away]) {
+    const at = list.findIndex((d) => d.line === sent.line && d.note === sent.note);
+    if (at < 0) continue;
+    const last = at === list.length - 1;
+    list.splice(at, 1);
+    if (list === drafts && last) drawDraft(drafts.some(holds)); else sayDraft();
+    return;
+  }
+}
+/// `at`: the form of the page being opened, {line, note, hint, showNote(focus), plain()}.
+function wireAdding(at) {
+  const { line, note, showNote } = form = at;
+  watchVault(globalThis.document?.body, ({ locked }) => {
+    if (locked) { away.push(...drafts); drafts = []; }
+    else { drafts = [...away, ...drafts]; away = []; }
+    drawDraft();
+  });
+  drawDraft();
+  for (const field of [line, note]) {
+    field.addEventListener("input", keepDraft);
+    // a suggestion that was cleared away gives the form back
+    field.addEventListener("change", () => { if (drafts.length > 1 && !holds(drafts.at(-1))) drawDraft(true); });
+  }
+  line.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || !e.shiftKey) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    showNote(true);
+  });
+  // a field of one line would run pasted lines together: all after the first go in the note
+  line.addEventListener("paste", (e) => {
+    const text = (e.clipboardData?.getData("text") || "").trim();
+    if (!/[\r\n]/.test(text)) return;
+    e.preventDefault();
+    const [first, ...more] = text.split(/\r\n|\r|\n/);
+    const list = ITEM.test(first); // a list has no first line of its own
+    line.setRangeText(first.replace(ITEM, "").trim(), line.selectionStart, line.selectionEnd, "end");
+    note.value = [note.value.trimEnd(), list ? text : more.join("\n").replace(/^\s*\n/, "")].filter((t) => t.trim()).join("\n\n");
+    showNote(false);
+    keepDraft();
+  });
+}
+const addedSays = (made) => `Task added.${made.split ? " The rest is in its note." : ""}
+  <a href="#/desk/tasks/${encodeURIComponent(made.id)}">Open task</a>`;
+
 function taskPayloadSummary(task) {
   const payload = task.payload || {};
   if (task.kind === "checklist") {
@@ -170,6 +326,7 @@ function renderExerciseLine(ex) {
 }
 
 let taskTagFilter = null;
+let askedFor = ""; // the one task the address asks for
 let workTab = "mine"; // whose to-dos show: mine | agents | own — on the Desk and in All tasks alike
 // Draw the switch and make it work; `paint` draws the list again.
 function wireTabs(host, paint) {
@@ -186,7 +343,11 @@ let myFriends = [];  // connected brains — the share picker
 async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
   let data;
   try { data = await api("/v1/tasks"); }
-  catch { loadError(host, "tasks", () => paintTasks(host, templates, goals, openNoteEditor, opts)); return; }
+  catch {
+    if (host.querySelectorAll(".editing").length) toast("Couldn't load tasks. What you were writing is still here.");
+    else loadError(host, "tasks", () => paintTasks(host, templates, goals, openNoteEditor, opts));
+    return;
+  }
   const given = await loadHandoffs(api).catch(() => null);
   let sharingFailed = false;
   try { [myShares, myFriends] = await Promise.all([
@@ -213,8 +374,19 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
   ]); } catch {
     myShares = []; myFriends = []; sharingFailed = true;
   }
-  if (!host.isConnected) return;
   const tasks = data.tasks || [];
+  // one that is over, or further down than the list goes, is shown by itself above it
+  let alone = null, missed = "";
+  const listed = tasks.find((t) => t.id === askedFor);
+  if (askedFor && !["open", "backlog"].includes(listed?.status)) {
+    try {
+      const d = listed ? null : await api(taskUrl(askedFor));
+      alone = listed || { ...d.task, line: d.line, note: d.note && { state: d.note.state, id: d.note.id } };
+    } catch (err) {
+      missed = err.status === 404 ? "That task isn't here any more, or it's in your vault." : `Couldn't open that task: ${err.message}`;
+    }
+  }
+  if (!host.isConnected) return;
   const match = (t) => !taskTagFilter || (t.tags || []).includes(taskTagFilter);
   const open = tasks.filter((t) => t.status === "open" && match(t));
   // A just-added task floats to the top for this render (it grows in;
@@ -231,11 +403,15 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
   const allTags = [...new Set(tasks.flatMap((t) => t.tags || []))].sort();
 
   const goalName = (id) => goals.find((g) => g.id === id)?.name;
-  // @[Name] renders as a person link (→ the modal); bare URLs become links.
-  const mentionify = (text) => linkify(text).replace(MENTION_RE, (_, n) =>
-    `<a class="mention" href="#/entity/${encodeURIComponent(n)}">@${n}</a>`);
   const tagChip = (tag) =>
     `<span class="task-tag${tag === "urgent" || tag === "important" ? "" : " plain-tag"}">#${esc(tag)}</span>`;
+  const tagged = (task) => `${taskLine(lineOf(task))}${(task.tags || []).map(tagChip).join("")}${openButton(task)}${
+    myShares.filter((s) => s.kind === "task" && s.item_id === task.id)
+      .map((s) => window.friendAvatar?.(s.friend, {
+        entity: myFriends.find((f) => f.name === s.friend)?.entity,
+        label: s.label,
+        title: `shared with ${s.label || s.friend}${s.collaborate ? " · collaborative" : ""}`,
+      }) || "").join("")}`;
   const card = (task) => `
     <div class="card task-card" data-task="${esc(task.id)}" data-kind="${esc(task.kind)}">
       <div class="task-row">
@@ -247,13 +423,7 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
               ? `<button class="task-done-btn has-icon" title="complete form">${FORM_ICON}</button>`
               : `<button class="task-done-btn" title="complete">✓</button>`}
         <div class="task-main">
-          <div class="task-desc">${mentionify(task.description)}${(task.tags || []).map(tagChip).join("")}${
-            myShares.filter((s) => s.kind === "task" && s.item_id === task.id)
-              .map((s) => window.friendAvatar?.(s.friend, {
-                entity: myFriends.find((f) => f.name === s.friend)?.entity,
-                label: s.label,
-                title: `shared with ${s.label || s.friend}${s.collaborate ? " · collaborative" : ""}`,
-              }) || "").join("")}</div>
+          <div class="task-desc">${tagged(task)}</div>
           <div class="meta">
             <span class="task-metacore">${taskMetaCore(task)}</span>${
               task.goal_id && goalName(task.goal_id)
@@ -262,10 +432,23 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
           </div>${stepsOf(given?.tasks?.[task.id])}
         </div>
         ${handoffControls(task, given)}
-        <button class="task-edit-btn" title="edit">✎</button>
+        <button class="task-edit-btn" title="edit the line" aria-label="Edit the line: ${esc(plainLine(task))}">✎</button>
       </div>
       <div class="task-detail" hidden></div>
     </div>`;
+  // one that is over: read, and brought back
+  const pastCard = (t, attr, lead, says, acts = "") => `
+    <div class="card task-card${attr === "done" ? " done-card" : ""}" data-past="${esc(t.id)}" data-${attr}="${esc(t.id)}">
+      <div class="task-row">${lead}
+        <div class="task-main">
+          <div class="task-desc">${taskLine(lineOf(t))}${openButton(t)}</div>
+          <div class="meta">${says}</div>
+        </div>${acts}
+      </div>
+      <div class="task-detail" hidden></div>
+    </div>`;
+  const opensPast = (row, t) => opensOn(row, () => toggleTask(row.querySelector(".task-detail"), t));
+  const finishedSays = (t) => `Finished ${esc(finishedLabel(t.completed_at))}`;
 
   const parts = groups(open, given);
   // a link to one to-do, or one just added, opens the part it is in
@@ -273,7 +456,13 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
   if (sought) workTab = parts.agents.some((t) => t.id === sought) ? "agents" : "mine";
   const shown = workTab === "own" ? [] : parts[workTab];
   const rows = workTab === "own" ? parts.own.map(ownRow) : workTab === "agents" ? parts.other.map(otherRow) : [];
+  const putBack = holdOpen(host);
+  const wasOpen = host.querySelector("#task-backlog")?.open;
+  const going = alone && ["open", "backlog"].includes(alone.status);
   host.innerHTML = `
+    ${missed ? `<p class="meta" role="status">${esc(missed)}</p>` : ""}${!alone ? "" : going ? card(alone)
+      : pastCard(alone, "alone", "", alone.status === "done" ? finishedSays(alone) : "Archived",
+        `<button class="btn btn-quiet past-back">Bring it back</button>`)}
     ${workTabs(parts, workTab)}
     ${sharingFailed ? `<div class="task-sharing-error"></div>` : ""}
     ${allTags.length ? `<div class="desk-tagbar">
@@ -283,21 +472,35 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
     ${shown.map(card).join("")}${rows.length ? `<ul class="summary-list">${rows.join("")}</ul>` : ""}
     ${shown.length || rows.length ? "" : `<p class="meta">${EMPTY[workTab]}</p>`}
     ${backlog.length ? `
-      <details class="task-backlog"><summary class="meta">${backlog.length} in the backlog</summary>
+      <details class="task-backlog" id="task-backlog"${wasOpen ? " open" : ""}><summary class="meta">${backlog.length} in the backlog</summary>
         ${backlog.map(card).join("")}</details>` : ""}
-    <details class="task-backlog" id="task-completed"><summary class="meta">completed${
+    <details class="task-backlog task-drawer" id="task-completed"><summary class="meta">completed${
       doneTodayCount ? ` — ${doneTodayCount} today` : ""}</summary>
       <div id="task-completed-list"><div class="meta">…</div></div></details>
-    <details class="task-backlog" id="task-archive"><summary class="meta">the archive</summary>
+    <details class="task-backlog task-drawer" id="task-archive"><summary class="meta">the archive</summary>
       <div id="task-archive-list"><div class="meta">…</div></div></details>
-    <details class="task-backlog" id="task-deleted"><summary class="meta">recently deleted</summary>
+    <details class="task-backlog task-drawer" id="task-deleted"><summary class="meta">recently deleted</summary>
       <div id="task-deleted-list"><div class="meta">…</div></div></details>
     ${total14 ? `<p class="meta" style="margin-top:var(--s3)">${total14} finished in the last two weeks${
       streakOf(completions) >= 2 ? ` · <span class="task-tag">🜂 ${streakOf(completions)}-day streak</span>` : ""}</p>` : ""}`;
 
   const again = () => paintTasks(host, templates, goals, openNoteEditor);
-  wireHandoffs(host, tasks, given, { api, apiPost, moved: again });
+  const all = alone && !listed ? [alone, ...tasks] : tasks;
+  wireHandoffs(host, all, given, { api, apiPost, moved: again });
   wireTabs(host, again);
+  const back = host.querySelector(".past-back");
+  if (back) {
+    opensPast(back.closest(".task-card"), alone);
+    back.onclick = async () => {
+      back.disabled = true;
+      try {
+        await (alone.status === "done" ? apiPost(`${taskUrl(alone.id)}/uncomplete`, { actor: ACTOR })
+          : apiPost(taskUrl(alone.id), { actor: ACTOR, status: "open" }));
+        toast("Back on your list");
+        again();
+      } catch (err) { back.disabled = false; toast(`Couldn't bring it back: ${err.message}`); }
+    };
+  }
 
   // The completed drawer: loaded on open — everything finished today, plus
   // up to 10 more recent, newest first. Un-checking a row reopens the task
@@ -315,20 +518,13 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
     const todays = done.filter((t) => (t.completed_at || "").slice(0, 10) === todayISO);
     const older = done.filter((t) => (t.completed_at || "").slice(0, 10) !== todayISO).slice(0, 10);
     const shown = todays.concat(older);
-    listEl.innerHTML = shown.length ? shown.map((t) => `
-      <div class="card task-card done-card" data-done="${esc(t.id)}">
-        <div class="task-row">
+    listEl.innerHTML = shown.length ? shown.map((t) => pastCard(t, "done", `
           <input type="checkbox" class="done-restore" checked
-            title="uncheck to bring it back to the desk">
-          <div class="task-main">
-            <div class="task-desc">${linkify(t.description)}</div>
-            <div class="meta">${esc(t.kind)} · finished ${esc(finishedLabel(t.completed_at))}</div>
-          </div>
-        </div>
-      </div>`).join("")
+            title="uncheck to bring it back to the desk">`, `${esc(t.kind)} · finished ${esc(finishedLabel(t.completed_at))}`)).join("")
       : `<p class="meta" style="color:var(--ink-mute)">nothing finished yet.</p>`;
     listEl.querySelectorAll(".done-card").forEach((cardEl) => {
       const id = cardEl.dataset.done;
+      opensPast(cardEl, shown.find((t) => t.id === id));
       cardEl.querySelector(".done-restore").onchange = async (e) => {
         if (e.target.checked) return; // only un-checking brings it back
         await apiPost(`/v1/tasks/${id}/uncomplete`, { actor: ACTOR });
@@ -349,20 +545,13 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
     try { data = await api("/v1/tasks?status=archived"); }
     catch { loadError(listEl, "task history", () => archiveEl.dispatchEvent(new Event("toggle"))); return; }
     const archived = data.tasks || [];
-    listEl.innerHTML = archived.length ? archived.map((t) => `
-      <div class="card task-card" data-arch="${esc(t.id)}" style="opacity:.75">
-        <div class="task-row">
-          <div class="task-main">
-            <div class="task-desc">${linkify(t.description)}</div>
-            <div class="meta">${esc(t.kind)} · archived</div>
-          </div>
+    listEl.innerHTML = archived.length ? archived.map((t) => pastCard(t, "arch", "", `${esc(t.kind)} · archived`, `
           <button class="btn btn-quiet arch-restore">restore</button>
-          <button class="btn btn-quiet arch-purge">delete forever</button>
-        </div>
-      </div>`).join("")
+          <button class="btn btn-quiet arch-purge">delete forever</button>`)).join("")
       : `<p class="meta" style="color:var(--ink-mute)">nothing archived.</p>`;
     listEl.querySelectorAll(".task-card").forEach((cardEl) => {
       const id = cardEl.dataset.arch;
+      opensPast(cardEl, archived.find((t) => t.id === id));
       cardEl.querySelector(".arch-restore").onclick = async () => {
         await apiPost(`/v1/tasks/${id}`, { actor: ACTOR, status: "open" });
         paintTasks(host, templates, goals, openNoteEditor);
@@ -394,7 +583,7 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
       <div class="card task-card" data-del="${esc(t.id)}" style="opacity:.6">
         <div class="task-row">
           <div class="task-main">
-            <div class="task-desc">${linkify(t.description || "(untitled)")}</div>
+            <div class="task-desc">${taskLine(lineOf(t) || "(untitled)")}</div>
             <div class="meta">deleted ${esc((t.deleted_at || "").slice(0, 16).replace("T", " "))}</div>
           </div>
           <button class="btn btn-quiet del-restore">restore</button>
@@ -416,11 +605,10 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
       paintTasks(host, templates, goals, openNoteEditor);
     };
   });
-  host.querySelectorAll(".task-card").forEach((cardEl) => {
+  host.querySelectorAll(".task-card[data-task]").forEach((cardEl) => {
     const id = cardEl.dataset.task;
-    const task = tasks.find((t) => t.id === id);
+    const task = all.find((t) => t.id === id);
 
-    const detail = cardEl.querySelector(".task-detail");
     const descBox = cardEl.querySelector(".task-desc");
     const refresh = () => paintTasks(host, templates, goals, openNoteEditor);
 
@@ -442,45 +630,74 @@ async function paintTasks(host, templates, goals, openNoteEditor, opts = {}) {
       paintTasks(host, templates, goals, openNoteEditor);
     };
 
+    const details = (at, t) => paintTaskDetail(at, t, templates, refresh);
+    const toggle = () => toggleTask(cardEl.querySelector(".task-detail"), task, details);
+    opensOn(cardEl, toggle);
     // Checklist cards lead with a list icon that opens the checklist
     // (view/check/add items, then "Complete Task" from inside).
     const openBtn = cardEl.querySelector(".task-open-btn");
-    if (openBtn) openBtn.onclick = () => {
-      if (!detail.hidden) { detail.hidden = true; return; }
-      detail.hidden = false;
-      paintTaskDetail(detail, task, templates, refresh);
-    };
+    if (openBtn) openBtn.onclick = toggle;
 
-    // The ✎ edit icon: edit the description IN PLACE (no redundant field)
-    // and open the detail for kind-payload + due date. Toggling closes it.
-    cardEl.querySelector(".task-edit-btn").onclick = () => {
-      if (!detail.hidden) {
-        detail.hidden = true;
-        cardEl.classList.remove("editing");
-        descBox.innerHTML = mentionify(task.description) + (task.tags || []).map(tagChip).join("");
+    // The ✎ edit icon: edit the line IN PLACE and open the task for its note,
+    // what its kind holds and the due date. Again, or Enter, saves the line;
+    // Escape leaves it as it was.
+    const pencil = cardEl.querySelector(".task-edit-btn");
+    // Hashtags are stored split-out (server re-extracts on save), so show
+    // them inline in the editable text — item 10.
+    const before = [task.line ?? task.description, ...(task.tags || []).map((t) => `#${t}`)].join(" ").trim();
+    const stop = () => {
+      beingEdited.delete(cardEl);
+      cardEl.classList.remove("editing");
+      descBox.innerHTML = tagged(task);
+      expanded(descBox, opened.has(cardEl.querySelector(".task-detail")));
+    };
+    let saving = false;
+    const finish = async (save, left) => {
+      const inp = descBox.querySelector(".task-inline-desc"), text = inp?.value.trim();
+      if (!inp || saving) return;
+      if (!save || !text || text === before) { stop(); return; }
+      saving = true;
+      try {
+        if (!left) await taskDraft(id).save(); // the end of a long line goes after what the note says
+        const said = await apiPost(taskUrl(id), { actor: ACTOR, description: text }, { keepalive: true });
+        if (said?.split) toast("Saved. The rest is in its note.");
+      } catch (err) {
+        toast(`Couldn't save the task: ${err.message}`);
+        if (!cardEl.isConnected) { unsaved.set(id, text); beingEdited.delete(cardEl); }
         return;
-      }
+      } finally { saving = false; }
+      stop();
+      if (!cardEl.isConnected) return;
+      refresh();
+    };
+    const edit = ({ value = before, at = [value.length, value.length], focus = true } = {}) => {
+      beingEdited.add(cardEl);
       cardEl.classList.add("editing");
-      // Hashtags are stored split-out (server re-extracts on save), so show
-      // them inline in the editable text — item 10.
-      const rawWithTags = [task.description, ...(task.tags || []).map((t) => `#${t}`)]
-        .join(" ").trim();
       descBox.innerHTML =
-        `<input class="task-inline-desc" value="${esc(rawWithTags)}" title="edit — Enter saves" style="width:100%">`;
+        `<input class="task-inline-desc" value="${esc(value)}" title="edit — Enter saves" aria-label="The task's line" style="width:100%">`;
       const inp = descBox.querySelector(".task-inline-desc");
       attachMentionTypeahead(inp);
       attachHashtagTypeahead(inp, allTags);
-      inp.focus();
-      inp.setSelectionRange(inp.value.length, inp.value.length);
-      inp.addEventListener("keydown", async (e) => {
-        if (e.key !== "Enter" || !inp.value.trim()) return;
-        await apiPost(`/v1/tasks/${id}`, { actor: ACTOR, description: inp.value.trim() });
-        refresh();
+      inp.setSelectionRange(...at);
+      if (focus) inp.focus({ preventScroll: true });
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") finish(true);
+        if (e.key === "Escape") { stop(); pencil.focus({ preventScroll: true }); }
       });
-      detail.hidden = false;
-      paintTaskDetail(detail, task, templates, refresh);
+    };
+    lineEditors.set(cardEl, { edit, finish });
+    pencil.onclick = () => {
+      const at = cardEl.querySelector(".task-detail");
+      if (descBox.querySelector(".task-inline-desc")) { finish(true); if (opened.has(at)) closeTask(at); return; }
+      if (!opened.has(at)) openTask(at, task, details);
+      edit();
     };
   });
+  putBack(all);
+  for (const [id, value] of unsaved) {
+    const line = lineEditors.get(host.querySelector(`.task-card[data-task="${CSS.escape(id)}"]`));
+    if (line) { unsaved.delete(id); line.edit({ value, focus: false }); }
+  }
 
   if (opts.flashId) {
     flashNewCard(host.querySelector(`.task-card[data-task="${opts.flashId}"]`));
@@ -553,7 +770,7 @@ function paintTaskDetail(detail, task, templates, refresh) {
     inner = `
       ${items.map((item, i) => `
         <label class="check-item${item.done ? " done" : ""}"><input type="checkbox" data-i="${i}" ${item.done ? "checked" : ""}>
-          <span>${linkify(item.text)}</span>
+          <span>${linked(item.text)}</span>
           <button class="linkish check-edit" data-i="${i}" title="edit this item">✎</button>
           <button class="linkish check-del" data-i="${i}" title="delete this item">×</button></label>`).join("")}
       <div class="searchbar" style="margin-top:var(--s2)">
@@ -1009,7 +1226,7 @@ async function paintGoals(host) {
   host.innerHTML = `
     <h2 class="section-title">goals <span class="meta" style="font-weight:400">— standing watches over everything that flows in</span></h2>
     ${active.map((g) => `
-      <div class="card goal-card" data-goal="${esc(g.name)}">
+      <div class="card goal-card" data-goal="${esc(g.name)}" data-goal-id="${esc(g.id)}">
         <div class="goal-title"><b>${esc(g.name)}</b>
           ${g.matches ? `<a class="statchip goal-matches"
              href="#/search/${encodeURIComponent(g.query)}"
@@ -1083,13 +1300,15 @@ async function paintGoals(host) {
   });
   host.querySelectorAll(".goal-note-new").forEach((btn) => {
     btn.onclick = async () => {
-      const goal = btn.closest(".goal-card").dataset.goal;
-      const r = await apiPost("/v1/notes", {
-        actor: ACTOR, title: `${goal} — goal notes`,
-        body: `# ${goal}\n\n`, scope: "work", primary_for: goal,
-      });
-      window.__openNoteById?.(r.id);
-      setTimeout(() => paintGoals(host), 400);
+      const { goal, goalId } = btn.closest(".goal-card").dataset;
+      try {
+        const r = await apiPost("/v1/notes", {
+          actor: ACTOR, title: `${goal} — goal notes`,
+          body: `# ${goal}\n\n`, scope: "work", primary_for: goalId,
+        });
+        window.__openNoteById?.(r.id);
+        setTimeout(() => paintGoals(host), 400);
+      } catch (err) { toast(`Couldn't make its note: ${err.message}`); } // it may have one in the vault
     };
   });
   host.querySelectorAll(".goal-link-project").forEach((btn) => {
@@ -1361,6 +1580,7 @@ async function paintSupervisor(host) {
   };
   const needs = (i) => {
     if (i.kind === "approval") return `<b>${esc(i.agent)}</b> asks to ${link(i, esc(i.what))}: ${esc(i.summary)}`;
+    if (i.kind === "job") return `<b>${esc(i.from)}</b> suggests ${link(i, `work for ${esc(i.agent || "an agent")}`)}: “${esc(i.what)}”`;
     if (i.kind === "proposal") {
       return `<b>${esc(i.writer)}</b> proposes a post${i.target ? ` to ${esc(i.target)}` : ""} on ${link(i, esc(i.board))}`;
     }
@@ -1531,8 +1751,12 @@ async function mountTasks(container, helpers) {
           <select id="task-new-template" hidden></select>
           <select id="task-new-goal"><option value="">no goal</option></select>
           <input id="task-new-due" type="date" title="due date (optional; #today / #tomorrow also work)">
+          <button class="btn btn-quiet" id="task-new-note-open" aria-expanded="false" aria-controls="task-new-note-row">Note</button>
           <button class="btn" id="task-new-add">add</button>
         </div>
+        <div id="task-new-note-row" class="task-new-note" hidden><label>Note<textarea id="task-new-note" rows="4"></textarea></label></div>
+        <p id="task-new-hint" class="meta adding-says" role="status"></p>
+        <p id="task-new-said" class="meta adding-says" role="status"></p>
         <div id="desk-tasks"><div class="loading">Loading tasks…</div></div>
       </div>
     `;
@@ -1563,10 +1787,19 @@ async function mountTasks(container, helpers) {
   recentExercises = exercisesData.exercises || [];
   const openNoteEditor = buildNoteEditor(container, () => {}, confirmDanger);
   const taskId = decodeURIComponent(location.hash.split("/")[3] || "");
+  askedFor = taskId;
   if (taskId) taskTagFilter = null;
   await paintTasks(tasksHost, templates, goals, openNoteEditor, { showId: taskId });
   if (!tasksHost.isConnected) return () => {};
-  if (taskId) tasksHost.querySelector(`[data-task="${CSS.escape(taskId)}"] .task-edit-btn`)?.click();
+  const asked = taskId && tasksHost.querySelector(`[data-task="${CSS.escape(taskId)}"], [data-past="${CSS.escape(taskId)}"]`);
+  if (asked) {
+    const drawer = asked.closest("details");
+    if (drawer) drawer.open = true;
+    const mark = asked.querySelector(".note-mark");
+    mark.click();
+    asked.scrollIntoView({ block: "start" });
+    mark.focus({ preventScroll: true });
+  }
   if (!container.querySelector("#task-new-kind")) return () => {};
 
   // Quick-add wiring: template picker appears for form tasks; goal
@@ -1581,6 +1814,15 @@ async function mountTasks(container, helpers) {
   goalSel.innerHTML = `<option value="">no goal</option>` +
     goals.filter((g) => g.status === "active")
       .map((g) => `<option value="${esc(g.id)}">⭑ ${esc(g.name)}</option>`).join("");
+
+  const noteEl = container.querySelector("#task-new-note");
+  const noteBtn = container.querySelector("#task-new-note-open");
+  const showNote = (focus, show = true) => {
+    container.querySelector("#task-new-note-row").hidden = !show;
+    noteBtn.setAttribute("aria-expanded", String(show));
+    if (focus) noteEl.focus();
+  };
+  noteBtn.onclick = () => showNote(true, container.querySelector("#task-new-note-row").hidden);
 
   const add = async () => {
     const description = container.querySelector("#task-new-desc").value.trim();
@@ -1598,13 +1840,17 @@ async function mountTasks(container, helpers) {
     if (goalSel.value) body.goal_id = goalSel.value;
     const due = container.querySelector("#task-new-due").value;
     if (due) body.remind_at = `${due}T12:00:00Z`;
+    if (noteEl.value.trim()) body.note = noteEl.value;
     const button = container.querySelector("#task-new-add");
     button.disabled = true;
+    const sent = keepDraft();
     try {
       const created = await apiPost("/v1/tasks", body);
+      draftAdded(sent);
       if (!tasksHost.isConnected) return;
-      container.querySelector("#task-new-desc").value = "";
       container.querySelector("#task-new-due").value = "";
+      showNote(false, !!noteEl.value);
+      container.querySelector("#task-new-said").innerHTML = addedSays(created);
       paintTasks(tasksHost, templates, goals, openNoteEditor, { flashId: created?.id });
     } catch (err) { toast(`Couldn't add task: ${err.message}`); }
     finally { button.disabled = false; }
@@ -1613,6 +1859,9 @@ async function mountTasks(container, helpers) {
   // @ in a task works like @ in a note: pick from the list to link a
   // person ("Send report to @[Sam]") — they'll see it on their dossier.
   attachMentionTypeahead(container.querySelector("#task-new-desc"));
+  attachMentionTypeahead(noteEl);
+  wireAdding({ line: container.querySelector("#task-new-desc"), note: noteEl, hint: container.querySelector("#task-new-hint"), showNote,
+    plain() { kindSel.value = "plain"; kindSel.onchange(); container.querySelector("#task-new-due").value = ""; } });
   container.querySelector("#task-new-desc").addEventListener("keydown", (e) => {
     if (e.key === "Enter") add();
   });
@@ -1627,11 +1876,11 @@ async function mountTasks(container, helpers) {
         sessionStorage.setItem("hl-desk-prefill", prefillRaw);
         location.hash = "#/desk/goals";
       } else {
-        const descEl = container.querySelector("#task-new-desc");
-        descEl.value = prefill.description || "";
+        suggestDraft(prefill.description, prefill.note);
+        showNote(false, !!noteEl.value);
         if (prefill.kind) kindSel.value = prefill.kind;
         if (prefill.due) container.querySelector("#task-new-due").value = prefill.due.slice(0, 10);
-        descEl.focus();
+        container.querySelector("#task-new-desc").focus();
         toast("review the task, then press add — nothing saved yet");
       }
     } catch { /* stale prefill */ }
@@ -1668,7 +1917,9 @@ async function mountHome(container) {
         <label class="capture-for">For <select id="capture-for"><option value="">Me</option></select></label>
         <button class="btn" type="submit">Add</button>
         <button class="btn btn-quiet" type="button" id="capture-options" aria-expanded="false">Options</button></div>
+      <p id="capture-hint" class="meta adding-says" role="status"></p>
       <div id="capture-fields" class="capture-fields" hidden>
+        <label class="capture-note">Note<textarea id="capture-note" rows="3"></textarea></label>
         <label>Kind<select id="capture-kind"><option value="plain">Task</option><option value="checklist">Checklist</option>
           <option value="workout">Workout</option><option value="form">Form</option></select></label>
         <label>Date<input id="capture-date" type="date"></label>
@@ -1694,7 +1945,9 @@ async function mountHome(container) {
   const capture = get("quick-capture");
   const desc = get("capture-text");
   const kind = get("capture-kind");
+  const note = get("capture-note");
   attachMentionTypeahead(desc);
+  attachMentionTypeahead(note);
   let finished = [], ownLines = [], latest = null;
   // who a new task is for: always you to begin with, so a quick note never goes to an agent by accident
   const whoFor = (given) => {
@@ -1718,15 +1971,19 @@ async function mountHome(container) {
       } catch (err) { b.disabled = false; toast(`Couldn't reopen it: ${err.message}`); }
     }; });
   };
+  let formTemplates = [];
+  const details = (at, t) => paintTaskDetail(at, t, formTemplates, tasks);
   const tasks = async () => {
     const host = get("home-tasks");
     try {
       const [d, given] = await Promise.all([api("/v1/tasks?status=open&limit=500"), loadHandoffs(api).catch(() => null)]);
       if (!host.isConnected) return;
       const parts = groups(d.tasks || [], given);
-      const row = (t) => `<li class="home-task">
-        ${t.kind === "plain" ? `<button class="task-done-btn" data-done="${esc(t.id)}" aria-label="Complete: ${esc(preview(t.description, 80))}">✓</button>` : ""}
-        <a href="#/desk/tasks/${encodeURIComponent(t.id)}">${esc(preview(t.description, 110))}</a>
+      const putBack = holdOpen(host);
+      const row = (t) => `<li class="home-task" data-task="${esc(t.id)}">
+        ${t.kind === "plain" ? `<button class="task-done-btn" data-done="${esc(t.id)}" aria-label="Complete: ${esc(plainLine(t))}">✓</button>` : ""}
+        <a href="#/desk/tasks/${encodeURIComponent(t.id)}" data-open="${esc(t.id)}" aria-expanded="false"><span>${esc(plainLine(t))}<span
+          class="note-mark${t.note ? "" : " none"}">${noteMark}<span class="sr-only">${t.note ? `, ${noteSays(t.note)}` : ""}</span></span></span></a>
         ${t.remind_at ? `<span class="zone-tag${/^(?:overdue|due today)\b/.test(dueText(t.remind_at)) ? " tag-now" : ""}">${esc(dueText(t.remind_at))}</span>` : ""}
         ${handoffControls(t, given)}${stepsOf(given?.tasks?.[t.id])}</li>`;
       const rows = workTab === "own" ? parts.own.map(ownRow)
@@ -1749,7 +2006,25 @@ async function mountHome(container) {
           tasks();
         } catch (err) { b.disabled = false; toast(`Couldn't complete task: ${err.message}`); }
       }; });
-    } catch { loadError(host, "tasks", tasks); }
+      // a click opens the task right here; one for a new tab, or what can't be read now, goes to its page
+      host.querySelectorAll("[data-open]").forEach((a) => { a.onclick = async (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+        e.preventDefault();
+        const row = a.closest("[data-task]"), task = (d.tasks || []).find((t) => t.id === a.dataset.open);
+        let at = row.querySelector(".task-detail");
+        if (at && opened.has(at)) { closeTask(at); return; }
+        try {
+          if (task.kind === "form") formTemplates = (await api("/v1/templates")).templates || [];
+          if (task.kind === "workout") recentExercises = (await api("/v1/exercises/recent")).exercises || [];
+        } catch { location.hash = a.hash; return; }
+        if (!at) { at = document.createElement("div"); at.className = "task-detail"; row.append(at); }
+        if (!opened.has(at)) openTask(at, task, details, `<a class="section-link" href="${esc(a.hash)}">Open in All tasks</a>`);
+      }; });
+      putBack(d.tasks || []);
+    } catch {
+      if (host.querySelectorAll(".editing").length) toast("Couldn't load tasks. What you were writing is still here.");
+      else loadError(host, "tasks", tasks);
+    }
   };
   const projects = async () => {
     const host = get("home-projects");
@@ -1765,26 +2040,32 @@ async function mountHome(container) {
   const notes = async () => {
     const host = get("home-notes");
     try {
-      const d = await api("/v1/notes?limit=3");
+      const d = await api("/v1/notes?limit=3&tasks=no");
       if (!host.isConnected) return;
       host.innerHTML = `<ul class="summary-list">${(d.notes || []).slice(0, 3).map((n) => `<li>
         <a href="#/notes/${encodeURIComponent(n.id)}">${esc(preview(n.title || "Untitled", 85))}</a></li>`).join("")}</ul>`
         + (d.notes?.length ? "" : `<p class="meta">No notes yet.</p>`);
     } catch { loadError(host, "notes", notes); }
   };
+  let looks = 0; // one look may answer after a later one
   const digest = async () => {
-    const updatesHost = get("home-updates"), decisionsHost = get("home-decisions");
+    const updatesHost = get("home-updates"), decisionsHost = get("home-decisions"), look = ++looks;
     try {
       const d = await api("/v1/agents/digest");
-      if (!updatesHost.isConnected) return;
+      if (!updatesHost.isConnected || look !== looks) return;
       latest = d;
       drawUpdates();
       try {
         const c = await api("/v1/agents/checks");
-        if (decisionsHost.isConnected) decisionsHost.innerHTML = decisions(d, c.tasks) + stuckLine(d);
-      } catch { if (decisionsHost.isConnected) loadError(decisionsHost, "decisions", digest); }
+        if (!decisionsHost.isConnected || look !== looks) return;
+        drawJobs(decisionsHost, () => { decisionsHost.innerHTML = decisions(d, c.tasks) + stuckLine(d); }, { api, apiPost,
+          answered: async ({ given, mine }) => {
+            if (given || mine) workTab = given ? "agents" : "mine";
+            await Promise.all([digest(), tasks()]);
+          } });
+      } catch { if (decisionsHost.isConnected && look === looks) loadError(decisionsHost, "decisions", digest); }
     } catch {
-      if (!updatesHost.isConnected) return;
+      if (!updatesHost.isConnected || look !== looks) return;
       loadError(updatesHost, "updates", digest);
       loadError(decisionsHost, "decisions", digest);
     }
@@ -1801,13 +2082,15 @@ async function mountHome(container) {
       optionsLoaded = true;
     } catch { if (capture.isConnected) loadError(get("capture-load"), "capture options", options); }
   };
-  get("capture-options").onclick = () => {
-    const fields = get("capture-fields");
-    fields.hidden = !fields.hidden;
-    get("capture-options").setAttribute("aria-expanded", String(!fields.hidden));
-    if (!fields.hidden && !optionsLoaded) options();
+  const showOptions = (show) => {
+    get("capture-fields").hidden = !show;
+    get("capture-options").setAttribute("aria-expanded", String(show));
+    if (show && !optionsLoaded) options();
   };
+  get("capture-options").onclick = () => showOptions(get("capture-fields").hidden);
   kind.onchange = () => { get("capture-template-label").hidden = kind.value !== "form"; };
+  wireAdding({ line: desc, note, hint: get("capture-hint"), showNote(focus) { showOptions(true); if (focus) note.focus(); },
+    plain() { kind.value = "plain"; kind.onchange(); get("capture-date").value = ""; } });
   capture.onsubmit = async (e) => {
     e.preventDefault();
     if (!desc.value.trim()) return;
@@ -1819,15 +2102,17 @@ async function mountHome(container) {
     if (kind.value === "form") body.template_id = get("capture-template").value;
     if (kind.value === "checklist") body.payload = { items: [] };
     if (kind.value === "workout") body.payload = { exercises: [] };
+    if (note.value.trim()) body.note = note.value;
+    const sent = keepDraft();
     try {
       const made = await apiPost("/v1/tasks", body);
+      draftAdded(sent);
       if (!capture.isConnected) return;
-      desc.value = "";
-      get("capture-status").innerHTML = `Task added. <a href="#/desk/tasks/${encodeURIComponent(made.id)}">Open task</a>`;
+      get("capture-status").innerHTML = addedSays(made);
       get("capture-date").value = "";
       const to = get("capture-for").value;
       get("capture-for").value = "";
-      const gave = to && kind.value !== "workout" && await openGive({ ...body, id: made.id }, { api, apiPost, to });
+      const gave = to && body.kind !== "workout" && await openGive({ ...body, ...made }, { api, apiPost, to });
       workTab = gave ? "agents" : "mine";
       tasks();
     } catch (err) { if (capture.isConnected) get("capture-status").textContent = `Couldn't add task: ${err.message}`; }
@@ -1835,19 +2120,23 @@ async function mountHome(container) {
   };
   await Promise.all([tasks(), projects(), notes(), digest()]);
   if (!capture.isConnected) return;
+  // back from another window or device: what waits may have been answered there
+  const back = () => {
+    if (!capture.isConnected) globalThis.document.removeEventListener("visibilitychange", back);
+    else if (globalThis.document.visibilityState === "visible" && !container.querySelector('[data-job][aria-busy="true"]')) digest();
+  };
+  globalThis.document?.addEventListener("visibilitychange", back);
   const prefillRaw = sessionStorage.getItem("hl-desk-prefill");
   if (prefillRaw) {
     try {
       const p = JSON.parse(prefillRaw);
       if (p.type === "goal") { location.hash = "#/desk/goals"; return; }
       sessionStorage.removeItem("hl-desk-prefill");
-      desc.value = p.description || "";
+      suggestDraft(p.description, p.note);
       if (p.kind) kind.value = p.kind;
       if (p.due) get("capture-date").value = p.due.slice(0, 10);
-      get("capture-fields").hidden = false;
-      get("capture-options").setAttribute("aria-expanded", "true");
       kind.onchange();
-      options();
+      showOptions(true);
       desc.focus();
     } catch { sessionStorage.removeItem("hl-desk-prefill"); }
   }

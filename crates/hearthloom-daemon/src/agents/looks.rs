@@ -33,8 +33,8 @@ use std::collections::BTreeMap;
 use anyhow::{anyhow, Result};
 use hearthloom_core::store::{
     and_list, flow_check, kinds_in_both, kinds_seen, seen_kind, Actor, AgentLogRow, AgentRow,
-    Channel, Clearance, CompartmentFilter, ContentLabel, KindSeen, MemoryLevel, ReadScope, Sees,
-    VirtualSourceDef, AGENT_WORDS,
+    Channel, Clearance, CompartmentFilter, ContentLabel, KindSeen, MemoryLevel, NoteMark,
+    ReadScope, Sees, TaskNote, TaskRow, VirtualSourceDef, AGENT_WORDS,
 };
 use serde_json::{json, Value};
 
@@ -790,6 +790,38 @@ fn sees_given(state: &AppState, access: &KeyAccess, kept: &Value) -> bool {
             .is_some_and(|job| access.sees_work_of(job.agent_id.as_deref()))
 }
 
+/// What a to-do says beyond its line: the row's own words, and its note when
+/// this reader may read it, by its label as for any note.
+fn task_words(
+    state: &AppState,
+    access: &KeyAccess,
+    task: &TaskRow,
+    sees_notes: bool,
+) -> Result<(Option<String>, Vec<ContentLabel>)> {
+    let scope = hearthloom_core::store::capture_read_scope();
+    let _scope = match sees_notes {
+        true => scope.enter(),
+        false => scope.without_notes().enter(),
+    };
+    let words = state.store.task_text(&state.home, task)?;
+    let (mut said, mut labels) = (words.rest, Vec::new());
+    if let TaskNote::Here(note) = words.note {
+        if let Some(id) = note.id {
+            labels = state.store.note_labels(&[id])?;
+            if labels.is_empty()
+                || flow_check(&labels, &reader_of_areas(access), Channel::Read).is_err()
+            {
+                return Ok((said, Vec::new()));
+            }
+        }
+        said = Some(match said {
+            Some(rest) => format!("{rest}\n\n{}", note.text),
+            None => note.text,
+        });
+    }
+    Ok((said, labels))
+}
+
 fn tasks(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
     let mut found = Found {
         note: jobs::freshness(state, access.live.on("agents")),
@@ -826,6 +858,12 @@ fn tasks(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
     found.more = rows.len() > READ;
     // whom a to-do was given to shows only to one that sees agents
     let given = access.live.on("agents").then(|| jobs::agents_by_id(state));
+    // a to-do's note is a note: only for one that sees notes, and this one
+    let sees_notes = access.live.on("notes");
+    let marks = match sees_notes {
+        true => state.store.task_note_marks(&rows)?,
+        false => Default::default(),
+    };
     let mut ranked: Vec<(usize, Item)> = Vec::new();
     for t in rows.into_iter().take(READ) {
         if !in_areas(access, Some(&t.scope)) {
@@ -860,8 +898,16 @@ fn tasks(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
                 });
             }
         }
+        if let Some(NoteMark::Here(Some(_))) = marks.get(&t.id) {
+            says.push("has a note".into());
+        }
         let mut text = says.join("; ");
         if id.is_some() {
+            let (words, labels) = task_words(state, access, &t, sees_notes)?;
+            found.labels.extend(labels);
+            if let Some(words) = words {
+                text.push_str(&format!("\n{words}"));
+            }
             if let Some(payload) = &t.payload {
                 text.push_str(&format!("\n{payload}"));
             }
@@ -871,7 +917,7 @@ fn tasks(state: &AppState, access: &KeyAccess, args: &Value) -> Result<Found> {
             score,
             Item {
                 id: t.id,
-                title: line(&t.description, if id.is_some() { 2000 } else { 160 }),
+                title: line(&hearthloom_core::store::task_line(&t.description), 160),
                 text,
                 at: t.completed_at.or(Some(t.updated_at)),
             },
@@ -986,14 +1032,8 @@ struct Areas {
 
 impl Areas {
     fn read(state: &AppState) -> Result<Self> {
-        // read past the reader's scope: only the area is used, to decide
-        let mut handed = state.store.task_handoffs(false, true, 500)?;
-        handed.extend(state.store.task_handoffs(false, false, 500)?);
         Ok(Areas {
-            todos: handed
-                .into_iter()
-                .filter_map(|k| Some((k.handoff["job"].as_str()?.to_string(), k.scope)))
-                .collect(),
+            todos: state.store.agent_run_areas()?,
         })
     }
 }

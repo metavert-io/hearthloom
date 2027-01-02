@@ -1045,7 +1045,7 @@ fn test_a_codex_agent_moves_only_where_its_envelope_is_held() {
     let agent = b.agent();
     let other = super::order_tests::new_agent(&b.state, "Hand", json!({}));
     let mut roles = json!({"agent_charters": true, "agent_memory_opt_in": true,
-                           "agent_stop": true, "agent_sees": true});
+                           "agent_stop": true, "agent_sees": true, "agent_given_note": true});
     let publish = |id: &str, roles: &Value| {
         let store = &b.state.store;
         store

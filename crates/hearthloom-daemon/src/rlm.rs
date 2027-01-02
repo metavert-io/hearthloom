@@ -296,7 +296,8 @@ impl AskLimits {
 }
 
 /// WHAT A QUESTION BRINGS WITH IT besides its words, when it comes from a
-/// messaging channel (`channels/ask.rs`). Nothing, for any other ask.
+/// messaging channel (`channels/ask.rs`), or is about a task that has a note
+/// (`http::owner_ask`). Nothing, for any other ask.
 #[derive(Debug, Clone, Default)]
 pub struct AskOpening {
     /// What it counts as in AI usage (none: "ask").
@@ -307,8 +308,12 @@ pub struct AskOpening {
     /// lookup of its: (why, handle, arguments). One that gives nothing isn't
     /// told.
     pub looks: Vec<(&'static str, &'static str, Value)>,
-    /// Said beside the question: Hearthloom's own words.
+    /// Said beside the question: Hearthloom's own words, or a task's note in
+    /// its fence.
     pub note: Option<String>,
+    /// `note` holds what somebody other than the owner wrote: no friend's
+    /// Hearthloom is asked anything once it was read.
+    pub others_wrote: bool,
     /// What is searched for first, when that isn't the whole question: the
     /// asker's own words, never those of others in it.
     pub search: Option<String>,
@@ -529,7 +534,9 @@ Tools:
   casual) — a claim, not evidence; real relationships live in episode
   evidence + the relationships table,
   tasks(id,kind,description,tags,payload,frequency,scope,goal_id,status,remind_at,
-  created_at,completed_at) — the user's LIVE task list. DEFAULT to OPEN
+  created_at,completed_at,linked_note) — the user's LIVE task list. description
+  is one short line; linked_note is the id of the note (notes_index) that holds
+  everything longer: open it before you say what a task involves. DEFAULT to OPEN
   tasks (status='open') unless the user explicitly asks about done,
   archived, or backlog ones; cite a task by its id (tk_…) and it renders
   as a link into the Desk. tags is a JSON array — #urgent/#important mark priority;
@@ -700,6 +707,7 @@ and saves — nothing happens otherwise):
 ```action
 {"type": "task", "description": "follow up with Ada #urgent", "due": "2026-07-12"}
 ```
+(the description is one short line, never more than 120 characters)
 or {"type": "goal", "name": "short-name", "query": "what to watch for, plain words",
 "sphere": "work|personal|family|health"}. Hashtags in a task description carry
 meaning (#urgent/#important priority, #daily/#weekly/#monthly recurrence,
@@ -2632,7 +2640,9 @@ fn reads_as_fence_tag(rest: &str) -> bool {
     crate::fence::reads_as_tag(rest, &["tool", "result"])
 }
 
-/// The owner's Ask (`AskReach::Full`, the panel's limits).
+/// The owner's Ask (`AskReach::Full`, the panel's limits) with nothing beside
+/// the question (tests; the live path is `http::owner_ask`).
+#[cfg(test)]
 pub async fn run_query(
     state: &AppState,
     ask_id: &str,
@@ -3088,7 +3098,12 @@ pub async fn run_query_with(
                 ));
                 continue;
             }
-            let outcome = if FRIEND_TOOLS.contains(&tool.as_str()) {
+            let outcome = if FRIEND_TOOLS.contains(&tool.as_str()) && opening.others_wrote {
+                Err(anyhow!(
+                    "blocked — the task's note was written by somebody else, and nothing read \
+                     from it may travel in a query to another person's brain. Don't retry."
+                ))
+            } else if FRIEND_TOOLS.contains(&tool.as_str()) {
                 match flow.outbound_block(&user_text, friend) {
                     Some(reason) => Err(anyhow!(reason)),
                     None => run_tool_bounded(state, &tool, &args, reach, tool_limit()).await,
@@ -4188,6 +4203,7 @@ mod tests {
                 evidence: labels,
                 taint_labels: vec![],
             },
+            None,
         )
         .unwrap();
         let task = &card["task"];
@@ -4293,6 +4309,7 @@ mod tests {
                 evidence: labels,
                 taint_labels: vec![],
             },
+            None,
         )
         .unwrap();
         let brief = card["task"]["brief"].as_str().unwrap();

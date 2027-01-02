@@ -105,7 +105,7 @@ function form(list, choices) {
     ${reachChoice("none", "everything_but_health", "")}
     ${seesSwitches(list.kinds || [], list.reach_sees?.everything_but_health || {}, "new")}
     <div class="searchbar" style="flex-wrap:wrap; margin-top:var(--s2); align-items:end">
-      <label class="meta"><input type="checkbox" id="conn-propose"> it may propose memories and work for your agents (each waits for your yes on Tend)</label>
+      <label class="meta"><input type="checkbox" id="conn-propose"> it may propose memories, and suggest tasks for your agents (each waits for your yes, on Tend or your Desk)</label>
       <label class="meta"><input type="checkbox" id="conn-ask"> it may use Ask, within what it can see</label>
       <label class="meta agent-field">Asks a day <input id="conn-asks" type="number" min="1" max="10000" placeholder="no limit"></label>
     </div>

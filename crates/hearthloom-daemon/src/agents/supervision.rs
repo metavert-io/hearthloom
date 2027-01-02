@@ -506,8 +506,9 @@ pub(crate) fn roster_on(state: &AppState, today: chrono::NaiveDate) -> Result<Va
             .collect();
         let (its_approvals, approvals_total) = approvals.remove(&agent.id).unwrap_or_default();
         let last_report = state.store.agent_last_report(&agent.id, open)?.map(|r| {
-            json!({"episode_id": r.episode_id, "title": r.title, "at": r.at,
-                            "status": r.status, "link": format!("#/search/{}", r.episode_id)})
+            json!({"episode_id": r.episode_id, "title": r.title, "at": r.at, "status": r.status,
+                   "task": r.task, "line": super::work::asked_line(&r.asked),
+                   "link": task_link(Some(&agent.id), &r.task)})
         });
         let harness = super::harness(&agent.harness);
         let mut card = json!({
@@ -730,6 +731,11 @@ fn second_before(t: &str) -> String {
         .unwrap_or_else(|_| t.to_string())
 }
 
+/// One task's own page.
+fn task_link(agent: Option<&str>, task: &str) -> String {
+    agent.map_or("#/agents".into(), |a| format!("#/agents/{a}/tasks/{task}"))
+}
+
 /// A finished run as the digest lists it (when it finished, as its node
 /// stamped it).
 fn run_moved(
@@ -742,11 +748,12 @@ fn run_moved(
             "kind": "run",
             "task": task.id,
             "agent": name_of(task.agent_id.as_deref()),
+            "agent_id": task.agent_id,
             "status": task.status,
             "at": run.finished_at.as_deref().unwrap_or(&run.moved_at),
             "request": task.request.chars().take(120).collect::<String>(),
             "report": report.as_ref().map(|r| json!({"episode_id": r.episode_id, "title": r.title})),
-            "link": report.as_ref().map_or("#/agents".to_string(), |r| format!("#/search/{}", r.episode_id)),
+            "link": task_link(task.agent_id.as_deref(), &task.id),
         }),
         at: run.moved_at,
     }
@@ -761,7 +768,7 @@ fn thread_moved(thread: hearthloom_core::store::SettledThread) -> Moved {
             "between": thread.between,
             "at": thread.sent_at,
             "summary": thread.summary.as_ref().map(|r| json!({"episode_id": r.episode_id, "title": r.title})),
-            "link": thread.summary.as_ref().map_or("#/agents".to_string(), |r| format!("#/search/{}", r.episode_id)),
+            "link": thread.summary.as_ref().map_or("#/agents".to_string(), |r| format!("#/episode/{}", r.episode_id)),
         }),
         at: thread.at,
     }
@@ -1103,10 +1110,11 @@ pub fn digest(state: &AppState) -> Result<Value> {
             stuck.push(json!({
                 "kind": kind,
                 "agent": agent,
+                "agent_id": task.agent_id,
                 "task": task.id,
                 "request": task.request.chars().take(120).collect::<String>(),
                 "why": why,
-                "link": "#/agents",
+                "link": task_link(task.agent_id.as_deref(), &task.id),
             }));
         }
     }
@@ -1139,8 +1147,9 @@ pub fn digest(state: &AppState) -> Result<Value> {
         }
     }
 
-    // WHAT NEEDS THE OWNER: approvals, proposed posts and held entries on
-    // boards, held sends
+    // WHAT NEEDS THE OWNER: approvals first, since a run waits on each, then
+    // work suggested for an agent, proposed posts and held entries on boards,
+    // held sends
     let mut needs = Vec::new();
     // the newest listed, every one the viewer may see counted
     let (approvals, approvals_total) = state.store.pending_approvals_page(open, LISTED)?;
@@ -1155,6 +1164,10 @@ pub fn digest(state: &AppState) -> Result<Value> {
             "link": "#/agents",
         }));
     }
+    let mut jobs = super::suggested::waiting(state)?;
+    let jobs_unlisted = jobs.len().saturating_sub(LISTED);
+    jobs.truncate(LISTED);
+    needs.append(&mut jobs);
     // an entry's target and its waiting are the agent's words, which can
     // carry a memory: for a locked viewer, only an entry whose labels, read
     // again now, hold nothing of the vault — the line left out, and not
@@ -1234,7 +1247,11 @@ pub fn digest(state: &AppState) -> Result<Value> {
         "counts": {
             "moved": moved_total.max(moved.len()),
             "stuck": stuck.len() + stuck_unlisted,
-            "needs_you": needs.len() + approvals_unlisted + entries_unlisted + held_unlisted,
+            "needs_you": needs.len()
+                + jobs_unlisted
+                + approvals_unlisted
+                + entries_unlisted
+                + held_unlisted,
         },
         "moved": moved,
         "stuck": stuck,

@@ -28,6 +28,10 @@
 //! dialog, so they are the owner's words whoever wrote the to-do. Handed over
 //! through MCP (`via`) nobody saw them: the task is tainted, so it waits for
 //! the owner's OK whatever the agent's rules.
+//!
+//! THE TASK'S NOTE GOES ALONG (given_note.rs): its text into the job's brief
+//! and nowhere else. A connected app, which has no job, is shown it as it
+//! asks (`given_to`); the row names the note alone.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -39,6 +43,7 @@ use hearthloom_core::store::{
 use hearthloom_core::time::now_utc;
 use serde_json::{json, Value};
 
+use super::given_note::{self, GiveNote, GivenNote, Going};
 use crate::AppState;
 
 /// The choice that isn't an agent: Ask picks one.
@@ -80,6 +85,21 @@ pub struct Give<'a> {
     pub decides: &'a str,
     /// Handed over by a program through MCP, not in Hearthloom.
     pub via: Option<&'a str>,
+    pub note: GiveNote<'a>,
+}
+
+/// A task's own words, for one given without any said: its line, or all its
+/// row says where that is more than its line and its note.
+pub fn own_words(state: &AppState, task_id: &str) -> Result<String> {
+    let task = state
+        .store
+        .task(task_id)?
+        .ok_or_else(|| anyhow!("no such task"))?;
+    let now = state.store.task_text(&state.home, &task)?;
+    Ok(match now.rest {
+        Some(_) => task.description,
+        None => now.line,
+    })
 }
 
 /// Why the owner can't give this agent work now. "Ask may use" is not asked:
@@ -380,9 +400,9 @@ fn threads(state: &AppState, open: bool) -> Result<HashMap<String, Vec<Value>>> 
     Ok(out)
 }
 
-/// The to-do and the words to hand over, checked: it is open, and not already
-/// with an agent.
-fn ready(state: &AppState, task_id: &str, give: &Give) -> Result<(TaskRow, Vec<Check>)> {
+/// The words to hand over, checked by themselves, and how it will be known
+/// that it is done.
+fn words_checked(give: &Give) -> Result<Vec<Check>> {
     if give.request.trim().is_empty() {
         bail!("say what the agent should do");
     }
@@ -393,7 +413,7 @@ fn ready(state: &AppState, task_id: &str, give: &Give) -> Result<(TaskRow, Vec<C
     if when.chars().count() > WHEN_CHARS {
         bail!("keep \"done when\" under {WHEN_CHARS} characters");
     }
-    let checks = match give.decides {
+    Ok(match give.decides {
         "" | "agent" => vec![],
         "me" if when.is_empty() => vec![Check::Owner {
             question: "Is this done the way you wanted?".into(),
@@ -404,7 +424,13 @@ fn ready(state: &AppState, task_id: &str, give: &Give) -> Result<(TaskRow, Vec<C
         "file" if when.is_empty() => bail!("name the file the agent must leave"),
         "file" => vec![Check::parse(&format!("file {when}"))?],
         other => bail!("who decides it's done is agent, me or file (not {other:?})"),
-    };
+    })
+}
+
+/// The to-do and the words to hand over, checked: it is open, and not already
+/// with an agent.
+fn ready(state: &AppState, task_id: &str, give: &Give) -> Result<(TaskRow, Vec<Check>)> {
+    let checks = words_checked(give)?;
     let task = state
         .store
         .task(task_id)?
@@ -424,20 +450,38 @@ fn ready(state: &AppState, task_id: &str, give: &Give) -> Result<(TaskRow, Vec<C
     Ok((task, checks))
 }
 
-/// What the agent is told: the owner's words, what done means, and how to say
-/// it is done.
-fn told(words: &str, when: &str, decides: &str) -> String {
+/// What the agent is told: the owner's words, the task's note, what done
+/// means, and how to say it is done.
+fn told(words: &str, note: Option<&GivenNote>, when: &str, decides: &str) -> String {
     let when = when.trim();
     let done = match decides {
         _ if when.is_empty() => String::new(),
         "file" => format!("\n\nLeave the result in this file: {when}"),
         _ => format!("\n\nDone when: {when}"),
     };
-    format!("{}{done}\n\n{FINISH}", words.trim())
+    match note {
+        None => format!("{}{done}\n\n{FINISH}", words.trim()),
+        Some(note) => format!(
+            "{}\n\n{}{}\n\n{FINISH}",
+            given_note::beside(words.trim()),
+            note.fenced(),
+            given_note::beside(&done)
+        ),
+    }
 }
 
-/// What the row keeps of a hand-over from the start.
-fn begun(state: &AppState, to: &str, task: &TaskRow, give: &Give) -> Value {
+/// Say on a hand-over's answer whether the task's note went along, and why it
+/// didn't.
+fn say_of_the_note(answer: &mut Value, went: bool, left: Option<&str>) {
+    answer["note_sent"] = json!(went);
+    if let Some(why) = left {
+        answer["note_left"] = json!(why);
+    }
+}
+
+/// What the row keeps of a hand-over from the start, the runs it was given for
+/// before with it (core agent_log.rs `TODO_RUNS`).
+fn begun(state: &AppState, to: &str, task: &TaskRow, give: &Give) -> Result<Value> {
     // a form or a workout is the owner's to fill in, so theirs to close
     let decides = match give.decides {
         "file" => "file",
@@ -445,11 +489,12 @@ fn begun(state: &AppState, to: &str, task: &TaskRow, give: &Give) -> Value {
         _ if matches!(task.kind.as_str(), "form" | "workout") => "me",
         _ => "agent",
     };
-    json!({
+    Ok(json!({
         "to": to, "turn": uuid::Uuid::new_v4().simple().to_string(), "at": now_utc(), "node": super::node_id(state), "via": give.via,
         "words": give.request.trim(),
         "done": {"decides": decides, "when": give.when.trim()},
-    })
+        "earlier": state.store.runs_of_todo(&task.id)?,
+    }))
 }
 
 const OWNER: &str = "human:dashboard";
@@ -463,51 +508,103 @@ fn keep(state: &AppState, by: &str, task_id: &str, handoff: &Value) -> Result<()
     Ok(())
 }
 
+/// The agent a task of this life area is given to, if it can take it now.
+fn taker(state: &AppState, give: &Give, area: &str) -> Result<AgentRow> {
+    let agent = super::supervision::find(state, give.to)
+        .map_err(|_| anyhow!("no one agent is called {:?}", give.to.trim()))?;
+    if let Some(why) = cannot_take(state, &agent) {
+        bail!("{}: {why}", agent.name);
+    }
+    if super::is_connected_app(&agent) {
+        if give.via.is_some() {
+            bail!("only you can give work to a connected app, on the Desk");
+        }
+        if area == "private" {
+            bail!("this task is in your vault, which no connected app sees");
+        }
+        if give.decides == "file" {
+            bail!("Hearthloom can't see the files {} works with", agent.name);
+        }
+    }
+    Ok(agent)
+}
+
+/// EVERYTHING `give` AND `ask_begins` REFUSE, asked of a task that isn't made
+/// yet and the note it will have, so that a refusal changes nothing
+/// (suggested.rs).
+pub(super) fn check(state: &AppState, give: &Give, area: &str, note: Option<&str>) -> Result<()> {
+    words_checked(give)?;
+    let to_ask = give.to.trim() == ASK;
+    if to_ask {
+        ask_can(state)?;
+    } else {
+        taker(state, give, area)?;
+    }
+    // one in the vault stays there
+    let Some(note) = note.filter(|_| area != "private") else {
+        return Ok(());
+    };
+    let note = GivenNote::not_made(note);
+    given_note::fits(&if to_ask {
+        given_note::with_note(&question(give), &note)
+    } else {
+        told(give.request, Some(&note), give.when, give.decides)
+    })
+}
+
 /// Give it to the agent the owner chose. Claimed as `read`: a harness that
 /// shows Hearthloom each action has every further one judged as it comes, and
 /// for the others `dispatch_classes` judges the send on everything they can
 /// do. A connected app is only told when it looks.
 pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
     let (todo, checks) = ready(state, task_id, give)?;
-    let agent = super::supervision::find(state, give.to)
-        .map_err(|_| anyhow!("no one agent is called {:?}", give.to.trim()))?;
-    if let Some(why) = cannot_take(state, &agent) {
-        bail!("{}: {why}", agent.name);
-    }
-    let mut kept = begun(state, &agent.id, &todo, give);
+    let agent = taker(state, give, &todo.scope)?;
+    let mut kept = begun(state, &agent.id, &todo, give)?;
+    let words = give.request.trim();
+    let Going { note, left } = given_note::going(state, &todo, give.note, Some(&agent), |note| {
+        told(words, Some(note), give.when, give.decides)
+    })?;
     if super::is_connected_app(&agent) {
-        if give.via.is_some() {
-            bail!("only you can give work to a connected app, on the Desk");
-        }
-        if todo.scope == "private" {
-            bail!("this task is in your vault, which no connected app sees");
-        }
-        if give.decides == "file" {
-            bail!("Hearthloom can't see the files {} works with", agent.name);
-        }
         kept["pull"] = json!(true);
         kept["state"] = json!("waiting");
+        // which one and no more: the app is shown its words as it asks
+        if let Some(note) = &note {
+            kept["note"] = json!({"id": note.id, "version": note.version});
+        }
         keep(state, OWNER, task_id, &kept)?;
-        return Ok(json!({"waiting": true}));
+        let mut answer = json!({"waiting": true});
+        say_of_the_note(&mut answer, note.is_some(), left.as_deref());
+        return Ok(answer);
     }
-    let words = give.request.trim();
     let private = todo.scope == "private";
-    let tainted = give
+    let unread = note.as_ref().and_then(GivenNote::unread);
+    let through = give
         .via
         .map(|by| format!("handed over through MCP by {by}, not by you in Hearthloom"));
+    let tainted = match (through, unread) {
+        (Some(through), Some(unread)) => Some(format!("{through}; {unread}")),
+        (through, unread) => through.or(unread.map(String::from)),
+    };
+    let taint_labels: Vec<ContentLabel> = note
+        .iter()
+        .filter(|_| unread.is_some())
+        .map(GivenNote::as_read)
+        .collect();
+    let mut labels = vec![ContentLabel::owner_words(words)];
+    labels.extend(note.as_ref().map(GivenNote::label));
     let actor = Actor::new(OWNER);
     let job = state.store.create_agent_task_labelled(
         &actor,
         None,
         Some(&agent.id),
         words,
-        &told(words, give.when, give.decides),
+        &told(words, note.as_ref(), give.when, give.decides),
         &["read".into()],
         tainted.as_deref(),
         private,
-        &[],
+        &taint_labels,
         None,
-        &[ContentLabel::owner_words(words)],
+        &labels,
     )?;
     if !checks.is_empty() {
         state
@@ -521,43 +618,76 @@ pub fn give(state: &AppState, task_id: &str, give: &Give) -> Result<Value> {
         OWNER
     };
     keep(state, by, task_id, &kept)?;
-    // nobody saw a program's words: they wait for the owner's OK even where
-    // the taint rule is off and the agent may do anything
-    let card = super::hand_over_held(
+    // nobody saw a program's words, or a note somebody else wrote: they wait
+    // for the owner's OK even where the taint rule is off and the agent may do
+    // anything
+    let mut card = super::hand_over_held(
         state,
         &actor,
         &agent,
         &job,
         private,
         give.via
-            .map(|_| "a program handed this over, so it waits for your OK"),
+            .map(|_| "a program handed this over, so it waits for your OK")
+            .or(unread),
     )?;
+    say_of_the_note(&mut card, note.is_some(), left.as_deref());
     super::kick();
     crate::bus::touch(state, "operational.changed");
     Ok(card)
 }
 
-/// Ask is to choose: the to-do says so, and the question to ask comes back.
-/// It starts with the owner's words, since an agent may be told it as is.
-/// With it comes this hand-over's `turn`, which `ask_ended` must name.
-pub fn ask_begins(state: &AppState, task_id: &str, give: &Give) -> Result<(String, String)> {
+/// What Ask is asked when it is to choose the agent. `question` starts with
+/// the owner's words, since an agent may be told it as is, and holds none of
+/// the task's note, since it is kept and shown as the owner's: `note` goes
+/// beside it. `ask_ended` must name this hand-over's `turn`.
+pub struct Choosing {
+    pub question: String,
+    pub turn: String,
+    pub note: Option<GivenNote>,
+    pub answer: Value,
+}
+
+/// Can Ask choose an agent now?
+fn ask_can(state: &AppState) -> Result<()> {
     if let Some(why) = view(state)?["ask"]["cannot"].as_str() {
         bail!("{why}");
     }
+    Ok(())
+}
+
+/// Ask is to choose: the to-do says so, and what to ask comes back.
+pub fn ask_begins(state: &AppState, task_id: &str, give: &Give) -> Result<Choosing> {
+    ask_can(state)?;
     choosing(state, task_id, give)
 }
 
-pub(super) fn choosing(state: &AppState, task_id: &str, give: &Give) -> Result<(String, String)> {
-    let (todo, _) = ready(state, task_id, give)?;
-    let mut kept = begun(state, ASK, &todo, give);
-    kept["state"] = json!("choosing");
-    keep(state, OWNER, task_id, &kept)?;
-    let question = format!(
+/// What Ask is asked, without the note.
+fn question(give: &Give) -> String {
+    format!(
         "{}\n\n(This is a task from my Desk. Hand it to whichever of my agents fits it best, \
          and pass on how it should say it has finished.)",
-        told(give.request, give.when, give.decides)
-    );
-    Ok((question, kept["turn"].as_str().unwrap_or("").to_string()))
+        told(give.request, None, give.when, give.decides)
+    )
+}
+
+pub(super) fn choosing(state: &AppState, task_id: &str, give: &Give) -> Result<Choosing> {
+    let (todo, _) = ready(state, task_id, give)?;
+    let question = question(give);
+    let Going { note, left } = given_note::going(state, &todo, give.note, None, |note| {
+        given_note::with_note(&question, note)
+    })?;
+    let mut kept = begun(state, ASK, &todo, give)?;
+    kept["state"] = json!("choosing");
+    keep(state, OWNER, task_id, &kept)?;
+    let mut answer = json!({"choosing": true});
+    say_of_the_note(&mut answer, note.is_some(), left.as_deref());
+    Ok(Choosing {
+        question,
+        turn: kept["turn"].as_str().unwrap_or("").to_string(),
+        note,
+        answer,
+    })
 }
 
 /// What the ask came to: a hand-off (its agent task, which gets the to-do's
@@ -637,6 +767,7 @@ pub fn take_back(state: &AppState, task_id: &str) -> Result<()> {
             super::cancel(state, job, OWNER)?;
         }
     }
+    kept["earlier"] = json!(state.store.runs_of_todo(task_id)?);
     kept["job"] = Value::Null;
     kept["pull"] = json!(false);
     kept["state"] = json!("taken_back");
@@ -748,7 +879,9 @@ pub fn ticked(state: &AppState, task_id: &str) {
 /* ————— an agent's side (the MCP `tasks` tool, mcp_tasks.rs) ————— */
 
 /// What the owner gave this agent and it hasn't finished — never what is in
-/// the vault, nor anything of the to-do but the words handed over.
+/// the vault, nor anything of the to-do but the words handed over and, for a
+/// connected app, the note given with them (`details`), read now
+/// (`given_note::for_app`): one it may no longer have is `details_gone`.
 pub fn given_to(state: &AppState, agent_id: &str) -> Result<Vec<Value>> {
     let agents = super::all_agents(state);
     let mut out = Vec::new();
@@ -761,7 +894,7 @@ pub fn given_to(state: &AppState, agent_id: &str) -> Result<Vec<Value>> {
             continue;
         }
         let done = &todo.handoff["done"];
-        out.push(json!({
+        let mut row = json!({
             "id": todo.id, "state": now["state"], "given_at": todo.handoff["at"],
             "what": todo.handoff["words"],
             "done_when": done["when"].as_str().filter(|w| !w.is_empty()),
@@ -770,7 +903,17 @@ pub fn given_to(state: &AppState, agent_id: &str) -> Result<Vec<Value>> {
                 Some("file") => "Hearthloom, by looking for the file",
                 _ => "you",
             },
-        }));
+        });
+        if todo.handoff["note"].is_object() {
+            match given_note::for_app(state, &todo.id, &todo.handoff["note"]) {
+                Some((text, writer)) => {
+                    row["details"] = json!(text);
+                    row["details_by"] = json!(writer);
+                }
+                None => row["details_gone"] = json!("ask the owner to give it again"),
+            }
+        }
+        out.push(row);
     }
     Ok(out)
 }

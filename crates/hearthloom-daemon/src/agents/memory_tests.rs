@@ -36,7 +36,7 @@ fn is_for(state: &AppState, agent: &AgentRow, role: &str) {
 }
 
 /// A stand-in Claude Code that writes down the prompt it was given.
-fn a_hand(state: &AppState, dir: &Path) -> (AgentRow, PathBuf) {
+pub(super) fn a_hand(state: &AppState, dir: &Path) -> (AgentRow, PathBuf) {
     let (seen, script) = (dir.join("prompt.txt"), dir.join("claude.sh"));
     let done = r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#;
     std::fs::write(

@@ -221,6 +221,16 @@ names — renames ride an append-only audit trail (`entity_renames`) so a
 peer replays them by name. Completing a research-template task offers a
 prefilled linked note: the task → research → note loop.
 
+A task is **one short line, and a note for the rest**. Click it to read or
+write the note right there; it saves by itself. Type or paste more than a line
+and the first sentence becomes the task, the rest its note, word for word.
+**Give a task to one of your agents and its note goes along**: you see it
+first, can change it there, or leave it out. A note in your vault is never
+sent. Work that an app or an agent **suggests** for one of your agents waits at
+the top of the Desk as one line, who would do what, for you to start, change or
+dismiss. Its full instructions are a click away, and are shown whole before
+they can be started.
+
 ### Two nodes — peering
 Pair your laptop with an always-on counterpart (a Fly.io app works out of
 the box) and a background **hybrid sync** keeps them converged every five
@@ -355,10 +365,10 @@ your notes, tasks and goals, agents and their jobs (status only, or with
 reports), sources read in place, and AI usage. The first two choices start
 with all of them on. The card always names what is off, shows what the
 app asked for and didn't get, and has a preview of what it sees. The
-vault never reaches it. If you allow it, it may propose memories, or work
-for one of your agents (each waits for your yes on Tend; an accepted
-memory is filed as the app's words, never yours, and starts nothing), and
-it may use Ask (`ask`: a question in, a cited answer out), within the
+vault never reaches it. If you allow it, it may propose memories (each
+waits for your yes on Tend; an accepted one is filed as the app's words,
+never yours, and starts nothing) and suggest work for your agents (each
+waits on your Desk until you start it), and it may use Ask (`ask`: a question in, a cited answer out), within the
 same limits and a daily cap you set. It can't run tasks, change the Desk, or reach any other part of
 your node. Stop it on its card and it is cut off at once; revoking it
 ends its key and its sign-ins for good. Everything it reads leaves your
@@ -502,7 +512,10 @@ has the details.
   so the reader's next actions ask you first.
 - **Supervision.** The roster shows every agent wherever it runs: its
   orders, running and waiting tasks, approvals, unread messages and this
-  month's runs. The Desk's "your agents" card shows what finished and
+  month's runs. Each agent's page lists its tasks, newest first: what it was
+  asked, how it ended, when and how long. Open one for the whole request, its
+  report, what it told you, what it read and wrote, and what it cost (or
+  `hearthloom agents tasks`). The Desk's "your agents" card shows what finished and
   what's stuck since you last looked. **One stop switch** cancels an
   agent's unfinished tasks, declines its waiting approvals and pauses its
   orders, and nothing of it starts again until you start it, on whichever

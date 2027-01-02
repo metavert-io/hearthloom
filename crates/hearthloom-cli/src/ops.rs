@@ -1165,20 +1165,116 @@ pub async fn upgrade(client: &Client, check: bool) -> Result<()> {
 
 /* ————— capture ————— */
 
-pub async fn task_add(client: &Client, description: &str) -> Result<()> {
+/// A node from before tasks had notes drops the one it is sent without a word.
+fn knows_notes(answer: &Value) -> Result<()> {
+    if answer.get("note").is_none() {
+        bail!(
+            "this Hearthloom is older than notes on tasks, so the note wasn't kept: update it \
+             (hearthloom upgrade)"
+        );
+    }
+    Ok(())
+}
+
+/// What a task says after a change: its line, and whether it has a note.
+fn task_said(answer: &Value) -> String {
+    let mut out = format!(
+        "{}  {}",
+        answer["id"].as_str().unwrap_or(""),
+        answer["line"].as_str().unwrap_or("")
+    );
+    if answer["split"] == true {
+        out.push_str("\n  The rest of what you wrote is in its note.");
+    }
+    if let Some(why) = note_state(&answer["note"]) {
+        out.push_str(&format!("\n  {why}"));
+    }
+    out
+}
+
+/// Why a note isn't shown, when there is one.
+fn note_state(note: &Value) -> Option<&'static str> {
+    match note["state"].as_str()? {
+        "vault" => Some("Its note is in your vault."),
+        "missing" => Some("Its note isn't on this computer yet."),
+        _ => None,
+    }
+}
+
+pub async fn task_add(
+    client: &Client,
+    description: &str,
+    note: Option<String>,
+    as_json: bool,
+) -> Result<()> {
     let res = client
         .post(
             "/v1/tasks",
-            &json!({"actor": ACTOR, "description": description}),
+            &json!({"actor": ACTOR, "description": description, "note": note}),
         )
         .await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else if res["line"].is_string() {
+        println!("✓ on the desk: {}", task_said(&res));
+    } else {
+        let id = res["id"].as_str().unwrap_or("");
+        println!("✓ on the desk: {id}  {description}");
+    }
+    if note.is_some() {
+        knows_notes(&res)?;
+    }
+    Ok(())
+}
+
+/// Change a task's line, its note, or both. `note`: Some(None) takes it off.
+pub async fn task_edit(
+    client: &Client,
+    id: &str,
+    line: Option<String>,
+    note: Option<Option<String>>,
+    as_json: bool,
+) -> Result<()> {
+    if line.is_none() && note.is_none() {
+        bail!("say what to change: --line, --note, --note-file or --no-note");
+    }
+    let mut body = json!({"actor": ACTOR});
+    if let Some(line) = line {
+        body["description"] = json!(line);
+    }
+    if let Some(text) = note {
+        // the version it has now: one changed meanwhile is never written over
+        let now = client.get(&format!("/v1/tasks/{id}"), &[]).await?;
+        knows_notes(&now)?;
+        if let Some(why) = note_state(&now["note"]) {
+            bail!("{why}");
+        }
+        let (version, id) = (&now["note"]["version"], &now["note"]["id"]);
+        body["note"] = json!({"text": text, "version": version, "id": id});
+    }
+    let res = client.post(&format!("/v1/tasks/{id}"), &body).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&res)?);
+    } else {
+        println!("✓ {}", task_said(&res));
+    }
+    Ok(())
+}
+
+/// Work suggested for an agent. The node says the same whether or not there
+/// is such an agent, and so does this.
+pub async fn task_propose(client: &Client, work: &Value, as_json: bool) -> Result<()> {
+    let made = client.post("/v1/tasks/proposals", work).await?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&made)?);
+        return Ok(());
+    }
     println!(
-        "✓ on the desk: {}",
-        res.get("task")
-            .and_then(|t| t.get("description"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(description)
+        "✓ suggested: {}  {}",
+        made["id"].as_str().unwrap_or(""),
+        made["line"].as_str().unwrap_or("")
     );
+    println!("  Nothing runs until you start it in Hearthloom.");
     Ok(())
 }
 
@@ -1212,7 +1308,8 @@ fn handoff_words(h: &Value) -> String {
 /// The list as the Desk parts it: `mine`, `with_agents`, `other_work` (asked
 /// of agents, not a to-do), `agents_own` (what agents are settling),
 /// `agents_own_tasks` (tasks they made; `_finished` a line per agent since you
-/// last looked, `_ended` each one), `finished`. Each to-do carries its
+/// last looked, `_ended` each one), `suggested` (work for an agent that waits
+/// for your answer), `finished`. Each to-do carries its
 /// `handoff`.
 async fn task_parts(client: &Client) -> Result<Value> {
     let tasks = client
@@ -1222,6 +1319,8 @@ async fn task_parts(client: &Client) -> Result<Value> {
         )
         .await?;
     let given = client.get("/v1/tasks/handoffs", &[]).await?;
+    // an older node doesn't know these
+    let waiting = client.get("/v1/tasks/proposals", &[]).await;
     let (mut mine, mut with) = (vec![], vec![]);
     for mut task in tasks["tasks"].as_array().cloned().unwrap_or_default() {
         let stands = given["tasks"][task["id"].as_str().unwrap_or("")].clone();
@@ -1233,7 +1332,7 @@ async fn task_parts(client: &Client) -> Result<Value> {
         "mine": mine, "with_agents": with, "other_work": given["other"],
         "agents_own": given["own"], "agents_own_tasks": given["own_tasks"],
         "agents_own_finished": given["own_finished"], "agents_own_ended": given["own_ended"],
-        "finished": given["finished"],
+        "suggested": waiting.unwrap_or_default()["proposals"], "finished": given["finished"],
         "agents": given["agents"], "ask": given["ask"], "last": given["last"],
     }))
 }
@@ -1261,10 +1360,18 @@ fn own_line(task: &Value) -> String {
     let whom = match task["kind"].as_str() {
         Some("note") => format!("{by}, for itself"),
         Some("proposal") => format!("{by}, for you"),
+        Some("job") => {
+            let who = task["agent"].as_str().filter(|a| !a.is_empty());
+            let by = task["from"].as_str().unwrap_or(by);
+            format!("{by}, for {}", who.unwrap_or("an agent you choose"))
+        }
         _ => format!("{by}, for {}", task["for"].as_str().unwrap_or("an agent")),
     };
     let stands = match task["state"].as_str().unwrap_or("") {
         "to_do" => "not started".into(),
+        "" if task["kind"] == "job" => {
+            "start it in Hearthloom, take it back to do it yourself, or dismiss it".into()
+        }
         "proposed" => "take it back to make it yours, or dismiss it".into(),
         "stopped" => "stopped".into(),
         "taken" => "you took it".into(),
@@ -1291,10 +1398,18 @@ fn task_line(task: &Value) -> String {
         h if h["state"] == "taken_back" => String::new(),
         h => format!("  [{}]", handoff_words(h)),
     };
+    let line = match task["line"].as_str() {
+        Some(line) => line.to_string(),
+        None => hearthloom_core::store::task_line(task["description"].as_str().unwrap_or("")),
+    };
+    // (`note` of a task in `finished` is a word of its hand-over)
+    let note = match task["note"].is_object() {
+        true => "  (has a note)",
+        false => "",
+    };
     format!(
-        "{}  {}{stands}",
-        task["id"].as_str().unwrap_or(""),
-        task["description"].as_str().unwrap_or("")
+        "{}  {line}{note}{stands}",
+        task["id"].as_str().unwrap_or("")
     )
 }
 
@@ -1356,40 +1471,76 @@ pub async fn task_list(client: &Client, only: Option<&str>, as_json: bool) -> Re
             println!("  {}", finished_line(line));
         }
     }
+    let waiting = rows("suggested");
+    if only.is_none() && !waiting.is_empty() {
+        heading("Suggested for your agents", waiting.len());
+        waiting.iter().for_each(|t| println!("  {}", own_line(t)));
+    }
     Ok(())
 }
 
 pub async fn task_show(client: &Client, id: &str, as_json: bool) -> Result<()> {
     let parts = task_parts(client).await?;
-    if let Some(task) = ["agents_own_tasks", "agents_own_ended"]
-        .iter()
-        .filter_map(|part| parts[*part].as_array())
-        .flatten()
-        .find(|t| t["id"] == id)
-    {
+    let find = |names: &[&str]| {
+        let rows = names.iter().filter_map(|part| parts[*part].as_array());
+        rows.flatten().find(|t| t["id"] == id).cloned()
+    };
+    let made = match find(&["suggested"]) {
+        // the list has its line only
+        Some(_) => Some(
+            client
+                .get(&format!("/v1/tasks/proposals/{id}"), &[])
+                .await?,
+        ),
+        None => find(&["agents_own_tasks", "agents_own_ended"]),
+    };
+    if let Some(task) = &made {
         if as_json {
             println!("{}", serde_json::to_string_pretty(task)?);
             return Ok(());
         }
         println!("{}", own_line(task));
-        for (name, field) in [("done when: ", "done_when"), ("", "note")] {
+        for (name, field) in [("", "details"), ("done when: ", "done_when"), ("", "note")] {
             if let Some(text) = task[field].as_str().filter(|t| !t.is_empty()) {
                 println!("{name}{text}");
             }
         }
         return Ok(());
     }
-    let task = ["mine", "with_agents", "finished"]
+    let listed = ["mine", "with_agents", "finished"]
         .iter()
         .filter_map(|part| parts[*part].as_array())
         .flatten()
-        .find(|t| t["id"] == id)
-        .ok_or_else(|| anyhow::anyhow!("no such task {id} (see: hearthloom task list)"))?;
+        .find(|t| t["id"] == id);
+    // the task itself: its note, and one that no list shows (put away, later)
+    let one = client.get(&format!("/v1/tasks/{id}"), &[]).await;
+    let task = match (listed.cloned(), one) {
+        (None, Err(err)) => return Err(err),
+        (Some(task), Err(_)) => task,
+        (listed, Ok(one)) => {
+            let mut task = one["task"].clone();
+            for (field, value) in listed.iter().filter_map(|t| t.as_object()).flatten() {
+                task[field] = value.clone();
+            }
+            for field in ["line", "rest", "note"] {
+                task[field] = one[field].clone();
+            }
+            task
+        }
+    };
     if as_json {
-        println!("{}", serde_json::to_string_pretty(task)?);
+        println!("{}", serde_json::to_string_pretty(&task)?);
         return Ok(());
     }
-    println!("{}", task_line(task));
+    println!("{}", task_line(&task));
+    for text in [&task["rest"], &task["note"]["text"]] {
+        if let Some(text) = text.as_str().filter(|t| !t.is_empty()) {
+            println!("\n{text}\n");
+        }
+    }
+    if let Some(why) = note_state(&task["note"]) {
+        println!("{why}");
+    }
     if let Some(how) = task["how"].as_str() {
         let who = task["agent"].as_str().unwrap_or("an agent");
         println!(
@@ -1449,6 +1600,7 @@ pub async fn task_give(
     id: &str,
     to: Option<String>,
     say: Option<String>,
+    with_note: bool,
     (done_when, decides): (&str, &str),
     as_json: bool,
 ) -> Result<()> {
@@ -1459,36 +1611,34 @@ pub async fn task_give(
             .map(String::from)
             .ok_or_else(|| anyhow::anyhow!("say who: --to <agent> or --ask"))?,
     };
-    let request = match say {
-        Some(words) => words,
-        None => {
-            let tasks = client
-                .get(
-                    "/v1/tasks",
-                    &[("status", "open".to_string()), ("limit", "500".to_string())],
-                )
-                .await?;
-            tasks["tasks"]
-                .as_array()
-                .and_then(|l| l.iter().find(|t| t["id"] == id))
-                .and_then(|t| t["description"].as_str())
-                .map(String::from)
-                .ok_or_else(|| anyhow::anyhow!("no open task {id} (see: hearthloom task list)"))?
-        }
-    };
-    let res = client
-        .post(
-            &format!("/v1/tasks/{id}/give"),
-            &json!({"to": to, "request": request, "done_when": done_when, "decides": decides}),
-        )
-        .await?;
+    // without words of its own it is given the task's, by the node
+    let mut body = json!({"to": to, "done_when": done_when, "decides": decides});
+    if let Some(words) = say {
+        body["request"] = json!(words);
+    }
+    if !with_note {
+        body["note"] = json!(false);
+    }
+    let res = client.post(&format!("/v1/tasks/{id}/give"), &body).await?;
     if as_json {
         println!("{}", serde_json::to_string_pretty(&res)?);
         return Ok(());
     }
     let given = client.get("/v1/tasks/handoffs", &[]).await?;
     println!("✓ {}", handoff_words(&given["tasks"][id]));
+    if let Some(said) = note_words(&res) {
+        println!("  {said}");
+    }
     Ok(())
+}
+
+/// What became of the task's note as it was given; nothing where it has none,
+/// or it was left out as asked.
+fn note_words(answer: &Value) -> Option<String> {
+    if answer["note_sent"] == true {
+        return Some("Its note was sent too.".into());
+    }
+    answer["note_left"].as_str().map(String::from)
 }
 
 pub async fn note_new(client: &Client, title: Option<String>) -> Result<()> {
@@ -1802,6 +1952,23 @@ pub fn secret_list(home: &hearthloom_core::Home) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Whether a task's note went along is always said, unless it has none.
+    #[test]
+    fn test_giving_a_task_says_what_became_of_its_note() {
+        let said = |answer: Value| note_words(&answer);
+        assert_eq!(
+            said(json!({"note_sent": true})).as_deref(),
+            Some("Its note was sent too.")
+        );
+        let why = "Its note is in your vault, so it wasn't sent.";
+        assert_eq!(
+            said(json!({"note_sent": false, "note_left": why})).as_deref(),
+            Some(why)
+        );
+        assert_eq!(said(json!({"note_sent": false})), None);
+        assert_eq!(said(json!({"waiting": true})), None, "an older node");
+    }
 
     /// Something that answers one request with `status` and `body`.
     async fn answers(status: &'static str, body: &'static str) -> String {

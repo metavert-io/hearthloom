@@ -1,13 +1,13 @@
 import { containDialog } from "/assets/dialogs.js";
 import { loadError } from "/assets/supervision.js";
+import { watchVault } from "/assets/configuration.js";
+import { esc, linked, marked, report } from "/assets/words.js";
 // notes.js — Notes as a first-class view, plus the shared slide-over
 // editor (the Desk imports both). Notes are markdown files the user
 // owns; quiet ones settle into the record as episodes. The editor keeps
 // codi's manners: hashtags typed in the title become tags, optimistic
 // version locking, per-note scope (private = vault-hidden while locked).
 
-const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) =>
-  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const ACTOR = "human:dashboard";
 
 // Both mention forms (item 13): typed @[Type:Name] and legacy @[Name].
@@ -21,20 +21,18 @@ export const MENTION_RE =
 // lists (esc first, then unwrap the bracket form).
 export const noteTitle = (t) => esc(t).replace(MENTION_RE, "@$1");
 
-async function api(path) {
-  const response = await fetch(path);
-  if (!response.ok) throw new Error((await response.json()).error || response.statusText);
-  return response.json();
+async function answer(response) {
+  if (response.ok) return response.json();
+  const said = await response.json().catch(() => ({}));
+  throw Object.assign(new Error(said.error || response.statusText), { status: response.status });
 }
-async function apiPost(path, body) {
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) throw new Error((await response.json()).error || response.statusText);
-  return response.json();
-}
+const api = async (path) => answer(await fetch(path));
+const apiPost = async (path, body, more) => answer(await fetch(path, {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+  ...more,
+}));
 
 /** The site a web address points at, for a label (already-escaped input
  *  stays escaped: only the host's letters come back). */
@@ -139,7 +137,7 @@ export function attachWikiTypeahead(fieldEl, popEl) {
       if (!hits.length) { hidePop(); return; }
       linkAt = at;
       popEl.innerHTML = hits.map((n) =>
-        `<button class="ne-mention-opt" data-title="${esc(n.title)}">${noteTitle(n.title)}
+        `<button type="button" class="ne-mention-opt" data-title="${esc(n.title)}">${noteTitle(n.title)}
            <span class="meta">note</span></button>`).join("");
       popEl.hidden = false;
       popEl.querySelectorAll(".ne-mention-opt").forEach((opt) => {
@@ -193,7 +191,7 @@ export function attachMentionTypeahead(fieldEl, popEl) {
       if (!hits.length) { hidePop(); return; }
       mentionAt = at;
       popEl.innerHTML = hits.map((h) =>
-        `<button class="ne-mention-opt" data-name="${esc(h.name)}" data-type="${esc(h.entity_type || h.type || "")}">${esc(h.name)}
+        `<button type="button" class="ne-mention-opt" data-name="${esc(h.name)}" data-type="${esc(h.entity_type || h.type || "")}">${esc(h.name)}
            <span class="meta">${esc(h.entity_type || h.type || "")}</span></button>`).join("");
       popEl.hidden = false;
       popEl.querySelectorAll(".ne-mention-opt").forEach((opt) => {
@@ -207,6 +205,8 @@ export function attachMentionTypeahead(fieldEl, popEl) {
           fieldEl.value = fieldEl.value.slice(0, mentionAt) + `@[${token}] ` + fieldEl.value.slice(caretNow);
           hidePop();
           fieldEl.focus();
+          // no input event comes of it by itself, and what saves as you type waits for one
+          fieldEl.dispatchEvent(new Event("input", { bubbles: true }));
         };
       });
     } catch { hidePop(); }
@@ -221,6 +221,271 @@ export function attachMentionTypeahead(fieldEl, popEl) {
     }
   });
   return hidePop;
+}
+
+/* ————— a task's note, read and written where the task stands (the Desk's lists) ————— */
+
+const mention = (name) => `<a class="mention" href="#/entity/${encodeURIComponent(name)}">@${esc(name)}</a>`;
+
+/// What only the owner's own note may hold, for words.js `report`: @[Name], [[another note]], an
+/// episode, a picture kept here. As `renderMarkdown` draws them, but from the raw text.
+const OWN = [
+  [new RegExp(MENTION_RE.source, "iy"), (m) => mention(m[1])],
+  [/\[\[([^\]]{1,200})\]\]/y, (m) => `<a class="wikilink" href="#" data-title="${esc(m[1])}">${esc(m[1])}</a>`],
+  [/\[ep:([a-f0-9]{6,})\]/iy, (m) => `<a class="ep-link" href="#/episode/${m[1]}">episode ↗</a>`],
+  [/!\[([^\]]*)\]\((\/notes-media\/[^)\s]+)\)/y, (m) => `<img class="note-img" src="${esc(m[2])}" alt="${esc(m[1])}" loading="lazy">`],
+];
+export function ownWords(text, at) {
+  if (!"@[!".includes(text[at])) return null;
+  for (const [form, draw] of OWN) {
+    form.lastIndex = at;
+    const found = form.exec(text);
+    if (found) return { html: draw(found), length: found[0].length };
+  }
+  return null;
+}
+
+/// A task's line: its addresses are links, its @[Name]s people.
+export function taskLine(text) {
+  const line = String(text ?? "");
+  let out = "", from = 0;
+  for (const m of line.matchAll(MENTION_RE)) {
+    out += linked(line.slice(from, m.index)) + mention(m[1]);
+    from = m.index + m[0].length;
+  }
+  return out + linked(line.slice(from));
+}
+
+// What is being written into tasks' notes, by the task's id. It is kept here and not in the page: a list
+// drawn again, another page, a save that failed or a locked vault take the box away, never the words.
+const drafts = new Map();
+const PAUSE = 1000, AGAIN = 15000;
+const textOf = (note) => note?.text ?? "";
+const same = (a, b) => a.trimEnd() === b.trimEnd(); // the server keeps no space at the end
+
+export function taskDraft(id) {
+  if (drafts.has(id)) return drafts.get(id);
+  const url = `/v1/tasks/${encodeURIComponent(id)}`;
+  // `state`: "" | saving | saved | failed | vault | missing | changed (by somebody else, `other` is theirs)
+  const d = { note: null, rest: null, typed: null, sending: null, state: "", why: "", other: null, shut: false,
+    tell() {}, say() {}, noted() {}, draw() {}, shown: () => false };
+  let timer = 0, busy = null, leaving = false, told = false, sent = null;
+  const set = (state, why = "") => {
+    Object.assign(d, { state, why });
+    d.tell();
+    const lost = { failed: "Couldn't save a task's note. What you wrote is kept on this page, and it tries again.",
+      vault: "The vault locked before a task's note was saved. What you wrote is kept on this page: unlock the vault and it's saved.",
+      missing: "A task's note can't be saved yet. What you wrote is kept on this page.",
+      changed: "A task's note was changed somewhere else while you wrote. Open the task to see both." }[state];
+    if (lost && !told && !d.shown()) { told = true; d.say(lost); }
+  };
+  const wait = (ms) => { clearTimeout(timer); timer = setTimeout(() => d.save(), ms); };
+  const took = (note, text) => {
+    sent = text;
+    d.note = note ?? null;
+    d.shut = false;
+    if (d.typed === text) { d.typed = null; leaving = false; }
+    set("saved");
+    if (told) { told = false; d.say("Your note is saved."); }
+    d.noted(d.note);
+    if (d.typed !== null) wait(PAUSE);
+  };
+  const later = (state, why) => { set(state, why); if (state !== "vault") wait(AGAIN); };
+  const send = async (text, again = false) => {
+    set("saving");
+    const note = { text: text.trim() ? text : null, version: d.note?.version ?? null, id: d.note?.id ?? null };
+    try {
+      // it goes on when the page is left; a browser carries 64 KB that way
+      took((await apiPost(url, { actor: ACTOR, note }, { keepalive: text.length < 15000 })).note, text);
+      return;
+    } catch (err) {
+      if (err.status !== 409) { later("failed", err.message); return; }
+    }
+    let now;
+    try { now = (await api(url)).note ?? null; } catch (err) { later("failed", err.message); return; }
+    if (now && now.state !== "here") { later(now.state); return; }
+    if (same(textOf(now), text)) { took(now, text); return; } // it did arrive, its answer didn't
+    // nobody wrote: its number moved with its name (the task's line), or an answer was lost
+    if (!again && (same(textOf(now), textOf(d.note)) || sent !== null && same(textOf(now), sent))) {
+      d.note = now;
+      await send(text, true);
+      return;
+    }
+    d.other = now;
+    set("changed");
+  };
+  d.type = (text) => {
+    if (text === (d.typed ?? textOf(d.note))) return;
+    d.typed = text;
+    leaving = false;
+    if (d.state === "saved") set("");
+    if (d.state !== "changed") wait(PAUSE);
+  };
+  /// `left`: the box is being left, so an empty one takes the note away. Until then it may be a
+  /// text on its way to another.
+  d.save = async (left = false) => {
+    clearTimeout(timer);
+    leaving ||= left;
+    while (busy) await busy;
+    const text = d.typed;
+    if (text === null || d.state === "changed") return;
+    if (same(text, textOf(d.note)) && (!d.note || d.note.state === "here")) { d.typed = null; set(""); return; }
+    if (!text.trim() && !leaving) return;
+    d.sending = text;
+    busy = send(text).finally(() => { busy = null; d.sending = null; });
+    await busy;
+  };
+  d.look = async () => {
+    if (d.typed !== null || busy) return;
+    const now = await api(url);
+    if (d.typed !== null || busy) return;
+    Object.assign(d, { note: now.note ?? null, rest: now.rest ?? null });
+  };
+  d.keepMine = () => { Object.assign(d, { note: d.other, other: null, state: "" }); return d.save(true); };
+  d.takeTheirs = () => { Object.assign(d, { note: d.other, other: null, typed: null }); set(""); d.noted(d.note); };
+  drafts.set(id, d);
+  return d;
+}
+
+const saveDrafts = (left) => { for (const d of drafts.values()) d.save(left); };
+// the page may have drawn the next one by now; what was typed is held here, not in it
+window.addEventListener("hashchange", () => saveDrafts(true));
+window.addEventListener("pagehide", () => saveDrafts(true));
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") saveDrafts(); });
+window.addEventListener("beforeunload", (e) => {
+  saveDrafts(true);
+  // the browser asks only when something can't be saved on the way out
+  if ([...drafts.values()].some((d) => d.typed !== null && d.sending !== d.typed)) e.preventDefault();
+});
+watchVault(document.documentElement, ({ locked }) => {
+  for (const [id, d] of drafts) {
+    if (d.typed !== null) { d.shut = locked; d.save(locked); } // it may hold the vault's words: out of sight
+    else if (locked) drafts.delete(id); // a text of the vault isn't kept
+  }
+});
+
+// `whole`: another's words as they were written, every one of them (a report leaves out what it has no
+// place for, such as a link's title)
+const drawn = (note, whole = false) => `<div class="md task-note-words${whole && note.writer !== "owner" ? " as-written" : ""}">${
+  note.writer === "owner" ? report(note.text, ownWords) : whole ? linked(note.text) : report(note.text)}</div>`;
+const WRITER = { agent: "Written by an agent, not by you", imported: "It came from elsewhere, not from you" };
+
+/// The note of one task, in `host`: read, then written right there. `none`: the list says it has none, so
+/// nothing is asked. `noted` hears what the note is after a save. `giving`: inside the dialog that gives the
+/// task, which has read it; the same note may be open in the list under it, and goes on there after.
+/// Returns {close, again}.
+export function taskNote(host, id, { none = false, giving = false, say = () => {}, noted = () => {} } = {}) {
+  const d = taskDraft(id);
+  const under = giving && { tell: d.tell, say: d.say, noted: d.noted, draw: d.draw, shown: d.shown };
+  const box = () => host.querySelector(".task-note-text");
+  const rest = () => d.rest && !giving ? `<div class="md task-note-words">${report(d.rest)}</div>` : "";
+  const view = () => {
+    const n = d.note, here = n?.state === "here";
+    host.classList.remove("editing");
+    host.innerHTML = rest() + (n && !here
+      ? `<p class="meta">${n.state !== "vault" ? "Its note isn't on this computer yet."
+        : `${d.state === "saved" ? "Saved. One of your privacy rules put it in your vault." : "Its note is in your vault."} Unlock the vault to read it.`}</p>`
+      : `<div class="task-note-head">${here ? "<b>Note</b>" : ""}
+          <button type="button" class="btn btn-quiet task-note-edit">${here ? "Edit note" : "Add a note"}</button>
+          ${WRITER[n?.writer] ? `<span class="meta">${WRITER[n.writer]}</span>` : ""}</div>${here ? drawn(n, giving) : ""}`);
+    const button = host.querySelector(".task-note-edit");
+    if (button) button.onclick = () => edit(true);
+  };
+  const tell = () => {
+    if (!box()) {
+      if (host.querySelector(".task-note-kept") && !unseen()) open();
+      return;
+    }
+    const foot = host.querySelector(".task-note-said"), other = host.querySelector(".task-note-other");
+    const text = { saving: "Saving…", saved: d.note?.state === "vault" ? "Saved. One of your privacy rules put it in your vault." : "Saved",
+      failed: `Not saved yet: ${d.why}. What you wrote stays here, and it tries again.`,
+      vault: "Not saved: its note is in your vault. Unlock the vault and it's saved. What you wrote stays here.",
+      missing: "Not saved: its note isn't on this computer yet. What you wrote stays here, and it tries again.",
+      changed: `Not saved: its note was ${d.other ? "changed" : "taken away"} somewhere else. What you wrote stays here.` }[d.state] || "";
+    if (foot.textContent !== text) foot.textContent = text;
+    other.hidden = d.state !== "changed";
+    if (other.hidden) { other.innerHTML = ""; return; }
+    if (other.innerHTML) return;
+    other.innerHTML = `${d.other ? `<p class="meta">What it says now:</p>${drawn(d.other, giving)}` : ""}
+      <div class="task-note-foot"><button type="button" class="btn task-note-mine">Keep mine</button>
+        <button type="button" class="btn btn-quiet task-note-theirs">${d.other ? "Use the other one" : "Leave it out"}</button></div>`;
+    other.querySelector(".task-note-mine").onclick = () => { d.type(box().value); d.keepMine(); box().focus({ preventScroll: true }); };
+    other.querySelector(".task-note-theirs").onclick = () => { d.takeTheirs(); view(); toButton(); };
+  };
+  const toButton = () => host.querySelector(".task-note-edit")?.focus({ preventScroll: true });
+  const done = async () => {
+    d.type(box().value);
+    await d.save(true);
+    if (d.typed !== null || !box()) return; // not saved: the box stays and says why
+    view();
+    toButton();
+  };
+  const edit = (focus) => {
+    const high = [...host.querySelectorAll(".task-note-words")].at(-1)?.offsetHeight || 0;
+    host.classList.add("editing"); // the list isn't drawn again under it (handoff.js)
+    host.innerHTML = `${rest()}<div class="task-note-field"><textarea class="task-note-text" rows="4" aria-label="Note"></textarea></div>
+      <div class="task-note-foot"><button type="button" class="btn task-note-done">Done</button>
+        <span class="meta task-note-said" role="status"></span></div><div class="task-note-other" hidden></div>`;
+    const field = box();
+    field.value = d.typed ?? textOf(d.note);
+    // it only grows: one that is measured again from nothing makes the page jump
+    const grow = () => { if (field.scrollHeight > field.clientHeight) field.style.height = `${field.scrollHeight + 2}px`; };
+    if (high > field.offsetHeight) field.style.height = `${high}px`;
+    grow();
+    attachMentionTypeahead(field);
+    attachWikiTypeahead(field);
+    field.addEventListener("input", () => { grow(); d.type(field.value); });
+    field.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); done(); } });
+    host.querySelector(".task-note-done").onclick = done;
+    if (focus) {
+      if (d.typed === null && d.state !== "changed") d.state = "";
+      field.focus({ preventScroll: true });
+      field.setSelectionRange(0, 0);
+    }
+    tell();
+  };
+  // words not saved yet that the locked vault may not let be read
+  const unseen = () => d.typed !== null && (d.shut || d.state === "vault");
+  const open = async () => {
+    if (unseen()) {
+      host.innerHTML = `<p class="meta task-note-kept">What you wrote here isn't saved yet. It is kept until you unlock the vault.</p>`;
+      return;
+    }
+    if (d.typed !== null) { edit(false); return; }
+    d.state = "";
+    if (giving) { view(); return; }
+    if (none) { Object.assign(d, { note: null, rest: null }); view(); return; }
+    host.innerHTML = `<p class="meta">Loading its note…</p>`;
+    try { await d.look(); } catch { loadError(host, "its note", open); return; }
+    if (!box()) view();
+  };
+  const draw = () => {
+    if (!host.isConnected) return;
+    if (!box()) view();
+    else if (d.typed === null) box().value = textOf(d.note);
+  };
+  Object.assign(d, { tell, say, noted, draw, shown: () => host.isConnected && !!box() });
+  open();
+  return {
+    /// The task is being closed: what is in the box is saved.
+    close() {
+      if (box()) { d.type(box().value); d.save(true); }
+      if (under) { Object.assign(d, under); d.draw(); d.tell(); }
+    },
+    /// The list was drawn again: look whether the note is still what shows.
+    async again() {
+      const was = JSON.stringify([d.note, d.rest]);
+      try { await d.look(); } catch { return; }
+      if (JSON.stringify([d.note, d.rest]) === was) return;
+      const field = box();
+      if (!field) { view(); return; }
+      // a box with nothing unsaved in it follows, the caret where it was
+      if (d.typed !== null || (d.note && d.note.state !== "here") || same(field.value, textOf(d.note))) return;
+      const at = [field.selectionStart, field.selectionEnd];
+      field.value = textOf(d.note);
+      field.setSelectionRange(...at);
+    },
+  };
 }
 
 /* — the slide-over editor; confirmDanger is borrowed from the host — */
@@ -606,7 +871,6 @@ export function buildNoteEditor(container, refreshNotes, confirmDanger) {
     renderBoard(note, data, data.entries || [], data.earlier, said);
   };
   const renderBoard = (note, data, all, earlier, said) => {
-    const marked = (t) => esc(t).replace(/⟦U\+[0-9A-F]{4,6}⟧/g, (m) => `<mark class="unseen">${m}</mark>`);
     const entries = all.filter((e) => e.status !== "refused");
     const heldElsewhere = (data.counts?.held || 0) - entries.filter((e) => e.status === "held").length;
     const who = (e) => e.owners ? "you" : e.writer_name || e.writer;
@@ -947,7 +1211,7 @@ export async function mount(container, { confirmDanger }) {
       const hits = (tags || []).filter((t) => t.tag.includes(q)).slice(0, 8);
       if (!hits.length) { hidePop(); return; }
       popEl.innerHTML = hits.map((t) =>
-        `<button class="ne-mention-opt" data-tag="${esc(t.tag)}">#${esc(t.tag)}<span class="meta">${t.n}</span></button>`).join("");
+        `<button type="button" class="ne-mention-opt" data-tag="${esc(t.tag)}">#${esc(t.tag)}<span class="meta">${t.n}</span></button>`).join("");
       popEl.hidden = false;
       popEl.querySelectorAll("[data-tag]").forEach((opt) => opt.onclick = () => {
         tagFilter = opt.dataset.tag; mentionFilter = null; qEl.value = ""; hidePop(); paintTabs(); refresh();
@@ -959,7 +1223,7 @@ export async function mount(container, { confirmDanger }) {
       const hits = (data?.items || []).slice(0, 6);
       if (!hits.length) { hidePop(); return; }
       popEl.innerHTML = hits.map((h) =>
-        `<button class="ne-mention-opt" data-name="${esc(h.name)}">@${esc(h.name)}<span class="meta">${esc(h.entity_type || "")}</span></button>`).join("");
+        `<button type="button" class="ne-mention-opt" data-name="${esc(h.name)}">@${esc(h.name)}<span class="meta">${esc(h.entity_type || "")}</span></button>`).join("");
       popEl.hidden = false;
       popEl.querySelectorAll("[data-name]").forEach((opt) => opt.onclick = () => {
         mentionFilter = opt.dataset.name; tagFilter = null; qEl.value = ""; hidePop(); paintTabs(); refresh();

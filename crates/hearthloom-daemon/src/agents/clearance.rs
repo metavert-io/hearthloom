@@ -20,10 +20,12 @@
 use anyhow::Result;
 use hearthloom_core::store::{
     flow_check, ApiKeyClaims, Channel, Clearance, CompartmentFilter, ContentLabel, MemoryLevel,
-    MessagingChannel, ReadAccess, ReadScope, ResolvedClearance, MAX_BRIEF_LABELS, OWNER_WORDS,
+    MessagingChannel, ReadAccess, ReadScope, ResolvedClearance, GIVEN_NOTE, MAX_BRIEF_LABELS,
+    OWNER_WORDS,
 };
 use serde_json::{json, Value};
 
+use super::given_note;
 use super::looks::{areas_of, Answering, Live};
 use crate::AppState;
 use hearthloom_core::store::{Actor, AgentRow, AgentTaskRow, Sees};
@@ -933,7 +935,8 @@ pub fn brief_for(
 /// now), saved on the task with the reason, and that is what goes. A task
 /// whose labels weren't recorded (an older node made it) counts as Ask's
 /// own text; labels that can't be read again let nothing but the owner's
-/// words through.
+/// words through. Where the task's note is all that may not go, it alone is
+/// taken out (given_note.rs).
 pub fn brief_at_dispatch(state: &AppState, agent: &AgentRow, task: &AgentTaskRow) -> AgentTaskRow {
     let resolved = current_clearance(state, &agent.id);
     let recorded = if task.brief_labels.is_empty() {
@@ -954,6 +957,18 @@ pub fn brief_at_dispatch(state: &AppState, agent: &AgentRow, task: &AgentTaskRow
         Ok(()) => return task.clone(),
         Err(why) => why,
     };
+    let (given, rest): (Vec<_>, Vec<_>) = now.iter().cloned().partition(|l| l.kind == GIVEN_NOTE);
+    let only_the_note = !given.is_empty()
+        && !rest.is_empty()
+        && flow_check(&rest, &resolved, Channel::Brief).is_ok();
+    if let Some(brief) = given_note::taken_out(state, agent, task).filter(|_| only_the_note) {
+        tracing::info!(
+            "agent {}: task {}'s note may not go to it now, taken out before dispatch",
+            agent.id,
+            task.id
+        );
+        return keep_brief(state, task, brief);
+    }
     // the owner's words as recorded with the brief (each whole in its
     // label), the request itself last — wherever its label sits
     let earlier: Vec<String> = recorded
@@ -962,12 +977,27 @@ pub fn brief_at_dispatch(state: &AppState, agent: &AgentRow, task: &AgentTaskRow
         .filter_map(|l| l.what.clone())
         .collect();
     let words = owner_words_with(&earlier, &task.request);
-    let brief = cut_back(state, agent, &resolved, &words, &now, &why, true);
+    let mut brief = cut_back(state, agent, &resolved, &words, &now, &why, true);
+    if let Some(end) = given_note::ends_with(task) {
+        brief.text.push_str(&format!("\n{end}"));
+    }
+    if let (Some(limited), true) = (&mut brief.limited, holds_note(task)) {
+        limited.push_str(" The task's note wasn't sent.");
+    }
     tracing::info!(
         "agent {}: task {}'s brief no longer passes its clearance, cut back before dispatch",
         agent.id,
         task.id
     );
+    keep_brief(state, task, brief)
+}
+
+fn holds_note(task: &AgentTaskRow) -> bool {
+    task.brief_labels.iter().any(|l| l.kind == GIVEN_NOTE)
+}
+
+/// A brief changed right before its run: saved on its task, and what goes.
+fn keep_brief(state: &AppState, task: &AgentTaskRow, brief: Brief) -> AgentTaskRow {
     match state.store.set_agent_task_brief(
         &Actor::new("system:clearance"),
         &task.id,
@@ -1449,6 +1479,7 @@ mod tests {
             Some("Hand"),
             None,
             &reads(&state, &ids, &[], true),
+            None,
         )
         .unwrap();
         let brief = card["task"]["brief"].as_str().unwrap();
@@ -1474,6 +1505,7 @@ mod tests {
             Some("Hand"),
             None,
             &reads(&state, &ids, &[], true),
+            None,
         )
         .unwrap();
         assert!(card["task"]["brief"].as_str().unwrap().contains("Tuesday"));
@@ -1543,6 +1575,7 @@ mod tests {
             Some("Hand"),
             None,
             &reads(&state, &ids, &["what's the harbor plan?"], true),
+            None,
         )
         .unwrap();
         let task = &card["task"];
@@ -1623,6 +1656,7 @@ mod tests {
             Some("Writer"),
             None,
             &reads(&state, &ids, &[], true),
+            None,
         )
         .unwrap();
         let brief = card["task"]["brief"].as_str().unwrap();
@@ -1674,6 +1708,7 @@ mod tests {
             Some("Open"),
             None,
             &reads(&state, &ids, &[], false),
+            None,
         )
         .unwrap();
         let brief = card["task"]["brief"].as_str().unwrap();
@@ -1697,6 +1732,7 @@ mod tests {
             Some("Open"),
             None,
             &reads(&state, &ids[..1], &[], true),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -1755,6 +1791,7 @@ mod tests {
                 Some(to),
                 None,
                 &labelled,
+                None,
             )
             .unwrap()["task"]["brief"]
                 .as_str()
@@ -1836,6 +1873,7 @@ mod tests {
             Some("Hand"),
             None,
             &reads(&state, &ids, &["what's on the berth?"], true),
+            None,
         )
         .unwrap();
         let id = card["task"]["id"].as_str().unwrap().to_string();
@@ -1887,6 +1925,7 @@ mod tests {
             Some("Hand"),
             None,
             &reads(&state, &ids[..1], &[], true),
+            None,
         )
         .unwrap();
         let id = card["task"]["id"].as_str().unwrap().to_string();
@@ -1944,6 +1983,7 @@ mod tests {
                     evidence: transcript_reads(&state, &transcript, true),
                     taint_labels: vec![],
                 },
+                None,
             )
             .unwrap()
         };
@@ -2038,6 +2078,7 @@ mod tests {
             Some("Open"),
             None,
             &reads(&state, &ids, &[], true),
+            None,
         )
         .unwrap();
         let id = card["task"]["id"].as_str().unwrap().to_string();
@@ -2130,6 +2171,7 @@ mod tests {
             Some("Open"),
             None,
             &reads,
+            None,
         )
         .unwrap();
         let id = card["task"]["id"].as_str().unwrap().to_string();
@@ -2247,6 +2289,7 @@ mod tests {
             Some("Open"),
             None,
             &reads,
+            None,
         )
         .unwrap();
         let id = card["task"]["id"].as_str().unwrap().to_string();
@@ -2939,6 +2982,7 @@ mod tests {
             Some("Hand"),
             None,
             &reads,
+            None,
         )
         .unwrap();
         says(card["task"]["brief"].as_str().unwrap());
@@ -2955,6 +2999,7 @@ mod tests {
             Some("Open"),
             None,
             &reads,
+            None,
         )
         .unwrap();
         assert_eq!(card["task"]["brief"], "Ask's own prose.");

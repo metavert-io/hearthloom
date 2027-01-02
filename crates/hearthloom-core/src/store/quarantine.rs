@@ -8,15 +8,19 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 
+use super::notes::AGENT_ORIGIN;
+use super::own_tasks::TODO_NOTE_CHARS;
+use super::task_note::{split_task, split_work, Split};
 use super::{record_mutation, Actor, Store};
 use crate::ids;
+use crate::paths::Home;
 use crate::time::now_utc;
 
 /// Kinds an outside proposer (an agent over MCP, a key on /v1/propose)
 /// may propose. Any other kind is stored as a plain `memory`. An
-/// `assignment` asks for work to be done by one of the owner's agents
-/// (`agent`, the words, `done_when`): never a memory — the owner makes it a
-/// to-do and gives it out, or rejects it.
+/// `assignment` asks for work to be done by one of the owner's agents: never a
+/// memory, so it doesn't wait here but among the tasks agents made
+/// (own_tasks.rs, v92; the daemon's `agents/suggested.rs` takes it).
 pub const PROPOSAL_KINDS: &[&str] = &["memory", "note", "task", "fact", "preference", "assignment"];
 
 /// Fields only the server writes into a proposal: the provenance a
@@ -55,7 +59,7 @@ pub fn outside_proposal(entry: &JsonValue) -> JsonValue {
 }
 
 /// A proposal's own words.
-fn words_of(content: &JsonValue) -> String {
+pub(super) fn words_of(content: &JsonValue) -> String {
     ["text", "description", "request", "content", "body"]
         .iter()
         .find_map(|k| content.get(*k).and_then(|v| v.as_str()))
@@ -133,6 +137,42 @@ pub fn reads_like_work(kind: &str, content: &JsonValue) -> bool {
             .any(|w| low.contains(w)))
 }
 
+/// WHAT A PROPOSAL ASKS FOR, as the to-do made of it holds it
+/// (`Store::proposal_to_todo`), so that what is shown before is what there is
+/// after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProposedWork {
+    /// What to do, in a line.
+    pub line: String,
+    /// What "done" means; empty when nobody said.
+    pub done_when: String,
+    /// The to-do's note, word for word. It ends with what "done" means, but
+    /// where the to-do's own line has room for that.
+    pub note: Option<String>,
+    /// The to-do's line: `line`, with what "done" means where it fits.
+    #[serde(skip)]
+    todo: String,
+}
+
+/// A proposal as work; None when it says nothing to do.
+pub fn proposed_work(content: &JsonValue) -> Option<ProposedWork> {
+    let clipped =
+        |text: &str, most: usize| -> String { text.trim().chars().take(most).collect::<String>() };
+    let field = |key: &str, most| clipped(content[key].as_str().unwrap_or(""), most);
+    let words = clipped(&words_of(content), 4000);
+    if words.is_empty() {
+        return None;
+    }
+    let (note, done_when) = (field("note", TODO_NOTE_CHARS), field("done_when", 300));
+    let Split { line: todo, rest } = split_work(&words, Some(&note), &done_when);
+    Some(ProposedWork {
+        line: split_task(&words).line,
+        done_when,
+        note: rest,
+        todo,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuarantineEntry {
     pub id: String,
@@ -150,6 +190,9 @@ impl Store {
     pub fn propose_memories(&self, actor: &Actor, entries: &[JsonValue]) -> Result<Vec<String>> {
         if entries.is_empty() {
             return Err(anyhow!("propose_memory requires at least one entry"));
+        }
+        if entries.iter().any(|e| e["kind"] == "assignment") {
+            return Err(anyhow!("work for an agent isn't a memory to review"));
         }
         let conn = self.lock();
         let mut ids = Vec::with_capacity(entries.len());
@@ -208,12 +251,13 @@ impl Store {
     }
 
     /// Previously decided proposals (accepted|rejected), most recent first —
-    /// the Tend "recently decided" history so a past yes/no is findable.
+    /// the Tend "recently decided" history so a past yes/no is findable. What
+    /// was `moved` to where work waits (v92) was never decided.
     pub fn resolved_memories(&self, limit: usize) -> Result<Vec<QuarantineEntry>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id, proposed_at, actor, session_id, kind, content, status
-             FROM quarantine WHERE status != 'pending'
+             FROM quarantine WHERE status NOT IN ('pending', 'moved')
              ORDER BY proposed_at DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map([limit as i64], |row| {
@@ -234,31 +278,34 @@ impl Store {
     /// MAKE A PROPOSAL'S WORDS A TO-DO of the owner's (status `todo`): the
     /// way work an agent proposed becomes work — on the Desk, theirs, until
     /// they give it out. Returns the to-do's id. The words are the
-    /// proposer's, exactly, with what "done" means after them (as when the
-    /// owner takes a task an agent made); no #tag of theirs sets anything.
-    /// The decision and the to-do are one transaction.
-    pub fn proposal_to_todo(&self, actor: &Actor, id: &str) -> Result<String> {
+    /// proposer's, with what "done" means after them (as when the owner takes
+    /// a task an agent made), more than a line of them in its note, before the
+    /// note it came with; no #tag of theirs sets anything. The decision and
+    /// the to-do are one transaction.
+    pub fn proposal_to_todo(&self, actor: &Actor, home: &Home, id: &str) -> Result<String> {
         let entry = self
             .quarantine_entry(id)?
             .filter(|e| e.status == "pending")
             .ok_or_else(|| anyhow!("no pending quarantine entry {id}"))?;
-        let clipped = |text: &str, most: usize| -> String {
-            text.trim().chars().take(most).collect::<String>()
-        };
-        let mut words = clipped(&words_of(&entry.content), 4000);
-        if words.is_empty() {
-            return Err(anyhow!("this proposal says nothing to do"));
-        }
-        let when = clipped(entry.content["done_when"].as_str().unwrap_or(""), 300);
-        if !when.is_empty() {
-            words.push_str(&format!(" (done when: {when})"));
-        }
-        let mut conn = self.lock();
-        let conn = conn.transaction()?;
-        decide_in(&conn, actor, id, "todo")?;
-        let task = super::tasks::insert_plain_task(&conn, actor, &words, "personal")?;
-        conn.commit()?;
-        Ok(task)
+        let ProposedWork { todo, note, .. } = proposed_work(&entry.content)
+            .ok_or_else(|| anyhow!("this proposal says nothing to do"))?;
+        let made = self.note_then_task(
+            actor,
+            home,
+            &todo,
+            note.as_deref(),
+            "personal",
+            AGENT_ORIGIN,
+            |task, note| {
+                let mut conn = self.lock();
+                let conn = conn.transaction()?;
+                decide_in(&conn, actor, id, "todo")?;
+                super::tasks::insert_plain_task(&conn, actor, task, &todo, "personal", note)?;
+                conn.commit()?;
+                Ok(true)
+            },
+        )?;
+        made.ok_or_else(|| anyhow!("no pending quarantine entry {id}"))
     }
 
     /// One entry by its id, whatever was decided.
@@ -307,7 +354,12 @@ impl Store {
     }
 }
 
-fn decide_in(conn: &rusqlite::Connection, actor: &Actor, id: &str, status: &str) -> Result<()> {
+pub(super) fn decide_in(
+    conn: &rusqlite::Connection,
+    actor: &Actor,
+    id: &str,
+    status: &str,
+) -> Result<()> {
     let changed = conn.execute(
         "UPDATE quarantine SET status = ?1 WHERE id = ?2 AND status = 'pending'",
         [status, id],
@@ -328,6 +380,28 @@ fn decide_in(conn: &rusqlite::Connection, actor: &Actor, id: &str, status: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_home() -> (tempfile::TempDir, Home, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home::at(dir.path().join("home"));
+        home.init().unwrap();
+        (dir, home, Store::open_in_memory().unwrap())
+    }
+
+    /// One as it waited here before v92.
+    fn old_assignment(store: &Store, content: JsonValue) -> String {
+        let id = store
+            .propose_memories(
+                &Actor::new("agent:key:Planner"),
+                &[json!({"kind": "memory"})],
+            )
+            .unwrap()
+            .remove(0);
+        let sql = "UPDATE quarantine SET kind = 'assignment', content = ?2 WHERE id = ?1";
+        let set = rusqlite::params![id, content.to_string()];
+        store.lock().execute(sql, set).unwrap();
+        id
+    }
 
     #[test]
     fn test_outside_proposals_cannot_choose_how_they_land() {
@@ -404,33 +478,34 @@ mod tests {
 
     #[test]
     fn test_a_proposal_becomes_one_plain_to_do() {
-        let store = Store::open_in_memory().unwrap();
+        let (_dir, home, store) = with_home();
         let ids = store
             .propose_memories(
                 &Actor::new("agent:key:Planner"),
                 &[
-                    json!({"kind": "assignment", "agent": "Scout",
+                    json!({"kind": "task",
                            "text": "Compare three greenhouse kits #daily #today"}),
                     json!({"kind": "memory", "text": "  "}),
                 ],
             )
             .unwrap();
         let owner = Actor::new("human:dashboard");
-        let task = store.proposal_to_todo(&owner, &ids[0]).unwrap();
+        let task = store.proposal_to_todo(&owner, &home, &ids[0]).unwrap();
         let task = store.task(&task).unwrap().unwrap();
         assert!(task
             .description
             .starts_with("Compare three greenhouse kits"));
+        assert!(task.linked_note.is_none());
         assert_eq!(task.frequency, "one-time", "its hashtags set nothing");
         assert!(task.remind_at.is_none());
         assert!(
-            store.proposal_to_todo(&owner, &ids[0]).is_err(),
+            store.proposal_to_todo(&owner, &home, &ids[0]).is_err(),
             "once only"
         );
         assert_eq!(store.list_tasks(Some("open"), 10).unwrap().len(), 1);
         assert_eq!(store.resolved_memories(5).unwrap()[0].status, "todo");
         // one with no words stays pending
-        assert!(store.proposal_to_todo(&owner, &ids[1]).is_err());
+        assert!(store.proposal_to_todo(&owner, &home, &ids[1]).is_err());
         assert_eq!(store.quarantine_pending(5).unwrap().len(), 1);
     }
 
@@ -438,30 +513,56 @@ mod tests {
     /// no `#` of theirs is lost, and none is read as a tag.
     #[test]
     fn test_a_to_do_keeps_the_proposals_done_when_and_its_words() {
-        let store = Store::open_in_memory().unwrap();
+        let (_dir, home, store) = with_home();
         let ids = store
             .propose_memories(
                 &Actor::new("agent:key:Planner"),
                 &[
-                    json!({"kind": "assignment", "done_when": "the C# port builds #daily",
-                         "text": "Fix issue #7 (https://example.com/a#part)\n#weekly #x tidy"}),
+                    json!({"kind": "task", "done_when": "the C# port builds #daily",
+                         "text": "Fix issue #7 (https://example.com/a#part)\n#weekly #x tidy",
+                         "note": "Start with the parser."}),
                 ],
             )
             .unwrap();
+        let said = proposed_work(&store.quarantine_entry(&ids[0]).unwrap().unwrap().content);
+        let said = said.unwrap();
         let task = store
-            .proposal_to_todo(&Actor::new("human:dashboard"), &ids[0])
+            .proposal_to_todo(&Actor::new("human:dashboard"), &home, &ids[0])
             .unwrap();
         let task = store.task(&task).unwrap().unwrap();
         assert_eq!(
             task.description,
-            "Fix issue #7 (https://example.com/a#part)\n#weekly #x tidy \
-             (done when: the C# port builds #daily)"
+            "Fix issue #7 (https://example.com/a#part)"
         );
+        let note = task.linked_note.as_deref().unwrap();
+        let (note, text) = store.note_uncounted(&home, note).unwrap().unwrap();
+        assert_eq!(
+            text,
+            "#weekly #x tidy\n\nStart with the parser.\n\nDone when: the C# port builds #daily"
+        );
+        assert_eq!(said.note.as_deref(), Some(text.as_str()), "as it was said");
+        assert_eq!(said.line, task.description);
+        assert_eq!(said.done_when, "the C# port builds #daily");
+        assert_eq!(note.origin, AGENT_ORIGIN, "its words are an agent's");
         assert!(task.tags.is_empty(), "{:?}", task.tags);
         assert_eq!(task.frequency, "one-time");
     }
 
-    /// An `assignment` is never accepted, however many wait before it.
+    /// A short one is a line and no note, with what "done" means said apart.
+    #[test]
+    fn test_a_short_proposal_is_said_without_what_done_means() {
+        let short =
+            json!({"kind": "task", "text": "Count the kits", "done_when": "a list is here"});
+        let work = proposed_work(&short).unwrap();
+        assert_eq!((work.line.as_str(), work.note), ("Count the kits", None));
+        assert_eq!(work.done_when, "a list is here");
+        assert_eq!(work.todo, "Count the kits (done when: a list is here)");
+        assert_eq!(proposed_work(&json!({"note": "only a note"})), None);
+    }
+
+    /// An `assignment` doesn't wait here any more, and one that does (a file an
+    /// older build wrote to since) is never accepted, however many wait before
+    /// it.
     #[test]
     fn test_a_request_for_work_is_never_accepted_as_a_memory() {
         let store = Store::open_in_memory().unwrap();
@@ -470,14 +571,16 @@ mod tests {
             .collect();
         let agent = Actor::new("agent:key:Planner");
         store.propose_memories(&agent, &many).unwrap();
-        let ids = store
-            .propose_memories(&agent, &[json!({"kind": "assignment", "text": "Prune it"})])
-            .unwrap();
+        let asked = json!({"kind": "assignment", "text": "Prune it"});
+        assert!(store
+            .propose_memories(&agent, std::slice::from_ref(&asked))
+            .is_err());
+        let id = old_assignment(&store, asked);
         let owner = Actor::new("human:dashboard");
-        assert!(store.resolve_quarantine(&owner, &ids[0], true).is_err());
-        let entry = store.quarantine_entry(&ids[0]).unwrap().unwrap();
+        assert!(store.resolve_quarantine(&owner, &id, true).is_err());
+        let entry = store.quarantine_entry(&id).unwrap().unwrap();
         assert_eq!(entry.status, "pending", "it still waits");
-        store.resolve_quarantine(&owner, &ids[0], false).unwrap();
+        store.resolve_quarantine(&owner, &id, false).unwrap();
     }
 
     #[test]
