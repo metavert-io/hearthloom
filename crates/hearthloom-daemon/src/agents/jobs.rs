@@ -234,12 +234,23 @@ impl Job {
         let Stands {
             says, why, likely, ..
         } = self.stands(Reader::Owner);
-        let text = match why {
+        // what it waits for that only the runner names: in plain words
+        let plain = |why: String| {
+            let why = match why.starts_with("for ") {
+                true => Self::reason(&why, Reader::Status).unwrap_or(why),
+                false => why,
+            };
+            why.replace("another job", "another task")
+                .replace("another of the owner's", "another of your")
+        };
+        let text = match (self.task.status.as_str(), why.map(plain)) {
             // who ended it says that it ended
-            Some(why) if why == "cancelled by you" || why == DECLINED_WHY => why,
-            Some(why) if likely => format!("{says}. Probably {why}"),
-            Some(why) => format!("{says}: {why}"),
-            None => says,
+            ("cancelled", Some(why)) if why == "cancelled by you" || why == DECLINED_WHY => why,
+            ("refused", Some(why)) => format!("it never ran: {why}"),
+            ("done", Some(why)) => format!("ended, but {why}"),
+            (_, Some(why)) if likely => format!("{says}. Probably {why}"),
+            (_, Some(why)) => format!("{says}: {why}"),
+            (_, None) => says,
         };
         let text = hearthloom_core::unseen::reveal(text.trim_end_matches('.')).into_owned();
         let mut letters = text.chars();

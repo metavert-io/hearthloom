@@ -214,7 +214,7 @@ async fn test_the_list_says_what_it_does_and_did() {
         ended,
         [
             "Count the boats | finished | Finished.",
-            "Open the gate | unfinished | Ended, not done: the agent says it isn't done.",
+            "Open the gate | unfinished | Ended, but the agent says it isn't done.",
             "Paint it | stopped | Cancelled by you.",
             "Ring the bell | unfinished | Failed.",
         ]
@@ -440,4 +440,47 @@ async fn test_an_agents_key_reads_neither_route() {
             "{uri}: {status}"
         );
     }
+}
+
+/// WHAT KEEPS A TASK, IN A SENTENCE: the runner's own notes never show as
+/// they are, and no sentence has a "job" in it.
+#[tokio::test]
+async fn test_what_a_task_waits_for_is_a_plain_sentence() {
+    let (state, _tmp) = state();
+    let owners = page_of(&state);
+    let scout = new_agent(&state, "Scout", json!({}));
+    let run = begins(&state, &scout, "write to them", false);
+    for (status, error, says) in [
+        (
+            "queued",
+            "waiting: for Scout's fetch task to finish",
+            "Not started: it waits for another task to bring back what it needs.",
+        ),
+        (
+            "queued",
+            "waiting: for nodes to upgrade — laptop is at 0.5.1",
+            "Not started: another of your computers needs a newer Hearthloom first.",
+        ),
+        (
+            "queued",
+            "waiting: Scout has used its monthly budget",
+            "Not started: Scout has used its monthly budget.",
+        ),
+        (
+            "refused",
+            "your agent settings don't allow \"spend\" actions",
+            "It never ran: your agent settings don't allow \"spend\" actions.",
+        ),
+    ] {
+        state
+            .store
+            .set_agent_task_status(&owner(), &run, status, None, Some(error), None)
+            .unwrap();
+        let card = owners.task(&run).await;
+        assert_eq!(card["says"], says);
+        assert_eq!(card["report_closed"], false, "Hearthloom's own words");
+    }
+    let (_, page) = owners.get("/v1/agents/tasks").await;
+    assert_eq!(page["tasks"][0]["state"], "declined");
+    assert_eq!(page["tasks"][0]["excerpt"], Value::Null, "said already");
 }
